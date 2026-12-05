@@ -13,6 +13,9 @@ object ElfEngineBridge {
     private var activeEngine: ElfEngine = ElfEngine.AI6WIN
 
     @Volatile
+    private var activeGameId: String = ""
+
+    @Volatile
     private var engineReady: Boolean = false
 
     fun setActiveEngine(engine: ElfEngine) {
@@ -20,6 +23,12 @@ object ElfEngineBridge {
     }
 
     fun getActiveEngine(): ElfEngine = activeEngine
+
+    fun setActiveGameId(gameId: String?) {
+        activeGameId = gameId?.trim().orEmpty()
+    }
+
+    fun getActiveGameId(): String = activeGameId
 
     fun markEngineReady(ready: Boolean) {
         engineReady = ready
@@ -231,6 +240,7 @@ object ElfEngineBridge {
     const val SDLK_F2 = 0x4000003B
     const val SDLK_F5 = 0x4000003E
     const val SDLK_F7 = 0x40000040
+    const val SDLK_F10 = 0x40000043
     const val SDLK_INSERT = 0x40000049
     const val SDLK_HOME = 0x4000004A
     const val SDLK_PAGEUP = 0x4000004B

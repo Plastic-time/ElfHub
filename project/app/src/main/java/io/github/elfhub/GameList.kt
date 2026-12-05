@@ -139,8 +139,13 @@ object GameList {
                     }
                 }
                 val others = gamesDir.listFiles()
-                    ?.filter { it.isDirectory && !it.name.startsWith(".") && it.name != id }
-                    ?.sortedWith(compareByDescending<File> { ElfRuntimeUtils.isBuiltInGameId(it.name) }.thenBy { it.name })
+                    ?.filter {
+                        it.isDirectory &&
+                            !it.name.startsWith(".") &&
+                            it.name != id &&
+                            !ElfRuntimeUtils.isBuiltInGameId(it.name)
+                    }
+                    ?.sortedBy { it.name }
                     ?: continue
                 for (folder in others) {
                     val found = findElfGameRoot(folder, maxDepth = 3) ?: continue

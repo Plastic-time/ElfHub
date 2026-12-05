@@ -30,6 +30,7 @@ extern struct gfx_view gfx_view;
 
 void gfx_init(const char *name);
 void gfx_fini(void);
+void gfx_recreate_texture(void);
 void gfx_set_icon(void);
 void gfx_update(void);
 void gfx_dirty(unsigned surface, int x, int y, int w, int h);

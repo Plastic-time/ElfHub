@@ -58,7 +58,8 @@ void menu_define(unsigned menu_no, bool empty)
 
 	// compute virtual address of current IP (will be farcall'd from bytecode)
 	uint8_t *ip = vm.ip.code + vm.ip.ptr;
-	assert(ip >= memory_raw && ip < memory_raw + sizeof(struct memory));
+	if (unlikely(ip < memory_raw || ip >= memory_raw + sizeof(struct memory)))
+		VM_ERROR("Invalid menu entry IP");
 
 	// XXX: menu_nos are written to menu_entry_numbers sequentially, regardless
 	//      of the current contents
@@ -72,7 +73,10 @@ void menu_define(unsigned menu_no, bool empty)
 
 	// keep track of which menu_no corresponds to which address index
 	// (for menu_get_no)
-	menu_no_to_index_table[menu_no] = i;
+	if (menu_no < MEMORY_MENU_ENTRY_MAX)
+		menu_no_to_index_table[menu_no] = i;
+	else
+		WARNING("Menu number %u out of range (max %u)", menu_no, MEMORY_MENU_ENTRY_MAX);
 }
 
 void menu_exec(void)

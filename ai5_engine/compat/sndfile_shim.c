@@ -478,6 +478,10 @@ static int open_wav(SNDFILE *sf)
 	} else if (w->format_tag == 2 || w->format_tag == 0x11) {
 		if (w->block_align == 0)
 			return 0;
+		if (w->format_tag == 2 && w->block_align < 7 * w->channels)
+			return 0;
+		if (w->format_tag == 0x11 && w->block_align < 4 * w->channels)
+			return 0;
 		if (w->samples_per_block == 0) {
 			if (w->format_tag == 2)
 				w->samples_per_block = (uint16_t)(((w->block_align - 7 * w->channels) * 2) / w->channels + 2);

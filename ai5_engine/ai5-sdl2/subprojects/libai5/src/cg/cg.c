@@ -50,6 +50,8 @@ struct cg *cg_load(uint8_t *data, size_t size, enum cg_type type)
 enum cg_type cg_type_from_name(const char *name)
 {
 	const char *ext = file_extension(name);
+	if (!ext)
+		return -1;
 	if (!strcasecmp(ext, "akb")) return CG_TYPE_AKB;
 	if (!strcasecmp(ext, "gp4")) return CG_TYPE_GP4;
 	if (!strcasecmp(ext, "gp8")) return CG_TYPE_GP8;

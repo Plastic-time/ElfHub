@@ -1,9 +1,19 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+
 #include "ai6_arc.h"
 #include "ai6_lzss.h"
 #include <dirent.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
+
+#define AI6_MAX_ENTRY_SIZE (256u * 1024u * 1024u)
 
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 static uint32_t le32(const uint8_t *p) {
@@ -29,36 +39,101 @@ static const char *base_name(const char *p) {
     return s;
 }
 
-int ai6_find_file_ci(const char *dir, const char *name, char *out_path, size_t out_cap) {
-    if (!dir || !dir[0] || !name || !name[0]) return -1;
-    /* Try direct open first */
-    snprintf(out_path, out_cap, "%s/%s", dir, name);
-    FILE *fp = fopen(out_path, "rb");
-    if (fp) { fclose(fp); return 0; }
+static int is_reg_file(const char *path) {
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISREG(st.st_mode));
+}
 
-    DIR *d = opendir(dir);
-    if (!d) return -1;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (eq_ci(de->d_name, name)) {
-            snprintf(out_path, out_cap, "%s/%s", dir, de->d_name);
+static int is_dir_path(const char *path) {
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+int ai6_find_file_ci(const char *dir, const char *name, char *out_path, size_t out_cap) {
+    if (!dir || !dir[0] || !name || !name[0] || !out_path || out_cap == 0) return -1;
+
+    /* Normalize backslashes to forward slashes and strip leading separators */
+    char norm[512];
+    size_t nl = 0;
+    const char *p = name;
+    while (*p == '/' || *p == '\\') p++;
+    for (; *p && nl + 1 < sizeof(norm); p++) {
+        norm[nl++] = (*p == '\\') ? '/' : *p;
+    }
+    norm[nl] = 0;
+    if (nl == 0) return -1;
+
+    /* Try direct regular-file match first */
+    if ((size_t)snprintf(out_path, out_cap, "%s/%s", dir, norm) < out_cap && is_reg_file(out_path)) {
+        return 0;
+    }
+
+    /* Walk each path component case-insensitively */
+    char cur[1024];
+    snprintf(cur, sizeof(cur), "%s", dir);
+
+    char *seg = norm;
+    while (*seg) {
+        char *slash = strchr(seg, '/');
+        int is_last = (slash == NULL);
+        if (slash) *slash = 0;
+
+        if (!seg[0] || strcmp(seg, ".") == 0) {
+            if (is_last) return -1;
+            seg = slash + 1;
+            continue;
+        }
+        if (strcmp(seg, "..") == 0) return -1;
+
+        char cand[1024];
+        if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", cur, seg) < sizeof(cand) &&
+            (is_last ? is_reg_file(cand) : is_dir_path(cand))) {
+            memcpy(cur, cand, sizeof(cur));
+        } else {
+            DIR *d = opendir(cur);
+            if (!d) return -1;
+            struct dirent *de;
+            int matched = 0;
+            while ((de = readdir(d)) != NULL) {
+                if (!eq_ci(de->d_name, seg)) continue;
+                if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", cur, de->d_name) >= sizeof(cand)) continue;
+                if (is_last ? is_reg_file(cand) : is_dir_path(cand)) {
+                    memcpy(cur, cand, sizeof(cur));
+                    matched = 1;
+                    break;
+                }
+            }
             closedir(d);
+            if (!matched) return -1;
+        }
+
+        if (is_last) {
+            if (strlen(cur) + 1 > out_cap) return -1;
+            snprintf(out_path, out_cap, "%s", cur);
             return 0;
         }
+        seg = slash + 1;
     }
-    closedir(d);
     return -1;
 }
 
 static int read_whole_file(const char *path, uint8_t **out_data, size_t *out_size) {
+    if (!is_reg_file(path)) return -1;
     FILE *fp = fopen(path, "rb");
     if (!fp) return -1;
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
-    long len = ftell(fp);
-    if (len < 0 || len > 256L * 1024 * 1024 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return -1; }
-    uint8_t *buf = (uint8_t *)malloc((size_t)len + 1);
+    if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+    off_t len = ftello(fp);
+    if (len < 0 || (uint64_t)len > (uint64_t)AI6_MAX_ENTRY_SIZE || fseeko(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)len + 1u);
     if (!buf) { fclose(fp); return -1; }
-    if (len > 0 && fread(buf, 1, (size_t)len, fp) != (size_t)len) { free(buf); fclose(fp); return -1; }
+    if (len > 0 && fread(buf, 1, (size_t)len, fp) != (size_t)len) {
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
     buf[len] = 0;
     fclose(fp);
     *out_data = buf;
@@ -71,6 +146,126 @@ void ai6_arc_close(Ai6Archive *arc) {
     if (arc->fp) fclose(arc->fp);
     free(arc->entries);
     memset(arc, 0, sizeof(*arc));
+}
+
+static int is_valid_arc_name(const char *s, size_t n) {
+    if (n == 0 || n > 260) return 0;
+    int has_nonspace = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7F) return 0;
+        if (c != ' ') has_nonspace = 1;
+    }
+    return has_nonspace;
+}
+
+/* Variant 1 & 2: 272-byte fixed-entry AI6WIN table (u32 le count + N * [name[260], packed, size, offset]) */
+static int try_open_fixed_272(Ai6Archive *arc, uint64_t file_len, int obfuscated, int little_endian) {
+    if (fseeko(arc->fp, 0, SEEK_SET) != 0) return -1;
+    uint8_t b[272];
+    if (fread(b, 1, 4, arc->fp) != 4) return -1;
+    uint32_t count = le32(b);
+    if (count == 0 || count > 1000000u) return -1;
+    uint64_t hdr_end = 4ULL + (uint64_t)count * 272ULL;
+    if (hdr_end > file_len) return -1;
+
+    Ai6ArcEntry *entries = (Ai6ArcEntry *)calloc(count, sizeof(Ai6ArcEntry));
+    if (!entries) return -1;
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (fread(b, 1, 272, arc->fp) != 272) { free(entries); return -1; }
+        Ai6ArcEntry *e = &entries[i];
+        size_t n = 260;
+        while (n > 0 && b[n - 1] == 0) n--;
+        if (n == 0) { free(entries); return -1; }
+        if (obfuscated) {
+            for (size_t k = 0; k < n; k++) {
+                e->name[k] = (char)(uint8_t)(b[k] - (uint8_t)(n - k + 1));
+            }
+        } else {
+            memcpy(e->name, b, n);
+        }
+        e->name[n] = 0;
+        if (!is_valid_arc_name(e->name, n)) { free(entries); return -1; }
+
+        e->packed = little_endian ? le32(b + 260) : be32(b + 260);
+        e->size   = little_endian ? le32(b + 264) : be32(b + 264);
+        e->offset = little_endian ? (uint64_t)le32(b + 268) : (uint64_t)be32(b + 268);
+        if (e->offset < hdr_end || e->offset > file_len || (uint64_t)e->packed > file_len - e->offset) {
+            free(entries);
+            return -1;
+        }
+    }
+
+    arc->count = count;
+    arc->entries = entries;
+    return 0;
+}
+
+/* Variant 3: Silky / older AI6WIN variable-length index table (u32 le index_size + [u8 nlen, name[nlen], packed, size, offset]*) */
+static int try_open_silky_varlen(Ai6Archive *arc, uint64_t file_len, int obf_mode, int little_endian) {
+    if (fseeko(arc->fp, 0, SEEK_SET) != 0) return -1;
+    uint8_t hdr[4];
+    if (fread(hdr, 1, 4, arc->fp) != 4) return -1;
+    uint32_t idx_size = le32(hdr);
+    if (idx_size < 14u || idx_size > 32u * 1024u * 1024u) return -1;
+    uint64_t hdr_end = 4ULL + (uint64_t)idx_size;
+    if (hdr_end > file_len) return -1;
+
+    uint8_t *buf = (uint8_t *)malloc(idx_size);
+    if (!buf) return -1;
+    if (fread(buf, 1, idx_size, arc->fp) != idx_size) { free(buf); return -1; }
+
+    /* First pass: validate structure and count entries */
+    size_t pos = 0;
+    uint32_t count = 0;
+    while (pos < idx_size) {
+        uint8_t n = buf[pos++];
+        if (n == 0 || (size_t)n + 12u > idx_size - pos) { free(buf); return -1; }
+        pos += (size_t)n + 12u;
+        count++;
+        if (count > 1000000u) { free(buf); return -1; }
+    }
+    if (count == 0 || pos != idx_size) { free(buf); return -1; }
+
+    Ai6ArcEntry *entries = (Ai6ArcEntry *)calloc(count, sizeof(Ai6ArcEntry));
+    if (!entries) { free(buf); return -1; }
+
+    pos = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t n = buf[pos++];
+        const uint8_t *nb = buf + pos;
+        pos += n;
+        const uint8_t *mb = buf + pos;
+        pos += 12u;
+
+        Ai6ArcEntry *e = &entries[i];
+        if (obf_mode == 0) {
+            /* Classic Silky: sub (n - k) */
+            for (size_t k = 0; k < n; k++) e->name[k] = (char)(uint8_t)(nb[k] - (uint8_t)(n - k));
+        } else if (obf_mode == 1) {
+            /* AI6 shift: sub (n - k + 1) */
+            for (size_t k = 0; k < n; k++) e->name[k] = (char)(uint8_t)(nb[k] - (uint8_t)(n - k + 1));
+        } else {
+            memcpy(e->name, nb, n);
+        }
+        e->name[n] = 0;
+        if (!is_valid_arc_name(e->name, n)) { free(entries); free(buf); return -1; }
+
+        e->packed = little_endian ? le32(mb + 0) : be32(mb + 0);
+        e->size   = little_endian ? le32(mb + 4) : be32(mb + 4);
+        e->offset = little_endian ? (uint64_t)le32(mb + 8) : (uint64_t)be32(mb + 8);
+        if (e->offset < hdr_end || e->offset > file_len || (uint64_t)e->packed > file_len - e->offset) {
+            free(entries);
+            free(buf);
+            return -1;
+        }
+    }
+
+    free(buf);
+    arc->count = count;
+    arc->entries = entries;
+    return 0;
 }
 
 int ai6_arc_open(Ai6Archive *arc, const char *path) {
@@ -91,35 +286,20 @@ int ai6_arc_open(Ai6Archive *arc, const char *path) {
 
     arc->fp = fopen(path, "rb");
     if (!arc->fp) return -1;
-    if (fseek(arc->fp, 0, SEEK_END) != 0) goto fail;
-    long file_len = ftell(arc->fp);
-    if (file_len < 4 || fseek(arc->fp, 0, SEEK_SET) != 0) goto fail;
+    if (fseeko(arc->fp, 0, SEEK_END) != 0) goto fail;
+    off_t flen_off = ftello(arc->fp);
+    if (flen_off < 4) goto fail;
+    uint64_t file_len = (uint64_t)flen_off;
 
-    uint8_t b[272];
-    if (fread(b, 1, 4, arc->fp) != 4) goto fail;
-    arc->count = le32(b);
-    uint64_t hdr_end = 4ULL + (uint64_t)arc->count * 272ULL;
-    if (arc->count > 1000000u || hdr_end > (uint64_t)file_len) goto fail;
-
-    arc->entries = (Ai6ArcEntry *)calloc(arc->count ? arc->count : 1, sizeof(Ai6ArcEntry));
-    if (!arc->entries) goto fail;
-
-    for (uint32_t i = 0; i < arc->count; i++) {
-        if (fread(b, 1, 272, arc->fp) != 272) goto fail;
-        Ai6ArcEntry *e = &arc->entries[i];
-        size_t n = 260;
-        while (n > 0 && b[n - 1] == 0) n--;
-        if (n == 0) goto fail;
-        for (size_t k = 0; k < n; k++) {
-            e->name[k] = (char)(uint8_t)(b[k] - (uint8_t)(n - k + 1));
-        }
-        e->name[n] = 0;
-        e->packed = be32(b + 260);
-        e->size   = be32(b + 264);
-        e->offset = be32(b + 268);
-        if (e->offset < hdr_end || (uint64_t)e->offset + e->packed > (uint64_t)file_len) goto fail;
-    }
-    return 0;
+    /* Probe primary standard 272-byte AI6WIN table first, then fallback variants */
+    if (try_open_fixed_272(arc, file_len, 1, 0) == 0) return 0;
+    if (try_open_fixed_272(arc, file_len, 0, 0) == 0) return 0;
+    if (try_open_fixed_272(arc, file_len, 0, 1) == 0) return 0;
+    if (try_open_silky_varlen(arc, file_len, 0, 0) == 0) return 0;
+    if (try_open_silky_varlen(arc, file_len, 1, 0) == 0) return 0;
+    if (try_open_silky_varlen(arc, file_len, 2, 0) == 0) return 0;
+    if (try_open_silky_varlen(arc, file_len, 0, 1) == 0) return 0;
+    if (try_open_silky_varlen(arc, file_len, 2, 1) == 0) return 0;
 
 fail:
     ai6_arc_close(arc);
@@ -140,23 +320,24 @@ int ai6_arc_read_index(Ai6Archive *arc, uint32_t index, uint8_t **out_data, size
     *out_size = 0;
     if (!arc || !arc->fp || index >= arc->count) return -1;
     const Ai6ArcEntry *e = &arc->entries[index];
-    if (e->packed > 256u * 1024 * 1024 || e->size > 256u * 1024 * 1024) return -1;
+    if (e->packed > AI6_MAX_ENTRY_SIZE || e->size > AI6_MAX_ENTRY_SIZE) return -1;
 
-    uint8_t *in = (uint8_t *)malloc(e->packed ? e->packed : 1);
+    uint8_t *in = (uint8_t *)malloc((size_t)e->packed + 1u);
     if (!in) return -1;
-    if (fseek(arc->fp, (long)e->offset, SEEK_SET) != 0 ||
-        (e->packed > 0 && fread(in, 1, e->packed, arc->fp) != e->packed)) {
+    if (fseeko(arc->fp, (off_t)e->offset, SEEK_SET) != 0 ||
+        (e->packed > 0 && fread(in, 1, (size_t)e->packed, arc->fp) != (size_t)e->packed)) {
         free(in);
         return -1;
     }
+    in[e->packed] = 0;
     if (e->packed == e->size) {
         *out_data = in;
-        *out_size = e->size;
+        *out_size = (size_t)e->size;
         return 0;
     }
-    uint8_t *out = (uint8_t *)malloc(e->size + 1);
+    uint8_t *out = (uint8_t *)malloc((size_t)e->size + 1u);
     if (!out) { free(in); return -1; }
-    if (ai6_lzss_decompress(in, e->packed, out, e->size) != 0) {
+    if (ai6_lzss_decompress(in, (size_t)e->packed, out, (size_t)e->size) != 0) {
         free(in);
         free(out);
         return -1;
@@ -164,7 +345,7 @@ int ai6_arc_read_index(Ai6Archive *arc, uint32_t index, uint8_t **out_data, size
     out[e->size] = 0;
     free(in);
     *out_data = out;
-    *out_size = e->size;
+    *out_size = (size_t)e->size;
     return 0;
 }
 
@@ -180,15 +361,25 @@ int ai6_arc_read_name(Ai6Archive *arc, Ai6ZipOverlay *zip_overlay, const char *n
         if (ai6_zip_read_name(zip_overlay, bn, out_data, out_size) == 0) return 0;
     }
 
-    /* 2. Check loose-file overrides beside the archive */
+    /* 2. Check loose-file overrides beside the archive (or inside game_dir/<stem>) */
     if (arc && arc->dir[0]) {
         char sub[640], found[768];
-        snprintf(sub, sizeof(sub), "%s/%s", arc->dir, arc->stem);
-        if (ai6_find_file_ci(sub, bn, found, sizeof(found)) == 0 &&
+        if (arc->stem[0]) {
+            snprintf(sub, sizeof(sub), "%s/%s", arc->dir, arc->stem);
+            if (ai6_find_file_ci(sub, name, found, sizeof(found)) == 0 &&
+                read_whole_file(found, out_data, out_size) == 0) {
+                return 0;
+            }
+            if (bn != name && ai6_find_file_ci(sub, bn, found, sizeof(found)) == 0 &&
+                read_whole_file(found, out_data, out_size) == 0) {
+                return 0;
+            }
+        }
+        if (ai6_find_file_ci(arc->dir, name, found, sizeof(found)) == 0 &&
             read_whole_file(found, out_data, out_size) == 0) {
             return 0;
         }
-        if (ai6_find_file_ci(arc->dir, bn, found, sizeof(found)) == 0 &&
+        if (bn != name && ai6_find_file_ci(arc->dir, bn, found, sizeof(found)) == 0 &&
             read_whole_file(found, out_data, out_size) == 0) {
             return 0;
         }
@@ -215,46 +406,51 @@ int ai6_zip_open(Ai6ZipOverlay *zip, const char *path) {
     if (!path) return -1;
     zip->fp = fopen(path, "rb");
     if (!zip->fp) return -1;
-    if (fseek(zip->fp, 0, SEEK_END) != 0) goto fail;
-    long flen = ftell(zip->fp);
-    if (flen < 22) goto fail;
+    if (fseeko(zip->fp, 0, SEEK_END) != 0) goto fail;
+    off_t flen_off = ftello(zip->fp);
+    if (flen_off < 22) goto fail;
+    uint64_t flen = (uint64_t)flen_off;
+    zip->file_len = flen;
 
     /* Scan tail up to 65KB for EOCD signature 0x06054b50 */
-    long tail_len = flen < 65558 ? flen : 65558;
-    uint8_t *tail = (uint8_t *)malloc((size_t)tail_len);
+    size_t tail_len = (flen < 65558ULL) ? (size_t)flen : 65558u;
+    uint8_t *tail = (uint8_t *)malloc(tail_len);
     if (!tail) goto fail;
-    if (fseek(zip->fp, flen - tail_len, SEEK_SET) != 0 ||
-        fread(tail, 1, (size_t)tail_len, zip->fp) != (size_t)tail_len) {
+    if (fseeko(zip->fp, (off_t)(flen - (uint64_t)tail_len), SEEK_SET) != 0 ||
+        fread(tail, 1, tail_len, zip->fp) != tail_len) {
         free(tail);
         goto fail;
     }
-    long eocd = -1;
-    for (long i = tail_len - 22; i >= 0; i--) {
+    int64_t eocd = -1;
+    for (int64_t i = (int64_t)tail_len - 22; i >= 0; i--) {
         if (tail[i] == 0x50 && tail[i+1] == 0x4b && tail[i+2] == 0x05 && tail[i+3] == 0x06) {
             eocd = i;
             break;
         }
     }
     if (eocd < 0) { free(tail); goto fail; }
-    uint16_t count = le16(tail + eocd + 10);
+    uint16_t count   = le16(tail + eocd + 10);
     uint32_t cd_size = le32(tail + eocd + 12);
     uint32_t cd_off  = le32(tail + eocd + 16);
     free(tail);
-    if ((uint64_t)cd_off + cd_size > (uint64_t)flen) goto fail;
+    if (cd_size > 64u * 1024u * 1024u || (uint64_t)cd_off > flen || (uint64_t)cd_size > flen - (uint64_t)cd_off) {
+        goto fail;
+    }
 
-    uint8_t *cd = (uint8_t *)malloc(cd_size ? cd_size : 1);
+    uint8_t *cd = (uint8_t *)malloc(cd_size ? (size_t)cd_size : 1u);
     if (!cd) goto fail;
-    if (fseek(zip->fp, (long)cd_off, SEEK_SET) != 0 || fread(cd, 1, cd_size, zip->fp) != cd_size) {
+    if (fseeko(zip->fp, (off_t)cd_off, SEEK_SET) != 0 ||
+        (cd_size > 0 && fread(cd, 1, (size_t)cd_size, zip->fp) != (size_t)cd_size)) {
         free(cd);
         goto fail;
     }
 
-    zip->entries = (Ai6ZipEntry *)calloc(count ? count : 1, sizeof(Ai6ZipEntry));
+    zip->entries = (Ai6ZipEntry *)calloc(count ? count : 1u, sizeof(Ai6ZipEntry));
     if (!zip->entries) { free(cd); goto fail; }
 
     size_t pos = 0;
     uint32_t out_n = 0;
-    for (uint32_t i = 0; i < count && pos + 46 <= cd_size; i++) {
+    for (uint32_t i = 0; i < count && pos <= (size_t)cd_size && (size_t)cd_size - pos >= 46u; i++) {
         if (le32(cd + pos) != 0x02014b50u) break;
         uint16_t method = le16(cd + pos + 10);
         uint32_t csize  = le32(cd + pos + 20);
@@ -263,7 +459,8 @@ int ai6_zip_open(Ai6ZipOverlay *zip, const char *path) {
         uint16_t elen   = le16(cd + pos + 30);
         uint16_t clen   = le16(cd + pos + 32);
         uint32_t lhoff  = le32(cd + pos + 42);
-        if (pos + 46 + nlen + elen + clen > cd_size) break;
+        size_t extra_total = (size_t)nlen + (size_t)elen + (size_t)clen;
+        if (extra_total > (size_t)cd_size - pos - 46u) break;
         Ai6ZipEntry *e = &zip->entries[out_n];
         size_t cp = nlen < 260 ? nlen : 260;
         memcpy(e->name, cd + pos + 46, cp);
@@ -271,9 +468,9 @@ int ai6_zip_open(Ai6ZipOverlay *zip, const char *path) {
         e->method = method;
         e->comp_size = csize;
         e->uncomp_size = usize;
-        e->local_header_off = lhoff;
+        e->local_header_off = (uint64_t)lhoff;
         out_n++;
-        pos += 46u + nlen + elen + clen;
+        pos += 46u + extra_total;
     }
     zip->count = out_n;
     free(cd);
@@ -297,43 +494,54 @@ int ai6_zip_read_name(Ai6ZipOverlay *zip, const char *name, uint8_t **out_data, 
         }
     }
     if (!found) return -1;
+    if (found->comp_size > AI6_MAX_ENTRY_SIZE || found->uncomp_size > AI6_MAX_ENTRY_SIZE) return -1;
+    if (found->local_header_off > zip->file_len || zip->file_len - found->local_header_off < 30ULL) return -1;
 
     uint8_t lh[30];
-    if (fseek(zip->fp, (long)found->local_header_off, SEEK_SET) != 0 || fread(lh, 1, 30, zip->fp) != 30) return -1;
+    if (fseeko(zip->fp, (off_t)found->local_header_off, SEEK_SET) != 0 || fread(lh, 1, 30, zip->fp) != 30) {
+        return -1;
+    }
     if (le32(lh) != 0x04034b50u) return -1;
     uint16_t nlen = le16(lh + 26);
     uint16_t elen = le16(lh + 28);
-    long data_off = (long)found->local_header_off + 30 + nlen + elen;
-    if (fseek(zip->fp, data_off, SEEK_SET) != 0) return -1;
+    uint64_t data_off = found->local_header_off + 30ULL + (uint64_t)nlen + (uint64_t)elen;
+    if (data_off > zip->file_len || (uint64_t)found->comp_size > zip->file_len - data_off) return -1;
+    if (fseeko(zip->fp, (off_t)data_off, SEEK_SET) != 0) return -1;
 
-    uint8_t *comp = (uint8_t *)malloc(found->comp_size ? found->comp_size : 1);
+    uint8_t *comp = (uint8_t *)malloc((size_t)found->comp_size + 1u);
     if (!comp) return -1;
-    if (found->comp_size > 0 && fread(comp, 1, found->comp_size, zip->fp) != found->comp_size) {
+    if (found->comp_size > 0 && fread(comp, 1, (size_t)found->comp_size, zip->fp) != (size_t)found->comp_size) {
         free(comp);
         return -1;
     }
+    comp[found->comp_size] = 0;
+
     if (found->method == 0) {
         *out_data = comp;
-        *out_size = found->comp_size;
+        *out_size = (size_t)found->comp_size;
         return 0;
     }
     if (found->method != 8) { free(comp); return -1; }
 
-    uint8_t *out = (uint8_t *)malloc(found->uncomp_size + 1);
+    uint8_t *out = (uint8_t *)malloc((size_t)found->uncomp_size + 1u);
     if (!out) { free(comp); return -1; }
     z_stream zs;
     memset(&zs, 0, sizeof(zs));
     zs.next_in = comp;
-    zs.avail_in = found->comp_size;
+    zs.avail_in = (uInt)found->comp_size;
     zs.next_out = out;
-    zs.avail_out = found->uncomp_size;
+    zs.avail_out = (uInt)found->uncomp_size;
     if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) { free(comp); free(out); return -1; }
     int rc = inflate(&zs, Z_FINISH);
+    size_t produced = (size_t)zs.total_out;
     inflateEnd(&zs);
     free(comp);
-    if (rc != Z_STREAM_END && rc != Z_OK) { free(out); return -1; }
-    out[found->uncomp_size] = 0;
+    if (rc != Z_STREAM_END || produced > (size_t)found->uncomp_size) {
+        free(out);
+        return -1;
+    }
+    out[produced] = 0;
     *out_data = out;
-    *out_size = found->uncomp_size;
+    *out_size = produced;
     return 0;
 }

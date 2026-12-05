@@ -22,6 +22,7 @@
 #include "ai5/arc.h"
 #include "ai5/cg.h"
 
+#include "ai5_encoding.h"
 #include "anim.h"
 #include "asset.h"
 #include "audio.h"
@@ -76,8 +77,11 @@ void util_noop(struct param_list *params)
 
 void sys_set_font_size(struct param_list *params)
 {
-	gfx_text_set_size(mem_get_sysvar16(mes_sysvar16_font_height),
-			mem_get_sysvar16(mes_sysvar16_font_weight));
+	int font_h = (mes_sysvar16_font_height != MES_CODE_INVALID)
+			? mem_get_sysvar16(mes_sysvar16_font_height) : 16;
+	int font_w = (mes_sysvar16_font_weight != MES_CODE_INVALID)
+			? mem_get_sysvar16(mes_sysvar16_font_weight) : 0;
+	gfx_text_set_size(font_h, font_w);
 }
 
 static uint8_t *write_digit(uint8_t *buf, int n, bool halfwidth)
@@ -85,6 +89,18 @@ static uint8_t *write_digit(uint8_t *buf, int n, bool halfwidth)
 	if (halfwidth) {
 		buf[0] = '0' + n;
 		return buf + 1;
+	}
+	enum ai5_encoding enc = ai5_encoding_effective();
+	if (enc == AI5_ENC_CP936) {
+		buf[0] = 0xA3;
+		buf[1] = 0xB0 + n;
+		return buf + 2;
+	}
+	if (enc == AI5_ENC_UTF8) {
+		buf[0] = 0xEF;
+		buf[1] = 0xBC;
+		buf[2] = 0x90 + n;
+		return buf + 3;
 	}
 	buf[0] = 0x82;
 	buf[1] = 0x4f + n;
@@ -109,7 +125,7 @@ const char *_sys_number_to_string(uint32_t n, unsigned display_digits, bool half
 		display_digits = nr_digits;
 
 	// write digits to string
-	static uint8_t buf[MAX_DIGITS * 2 + 1];
+	static uint8_t buf[MAX_DIGITS * 3 + 1];
 	if (!display_digits) {
 		uint8_t *end = write_digit(buf, 0, halfwidth);
 		*end = 0;

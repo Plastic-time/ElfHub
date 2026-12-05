@@ -24,9 +24,17 @@ struct Ai6Font {
 };
 
 static const char *k_fallback_fonts[] = {
-    /* Android system CJK fonts */
+    /* Android system & OEM CJK fonts */
     "/system/fonts/NotoSansCJK-Regular.ttc",
     "/system/fonts/NotoSerifCJK-Regular.ttc",
+    "/system/fonts/NotoSansSC-Regular.otf",
+    "/system/fonts/NotoSansHans-Regular.otf",
+    "/system/fonts/NotoSansJP-Regular.otf",
+    "/system/fonts/SEC-NotoSansCJK-Regular.ttc",
+    "/system/fonts/MiSans-Regular.ttf",
+    "/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+    "/system/fonts/SysSans-Hans-Regular.ttf",
+    "/system/fonts/OPPOSans-Regular.ttf",
     "/system/fonts/DroidSansFallback.ttf",
     "/system/fonts/Roboto-Regular.ttf",
     /* Linux system CJK fonts */
@@ -99,7 +107,7 @@ static const CachedGlyph *get_glyph(Ai6Font *f, uint32_t cp) {
         g->advance = f->cur_size;
         return g;
     }
-    if (FT_Load_Glyph(f->face, gi, FT_LOAD_RENDER) != 0) {
+    if (FT_Load_Glyph(f->face, gi, FT_LOAD_RENDER | FT_LOAD_NO_BITMAP) != 0) {
         g->advance = (cp < 0x80) ? (f->cur_size / 2) : f->cur_size;
         return g;
     }
@@ -110,15 +118,54 @@ static const CachedGlyph *get_glyph(Ai6Font *f, uint32_t cp) {
     g->top = slot->bitmap_top;
     g->advance = (int)(slot->advance.x >> 6);
     if (g->advance <= 0) g->advance = (cp < 0x80) ? (f->cur_size / 2) : f->cur_size;
-    if (g->bw > 0 && g->bh > 0) {
-        g->alpha = (uint8_t *)malloc((size_t)g->bw * (size_t)g->bh);
-        if (g->alpha) {
-            for (int r = 0; r < g->bh; r++) {
-                memcpy(g->alpha + (size_t)r * (size_t)g->bw,
-                       slot->bitmap.buffer + (size_t)r * (size_t)slot->bitmap.pitch,
-                       (size_t)g->bw);
+
+    int pitch = slot->bitmap.pitch;
+    int abs_pitch = (pitch < 0) ? -pitch : pitch;
+    unsigned char pmode = slot->bitmap.pixel_mode;
+
+    if (slot->bitmap.buffer != NULL && g->bw > 0 && g->bh > 0 &&
+        g->bw <= 512 && g->bh <= 512 && abs_pitch > 0) {
+        if (pmode == FT_PIXEL_MODE_GRAY && abs_pitch >= g->bw) {
+            g->alpha = (uint8_t *)malloc((size_t)g->bw * (size_t)g->bh);
+            if (g->alpha) {
+                unsigned short ngrays = slot->bitmap.num_grays;
+                for (int r = 0; r < g->bh; r++) {
+                    const uint8_t *src_row = (pitch >= 0)
+                        ? (slot->bitmap.buffer + (size_t)r * (size_t)abs_pitch)
+                        : (slot->bitmap.buffer + (size_t)(g->bh - 1 - r) * (size_t)abs_pitch);
+                    uint8_t *dst_row = g->alpha + (size_t)r * (size_t)g->bw;
+                    if (ngrays == 256 || ngrays == 0) {
+                        memcpy(dst_row, src_row, (size_t)g->bw);
+                    } else if (ngrays > 1) {
+                        for (int c = 0; c < g->bw; c++) {
+                            unsigned v = ((unsigned)src_row[c] * 255u) / (unsigned)(ngrays - 1u);
+                            dst_row[c] = (uint8_t)(v > 255u ? 255u : v);
+                        }
+                    } else {
+                        memset(dst_row, 0, (size_t)g->bw);
+                    }
+                }
             }
+        } else if (pmode == FT_PIXEL_MODE_MONO && abs_pitch >= (g->bw + 7) / 8) {
+            g->alpha = (uint8_t *)malloc((size_t)g->bw * (size_t)g->bh);
+            if (g->alpha) {
+                for (int r = 0; r < g->bh; r++) {
+                    const uint8_t *src_row = (pitch >= 0)
+                        ? (slot->bitmap.buffer + (size_t)r * (size_t)abs_pitch)
+                        : (slot->bitmap.buffer + (size_t)(g->bh - 1 - r) * (size_t)abs_pitch);
+                    uint8_t *dst_row = g->alpha + (size_t)r * (size_t)g->bw;
+                    for (int c = 0; c < g->bw; c++) {
+                        dst_row[c] = (src_row[c >> 3] & (0x80u >> (c & 7))) ? 255 : 0;
+                    }
+                }
+            }
+        } else {
+            g->bw = 0;
+            g->bh = 0;
         }
+    } else {
+        g->bw = 0;
+        g->bh = 0;
     }
     return g;
 }

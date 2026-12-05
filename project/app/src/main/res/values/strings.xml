@@ -8,6 +8,8 @@
     <string name="action_settings">Settings</string>
     <string name="action_import_other_game">Import Game</string>
     <string name="action_local_install">Local Import</string>
+    <string name="action_online_install">Online Install</string>
+    <string name="action_online_install_with_size">Online Install · %1$s</string>
     <string name="action_save_manager">Save Manager</string>
     <string name="action_delete_base_game">Delete Game Files</string>
     <string name="delete_base_game_message">Delete %1$s game files? Saves will be kept.</string>
@@ -26,6 +28,7 @@
     <string name="hub_btn_start_game">Start Game</string>
     <string name="hub_btn_resume_game">Resume Game</string>
     <string name="hub_btn_install_first">Import Game</string>
+    <string name="hub_btn_install_game">Install Game</string>
     <string name="status_installed">Installed</string>
     <string name="status_not_installed">Not Installed</string>
     <string name="game_status_installed">Installed</string>
@@ -54,16 +57,23 @@
     <string name="active_install_banner_text">Importing in background · Tap to view</string>
     <string name="install_btn_background">Background</string>
     <string name="install_background_toast">Running in background</string>
-    <string name="notif_channel_progress_name">Import Progress</string>
-    <string name="notif_channel_result_name">Import Alerts</string>
+    <string name="notif_channel_progress_name">Install Progress</string>
+    <string name="notif_channel_result_name">Install Alerts</string>
+    <string name="notif_title_base_online">Downloading Game</string>
     <string name="notif_title_local_game">Importing Game</string>
     <string name="notif_action_pause">Pause</string>
-    <string name="notif_done_title">Import Complete</string>
+    <string name="notif_done_title">Install Complete</string>
     <string name="notif_done_msg">%1$s finished</string>
-    <string name="notif_failed_title">Import Failed</string>
+    <string name="notif_failed_title">Install Failed</string>
+    <string name="online_fetching_manifest">Fetching manifest…</string>
+    <string name="online_base_confirm_title">Online Install</string>
+    <string name="online_base_confirm_msg">Download and install %1$s? Supports resumable downloads.</string>
+    <string name="online_base_confirm_msg_size">Download and install %1$s? Size: %2$s, supports resumable downloads.</string>
+    <string name="online_base_download_progress">Downloading %1$d/%2$d · %3$d%% · %4$s\n%5$d / %6$d MB · %7$s</string>
     <string name="import_extract_progress">Extracted %1$d MB · %2$d files</string>
+    <string name="online_download_paused_toast">Paused. Resume anytime.</string>
     <string name="install_cancelled_toast">Cancelled</string>
-    <string name="install_done_toast">Import complete</string>
+    <string name="install_done_toast">Installation complete</string>
 
     <!-- Common buttons -->
     <string name="cancel">Cancel</string>
@@ -74,6 +84,12 @@
     <!-- Mod / Patch manager -->
     <string name="mod_mgr_activity_title">Patch / MOD Manager</string>
     <string name="mod_mgr_btn_install_latest">Install Patch / MOD Archive</string>
+    <string name="mod_mgr_btn_install_online_cn">Online CN Patch</string>
+    <string name="mod_mgr_online_fetching">Fetching online CN patch info…</string>
+    <string name="mod_mgr_online_not_found">No online CN patch found for this game</string>
+    <string name="mod_mgr_online_downloading">Downloading CN patch (%1$s / %2$s)…</string>
+    <string name="mod_mgr_online_verifying">Verifying patch integrity…</string>
+    <string name="mod_mgr_online_applying">Extracting and applying patch…</string>
     <string name="mod_mgr_applying">Applying patch…</string>
     <string name="mod_mgr_restore_backup">Uninstall Patch</string>
     <string name="mod_mgr_empty">No patches installed</string>
@@ -107,7 +123,7 @@
 
     <!-- Settings sections & items -->
     <string name="settings_section_appearance">Appearance &amp; Display</string>
-    <string name="settings_section_storage">Storage</string>
+    <string name="settings_section_storage">Downloads &amp; Storage</string>
     <string name="settings_section_controls">Engine &amp; Controls</string>
     <string name="settings_section_about">About</string>
     <string name="settings_language">Language</string>
@@ -117,12 +133,17 @@
     <string name="settings_default_encoding">Default Text Encoding</string>
     <string name="settings_floating_menu">In-Game Floating Menu</string>
     <string name="settings_gamepad">Virtual &amp; Physical Gamepad</string>
+    <string name="settings_online_install">Online Install</string>
+    <string name="settings_download_concurrency">Download Concurrency</string>
+    <string name="download_concurrency_value">%1$d</string>
+    <string name="download_concurrency_summary">Concurrent file download connections (default 8). Lower this if your network is unstable.</string>
+    <string name="download_concurrency_reset">Default (8)</string>
     <string name="storage_location">Storage Location</string>
     <string name="settings_clear_cache">Clear Cache</string>
     <string name="settings_clear_cache_confirm_msg">Clear all temporary cache files to free up %1$s?</string>
     <string name="settings_clear_cache_done_toast">Cache cleared · Freed %1$s</string>
     <string name="settings_clear_cache_empty_toast">Cache is already empty</string>
-    <string name="settings_clear_cache_busy_toast">Wait for or cancel the active import first</string>
+    <string name="settings_clear_cache_busy_toast">Pause or cancel the active installation first</string>
 
     <!-- Theme / Language / Palette / Sort options -->
     <string name="theme_auto">Auto</string>
@@ -183,11 +204,17 @@
     <string name="storage_path_directory">Path: %1$s</string>
     <string name="storage_path_games_and_saves">Games: %1$s\nSaves: %2$s</string>
     <string name="public_storage_settings_unavailable">Could not open file access settings.</string>
+    <string name="onboarding_online_intro">Download supported games directly in ElfHub. You can toggle this anytime in Settings.</string>
+
+    <!-- Online disclaimer -->
+    <string name="online_disclaimer_title">Disclaimer &amp; Terms of Use</string>
+    <string name="online_disclaimer_agree">Read &amp; Agree</string>
+    <string name="online_disclaimer_msg">Before enabling and using “Online Install,” please read and confirm all of the following terms in full. Selecting “Read &amp; Agree” means you fully understand these terms and voluntarily agree to be bound by them.\n\nArticle 1 · Nature of the Application and Noncommercial Status\n1. ElfHub is a free and open-source cross-platform runtime environment and local file management tool intended solely for engine compatibility research, personal technical learning, and local resource management.\n2. The application package itself does not contain, embed, or include any commercial games, scripts, images, audio, fonts, or other copyrighted assets.\n3. This is a nonprofit open-source project. Its developers do not offer paid memberships, paid resources, downloads on behalf of users, or commercial services. The developers are not associated with any fees charged, resale, or traffic diversion carried out in the name of this application.\n\nArticle 2 · Remote Resources and Intellectual Property Ownership\n1. Online Install is disabled by default. It connects to remote indexes and file servers to retrieve data as directed by the user only after the user has actively read and agreed to these terms and manually initiated a download.\n2. Data packages, Chinese translation patches, mods, expansion patches, and related metadata obtained through this feature are compiled from or sourced from publicly accessible internet sources and third-party communities. The developers do not create this content and do not claim or hold any rights to it.\n3. All intellectual property rights in the relevant games and their artwork, music, text, trademarks, and software belong to the original copyright holders, publishers, and respective production teams. Neither ElfHub nor its developers are affiliated with, authorized by, endorsed by, or partnered with the original rights holders.\n\nArticle 3 · Lawful Licensing and Prohibited Conduct\n1. You represent and warrant that you will use this feature for personal cross-platform verification, compatibility testing, and restoration of personal backups only if you have obtained a legitimate license for the relevant work through lawful channels.\n2. If you do not have a lawful license for the relevant work, purchase a legitimate copy through official channels. Do not download, use, or retain the associated files. If you download them inadvertently, stop using them immediately and completely delete all related local data.\n3. You must not use this application or any files obtained through this feature for commercial purposes, paid installation services, bundling for sale, distribution in paid groups, driving traffic for advertising, repackaging and redistributing, publicly sharing download links, public livestreaming, public screen recordings, or any other conduct that infringes the rights or interests of rights holders.\n\nArticle 4 · Age Ratings and Compliance with Local Law\n1. Some games and related expansions may contain themes or imagery intended only for adults.\n2. You confirm that you have reached the legal age of majority in your country or jurisdiction (at least 18 years old, or older if required by local law), have full legal capacity, and will not show, provide, or distribute related content to minors.\n3. You are responsible for checking and strictly complying with all applicable laws and regulations on accessing, downloading, storing, and using digital content in your country or region. If local law prohibits use of the feature or possession of the relevant content, stop using it immediately.\n\nArticle 5 · Notices from Rights Holders and Takedowns\nIf a copyright holder or lawful rights holder believes an entry or link in the online index may infringe their lawful rights or interests, they should provide valid proof of ownership and details of the specific entry through the project’s GitHub repository or public contact channels. Once the claim is verified, the developers will promptly disable the corresponding index link or remove the relevant entry without incurring any additional liability for compensation as a result.\n\nArticle 6 · Privacy, Network Access, and Disclaimer of Risk\n1. When this feature is enabled, the application makes only necessary network requests and only when you actively refresh the catalog, check resources, or download files. It does not collect personally identifiable information or upload local game files or personal saves.\n2. Online access, third-party patches, and mods are provided “as is” and “as available.” The developers make no express or implied warranties about connectivity, download speeds, file integrity, security, compatibility or stability, or continued availability.\n3. The developers may maintain or throttle online access, change entries, suspend service, or permanently discontinue it at any time without prior notice.\n4. You alone are responsible for device issues, storage usage, data charges, save corruption, or data loss resulting from use of this feature or third-party patches or mods, and for any disputes, claims, or legal liability arising from your violation of applicable laws, regulations, or these terms. Neither ElfHub nor its developers are responsible.\n\nArticle 7 · Acceptance, Changes, and Severability\n1. Selecting “Read &amp; Agree” means you have read these terms in full, fully understand them, and accept them unconditionally. If you disagree with any term, select “Cancel” to keep the feature disabled.\n2. You can turn off Online Install at any time in the application settings. You are responsible for managing or deleting any files you have already downloaded locally.\n3. The developers may revise these terms at any time in response to changes in law or regulations or to meet project needs. Continued use of the feature after a revision constitutes acceptance of the revised terms.\n4. If any part of these terms is held invalid or unenforceable in a particular jurisdiction, that part will be modified to the minimum extent permitted by law or deemed severed, without affecting the validity or enforceability of the remaining terms.</string>
 
     <!-- Import & Encoding -->
     <string name="import_no_space">Insufficient storage space</string>
     <string name="import_dialog_title">Local Import</string>
-    <string name="import_option_archive">From Archive or Disc Image (ZIP / RAR / 7z / ISO / MDF / BIN)</string>
+    <string name="import_option_archive">From Archive or Disc Image</string>
     <string name="import_option_folder">From Extracted Folder</string>
     <string name="import_scanning_folder">Scanning folder…</string>
     <string name="import_copy_progress">Copied %1$d / %2$d MB\n%3$s</string>

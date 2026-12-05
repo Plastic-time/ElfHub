@@ -45,6 +45,8 @@ static struct {
  */
 static void blit_parts(int src_x, int src_y, int w, int h, int dst_x, int dst_y)
 {
+	if (!status.parts || !status.display)
+		return;
 	SDL_Rect src_r = { src_x, src_y, w, h };
 	SDL_Rect dst_r = { dst_x, dst_y, w, h };
 	SDL_CALL(SDL_BlitSurface, status.parts, &src_r, status.display, &dst_r);
@@ -78,7 +80,7 @@ static void blit_bath_temp(unsigned value, int i)
 
 static void status_window_draw(void)
 {
-	if (!status.open)
+	if (!status.open || !status.parts || !status.display)
 		return;
 
 	// background
@@ -116,7 +118,7 @@ static void status_window_draw(void)
 
 static void status_window_update(void)
 {
-	if (!status.open)
+	if (!status.open || !status.window || !status.renderer || !status.texture || !status.display)
 		return;
 	SDL_CALL(SDL_UpdateTexture, status.texture, NULL, status.display->pixels,
 			status.display->pitch);
@@ -127,13 +129,16 @@ static void status_window_update(void)
 
 static void status_close(void)
 {
-	SDL_HideWindow(status.window);
+	if (status.window)
+		SDL_HideWindow(status.window);
 	audio_sysse_play("se03.wav", 0);
 	status.open = false;
 }
 
 void shuusaku_status_window_toggle(void)
 {
+	if (!status.window || !status.renderer || !status.texture)
+		return;
 	if (status.open) {
 		status_close();
 	} else {
@@ -148,7 +153,7 @@ void shuusaku_status_window_toggle(void)
 
 void shuusaku_status_update(void)
 {
-	if (!status.open)
+	if (!status.open || !status.window)
 		return;
 	if (!shuusaku_subwindow_valid()) {
 		status_close();
@@ -160,7 +165,7 @@ void shuusaku_status_update(void)
 
 bool shuusaku_status_window_event(SDL_Event *e)
 {
-	if (!status.open)
+	if (!status.open || !status.window)
 		return false;
 	switch (e->type) {
 	case SDL_WINDOWEVENT:
@@ -176,8 +181,8 @@ bool shuusaku_status_window_event(SDL_Event *e)
 			status_window_update();
 			return true;
 		case SDL_WINDOWEVENT_CLOSE:
-			assert(status.open);
-			shuusaku_status_window_toggle();
+			if (status.open)
+				shuusaku_status_window_toggle();
 			return true;
 		}
 		break;
@@ -187,6 +192,11 @@ bool shuusaku_status_window_event(SDL_Event *e)
 
 void shuusaku_status_init(void)
 {
+	memset(&status, 0, sizeof(status));
+#ifdef __ANDROID__
+	/* Android SDL2 does not support multiple SDL_Windows; keep status subwindow disabled. */
+	return;
+#else
 	int x, y;
 	SDL_GetWindowPosition(gfx.window, &x, &y);
 	SDL_CTOR(SDL_CreateWindow, status.window, "風呂・食事＆アイテム",
@@ -217,8 +227,11 @@ void shuusaku_status_init(void)
 		WARNING("Failed to load cg \"propitem.gpx\"");
 		return;
 	}
-	assert(cg->metrics.w <= STATUS_WINDOW_W);
-	assert(cg->metrics.h <= STATUS_PARTS_H);
+	if (!cg->palette || cg->metrics.w > STATUS_WINDOW_W || cg->metrics.h > STATUS_PARTS_H) {
+		WARNING("Invalid \"propitem.gpx\" metrics/palette (%ux%u)", cg->metrics.w, cg->metrics.h);
+		cg_free(cg);
+		return;
+	}
 	uint8_t *base = status.parts->pixels;
 	for (int row = 0; row < cg->metrics.h; row++) {
 		uint8_t *dst = base + row * status.parts->pitch;
@@ -226,7 +239,6 @@ void shuusaku_status_init(void)
 		memcpy(dst, src, cg->metrics.w);
 	}
 
-	assert(cg->palette);
 	uint8_t *c = cg->palette;
 	SDL_Color pal[256];
 	for (int i = 0; i < 256; i++, c += 4) {
@@ -237,4 +249,5 @@ void shuusaku_status_init(void)
 
 	SDL_CALL(SDL_SetPaletteColors, status.parts->format->palette, pal, 0, 256);
 	cg_free(cg);
+#endif
 }

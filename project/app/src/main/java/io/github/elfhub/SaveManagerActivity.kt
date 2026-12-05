@@ -432,11 +432,17 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                         Toast.makeText(this, getString(R.string.save_export_done_toast, snapshot.size), Toast.LENGTH_SHORT).show()
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 runOnUiThread {
                     safeDismissProgress(dlg)
                     if (!isFinishing && !isDestroyed) {
-                        Toast.makeText(this, R.string.save_export_failed_toast, Toast.LENGTH_SHORT).show()
+                        val detail = e.message?.takeIf { it.isNotBlank() }
+                        val msg = if (detail != null) {
+                            "${getString(R.string.save_export_failed_toast)}: $detail"
+                        } else {
+                            getString(R.string.save_export_failed_toast)
+                        }
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     }
                 }
             } finally {
@@ -464,50 +470,86 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
             var rollbackComplete = true
             try {
                 stageDir.mkdirs()
-                val stageResolver = ArchiveExtractor.CaseInsensitivePathResolver(stageDir)
                 var stagedCount = 0
-                var stagedBytes = 0L
-                var lastSpaceCheck = 0L
-                val buf = ByteArray(64 * 1024)
+                val extractedByLibarchive = try {
+                    val res = ArchiveExtractor.extractUriToDirectory(
+                        context = this,
+                        uri = uri,
+                        destDir = stageDir
+                    )
+                    if (res.passwordProtected) {
+                        throw IOException(getString(R.string.import_encrypted_hint))
+                    }
+                    stagedCount = res.filesExtracted
+                    true
+                } catch (_: UnsatisfiedLinkError) {
+                    false
+                }
 
-                val ins = contentResolver.openInputStream(uri)
-                    ?: throw IOException("Cannot open selected archive")
-                ins.use { rawIn ->
-                    ZipInputStream(BufferedInputStream(rawIn, 64 * 1024)).use { zis ->
-                        while (true) {
-                            val ze = zis.nextEntry ?: break
-                            if (ze.isDirectory) {
-                                zis.closeEntry()
-                                continue
-                            }
-                            val rel = ArchiveExtractor.sanitizeRelPath(ze.name)
-                            if (rel == null ||
-                                rel.startsWith("__MACOSX/", ignoreCase = true) ||
-                                rel.substringAfterLast('/').equals(".DS_Store", ignoreCase = true)
-                            ) {
-                                zis.closeEntry()
-                                continue
-                            }
-                            val stagedOut = stageResolver.resolveFile(rel, createParentDirs = true)
-                                ?: throw IOException("Unsafe zip entry: ${ze.name}")
-                            stagedOut.parentFile?.mkdirs()
-                            FileOutputStream(stagedOut).use { fos ->
-                                while (true) {
-                                    val n = zis.read(buf)
-                                    if (n < 0) break
-                                    fos.write(buf, 0, n)
-                                    stagedBytes += n
-                                    if (stagedBytes - lastSpaceCheck >= 4L * 1024L * 1024L) {
-                                        lastSpaceCheck = stagedBytes
-                                        if (StatFs(workParent.absolutePath).availableBytes < SAVE_SPACE_MARGIN_BYTES) {
-                                            throw IOException(getString(R.string.import_no_space))
+                if (!extractedByLibarchive) {
+                    val buf = ByteArray(64 * 1024)
+                    val charsets = listOf(
+                        Charsets.UTF_8,
+                        runCatching { java.nio.charset.Charset.forName("Shift_JIS") }.getOrNull(),
+                        runCatching { java.nio.charset.Charset.forName("GBK") }.getOrNull()
+                    ).filterNotNull()
+                    var lastZipErr: Exception? = null
+                    var decodedOk = false
+                    for (cs in charsets) {
+                        runCatching { stageDir.listFiles()?.forEach { it.deleteRecursively() } }
+                        val stageResolver = ArchiveExtractor.CaseInsensitivePathResolver(stageDir)
+                        stagedCount = 0
+                        var stagedBytes = 0L
+                        var lastSpaceCheck = 0L
+                        try {
+                            val ins = contentResolver.openInputStream(uri)
+                                ?: throw IOException("Cannot open selected archive")
+                            ins.use { rawIn ->
+                                ZipInputStream(BufferedInputStream(rawIn, 64 * 1024), cs).use { zis ->
+                                    while (true) {
+                                        val ze = zis.nextEntry ?: break
+                                        if (ze.isDirectory) {
+                                            zis.closeEntry()
+                                            continue
                                         }
+                                        val rel = ArchiveExtractor.sanitizeRelPath(ze.name)
+                                        if (rel == null ||
+                                            rel.startsWith("__MACOSX/", ignoreCase = true) ||
+                                            rel.substringAfterLast('/').equals(".DS_Store", ignoreCase = true)
+                                        ) {
+                                            zis.closeEntry()
+                                            continue
+                                        }
+                                        val stagedOut = stageResolver.resolveFile(rel, createParentDirs = true)
+                                            ?: throw IOException("Unsafe zip entry: ${ze.name}")
+                                        stagedOut.parentFile?.mkdirs()
+                                        FileOutputStream(stagedOut).use { fos ->
+                                            while (true) {
+                                                val n = zis.read(buf)
+                                                if (n < 0) break
+                                                fos.write(buf, 0, n)
+                                                stagedBytes += n
+                                                if (stagedBytes - lastSpaceCheck >= 4L * 1024L * 1024L) {
+                                                    lastSpaceCheck = stagedBytes
+                                                    if (StatFs(workParent.absolutePath).availableBytes < SAVE_SPACE_MARGIN_BYTES) {
+                                                        throw IOException(getString(R.string.import_no_space))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        zis.closeEntry()
+                                        stagedCount++
                                     }
                                 }
                             }
-                            zis.closeEntry()
-                            stagedCount++
+                            decodedOk = true
+                            break
+                        } catch (e: IllegalArgumentException) {
+                            lastZipErr = e
                         }
+                    }
+                    if (!decodedOk) {
+                        throw lastZipErr ?: IOException("Unable to decode archive entries")
                     }
                 }
                 if (stagedCount <= 0) throw IOException("Archive contains no valid save files")
@@ -515,7 +557,15 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                 val canonSave = saveDir.canonicalFile
                 val canonSavePrefix = canonSave.path + File.separator
                 val liveResolver = ArchiveExtractor.CaseInsensitivePathResolver(canonSave)
-                val stagedFiles = stageDir.walkTopDown().filter { it.isFile }.toList()
+                val stagedFiles = stageDir.walkTopDown()
+                    .filter { f ->
+                        if (!f.isFile) return@filter false
+                        val relPath = f.relativeTo(stageDir).path.replace('\\', '/')
+                        !relPath.startsWith("__MACOSX/", ignoreCase = true) &&
+                            !f.name.equals(".DS_Store", ignoreCase = true) &&
+                            !f.name.equals("Thumbs.db", ignoreCase = true)
+                    }
+                    .toList()
                 val planned = ArrayList<Triple<File, File, List<File>>>(stagedFiles.size)
                 for (src in stagedFiles) {
                     val rel = ArchiveExtractor.sanitizeRelPath(src.relativeTo(stageDir).path) ?: continue
@@ -587,12 +637,18 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                         Toast.makeText(this, getString(R.string.save_import_done_toast, appliedCount), Toast.LENGTH_SHORT).show()
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 runOnUiThread {
                     safeDismissProgress(dlg)
                     if (!isFinishing && !isDestroyed) {
                         refresh()
-                        Toast.makeText(this, R.string.save_import_failed_toast, Toast.LENGTH_SHORT).show()
+                        val detail = e.message?.takeIf { it.isNotBlank() }
+                        val msg = if (detail != null) {
+                            getString(R.string.import_failed, detail)
+                        } else {
+                            getString(R.string.save_import_failed_toast)
+                        }
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     }
                 }
             } finally {

@@ -202,6 +202,14 @@
             android:showDividers="middle">
 
             <Button
+                android:id="@+id/btn_hub_online_install"
+                style="@style/Widget.Launcher.ActionRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/action_online_install"
+                android:visibility="gone" />
+
+            <Button
                 android:id="@+id/btn_hub_local_install"
                 style="@style/Widget.Launcher.ActionRow"
                 android:layout_width="match_parent"

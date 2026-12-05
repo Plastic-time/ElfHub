@@ -179,6 +179,7 @@ class LauncherActivity : ThemedActivity() {
     override fun onResume() {
         super.onResume()
         InstallManager.addListener(installListener)
+        OnlineInstaller.refreshCatalogAsync(this)
         styleFilterChips()
         val currentFavs = AppSettings.getFavoriteGameIds(this)
         if (hasLoadedGames && currentFavs != lastRenderedFavoriteIds) {
@@ -489,7 +490,11 @@ class LauncherActivity : ThemedActivity() {
                 dismissProgressDialog()
                 InstallManager.consumeTerminalState()
                 adapter.notifyDataSetChanged()
-                Toast.makeText(this, R.string.install_cancelled_toast, Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    if (st.paused) R.string.online_download_paused_toast else R.string.install_cancelled_toast,
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             is InstallState.Failed -> {
                 lastInstallingStateKey = null

@@ -460,6 +460,8 @@ static void draw_entry(struct menu_window *m, struct menu_entry *e, bool selecte
 
 static struct menu_entry *popup_window_selected(struct menu_window *m)
 {
+	if (!m || !m->window)
+		return NULL;
 	SDL_Window *focus_window = SDL_GetMouseFocus();
 	if (!focus_window || m->window != focus_window)
 		return NULL;
@@ -495,7 +497,7 @@ static void popup_window_free(struct menu_window *m);
 
 static void popup_window_close(struct menu_window *m)
 {
-	if (!m->opened)
+	if (!m || !m->opened)
 		return;
 	if (m->child)
 		popup_window_free(m->child);
@@ -504,10 +506,14 @@ static void popup_window_close(struct menu_window *m)
 			delayed_opens[i].t = 0;
 		}
 	}
-	SDL_FreeSurface(m->surface);
-	SDL_DestroyTexture(m->texture);
-	SDL_DestroyRenderer(m->renderer);
-	SDL_DestroyWindow(m->window);
+	if (m->surface)
+		SDL_FreeSurface(m->surface);
+	if (m->texture)
+		SDL_DestroyTexture(m->texture);
+	if (m->renderer)
+		SDL_DestroyRenderer(m->renderer);
+	if (m->window)
+		SDL_DestroyWindow(m->window);
 	m->window = NULL;
 	m->renderer = NULL;
 	m->texture = NULL;
@@ -533,7 +539,7 @@ static void popup_window_close_all(struct menu_window *m)
 
 static void popup_window_update(struct menu_window *m)
 {
-	if (!m->opened)
+	if (!m || !m->opened || !m->window || !m->renderer || !m->texture || !m->surface)
 		return;
 
 	// update selection
@@ -734,6 +740,14 @@ static void map_colors(SDL_PixelFormat *format)
 
 static void popup_window_init(struct menu_window *w, struct menu *m, int x, int y)
 {
+	memset(w, 0, sizeof(*w));
+#ifdef __ANDROID__
+	/* Android SDL2 does not support creating secondary/popup windows. */
+	(void)m;
+	(void)x;
+	(void)y;
+	return;
+#else
 	w->menu = m;
 	w->x = x;
 	w->y = y;
@@ -762,6 +776,7 @@ static void popup_window_init(struct menu_window *w, struct menu *m, int x, int 
 	vector_foreach_p(e, m->entries) {
 		draw_entry(w, e, false);
 	}
+#endif
 }
 
 static struct menu_window *popup_window_new(struct menu *menu, int x, int y)
@@ -822,10 +837,20 @@ static void run_delayed_close(struct popup_delayed_close *d)
 
 void popup_menu_run(struct menu *m, int x, int y)
 {
-	wayland = !strcmp(SDL_GetCurrentVideoDriver(), "wayland");
+#ifdef __ANDROID__
+	(void)m;
+	(void)x;
+	(void)y;
+	WARNING("Popup menu is not supported on Android (single-window platform)");
+	return;
+#else
+	const char *driver = SDL_GetCurrentVideoDriver();
+	wayland = driver && !strcmp(driver, "wayland");
 
 	struct menu_window w;
 	popup_window_init(&w, m, x, y);
+	if (!w.window)
+		return;
 
 	// cursor may be disabled
 	int cursor_state = SDL_ShowCursor(SDL_QUERY);
@@ -862,4 +887,5 @@ void popup_menu_run(struct menu *m, int x, int y)
 
 	cursor_reload();
 	SDL_ShowCursor(cursor_state);
+#endif
 }

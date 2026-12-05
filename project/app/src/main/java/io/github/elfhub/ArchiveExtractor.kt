@@ -14,8 +14,6 @@ import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.util.Locale
 
-class InstallCancelledException : Exception("Import cancelled")
-
 object ArchiveExtractor {
     private const val TAG = "ArchiveExtractor"
     private const val STAGE_SPACE_MARGIN_BYTES = 32L * 1024L * 1024L
@@ -167,6 +165,14 @@ object ArchiveExtractor {
             val canonCur = cur.canonicalFile
             if (canonCur != canonRoot && !canonCur.path.startsWith(canonPrefix)) return null
             return cur
+        }
+
+        fun resolveDir(rawRelPath: String, createDirs: Boolean = true): File? {
+            val norm = rawRelPath.replace('\\', '/').trim('/')
+            if (norm.isEmpty()) return canonRoot
+            val parts = norm.split('/').filter { it.isNotEmpty() && it != "." }
+            if (parts.isEmpty() || parts.any { it == ".." }) return null
+            return resolveDirSegments(parts, createDirs)
         }
 
         fun resolveFile(

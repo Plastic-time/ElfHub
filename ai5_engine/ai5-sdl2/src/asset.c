@@ -38,6 +38,7 @@ char *asset_data_name = NULL;
 bool asset_effect_is_bgm = true;
 
 static void cg_cache_init(void);
+static void cg_cache_fini(void);
 
 static struct archive *open_arc(const char *name, unsigned flags)
 {
@@ -61,9 +62,11 @@ void asset_init(void)
 
 #define ARC_OPEN(asset_t, conf_t, flags, warn) \
 	if (config.file.conf_t.arc) { \
-		assert(config.file.conf_t.name); \
-		if (!(arc[asset_t] = open_arc(config.file.conf_t.name, flags))) \
+		if (!config.file.conf_t.name) { \
+			WARNING("Archive configured without name for %s", #conf_t); \
+		} else if (!(arc[asset_t] = open_arc(config.file.conf_t.name, flags))) { \
 			warn("Failed to open archive \"%s\"", config.file.conf_t.name); \
+		} \
 	}
 	ARC_OPEN(ASSET_BG,       bg,       typ_flags,  WARNING);
 	ARC_OPEN(ASSET_MES,      mes,      mes_flags,  ERROR);
@@ -83,12 +86,21 @@ void asset_init(void)
 
 void asset_fini(void)
 {
+	cg_cache_fini();
 	for (unsigned i = 0; i < ARRAY_SIZE(arc); i++) {
 		if (arc[i]) {
 			archive_close(arc[i]);
 			arc[i] = NULL;
 		}
 	}
+	free(asset_mes_name);      asset_mes_name = NULL;
+	free(asset_cg_name);       asset_cg_name = NULL;
+	free(asset_bgm_name);      asset_bgm_name = NULL;
+	free(asset_effect_name);   asset_effect_name = NULL;
+	free(asset_voice_name);    asset_voice_name = NULL;
+	free(asset_voice2_name);   asset_voice2_name = NULL;
+	free(asset_voicesub_name); asset_voicesub_name = NULL;
+	free(asset_data_name);     asset_data_name = NULL;
 }
 
 static bool set_archive(const char *name, unsigned flags, enum asset_type t,
@@ -144,11 +156,12 @@ struct archive_data *asset_fs_load(const char *_name)
 	// get case-insensitive path
 	char *path = path_get_icase(name);
 	// XXX: hack for YU-NO Eng TL: load .ogg file if .wav not found
-	if (!path && !strcasecmp(file_extension(name), "wav")) {
-		char *ext = (char*)file_extension(name);
-		ext[0] = 'o';
-		ext[1] = 'g';
-		ext[2] = 'g';
+	const char *ext = file_extension(name);
+	if (!path && ext && !strcasecmp(ext, "wav")) {
+		char *wext = (char*)ext;
+		wext[0] = 'o';
+		wext[1] = 'g';
+		wext[2] = 'g';
 		path = path_get_icase(name);
 	}
 	free(name);
@@ -158,17 +171,19 @@ struct archive_data *asset_fs_load(const char *_name)
 	// read data
 	size_t size;
 	uint8_t *data = file_read(path, &size);
-	free(path);
-	if (!data)
+	if (!data) {
+		free(path);
 		return NULL;
+	}
 
 	// create fake archive_data
 	struct archive_data *file = xcalloc(1, sizeof(struct archive_data));
 	file->size = size;
-	file->name = "<none>";
+	file->name = string_new(path);
 	file->data = data;
 	file->ref = 1;
 	file->allocated = true;
+	free(path);
 	return file;
 }
 
@@ -187,7 +202,7 @@ struct archive_data *asset_mes_load(const char *name)
 struct cached_cg {
 	TAILQ_ENTRY(cached_cg) entry;
 	unsigned key;
-	const char *name;
+	char *name;
 	struct cg *cg;
 };
 
@@ -195,14 +210,39 @@ struct cached_cg {
 static struct cached_cg cg_cache_entry[CG_CACHE_SIZE] = {0};
 static TAILQ_HEAD(cg_cache_head, cached_cg) cg_cache;
 static TAILQ_HEAD(cg_freelist_head, cached_cg) cg_free_list;
+static bool cg_cache_initialized = false;
 
 static void cg_cache_init(void)
 {
+	if (cg_cache_initialized)
+		cg_cache_fini();
 	TAILQ_INIT(&cg_cache);
 	TAILQ_INIT(&cg_free_list);
 	for (int i = 0; i < CG_CACHE_SIZE; i++) {
+		cg_cache_entry[i].key = 0;
+		cg_cache_entry[i].name = NULL;
+		cg_cache_entry[i].cg = NULL;
 		TAILQ_INSERT_TAIL(&cg_free_list, &cg_cache_entry[i], entry);
 	}
+	cg_cache_initialized = true;
+}
+
+static void cg_cache_fini(void)
+{
+	if (!cg_cache_initialized)
+		return;
+	for (int i = 0; i < CG_CACHE_SIZE; i++) {
+		free(cg_cache_entry[i].name);
+		cg_cache_entry[i].name = NULL;
+		if (cg_cache_entry[i].cg) {
+			cg_free(cg_cache_entry[i].cg);
+			cg_cache_entry[i].cg = NULL;
+		}
+		cg_cache_entry[i].key = 0;
+	}
+	TAILQ_INIT(&cg_cache);
+	TAILQ_INIT(&cg_free_list);
+	cg_cache_initialized = false;
 }
 
 struct archive_data *asset_load(enum asset_type t, const char *name)
@@ -248,6 +288,9 @@ static struct cg *cg_cache_get(const char *name, uint64_t key)
 
 struct cg *asset_cg_decode(struct archive_data *file)
 {
+	if (!file || !file->name)
+		return NULL;
+
 	// check for cached CG
 	uint64_t key = cg_name_hash(file->name);
 	struct cg *cg = cg_cache_get(file->name, key);
@@ -267,8 +310,10 @@ struct cg *asset_cg_decode(struct archive_data *file)
 		cached = TAILQ_LAST(&cg_cache, cg_cache_head);
 		TAILQ_REMOVE(&cg_cache, cached, entry);
 		cached->key = 0;
+		free(cached->name);
 		cached->name = NULL;
 		cg_free(cached->cg);
+		cached->cg = NULL;
 	} else {
 		cached = TAILQ_FIRST(&cg_free_list);
 		TAILQ_REMOVE(&cg_free_list, cached, entry);
@@ -277,7 +322,7 @@ struct cg *asset_cg_decode(struct archive_data *file)
 	// add CG to cache
 	cg->ref++;
 	cached->key = key;
-	cached->name = file->name;
+	cached->name = xstrdup(file->name);
 	cached->cg = cg;
 	TAILQ_INSERT_HEAD(&cg_cache, cached, entry);
 

@@ -23,6 +23,7 @@
 #include "ai5/anim.h"
 #include "ai5/mes.h"
 
+#include "ai5_encoding.h"
 #include "anim.h"
 #include "audio.h"
 #include "backlog.h"
@@ -84,7 +85,8 @@ static void ai_shimai_mem_init(void)
 	mem_set_sysvar16(mes_sysvar16_font_height, 16);
 	mem_set_sysvar16(mes_sysvar16_char_space, 16);
 	mem_set_sysvar16(mes_sysvar16_line_space, 16);
-	mem_set_sysvar16(mes_sysvar16_mask_color, 0);
+	if (mes_sysvar16_mask_color != MES_CODE_INVALID)
+		mem_set_sysvar16(mes_sysvar16_mask_color, 0);
 
 	mem_set_sysvar32(mes_sysvar32_cg_offset, 0x20000);
 	mem_set_sysvar32(11, 0);
@@ -121,9 +123,14 @@ _Static_assert(GFX_DIRECT_FORMAT == SDL_PIXELFORMAT_RGB24);
 /*
  * Get character index from table.
  */
-static int get_char_index(uint16_t ch, uint8_t *table)
+static int get_char_index(uint16_t ch, uint8_t *table, size_t table_max_bytes)
 {
+	if (!table || table_max_bytes < 2)
+		return -1;
 	uint16_t size = le_get16(table, 0);
+	size_t max_entries = (table_max_bytes - 2) / 2;
+	if (size > max_entries)
+		size = (uint16_t)max_entries;
 	for (unsigned i = 0; i < size; i++) {
 		if (le_get16(table, (i + 1) * 2) == ch)
 			return i;
@@ -243,10 +250,14 @@ static void render_char_separate(uint8_t *dst_in, uint8_t *fnt_in, uint8_t *msk_
 struct render_text_params {
 	int char_w, char_h;
 	unsigned surface;
+	bool separate;
 	void (*render_char)(uint8_t*,uint8_t*,uint8_t*,uint8_t*,int,int,int);
 	uint8_t *font_tbl;
+	size_t font_tbl_max;
 	uint8_t *font_msk;
+	size_t font_msk_max;
 	uint8_t *font_fnt;
+	size_t font_fnt_max;
 	uint8_t *font_pal;
 };
 
@@ -263,16 +274,24 @@ static void render_text(const char *txt, struct render_text_params *p)
 	uint16_t y = mem_get_sysvar16(mes_sysvar16_text_cursor_y);
 
 	SDL_Surface *surf = gfx_get_surface(p->surface);
+	if (!surf || !surf->pixels || !p->font_tbl || !p->font_msk || !p->font_fnt)
+		return;
 	if (SDL_MUSTLOCK(surf))
 		SDL_CALL(SDL_LockSurface, surf);
 
+	size_t char_bytes = (size_t)p->char_w * (size_t)p->char_h;
 	bool last_char_is_close = false;
-	for (; *txt; txt += 2) {
+	for (; txt[0] && txt[1]; txt += 2) {
 		// get index of char in font data
 		uint16_t char_code = le_get16((uint8_t*)txt, 0);
-		int char_i = get_char_index(char_code, p->font_tbl);
+		int char_i = get_char_index(char_code, p->font_tbl, p->font_tbl_max);
 		if (char_i < 0) {
 			WARNING("Invalid character: %04x", char_code);
+			continue;
+		}
+		size_t glyph_off = (size_t)char_i * char_bytes;
+		if (glyph_off + char_bytes > p->font_msk_max || glyph_off + char_bytes > p->font_fnt_max) {
+			WARNING("Font glyph index %d out of bounds", char_i);
 			continue;
 		}
 
@@ -285,17 +304,23 @@ static void render_text(const char *txt, struct render_text_params *p)
 		// closer at start of line: go to last column of previous line
 		// (game allows some extra space for this)
 		if (x == start_x && !last_char_is_close && char_is_closer(txt)) {
-			y -= line_space;
+			if (y >= line_space)
+				y -= line_space;
+			else
+				y = 0;
 			x = end_x;
 			last_char_is_close = true;
 		} else {
 			last_char_is_close = false;
 		}
 
-		uint8_t *char_msk = p->font_msk + (char_i * p->char_w * p->char_h);
-		uint8_t *char_fnt = p->font_fnt + (char_i * p->char_w * p->char_h);
-		uint8_t *dst = surf->pixels + y * surf->pitch + x * 3;
-		p->render_char(dst, char_fnt, char_msk, p->font_pal, p->char_w, p->char_h, surf->pitch);
+		int max_y = p->separate ? (int)y + 256 + p->char_h : (int)y + p->char_h;
+		if ((int)x + p->char_w <= surf->w && max_y <= surf->h) {
+			uint8_t *char_msk = p->font_msk + glyph_off;
+			uint8_t *char_fnt = p->font_fnt + glyph_off;
+			uint8_t *dst = (uint8_t*)surf->pixels + (size_t)y * surf->pitch + (size_t)x * 3;
+			p->render_char(dst, char_fnt, char_msk, p->font_pal, p->char_w, p->char_h, surf->pitch);
+		}
 
 		x += char_space;
 		if (x + char_space > end_x) {
@@ -323,15 +348,31 @@ static void render_text_select(const char *txt)
 		WARNING("Invalid SELECT font index: %d", sel);
 		return;
 	}
+	uint32_t tbl_off = mem_get_var32(3);
+	uint32_t pal_off = mem_get_var32(4 + (sel - 1) * 3);
+	uint32_t msk_off = mem_get_var32(5 + (sel - 1) * 3);
+	uint32_t fnt_off = mem_get_var32(6 + (sel - 1) * 3);
+	if (!tbl_off || !msk_off || !fnt_off || !pal_off
+			|| tbl_off >= MEMORY_FILE_DATA_SIZE
+			|| msk_off >= MEMORY_FILE_DATA_SIZE
+			|| fnt_off >= MEMORY_FILE_DATA_SIZE
+			|| pal_off + 256 * 3 > MEMORY_FILE_DATA_SIZE) {
+		vm_draw_text(txt, 1);
+		return;
+	}
 	struct render_text_params p = {
 		.char_w = sel == 2 ? 49 : 47,
 		.char_h = sel == 2 ? 49 : 47,
 		.surface = mem_get_sysvar16(mes_sysvar16_dst_surface),
+		.separate = false,
 		.render_char = render_char_merged,
-		.font_tbl = memory.file_data + mem_get_var32(3),
-		.font_msk = memory.file_data + mem_get_var32(5 + (sel - 1) * 3),
-		.font_fnt = memory.file_data + mem_get_var32(6 + (sel - 1) * 3),
-		.font_pal = memory.file_data + mem_get_var32(4 + (sel - 1) * 3)
+		.font_tbl = memory.file_data + tbl_off,
+		.font_tbl_max = MEMORY_FILE_DATA_SIZE - tbl_off,
+		.font_msk = memory.file_data + msk_off,
+		.font_msk_max = MEMORY_FILE_DATA_SIZE - msk_off,
+		.font_fnt = memory.file_data + fnt_off,
+		.font_fnt_max = MEMORY_FILE_DATA_SIZE - fnt_off,
+		.font_pal = memory.file_data + pal_off,
 	};
 	render_text(txt, &p);
 }
@@ -341,6 +382,10 @@ static void render_text_select(const char *txt)
  */
 static void ai_shimai_TXT(const char *txt)
 {
+	if (ai5_target_game != GAME_AI_SHIMAI || ai5_encoding_effective() != AI5_ENC_CP932) {
+		vm_draw_text(txt, 1);
+		return;
+	}
 	if (mem_get_var4(2002) != 0) {
 		if (mem_get_var4(2002) < 4)
 			render_text_select(txt);
@@ -350,18 +395,33 @@ static void ai_shimai_TXT(const char *txt)
 		return;
 	}
 
+	uint32_t tbl_off = mem_get_var32(0);
+	uint32_t msk_off = mem_get_var32(1);
+	uint32_t fnt_off = mem_get_var32(2);
+	if (!tbl_off || !msk_off || !fnt_off
+			|| tbl_off >= MEMORY_FILE_DATA_SIZE
+			|| msk_off >= MEMORY_FILE_DATA_SIZE
+			|| fnt_off >= MEMORY_FILE_DATA_SIZE) {
+		vm_draw_text(txt, 1);
+		return;
+	}
+
 	bool render_merged = mem_get_var4(2017) != 0;
 	bool render_redscale = mem_get_var4(2018) != 0;
 	struct render_text_params p = {
 		.char_w = 28,
 		.char_h = 28,
 		.surface = render_merged ? mem_get_sysvar16(mes_sysvar16_dst_surface) : 7,
+		.separate = !render_redscale && !render_merged,
 		.render_char = render_redscale ? render_char_redscale :
 				render_merged ? render_char_merged :
 				render_char_separate,
-		.font_tbl = memory.file_data + mem_get_var32(0),
-		.font_msk = memory.file_data + mem_get_var32(1),
-		.font_fnt = memory.file_data + mem_get_var32(2),
+		.font_tbl = memory.file_data + tbl_off,
+		.font_tbl_max = MEMORY_FILE_DATA_SIZE - tbl_off,
+		.font_msk = memory.file_data + msk_off,
+		.font_msk_max = MEMORY_FILE_DATA_SIZE - msk_off,
+		.font_fnt = memory.file_data + fnt_off,
+		.font_fnt_max = MEMORY_FILE_DATA_SIZE - fnt_off,
 		.font_pal = NULL,
 	};
 	render_text(txt, &p);
@@ -497,7 +557,7 @@ static void ai_shimai_audio(struct param_list *params)
 	case 2: audio_fade(AUDIO_CH_BGM, AUDIO_VOLUME_MIN, 3000, true, false); break;
 	case 3: audio_fade(AUDIO_CH_BGM, AUDIO_VOLUME_MIN, 3000, true, true); break;
 	case 4:
-		strcpy(next, vm_string_param(params, 1));
+		snprintf(next, sizeof(next), "%s", vm_string_param(params, 1));
 		have_next = true;
 		break;
 	case 5:
@@ -540,7 +600,7 @@ static void ai_shimai_voice(struct param_list *params)
 	case 3:
 		if (vm_flag_is_on(FLAG_LOG))
 			backlog_set_has_voice();
-		strcpy(prepared_voice, vm_string_param(params, 1));
+		snprintf(prepared_voice, sizeof(prepared_voice), "%s", vm_string_param(params, 1));
 		have_prepared_voice = true;
 		break;
 	case 4:
@@ -617,7 +677,7 @@ static void ai_shimai_get_time(struct param_list *params)
 	mem_set_var16(3, tm->tm_mday);
 	mem_set_var16(4, tm->tm_hour);
 	mem_set_var16(5, tm->tm_min);
-	mem_set_var16(6, max(tm->tm_sec, 59));
+	mem_set_var16(6, min(tm->tm_sec, 59));
 }
 
 static void ai_shimai_backlog(struct param_list *params)
@@ -868,8 +928,11 @@ string ime_convert_zenkaku(string in)
 	for (char *p = in; *p; p++) {
 		if (!SJIS_2BYTE(*p))
 			han_count++;
-		else
+		else {
+			if (!p[1])
+				break;
 			p++;
+		}
 	}
 	if (han_count == 0)
 		return in;
@@ -886,6 +949,10 @@ string ime_convert_zenkaku(string in)
 			}
 		} else {
 			p_out[0] = p_in[0];
+			if (!p_in[1]) {
+				p_out[1] = 0;
+				break;
+			}
 			p_out[1] = p_in[1];
 			p_in++;
 		}
@@ -896,9 +963,10 @@ string ime_convert_zenkaku(string in)
 
 static void _ime_set_text(string sjis)
 {
-	size_t len = min(1023, string_length(sjis));
+	size_t len = min((size_t)(IME_BUF_LEN - 2), string_length(sjis));
 	memcpy((char*)ime_buf, sjis, len);
 	ime_buf[len] = '\0';
+	ime_buf[len + 1] = '\0';
 }
 
 /*
@@ -911,6 +979,7 @@ static void ime_set_text(const char *utf8, int cursor)
 	ime_cursor_inside = sjis[ime_cursor_pos] != '\0';
 	IME_LOG("ime_set_text(\"%s\", %u, %s)", sjis, ime_cursor_pos, ime_cursor_inside ? "true" : "false");
 	_ime_set_text(sjis);
+	string_free(sjis);
 }
 
 /*
@@ -925,6 +994,7 @@ static void ime_commit_text(const char *utf8)
 	ime_cursor_inside = false;
 	IME_LOG("ime_commit_text(\"%s\")", sjis);
 	_ime_set_text(sjis);
+	string_free(sjis);
 }
 
 static void sys_ime_get_text(struct param_list *params)
@@ -940,12 +1010,14 @@ static void sys_ime_get_text(struct param_list *params)
 	}
 
 	int32_t ord = strcmp((char*)out, (char*)ime_buf);
-	size_t copy_len = min(out_len, strlen((char*)ime_buf));
+	size_t copy_len = min((size_t)out_len, strlen((char*)ime_buf));
 	memcpy(out, ime_buf, copy_len);
 	out[copy_len] = 0;
 	out[copy_len + 1] = 0;
-	ime_buf[copy_len] = 0;
-	ime_buf[copy_len + 1] = 0;
+	if (copy_len < IME_BUF_LEN)
+		ime_buf[copy_len] = 0;
+	if (copy_len + 1 < IME_BUF_LEN)
+		ime_buf[copy_len + 1] = 0;
 
 	mem_set_var16(18, copy_len);
 	mem_set_var32(18, ord);
@@ -1303,6 +1375,161 @@ struct game game_ai_shimai = {
 		[14] = util_scroll,
 		[15] = util_15,
 		[16] = util_get_cut,
+	},
+	.flags = {
+		[FLAG_ANIM_ENABLE]  = 0x0004,
+		[FLAG_MENU_RETURN]  = 0x0008,
+		[FLAG_RETURN]       = 0x0010,
+		[FLAG_LOG_ENABLE]   = 0x0020,
+		[FLAG_LOG_TEXT]     = 0x0040,
+		[FLAG_LOG]          = 0x0080,
+		[FLAG_VOICE_ENABLE] = 0x0100,
+		[FLAG_LOG_SYS]      = 0x1000,
+		[FLAG_WAIT_KEYUP]   = FLAG_ALWAYS_ON,
+	}
+};
+
+static void generic_24bit_init(void)
+{
+	gfx_text_set_colors(0, 0xffffff);
+}
+
+static void generic_24bit_savedata(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: savedata_resume_load(sys_save_name(params)); break;
+	case 1: savedata_resume_save(sys_save_name(params)); break;
+	case 2: savedata_load_var4_restore(sys_save_name(params)); break;
+	case 3: savedata_save_union_var4(sys_save_name(params)); break;
+	case 4: ai_shimai_load_extra_var32(sys_save_name(params)); break;
+	case 5: ai_shimai_save_extra_var32(sys_save_name(params)); break;
+	case 6: memset(memory_raw + VAR4_OFF, 0, VAR4_SIZE); break;
+	case 7: ai_shimai_load_heap(sys_save_name(params), vm_expr_param(params, 2),
+				vm_expr_param(params, 3)); break;
+	case 8: ai_shimai_save_heap(sys_save_name(params), vm_expr_param(params, 2),
+				vm_expr_param(params, 3)); break;
+	default: WARNING("System.SaveData.function[%u] not implemented",
+				 vm_expr_param(params, 0));
+	}
+}
+
+static void generic_24bit_audio(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: case 1: case 2: case 3: case 4:
+	case 5: case 6: case 7: case 8: case 9:
+		ai_shimai_audio(params);
+		break;
+	default:
+		WARNING("System.Audio.function[%u] not implemented",
+				vm_expr_param(params, 0));
+	}
+}
+
+static void generic_24bit_display(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0:
+		if (params->nr_params > 1)
+			gfx_display_hide(vm_expr_param(params, 1));
+		else
+			gfx_display_unhide();
+		break;
+	case 1:
+		if (params->nr_params > 1)
+			gfx_display_fade_out(vm_expr_param(params, 1), 250);
+		else
+			gfx_display_fade_in(250);
+		break;
+	default:
+		WARNING("System.Display.function[%u] not implemented",
+				vm_expr_param(params, 0));
+	}
+}
+
+static void generic_24bit_graphics(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: sys_graphics_copy(params); break;
+	case 1: sys_graphics_copy_masked24(params); break;
+	case 2: sys_graphics_fill_bg(params); break;
+	case 3: sys_graphics_copy_swap(params); break;
+	case 4: sys_graphics_swap_bg_fg(params); break;
+	case 5: sys_graphics_copy_progressive(params); break;
+	case 6: {
+		vm_timer_t timer = vm_timer_create();
+		sys_graphics_blend(params);
+		if (!input_down(INPUT_CTRL))
+			vm_timer_tick(&timer, config.transition_speed * 16);
+		break;
+	}
+	case 7: sys_graphics_blend_masked(params); break;
+	default:
+		WARNING("System.Graphics.function[%u] not implemented",
+				vm_expr_param(params, 0));
+	}
+}
+
+struct game game_generic_24bit = {
+	.id = GAME_YUKINOJOU,
+	.surface_sizes = {
+		{ 640, 480 },
+		{ 640, 1280 },
+		{ 640, 480 },
+		{ 640, 480 },
+		{ 640, 480 },
+		{ 640, 480 },
+		{ 640, 480 },
+		{ 640, 512 },
+		{ 864, 468 },
+		{ 720, 680 },
+		{ 640, 480 },
+		{ 0, 0 }
+	},
+	.bpp = 24,
+	.var4_size = VAR4_SIZE,
+	.mem16_size = MEM16_SIZE,
+	.handle_event = ai_shimai_handle_event,
+	.mem_init = ai_shimai_mem_init,
+	.mem_restore = ai_shimai_mem_restore,
+	.init = generic_24bit_init,
+	.draw_text_zen = NULL,
+	.draw_text_han = NULL,
+	.vm = VM_AI5,
+	.expr_op = { DEFAULT_EXPR_OP },
+	.stmt_op = { DEFAULT_STMT_OP },
+	.sys = {
+		[0]  = sys_set_font_size,
+		[1]  = sys_display_number,
+		[2]  = ai_shimai_cursor,
+		[3]  = ai_shimai_anim,
+		[4]  = generic_24bit_savedata,
+		[5]  = generic_24bit_audio,
+		[6]  = ai_shimai_voice,
+		[7]  = sys_file,
+		[8]  = sys_load_image,
+		[9]  = generic_24bit_display,
+		[10] = generic_24bit_graphics,
+		[11] = sys_wait,
+		[12] = sys_set_text_colors_direct,
+		[13] = sys_farcall,
+		[14] = sys_get_cursor_segment,
+		[15] = sys_menu_get_no,
+		[16] = ai_shimai_get_time,
+		[17] = util_noop,
+		[18] = sys_check_input,
+		[19] = ai_shimai_backlog,
+		[20] = util_noop,
+		[21] = sys_strlen,
+		[22] = util_noop,
+		[23] = ai_shimai_ime,
+	},
+	.util = {
+		[0]  = util_shift_screen,
+		[2]  = util_strcpy,
+		[3]  = util_strcpy2,
+		[8]  = util_line,
+		[10] = util_quit,
 	},
 	.flags = {
 		[FLAG_ANIM_ENABLE]  = 0x0004,

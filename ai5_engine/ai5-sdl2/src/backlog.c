@@ -172,7 +172,7 @@ void backlog_set_has_voice(void)
 void backlog_push_byte(uint8_t b)
 {
 	struct backlog_entry *e = &backlog[backlog_head];
-	if (e->ptr >= MEMORY_BACKLOG_DATA_SIZE)
+	if (e->ptr + 1 >= MEMORY_BACKLOG_DATA_SIZE)
 		VM_ERROR("Backlog buffer overflow");
 
 	uint8_t *data = backlog_data(backlog_head);

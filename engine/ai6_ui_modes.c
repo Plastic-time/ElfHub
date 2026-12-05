@@ -5,6 +5,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int is_overlay_mode(Ai6ModalMode m) {
+    return m == AI6_MODE_SAVE_LOAD || m == AI6_MODE_BACKLOG ||
+           m == AI6_MODE_CONFIG || m == AI6_MODE_CONFIRM_EXIT;
+}
+
+static Ai6ModalMode safe_restore_mode(const Ai6Runtime *rt) {
+    if (!rt) return AI6_MODE_RUNNING;
+    return is_overlay_mode(rt->prev_mode) ? AI6_MODE_RUNNING : rt->prev_mode;
+}
+
 void ai6_ui_draw_rect(Ai6Image *dst, int x, int y, int w, int h,
                       uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (!dst || !dst->bgra || a == 0 || w <= 0 || h <= 0) return;
@@ -50,8 +60,18 @@ static void draw_str_utf8(Ai6Runtime *rt, int x, int y, int max_w, int px_sz,
 }
 
 static void composite_base_scene(Ai6Runtime *rt) {
+    if (!rt || !rt->screen.bgra) return;
+    int W = rt->screen.w, H = rt->screen.h;
+
     if (rt->mode == AI6_MODE_TRANSITION) {
-        int W = rt->screen.w, H = rt->screen.h;
+        if (!rt->trans_from.bgra || !rt->trans_to.bgra ||
+            rt->trans_from.w != W || rt->trans_from.h != H ||
+            rt->trans_to.w != W || rt->trans_to.h != H) {
+            if (rt->layers[0].bgra) {
+                ai6_image_blit(&rt->screen, 0, 0, &rt->layers[0], 0, 0, W, H, 0, 255);
+            }
+            return;
+        }
         size_t n = (size_t)W * (size_t)H;
         float t = rt->trans_prog;
         if (t < 0.0f) t = 0.0f;
@@ -98,23 +118,55 @@ static void composite_base_scene(Ai6Runtime *rt) {
     /* Standard 2D layer composition: layer[0] -> screen with optional shake & fade */
     if (rt->layers[0].bgra) {
         if (rt->shake_x == 0 && rt->shake_y == 0) {
-            ai6_image_blit(&rt->screen, 0, 0, &rt->layers[0], 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, 0, 255);
+            ai6_image_blit(&rt->screen, 0, 0, &rt->layers[0], 0, 0, W, H, 0, 255);
         } else {
             ai6_image_fill(&rt->screen, 0, 0, 0, 255);
-            ai6_image_blit(&rt->screen, rt->shake_x, rt->shake_y, &rt->layers[0], 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, 0, 255);
+            ai6_image_blit(&rt->screen, rt->shake_x, rt->shake_y, &rt->layers[0], 0, 0, W, H, 0, 255);
         }
     }
     if (rt->fade_alpha > 0.005f) {
         uint8_t fa = (uint8_t)(rt->fade_alpha * 255.0f);
-        ai6_ui_draw_rect(&rt->screen, 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, rt->fade_r, rt->fade_g, rt->fade_b, fa);
+        ai6_ui_draw_rect(&rt->screen, 0, 0, W, H, rt->fade_r, rt->fade_g, rt->fade_b, fa);
     }
 }
 
-/* ---- Message Box + Quick Toolbar ---- */
+/* ---- Message Box + Quick Toolbar (proportional to W x H) ---- */
+
+static void calc_msg_box(int W, int H, int *bx, int *by, int *bw, int *bh) {
+    int margin = (W * 3) / 100;
+    if (margin < 10) margin = 10;
+    *bx = margin;
+    *bw = W - margin * 2;
+    int h = (H * 152) / 600;
+    if (h < 116) h = 116;
+    if (h > 200) h = 200;
+    if (h > H - 24) h = H - 24;
+    *bh = h;
+    int bmargin = (H * 14) / 600;
+    if (bmargin < 8) bmargin = 8;
+    *by = H - h - bmargin;
+    if (*by < 8) *by = 8;
+}
+
+static void calc_msg_toolbar(int bx, int by, int bw, int bh,
+                             int *sx, int *sy, int *btn_w, int *btn_h, int *gap) {
+    *gap = (bw >= 560) ? 6 : 4;
+    *btn_h = 22;
+    int w = (bw - 12 - 6 * (*gap)) / 7;
+    if (w > 64) w = 64;
+    if (w < 36) w = 36;
+    *btn_w = w;
+    int total_w = 7 * w + 6 * (*gap);
+    *sx = bx + bw - total_w - 6;
+    if (*sx < bx + 4) *sx = bx + 4;
+    *sy = by + bh - (*btn_h) - 6;
+}
 
 static void draw_message_box(Ai6Runtime *rt, float dt_sec) {
     if (!rt->msg_visible || rt->msg_hide_ui || !rt->cur_text[0]) return;
-    const int bx = 24, by = 434, bw = 752, bh = 152;
+    int W = rt->screen.w, H = rt->screen.h;
+    int bx, by, bw, bh;
+    calc_msg_box(W, H, &bx, &by, &bw, &bh);
     ai6_ui_draw_rect(&rt->screen, bx, by, bw, bh, 12, 10, 18, (uint8_t)rt->msg_box_alpha);
     ai6_ui_draw_border(&rt->screen, bx, by, bw, bh, 210, 175, 190, 160);
 
@@ -136,20 +188,24 @@ static void draw_message_box(Ai6Runtime *rt, float dt_sec) {
 
     /* Draw revealed glyphs */
     if (rt->font) {
-        ai6_font_set_size(rt->font, 22);
-        int cx = bx + 22, cy = by + 18;
-        int max_x = bx + bw - 22;
+        int fsz = (H < 520) ? 18 : (H > 700 ? 24 : 22);
+        int lh  = fsz + 6;
+        int pad_x = (W < 680) ? 14 : 22;
+        int pad_y = (H < 520) ? 12 : 18;
+        ai6_font_set_size(rt->font, fsz);
+        int cx = bx + pad_x, cy = by + pad_y;
+        int max_x = bx + bw - pad_x;
         size_t p = 0, drawn = 0;
         size_t limit = (size_t)rt->text_reveal_chars;
         while (p < rt->cur_text_len && drawn < limit) {
             uint32_t cp = ai6_decode_next(rt->cur_text, rt->cur_text_len, &p, rt->encoding);
             if (cp == 0) break;
             drawn++;
-            if (cp == '\n') { cx = bx + 22; cy += 28; continue; }
+            if (cp == '\n') { cx = bx + pad_x; cy += lh; continue; }
             if (cp == '\r') continue;
             int adv = ai6_font_measure_cp(rt->font, cp);
-            if (cx + adv > max_x && cx > bx + 22) { cx = bx + 22; cy += 28; }
-            if (cy + 24 < by + bh - 24) {
+            if (cx + adv > max_x && cx > bx + pad_x) { cx = bx + pad_x; cy += lh; }
+            if (cy + fsz < by + bh - 26) {
                 ai6_font_draw_cp(rt->font, &rt->screen, cx, cy, cp, 248, 245, 250, 1);
             }
             cx += adv;
@@ -158,14 +214,14 @@ static void draw_message_box(Ai6Runtime *rt, float dt_sec) {
 
     /* Blinking continue indicator when text finished */
     if ((size_t)rt->text_reveal_chars >= total_cps && ((rt->tick_ms / 380) & 1)) {
-        draw_str_utf8(rt, bx + bw - 34, by + bh - 48, 30, 18, "▼", 240, 110, 165);
+        draw_str_utf8(rt, bx + bw - 32, by + bh - 48, 28, 18, "▼", 240, 110, 165);
     }
 
-    /* Compact bottom quick-action strip (matching mes_open.area layout) */
+    /* Compact bottom quick-action strip */
     static const char *k_btns[7] = { "存档", "读档", "快存", "快读", "回看", "自动", "快进" };
-    int btn_w = 64, btn_h = 22, gap = 6;
-    int sx = bx + bw - 7 * (btn_w + gap) - 6;
-    int sy = by + bh - btn_h - 6;
+    int sx, sy, btn_w, btn_h, gap;
+    calc_msg_toolbar(bx, by, bw, bh, &sx, &sy, &btn_w, &btn_h, &gap);
+    int bfont = (btn_w < 50) ? 12 : 14;
     for (int i = 0; i < 7; i++) {
         int x = sx + i * (btn_w + gap);
         int hov = pt_in(rt->mouse_x, rt->mouse_y, x, sy, btn_w, btn_h);
@@ -175,16 +231,19 @@ static void draw_message_box(Ai6Runtime *rt, float dt_sec) {
         uint8_t bb = active ? 130 : hov ? 78 : 44;
         ai6_ui_draw_rect(&rt->screen, x, sy, btn_w, btn_h, br, bg, bb, 220);
         ai6_ui_draw_border(&rt->screen, x, sy, btn_w, btn_h, 190, 150, 175, 140);
-        draw_str_utf8(rt, x + 16, sy + 2, btn_w - 8, 14, k_btns[i], 245, 245, 250);
+        int tx_off = (btn_w - bfont * 2) / 2;
+        if (tx_off < 4) tx_off = 4;
+        draw_str_utf8(rt, x + tx_off, sy + 2, btn_w - 6, bfont, k_btns[i], 245, 245, 250);
     }
 }
 
 static int handle_message_toolbar_click(Ai6Runtime *rt) {
     if (!rt->msg_visible || rt->msg_hide_ui || !rt->mouse_clicked) return 0;
-    const int bx = 24, by = 434, bw = 752, bh = 152;
-    int btn_w = 64, btn_h = 22, gap = 6;
-    int sx = bx + bw - 7 * (btn_w + gap) - 6;
-    int sy = by + bh - btn_h - 6;
+    int W = rt->screen.w, H = rt->screen.h;
+    int bx, by, bw, bh;
+    calc_msg_box(W, H, &bx, &by, &bw, &bh);
+    int sx, sy, btn_w, btn_h, gap;
+    calc_msg_toolbar(bx, by, bw, bh, &sx, &sy, &btn_w, &btn_h, &gap);
     for (int i = 0; i < 7; i++) {
         int x = sx + i * (btn_w + gap);
         if (pt_in(rt->mouse_x, rt->mouse_y, x, sy, btn_w, btn_h)) {
@@ -201,51 +260,102 @@ static int handle_message_toolbar_click(Ai6Runtime *rt) {
     return 0;
 }
 
-/* ---- Title Screen (Native title_00.area / title_p1.rmt) ---- */
+/* ---- Title Screen (Native title_00.area / title_p1.rmt + Touchable Fallback) ---- */
 
 static void update_draw_title(Ai6Runtime *rt) {
+    static const char *k_main_labels[5] = { "开始游戏", "读取存档", "鉴赏模式", "环境设定", "结束游戏" };
     const Ai6Area *area = &rt->title_area[rt->title_page & 1];
     const Ai6Image *sheet = &rt->title_btn1;
+    int W = rt->screen.w, H = rt->screen.h;
     int hover_id = -1;
     int hover_rect = -1;
 
-    if (area->count > 0) {
+    /* Count valid clickable buttons in native area */
+    int valid_ids[32];
+    int btn_count = 0;
+    for (uint32_t i = 0; i < area->count && btn_count < 32; i++) {
+        if (area->rects[i].id >= 0) {
+            valid_ids[btn_count++] = area->rects[i].id;
+        }
+    }
+
+    if (btn_count > 0) {
         hover_rect = ai6_area_hit(area, rt->mouse_x, rt->mouse_y, &hover_id);
-        /* Draw native title buttons from title_p1.rmt / title_p2.rmt if loaded */
         int btn_slot = 0;
         for (uint32_t i = 0; i < area->count; i++) {
             const Ai6AreaRect *r = &area->rects[i];
             if (r->id < 0) continue;
             int rw = r->right - r->left;
             int rh = r->bottom - r->top;
-            int is_hov = ((int)i == hover_rect);
+            int is_hov = ((int)i == hover_rect) || (hover_rect < 0 && btn_slot == rt->title_hover);
             if (sheet->bgra && rw > 0 && rh > 0 && (btn_slot * 4 + 2) * rh <= sheet->h) {
                 int sx = (rt->title_page == 1 && rw * 2 <= sheet->w) ? rw : 0;
                 int sy = (btn_slot * 4 + (is_hov ? 1 : 0)) * rh;
                 ai6_image_blit(&rt->screen, r->left, r->top, sheet, sx, sy, rw, rh, 1, 255);
             } else {
-                static const char *k_main_labels[5] = { "开始游戏", "读取存档", "鉴赏模式", "环境设定", "结束游戏" };
                 const char *lbl = (r->id >= 0 && r->id < 5) ? k_main_labels[r->id] : "选项";
-                ai6_ui_draw_rect(&rt->screen, r->left, r->top, rw, rh, is_hov ? 210 : 28, is_hov ? 65 : 22, is_hov ? 120 : 38, 210);
+                ai6_ui_draw_rect(&rt->screen, r->left, r->top, rw, rh,
+                                 is_hov ? 210 : 28, is_hov ? 65 : 22, is_hov ? 120 : 38, 210);
                 ai6_ui_draw_border(&rt->screen, r->left, r->top, rw, rh, 240, 180, 200, 200);
                 draw_str_utf8(rt, r->left + 20, r->top + 10, rw - 40, 20, lbl, 255, 250, 252);
             }
             btn_slot++;
         }
+    } else {
+        /* Fallback touchable title menu for games without title_00.area */
+        btn_count = 5;
+        for (int i = 0; i < btn_count; i++) valid_ids[i] = i;
+        int bw = (W * 34) / 100;
+        if (bw < 180) bw = 180;
+        if (bw > 280) bw = 280;
+        int bh = (H * 40) / 600;
+        if (bh < 32) bh = 32;
+        if (bh > 46) bh = 46;
+        int gap = (H < 500) ? 8 : 10;
+        int total_h = btn_count * bh + (btn_count - 1) * gap;
+        int bx = (W - bw) / 2;
+        int by = H - total_h - (H / 10);
+        if (by < 24) by = 24;
+        int fsz = (bh < 36) ? 16 : 20;
+
+        for (int i = 0; i < btn_count; i++) {
+            int y = by + i * (bh + gap);
+            if (pt_in(rt->mouse_x, rt->mouse_y, bx, y, bw, bh)) {
+                hover_id = i;
+                rt->title_hover = i;
+            }
+            int is_hov = (hover_id == i) || (hover_id < 0 && rt->title_hover == i);
+            ai6_ui_draw_rect(&rt->screen, bx, y, bw, bh,
+                             is_hov ? 205 : 22, is_hov ? 60 : 18, is_hov ? 118 : 34, 215);
+            ai6_ui_draw_border(&rt->screen, bx, y, bw, bh,
+                               is_hov ? 255 : 200, is_hov ? 210 : 160, is_hov ? 230 : 185, 210);
+            int tx = bx + (bw - fsz * 4) / 2;
+            if (tx < bx + 12) tx = bx + 12;
+            draw_str_utf8(rt, tx, y + (bh - fsz) / 2 - 2, bw - 24, fsz, k_main_labels[i], 255, 250, 252);
+        }
     }
 
-    if (rt->key_down) {
-        rt->title_hover = (rt->title_hover + 1) % 4;
-    } else if (rt->key_up) {
-        rt->title_hover = (rt->title_hover + 3) % 4;
+    if (btn_count > 0) {
+        if (rt->key_down) {
+            rt->title_hover = (rt->title_hover < 0) ? 0 : (rt->title_hover + 1) % btn_count;
+        } else if (rt->key_up) {
+            rt->title_hover = (rt->title_hover < 0) ? (btn_count - 1) : (rt->title_hover + btn_count - 1) % btn_count;
+        }
     }
 
     if (rt->mouse_clicked && hover_id >= 0) {
         ai6_vm_push_int(rt->vm, hover_id + 1);
         rt->mode = AI6_MODE_RUNNING;
     } else if (rt->key_enter) {
-        int sel = (hover_id >= 0) ? hover_id : (rt->title_hover >= 0 ? rt->title_hover : 0);
-        ai6_vm_push_int(rt->vm, sel + 1);
+        int sel_id = 0;
+        if (hover_id >= 0) {
+            sel_id = hover_id;
+        } else if (rt->title_hover >= 0 && rt->title_hover < btn_count) {
+            sel_id = valid_ids[rt->title_hover];
+        } else if (btn_count > 0) {
+            sel_id = valid_ids[0];
+        }
+        ai6_vm_push_int(rt->vm, sel_id + 1);
         rt->mode = AI6_MODE_RUNNING;
     }
 }
@@ -255,15 +365,22 @@ static void update_draw_title(Ai6Runtime *rt) {
 static void update_draw_choice(Ai6Runtime *rt) {
     int count = rt->choice_count;
     if (count <= 0) { ai6_vm_push_int(rt->vm, 0); rt->mode = AI6_MODE_RUNNING; return; }
-    int bw = 540, bh = 44, gap = 12;
+    int W = rt->screen.w, H = rt->screen.h;
+    int bw = (W * 68) / 100;
+    if (bw > 560) bw = 560;
+    if (bw < 260) bw = 260;
+    if (bw > W - 24) bw = W - 24;
+    int bh = (H < 520) ? 36 : 44;
+    int gap = (H < 520) ? 8 : 12;
     int total_h = count * bh + (count - 1) * gap;
-    int bx = (AI6_SCREEN_W - bw) / 2;
-    int by = (AI6_SCREEN_H - 120 - total_h) / 2;
-    if (by < 40) by = 40;
+    int bx = (W - bw) / 2;
+    int by = (H - (H / 5) - total_h) / 2;
+    if (by < 24) by = 24;
 
     if (rt->key_up) rt->choice_hover = (rt->choice_hover + count - 1) % count;
     if (rt->key_down) rt->choice_hover = (rt->choice_hover + 1) % count;
 
+    int fsz = (H < 520) ? 17 : 20;
     for (int i = 0; i < count; i++) {
         int y = by + i * (bh + gap);
         if (pt_in(rt->mouse_x, rt->mouse_y, bx, y, bw, bh)) rt->choice_hover = i;
@@ -271,8 +388,8 @@ static void update_draw_choice(Ai6Runtime *rt) {
         ai6_ui_draw_rect(&rt->screen, bx, y, bw, bh, hov ? 195 : 20, hov ? 55 : 18, hov ? 115 : 30, 225);
         ai6_ui_draw_border(&rt->screen, bx, y, bw, bh, hov ? 255 : 180, hov ? 200 : 150, hov ? 225 : 175, 220);
         if (rt->font) {
-            ai6_font_set_size(rt->font, 20);
-            ai6_font_draw_text(rt->font, &rt->screen, bx + 20, y + 10, bw - 40, 24,
+            ai6_font_set_size(rt->font, fsz);
+            ai6_font_draw_text(rt->font, &rt->screen, bx + 18, y + (bh - fsz) / 2 - 2, bw - 36, fsz + 4,
                                rt->choices[i].label, rt->encoding, 255, 250, 255, 1);
         }
         if (rt->mouse_clicked && pt_in(rt->mouse_x, rt->mouse_y, bx, y, bw, bh)) {
@@ -310,11 +427,15 @@ static void update_draw_area_select(Ai6Runtime *rt) {
 
 static void update_draw_3dmap(Ai6Runtime *rt, float dt_sec) {
     ai6_3dmap_step_anim(&rt->map3d, dt_sec);
+    int W = rt->screen.w, H = rt->screen.h;
 
     /* Subtle on-screen touch zone hints */
-    ai6_ui_draw_rect(&rt->screen, 16, 536, 176, 48, 12, 14, 22, 165);
-    draw_str_utf8(rt, 24, 544, 160, 14, "点击中央前进 / 两侧转向", 220, 225, 238);
-    draw_str_utf8(rt, 24, 564, 160, 14, "点击下方后退 / 右键菜单", 180, 190, 210);
+    int hh = 48, hw = 176;
+    if (hw > W - 32) hw = W - 32;
+    int hx = 16, hy = H - hh - 16;
+    ai6_ui_draw_rect(&rt->screen, hx, hy, hw, hh, 12, 14, 22, 165);
+    draw_str_utf8(rt, hx + 8, hy + 8,  hw - 16, 14, "点击中央前进 / 两侧转向", 220, 225, 238);
+    draw_str_utf8(rt, hx + 8, hy + 28, hw - 16, 14, "点击下方后退 / 右键菜单", 180, 190, 210);
 
     int action = -1;
     if (rt->key_up) action = 0;
@@ -329,9 +450,9 @@ static void update_draw_3dmap(Ai6Runtime *rt, float dt_sec) {
             else if (id == 512) action = 2;
             else if (id == 768) action = 3;
         } else {
-            if (rt->mouse_x < 200) action = 2;
-            else if (rt->mouse_x >= 600) action = 3;
-            else if (rt->mouse_y >= 450) action = 1;
+            if (rt->mouse_x < W / 4) action = 2;
+            else if (rt->mouse_x >= (W * 3) / 4) action = 3;
+            else if (rt->mouse_y >= (H * 3) / 4) action = 1;
             else action = 0;
         }
     }
@@ -349,54 +470,96 @@ static void update_draw_3dmap(Ai6Runtime *rt, float dt_sec) {
     }
 }
 
-/* ---- Save / Load 100-Slot UI ---- */
+/* ---- Save / Load 100-Slot UI (proportional + cached slot existence) ---- */
+
+static void refresh_save_slot_cache(Ai6Runtime *rt) {
+    if (rt->sl_cache_valid) return;
+    for (int s = 1; s <= 100; s++) {
+        rt->sl_slot_exists[s] = (uint8_t)(ai6_save_slot_exists(rt->save_dir, s) ? 1 : 0);
+    }
+    rt->sl_cache_valid = 1;
+}
 
 static void update_draw_save_load(Ai6Runtime *rt) {
-    ai6_ui_draw_rect(&rt->screen, 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, 10, 10, 18, 232);
-    draw_str_utf8(rt, 28, 20, 300, 24, rt->sl_is_save ? "存档管理 (SAVE)" : "读取存档 (LOAD)", 250, 225, 240);
+    int W = rt->screen.w, H = rt->screen.h;
+    refresh_save_slot_cache(rt);
+
+    ai6_ui_draw_rect(&rt->screen, 0, 0, W, H, 10, 10, 18, 232);
+    int margin = (W * 35) / 1000;
+    if (margin < 12) margin = 12;
+    int title_sz = (H < 520) ? 20 : 24;
+    draw_str_utf8(rt, margin, 16, W - margin * 2 - 90, title_sz,
+                  rt->sl_is_save ? "存档管理 (SAVE)" : "读取存档 (LOAD)", 250, 225, 240);
 
     /* Close button */
-    int cx = 710, cy = 18, cw = 72, ch = 30;
+    int cw = 72, ch = 30;
+    int cx = W - margin - cw, cy = 14;
     int chov = pt_in(rt->mouse_x, rt->mouse_y, cx, cy, cw, ch);
     ai6_ui_draw_rect(&rt->screen, cx, cy, cw, ch, chov ? 200 : 50, chov ? 55 : 42, chov ? 95 : 64, 240);
     draw_str_utf8(rt, cx + 18, cy + 5, 50, 16, "返回", 255, 255, 255);
     if ((rt->mouse_clicked && chov) || rt->mouse_rclicked || rt->key_cancel) {
-        rt->mode = rt->sl_from_title ? AI6_MODE_RUNNING : rt->prev_mode;
+        rt->mode = rt->sl_from_title ? AI6_MODE_RUNNING : safe_restore_mode(rt);
         return;
     }
 
     /* Page tabs 1..10 */
+    int usable_w = W - margin * 2;
+    int tab_gap = (usable_w >= 540) ? 6 : 4;
+    int tw = (usable_w - 9 * tab_gap) / 10;
+    if (tw < 24) tw = 24;
+    int th = (H < 520) ? 24 : 28;
+    int ty = (H < 520) ? 48 : 58;
+    int tab_fsz = (tw < 48) ? 13 : 15;
     for (int p = 0; p < 10; p++) {
-        int tx = 28 + p * 74, ty = 62, tw = 66, th = 28;
+        int tx = margin + p * (tw + tab_gap);
         int sel = (p == rt->sl_page);
         int hov = pt_in(rt->mouse_x, rt->mouse_y, tx, ty, tw, th);
-        ai6_ui_draw_rect(&rt->screen, tx, ty, tw, th, sel ? 225 : hov ? 70 : 30, sel ? 75 : hov ? 55 : 28, sel ? 134 : hov ? 85 : 46, 235);
-        char lbl[16]; snprintf(lbl, sizeof(lbl), "P%d", p + 1);
-        draw_str_utf8(rt, tx + 22, ty + 4, 40, 15, lbl, 255, 255, 255);
+        ai6_ui_draw_rect(&rt->screen, tx, ty, tw, th,
+                         sel ? 225 : hov ? 70 : 30,
+                         sel ? 75  : hov ? 55 : 28,
+                         sel ? 134 : hov ? 85 : 46, 235);
+        char lbl[16];
+        snprintf(lbl, sizeof(lbl), "P%d", p + 1);
+        int lx = tx + (tw - tab_fsz * 2) / 2;
+        if (lx < tx + 3) lx = tx + 3;
+        draw_str_utf8(rt, lx, ty + (th - tab_fsz) / 2 - 2, tw - 4, tab_fsz, lbl, 255, 255, 255);
         if (rt->mouse_clicked && hov) rt->sl_page = p;
     }
 
     /* 2 cols x 5 rows = 10 slots per page */
+    int col_gap = (usable_w >= 600) ? 16 : 10;
+    int sw = (usable_w - col_gap) / 2;
+    int grid_top = ty + th + 12;
+    int row_gap = (H < 520) ? 8 : 12;
+    int sh = (H - grid_top - 14 - 4 * row_gap) / 5;
+    if (sh < 44) sh = 44;
+    int main_fsz = (sh < 64) ? 15 : 18;
+    int sub_fsz  = (sh < 64) ? 12 : 14;
+
     for (int i = 0; i < 10; i++) {
         int slot = rt->sl_page * 10 + i + 1;
         int col = i / 5, row = i % 5;
-        int sx = 28 + col * 380, sy = 106 + row * 94, sw = 364, sh = 82;
-        int exists = ai6_save_slot_exists(rt->save_dir, slot);
+        int sx = margin + col * (sw + col_gap);
+        int sy = grid_top + row * (sh + row_gap);
+        int exists = (slot >= 1 && slot <= 100) ? (int)rt->sl_slot_exists[slot] : 0;
         int hov = pt_in(rt->mouse_x, rt->mouse_y, sx, sy, sw, sh);
         ai6_ui_draw_rect(&rt->screen, sx, sy, sw, sh, hov ? 64 : 26, hov ? 44 : 24, hov ? 78 : 38, 235);
         ai6_ui_draw_border(&rt->screen, sx, sy, sw, sh, hov ? 235 : 90, hov ? 120 : 80, hov ? 175 : 115, 220);
 
         char num[32];
         snprintf(num, sizeof(num), "No.%03d %s", slot, exists ? "已保存" : "空槽位");
-        draw_str_utf8(rt, sx + 16, sy + 16, sw - 32, 18, num, exists ? 255 : 150, exists ? 245 : 150, exists ? 250 : 165);
-        draw_str_utf8(rt, sx + 16, sy + 46, sw - 32, 14,
-                      exists ? (rt->sl_is_save ? "点击覆盖此存档" : "点击读取进度") : (rt->sl_is_save ? "点击新建存档" : "---"),
+        int pad_top = (sh >= 72) ? 14 : 8;
+        draw_str_utf8(rt, sx + 14, sy + pad_top, sw - 28, main_fsz, num,
+                      exists ? 255 : 150, exists ? 245 : 150, exists ? 250 : 165);
+        draw_str_utf8(rt, sx + 14, sy + pad_top + main_fsz + 8, sw - 28, sub_fsz,
+                      exists ? (rt->sl_is_save ? "点击覆盖此存档" : "点击读取进度")
+                             : (rt->sl_is_save ? "点击新建存档" : "---"),
                       185, 190, 210);
 
         if (rt->mouse_clicked && hov) {
             if (rt->sl_is_save) {
                 ai6_runtime_save_slot(rt, slot);
-                rt->mode = rt->prev_mode;
+                rt->mode = safe_restore_mode(rt);
                 return;
             } else if (exists) {
                 if (ai6_runtime_load_slot(rt, slot) == 0) return;
@@ -408,70 +571,118 @@ static void update_draw_save_load(Ai6Runtime *rt) {
 /* ---- Backlog Overlay ---- */
 
 static void update_draw_backlog(Ai6Runtime *rt) {
-    ai6_ui_draw_rect(&rt->screen, 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, 10, 10, 18, 236);
-    draw_str_utf8(rt, 28, 18, 300, 22, "对话回看 (BACKLOG)", 250, 220, 240);
-    draw_str_utf8(rt, 540, 22, 240, 14, "滚轮/上下键翻页 · 点击语音重播", 180, 185, 205);
+    int W = rt->screen.w, H = rt->screen.h;
+    int margin = (W * 35) / 1000;
+    if (margin < 12) margin = 12;
+
+    ai6_ui_draw_rect(&rt->screen, 0, 0, W, H, 10, 10, 18, 236);
+    draw_str_utf8(rt, margin, 16, 260, (H < 520) ? 18 : 22, "对话回看 (BACKLOG)", 250, 220, 240);
+
+    /* Close button */
+    int cw = 72, ch = 28;
+    int cx = W - margin - cw, cy = 14;
+    int chov = pt_in(rt->mouse_x, rt->mouse_y, cx, cy, cw, ch);
+    ai6_ui_draw_rect(&rt->screen, cx, cy, cw, ch, chov ? 200 : 50, chov ? 55 : 42, chov ? 95 : 64, 240);
+    draw_str_utf8(rt, cx + 18, cy + 4, 50, 15, "返回", 255, 255, 255);
+    if (W >= 620) {
+        draw_str_utf8(rt, cx - 250, 20, 240, 13, "滚轮/上下键翻页 · 点击语音重播", 180, 185, 205);
+    }
 
     if (rt->wheel_delta > 0 || rt->key_up) rt->backlog_scroll++;
     if (rt->wheel_delta < 0 || rt->key_down) rt->backlog_scroll--;
-    int max_sc = rt->backlog_count > 5 ? rt->backlog_count - 5 : 0;
+    int visible_rows = 5;
+    int max_sc = rt->backlog_count > visible_rows ? rt->backlog_count - visible_rows : 0;
     if (rt->backlog_scroll < 0) rt->backlog_scroll = 0;
     if (rt->backlog_scroll > max_sc) rt->backlog_scroll = max_sc;
 
-    int show = rt->backlog_count < 5 ? rt->backlog_count : 5;
+    int list_top = 56;
+    int row_gap = (H < 520) ? 8 : 10;
+    int item_h = (H - list_top - 14 - (visible_rows - 1) * row_gap) / visible_rows;
+    if (item_h < 56) item_h = 56;
+    int card_w = W - margin * 2;
+    int text_fsz = (item_h < 76) ? 15 : 18;
+    int text_lh  = text_fsz + 5;
+
+    int show = rt->backlog_count < visible_rows ? rt->backlog_count : visible_rows;
     for (int i = 0; i < show; i++) {
         int age = rt->backlog_scroll + (show - 1 - i);
         int idx = (rt->backlog_head - 1 - age + AI6_MAX_BACKLOG * 2) % AI6_MAX_BACKLOG;
         const Ai6BacklogItem *it = &rt->backlog[idx];
-        int y = 64 + i * 102;
-        int hov = pt_in(rt->mouse_x, rt->mouse_y, 28, y, 744, 92);
-        ai6_ui_draw_rect(&rt->screen, 28, y, 744, 92, hov ? 48 : 24, hov ? 36 : 22, hov ? 64 : 36, 225);
-        ai6_ui_draw_border(&rt->screen, 28, y, 744, 92, 110, 90, 130, 160);
+        int y = list_top + i * (item_h + row_gap);
+        int hov = pt_in(rt->mouse_x, rt->mouse_y, margin, y, card_w, item_h);
+        ai6_ui_draw_rect(&rt->screen, margin, y, card_w, item_h,
+                         hov ? 48 : 24, hov ? 36 : 22, hov ? 64 : 36, 225);
+        ai6_ui_draw_border(&rt->screen, margin, y, card_w, item_h, 110, 90, 130, 160);
+        int text_w = card_w - 28;
         if (it->voice[0]) {
-            draw_str_utf8(rt, 700, y + 8, 64, 14, "🔊重播", 240, 160, 200);
+            int vx = margin + card_w - 68;
+            draw_str_utf8(rt, vx, y + 8, 60, 14, "[语音]", 240, 160, 200);
+            text_w = card_w - 92;
             if (rt->mouse_clicked && hov) ai6_audio_voice_play(rt->audio, it->voice);
         }
         if (rt->font) {
-            ai6_font_set_size(rt->font, 18);
-            ai6_font_draw_text(rt->font, &rt->screen, 42, y + 12, 650, 24, it->text, rt->encoding, 245, 242, 248, 1);
+            ai6_font_set_size(rt->font, text_fsz);
+            ai6_font_draw_text(rt->font, &rt->screen, margin + 14, y + 10, text_w, text_lh,
+                               it->text, rt->encoding, 245, 242, 248, 1);
         }
     }
 
-    if (rt->mouse_rclicked || rt->key_cancel) rt->mode = rt->prev_mode;
+    if ((rt->mouse_clicked && chov) || rt->mouse_rclicked || rt->key_cancel) {
+        rt->mode = safe_restore_mode(rt);
+    }
 }
 
 /* ---- Config Overlay ---- */
 
 static void update_draw_config(Ai6Runtime *rt) {
-    ai6_ui_draw_rect(&rt->screen, 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, 10, 12, 20, 236);
-    draw_str_utf8(rt, 36, 24, 300, 24, "游戏设置 (CONFIG)", 250, 225, 240);
+    int W = rt->screen.w, H = rt->screen.h;
+    int margin = (W * 45) / 1000;
+    if (margin < 16) margin = 16;
+
+    ai6_ui_draw_rect(&rt->screen, 0, 0, W, H, 10, 12, 20, 236);
+    draw_str_utf8(rt, margin, 20, W - margin * 2 - 90, (H < 520) ? 20 : 24, "游戏设置 (CONFIG)", 250, 225, 240);
+
+    int cw = 72, ch = 30;
+    int cx = W - margin - cw, cy = 18;
+    int chov = pt_in(rt->mouse_x, rt->mouse_y, cx, cy, cw, ch);
+    ai6_ui_draw_rect(&rt->screen, cx, cy, cw, ch, chov ? 200 : 50, chov ? 55 : 42, chov ? 95 : 64, 240);
+    draw_str_utf8(rt, cx + 18, cy + 5, 50, 16, "返回", 255, 255, 255);
+
+    int row_step = (H < 520) ? 46 : 56;
+    int y0 = (H < 520) ? 80 : 100;
+    int fsz = (H < 520) ? 17 : 20;
+    int max_w = W - margin * 2;
 
     char line[128];
-    snprintf(line, sizeof(line), "文字速度: %d%%    (左右键/点击调整)", rt->msg_speed);
-    draw_str_utf8(rt, 48, 100, 700, 20, line, 240, 240, 245);
+    snprintf(line, sizeof(line), "文字速度: %d%%    (左右键调整)", rt->msg_speed);
+    draw_str_utf8(rt, margin + 8, y0, max_w, fsz, line, 240, 240, 245);
     snprintf(line, sizeof(line), "对话框不透明度: %d%%", (rt->msg_box_alpha * 100) / 255);
-    draw_str_utf8(rt, 48, 156, 700, 20, line, 240, 240, 245);
+    draw_str_utf8(rt, margin + 8, y0 + row_step, max_w, fsz, line, 240, 240, 245);
     snprintf(line, sizeof(line), "快进倍率: %dx", rt->speed_mult);
-    draw_str_utf8(rt, 48, 212, 700, 20, line, 240, 240, 245);
-    draw_str_utf8(rt, 48, 280, 700, 16, "提示：按返回键或右键关闭设置", 175, 180, 200);
+    draw_str_utf8(rt, margin + 8, y0 + row_step * 2, max_w, fsz, line, 240, 240, 245);
+    draw_str_utf8(rt, margin + 8, y0 + row_step * 3 + 12, max_w, 15, "提示：按返回键、右键或点击返回关闭设置", 175, 180, 200);
 
     if (rt->key_left)  { rt->msg_speed = rt->msg_speed > 10 ? rt->msg_speed - 10 : 10; }
     if (rt->key_right) { rt->msg_speed = rt->msg_speed < 100 ? rt->msg_speed + 10 : 100; }
-    if (rt->mouse_rclicked || rt->key_cancel || (rt->mouse_clicked && rt->mouse_y < 60)) {
-        rt->mode = rt->prev_mode;
+    if ((rt->mouse_clicked && chov) || rt->mouse_rclicked || rt->key_cancel) {
+        rt->mode = safe_restore_mode(rt);
     }
 }
 
 /* ---- Galleries: CG / NG / BGM / Movie / Scene / Dresser / Credits ---- */
 
 static void update_draw_cg_gallery(Ai6Runtime *rt) {
+    int W = rt->screen.w, H = rt->screen.h;
+    Ai6ZipOverlay *zip = rt->has_zip_overlay ? &rt->zip_overlay : NULL;
+
     if (rt->gallery_view_group >= 0) {
         const Ai6CgGroup *grp = &k_ai6_cg_groups[rt->gallery_view_group];
         if (rt->gallery_img.bgra) {
-            ai6_image_blit(&rt->screen, 0, 0, &rt->gallery_img, 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, 0, 255);
+            ai6_image_blit(&rt->screen, 0, 0, &rt->gallery_img, 0, 0, W, H, 0, 255);
         }
         char info[64];
-        snprintf(info, sizeof(info), "CG %d/%d  差分 %d/%d", rt->gallery_view_group + 1, AI6_CG_GROUP_COUNT, rt->gallery_view_var + 1, grp->count);
+        snprintf(info, sizeof(info), "CG %d/%d  差分 %d/%d",
+                 rt->gallery_view_group + 1, AI6_CG_GROUP_COUNT, rt->gallery_view_var + 1, grp->count);
         ai6_ui_draw_rect(&rt->screen, 14, 14, 240, 28, 10, 10, 16, 175);
         draw_str_utf8(rt, 22, 18, 224, 14, info, 245, 240, 250);
         if (rt->mouse_clicked || rt->key_enter || rt->key_right) {
@@ -481,7 +692,7 @@ static void update_draw_cg_gallery(Ai6Runtime *rt) {
             } else {
                 const char *fn = k_ai6_cg_items[grp->start + rt->gallery_view_var].file;
                 uint8_t *raw = NULL; size_t sz = 0;
-                if (ai6_arc_read_name(&rt->layer_arc, rt->has_zip_overlay ? &rt->zip_overlay : NULL, fn, &raw, &sz) == 0) {
+                if (ai6_arc_read_name(&rt->layer_arc, zip, fn, &raw, &sz) == 0) {
                     ai6_image_free(&rt->gallery_img);
                     ai6_rmt_decode(raw, sz, &rt->gallery_img);
                     free(raw);
@@ -493,30 +704,40 @@ static void update_draw_cg_gallery(Ai6Runtime *rt) {
         return;
     }
 
-    ai6_ui_draw_rect(&rt->screen, 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, 12, 10, 20, 240);
+    ai6_ui_draw_rect(&rt->screen, 0, 0, W, H, 12, 10, 20, 240);
+    int margin = (W * 35) / 1000;
+    if (margin < 12) margin = 12;
     char hdr[64];
     int pages = (AI6_CG_GROUP_COUNT + 11) / 12;
     snprintf(hdr, sizeof(hdr), "CG 鉴赏  (%d / %d 页)", rt->gallery_page + 1, pages);
-    draw_str_utf8(rt, 28, 18, 300, 22, hdr, 250, 220, 240);
+    draw_str_utf8(rt, margin, 16, W - margin * 2 - 90, (H < 520) ? 18 : 22, hdr, 250, 220, 240);
+
+    int gap_x = 12, gap_y = 12;
+    int grid_top = 58;
+    int cw = (W - margin * 2 - 3 * gap_x) / 4;
+    int ch = (H - grid_top - 16 - 2 * gap_y) / 3;
+    if (ch < 60) ch = 60;
+    int fsz = (cw < 140 || ch < 100) ? 13 : 15;
 
     for (int i = 0; i < 12; i++) {
         int g = rt->gallery_page * 12 + i;
         if (g >= AI6_CG_GROUP_COUNT) break;
         int col = i % 4, row = i / 4;
-        int x = 28 + col * 190, y = 70 + row * 155, w = 174, h = 136;
-        int hov = pt_in(rt->mouse_x, rt->mouse_y, x, y, w, h);
+        int x = margin + col * (cw + gap_x);
+        int y = grid_top + row * (ch + gap_y);
+        int hov = pt_in(rt->mouse_x, rt->mouse_y, x, y, cw, ch);
         const Ai6CgGroup *grp = &k_ai6_cg_groups[g];
-        ai6_ui_draw_rect(&rt->screen, x, y, w, h, hov ? 78 : 28, hov ? 42 : 24, hov ? 88 : 42, 235);
-        ai6_ui_draw_border(&rt->screen, x, y, w, h, hov ? 240 : 100, hov ? 120 : 85, hov ? 175 : 120, 220);
+        ai6_ui_draw_rect(&rt->screen, x, y, cw, ch, hov ? 78 : 28, hov ? 42 : 24, hov ? 88 : 42, 235);
+        ai6_ui_draw_border(&rt->screen, x, y, cw, ch, hov ? 240 : 100, hov ? 120 : 85, hov ? 175 : 120, 220);
         char lbl[64];
         snprintf(lbl, sizeof(lbl), "#%03d\n%s\n(%d张)", g + 1, k_ai6_cg_items[grp->start].file, grp->count);
-        draw_str_utf8(rt, x + 12, y + 26, w - 24, 15, lbl, 240, 235, 245);
+        draw_str_utf8(rt, x + 10, y + 16, cw - 20, fsz, lbl, 240, 235, 245);
         if (rt->mouse_clicked && hov) {
             rt->gallery_view_group = g;
             rt->gallery_view_var = 0;
             const char *fn = k_ai6_cg_items[grp->start].file;
             uint8_t *raw = NULL; size_t sz = 0;
-            if (ai6_arc_read_name(&rt->layer_arc, rt->has_zip_overlay ? &rt->zip_overlay : NULL, fn, &raw, &sz) == 0) {
+            if (ai6_arc_read_name(&rt->layer_arc, zip, fn, &raw, &sz) == 0) {
                 ai6_image_free(&rt->gallery_img);
                 ai6_rmt_decode(raw, sz, &rt->gallery_img);
                 free(raw);
@@ -529,17 +750,36 @@ static void update_draw_cg_gallery(Ai6Runtime *rt) {
 }
 
 static void update_draw_bgm_mode(Ai6Runtime *rt) {
-    ai6_ui_draw_rect(&rt->screen, 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, 12, 10, 20, 240);
-    draw_str_utf8(rt, 28, 20, 300, 22, "音乐鉴赏 (BGM MODE)", 250, 220, 240);
+    int W = rt->screen.w, H = rt->screen.h;
+    int margin = (W * 35) / 1000;
+    if (margin < 12) margin = 12;
+    ai6_ui_draw_rect(&rt->screen, 0, 0, W, H, 12, 10, 20, 240);
+    draw_str_utf8(rt, margin, 16, W - margin * 2, (H < 520) ? 18 : 22, "音乐鉴赏 (BGM MODE)", 250, 220, 240);
+
+    int col_gap = 16;
+    int cw = (W - margin * 2 - col_gap) / 2;
+    int grid_top = 56;
+    int row_gap = 8;
+    int rows = (AI6_BGM_COUNT + 1) / 2;
+    if (rows < 1) rows = 1;
+    int ch = (H - grid_top - 14 - (rows - 1) * row_gap) / rows;
+    if (ch > 52) ch = 52;
+    if (ch < 28) ch = 28;
+    int fsz = (ch < 38) ? 14 : 17;
+
     for (int i = 0; i < AI6_BGM_COUNT; i++) {
-        int col = i / 8, row = i % 8;
-        int x = 32 + col * 376, y = 72 + row * 60, w = 356, h = 48;
-        int hov = pt_in(rt->mouse_x, rt->mouse_y, x, y, w, h);
+        int col = i / rows, row = i % rows;
+        int x = margin + col * (cw + col_gap);
+        int y = grid_top + row * (ch + row_gap);
+        int hov = pt_in(rt->mouse_x, rt->mouse_y, x, y, cw, ch);
         int playing = (rt->bgm_playing_idx == i);
-        ai6_ui_draw_rect(&rt->screen, x, y, w, h, playing ? 195 : hov ? 66 : 28, playing ? 55 : hov ? 44 : 24, playing ? 115 : hov ? 82 : 42, 235);
+        ai6_ui_draw_rect(&rt->screen, x, y, cw, ch,
+                         playing ? 195 : hov ? 66 : 28,
+                         playing ? 55  : hov ? 44 : 24,
+                         playing ? 115 : hov ? 82 : 42, 235);
         char lbl[64];
         snprintf(lbl, sizeof(lbl), "Track %02d  -  %s", i + 1, k_ai6_bgms[i].file);
-        draw_str_utf8(rt, x + 16, y + 12, w - 32, 17, lbl, 250, 245, 250);
+        draw_str_utf8(rt, x + 14, y + (ch - fsz) / 2 - 2, cw - 28, fsz, lbl, 250, 245, 250);
         if (rt->mouse_clicked && hov) {
             rt->bgm_playing_idx = i;
             ai6_audio_bgm_play(rt->audio, k_ai6_bgms[i].file, 1);
@@ -556,19 +796,37 @@ static void update_draw_movie_view(Ai6Runtime *rt) {
         }
         return;
     }
-    ai6_ui_draw_rect(&rt->screen, 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, 12, 10, 20, 240);
-    draw_str_utf8(rt, 28, 20, 300, 22, "动态影像鉴赏 (MOVIE)", 250, 220, 240);
+    int W = rt->screen.w, H = rt->screen.h;
+    int margin = (W * 35) / 1000;
+    if (margin < 12) margin = 12;
+    Ai6ZipOverlay *zip = rt->has_zip_overlay ? &rt->zip_overlay : NULL;
+
+    ai6_ui_draw_rect(&rt->screen, 0, 0, W, H, 12, 10, 20, 240);
+    draw_str_utf8(rt, margin, 16, W - margin * 2, (H < 520) ? 18 : 22, "动态影像鉴赏 (MOVIE)", 250, 220, 240);
+
+    int cols = 4;
+    int rows = (AI6_MOVIE_COUNT + cols - 1) / cols;
+    if (rows < 1) rows = 1;
+    int gap_x = 12, gap_y = 10;
+    int grid_top = 56;
+    int cw = (W - margin * 2 - (cols - 1) * gap_x) / cols;
+    int ch = (H - grid_top - 14 - (rows - 1) * gap_y) / rows;
+    if (ch > 62) ch = 62;
+    if (ch < 32) ch = 32;
+    int fsz = (ch < 44 || cw < 140) ? 13 : 15;
+
     for (int i = 0; i < AI6_MOVIE_COUNT; i++) {
-        int col = i % 4, row = i / 4;
-        int x = 28 + col * 190, y = 66 + row * 72, w = 176, h = 60;
-        int hov = pt_in(rt->mouse_x, rt->mouse_y, x, y, w, h);
-        ai6_ui_draw_rect(&rt->screen, x, y, w, h, hov ? 86 : 28, hov ? 44 : 24, hov ? 96 : 42, 235);
+        int col = i % cols, row = i / cols;
+        int x = margin + col * (cw + gap_x);
+        int y = grid_top + row * (ch + gap_y);
+        int hov = pt_in(rt->mouse_x, rt->mouse_y, x, y, cw, ch);
+        ai6_ui_draw_rect(&rt->screen, x, y, cw, ch, hov ? 86 : 28, hov ? 44 : 24, hov ? 96 : 42, 235);
         char lbl[64];
         snprintf(lbl, sizeof(lbl), "#%02d %s", i + 1, k_ai6_movies[i].file);
-        draw_str_utf8(rt, x + 10, y + 18, w - 20, 15, lbl, 245, 240, 250);
+        draw_str_utf8(rt, x + 8, y + (ch - fsz) / 2 - 2, cw - 16, fsz, lbl, 245, 240, 250);
         if (rt->mouse_clicked && hov) {
             uint8_t *raw = NULL; size_t sz = 0;
-            if (ai6_arc_read_name(&rt->data_arc, NULL, k_ai6_movies[i].file, &raw, &sz) == 0) {
+            if (ai6_arc_read_name(&rt->data_arc, zip, k_ai6_movies[i].file, &raw, &sz) == 0) {
                 ai6_movie_load_mov(&rt->movie, raw, sz);
                 free(raw);
                 if (ai6_movie_play_entry(&rt->movie, rt->game_dir, 0) == 0) {
@@ -585,9 +843,12 @@ static void update_draw_movie_view(Ai6Runtime *rt) {
 }
 
 static void update_draw_simple_extra(Ai6Runtime *rt, const char *title, int push_ret) {
-    ai6_ui_draw_rect(&rt->screen, 0, 0, AI6_SCREEN_W, AI6_SCREEN_H, 12, 10, 20, 235);
-    draw_str_utf8(rt, 36, 30, 500, 24, title, 250, 225, 240);
-    draw_str_utf8(rt, 36, 90, 720, 18, "点击右键或按返回键退出此鉴赏模式", 200, 205, 225);
+    int W = rt->screen.w, H = rt->screen.h;
+    int margin = (W * 45) / 1000;
+    if (margin < 16) margin = 16;
+    ai6_ui_draw_rect(&rt->screen, 0, 0, W, H, 12, 10, 20, 235);
+    draw_str_utf8(rt, margin, 26, W - margin * 2, (H < 520) ? 20 : 24, title, 250, 225, 240);
+    draw_str_utf8(rt, margin, 82, W - margin * 2, 18, "点击右键或按返回键退出此鉴赏模式", 200, 205, 225);
     if (rt->mouse_rclicked || rt->key_cancel || rt->mouse_clicked) {
         if (push_ret) ai6_vm_push_int(rt->vm, 0);
         rt->mode = AI6_MODE_RUNNING;
@@ -595,8 +856,10 @@ static void update_draw_simple_extra(Ai6Runtime *rt, const char *title, int push
 }
 
 void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
+    if (!rt || !rt->screen.bgra) return;
     composite_base_scene(rt);
 
+    int W = rt->screen.w, H = rt->screen.h;
     switch (rt->mode) {
     case AI6_MODE_WAIT_CLICK: {
         draw_message_box(rt, dt_sec);
@@ -654,23 +917,37 @@ void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
     case AI6_MODE_DRESSER:      update_draw_simple_extra(rt, "换装模式 (DRESSER)", 1); break;
     case AI6_MODE_CREDITS:
         rt->credits_scroll += dt_sec * 40.0f;
-        draw_str_utf8(rt, 280, 540, 300, 18, "Staff Roll — 点击跳过", 240, 235, 245);
+        draw_str_utf8(rt, (W - 240) / 2, H - 56, 260, 18, "Staff Roll — 点击跳过", 240, 235, 245);
         if (rt->mouse_clicked || rt->key_enter || rt->key_cancel || rt->credits_scroll > 400.0f) {
             rt->mode = AI6_MODE_RUNNING;
         }
         break;
     case AI6_MODE_CONFIRM_EXIT: {
-        ai6_ui_draw_rect(&rt->screen, 220, 210, 360, 170, 18, 16, 28, 240);
-        ai6_ui_draw_border(&rt->screen, 220, 210, 360, 170, 225, 90, 145, 230);
-        draw_str_utf8(rt, 290, 240, 240, 22, "确定要退出游戏吗？", 255, 245, 250);
-        int y_hov = pt_in(rt->mouse_x, rt->mouse_y, 260, 310, 110, 40);
-        int n_hov = pt_in(rt->mouse_x, rt->mouse_y, 430, 310, 110, 40);
-        ai6_ui_draw_rect(&rt->screen, 260, 310, 110, 40, y_hov ? 220 : 165, 55, 105, 240);
-        ai6_ui_draw_rect(&rt->screen, 430, 310, 110, 40, n_hov ? 85 : 50, 55, 78, 240);
-        draw_str_utf8(rt, 294, 320, 60, 18, "退出", 255, 255, 255);
-        draw_str_utf8(rt, 464, 320, 60, 18, "取消", 255, 255, 255);
-        if ((rt->mouse_clicked && y_hov) || rt->key_enter) rt->mode = AI6_MODE_QUIT;
-        else if ((rt->mouse_clicked && n_hov) || rt->mouse_rclicked || rt->key_cancel) rt->mode = AI6_MODE_RUNNING;
+        int dw = 360;
+        if (dw > W - 32) dw = W - 32;
+        int dh = 170;
+        if (dh > H - 32) dh = H - 32;
+        int dx = (W - dw) / 2;
+        int dy = (H - dh) / 2;
+        ai6_ui_draw_rect(&rt->screen, dx, dy, dw, dh, 18, 16, 28, 240);
+        ai6_ui_draw_border(&rt->screen, dx, dy, dw, dh, 225, 90, 145, 230);
+        draw_str_utf8(rt, dx + (dw - 198) / 2, dy + 30, dw - 24, 22, "确定要退出游戏吗？", 255, 245, 250);
+        int bw = 110, bh = 40;
+        if (bw * 2 + 40 > dw) bw = (dw - 40) / 2;
+        int by = dy + dh - bh - 26;
+        int yx = dx + (dw / 2) - bw - 16;
+        int nx = dx + (dw / 2) + 16;
+        int y_hov = pt_in(rt->mouse_x, rt->mouse_y, yx, by, bw, bh);
+        int n_hov = pt_in(rt->mouse_x, rt->mouse_y, nx, by, bw, bh);
+        ai6_ui_draw_rect(&rt->screen, yx, by, bw, bh, y_hov ? 220 : 165, 55, 105, 240);
+        ai6_ui_draw_rect(&rt->screen, nx, by, bw, bh, n_hov ? 85 : 50, 55, 78, 240);
+        draw_str_utf8(rt, yx + (bw - 36) / 2, by + 10, bw - 8, 18, "退出", 255, 255, 255);
+        draw_str_utf8(rt, nx + (bw - 36) / 2, by + 10, bw - 8, 18, "取消", 255, 255, 255);
+        if ((rt->mouse_clicked && y_hov) || rt->key_enter) {
+            rt->mode = AI6_MODE_QUIT;
+        } else if ((rt->mouse_clicked && n_hov) || rt->mouse_rclicked || rt->key_cancel) {
+            rt->mode = safe_restore_mode(rt);
+        }
         break;
     }
     default:

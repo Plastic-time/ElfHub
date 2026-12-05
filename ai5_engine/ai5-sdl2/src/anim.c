@@ -148,7 +148,7 @@ void anim_pause_sync(unsigned slot)
 {
 	ANIM_LOG("anim_pause_sync(%u)", slot);
 	check_slot(slot);
-	if (streams[slot].initialized || streams[slot].state != ANIM_STATE_RUNNING)
+	if (!streams[slot].initialized || streams[slot].state != ANIM_STATE_RUNNING)
 		return;
 
 	streams[slot].state = ANIM_STATE_PAUSE_NEXT;
@@ -506,7 +506,10 @@ void anim_execute(void)
 
 bool anim_stream_running(unsigned stream)
 {
-	assert(stream < ANIM_MAX_STREAMS);
+	if (unlikely(stream >= ANIM_MAX_STREAMS)) {
+		WARNING("Invalid animation stream index: %u", stream);
+		return false;
+	}
 	return streams[stream].state != ANIM_STATE_HALTED;
 }
 

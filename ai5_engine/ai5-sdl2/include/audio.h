@@ -60,6 +60,7 @@ static inline const char *audio_channel_name(enum audio_channel ch)
 struct archive_data;
 
 void audio_init(void);
+void audio_fini(void);
 void audio_update(void);
 void audio_play(enum audio_channel ch, struct archive_data *file, bool check_playing);
 void audio_stop(enum audio_channel ch);

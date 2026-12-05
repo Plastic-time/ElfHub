@@ -14,6 +14,8 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <stdlib.h>
+
 #include "nulib.h"
 #include "nulib/buffer.h"
 #include "ai5/cg.h"
@@ -94,27 +96,32 @@ static void gpx_decode_horizontal(struct cg *cg, uint8_t *data, size_t size)
 {
 	struct bitbuffer b;
 	bitbuffer_init(&b, data, size);
+	int64_t total = (int64_t)cg->metrics.w * (int64_t)cg->metrics.h;
 
 	for (int row = 0; row < cg->metrics.h; row++) {
 		for (int col = 0; col < cg->metrics.w;) {
-			uint8_t *dst = pixel_offset(cg, col, row);
+			int64_t dst_off = (int64_t)row * cg->metrics.w + col;
 			if (!bitbuffer_read_bit(&b)) {
 				// copy previously decoded bytes
 				int x_off, y_off;
 				gpx_decode_offset(&b, &x_off, &y_off);
-				uint8_t *src = pixel_offset(cg, col + x_off, row + y_off);
+				int64_t src_off = (int64_t)(row + y_off) * cg->metrics.w + (col + x_off);
 				int len = gpx_decode_run_length(&b);
-				for (int i = 0; i < len; i++) {
-					*dst++ = *src++;
+				if (len <= 0)
+					return;
+				for (int i = 0; i < len; i++, dst_off++, src_off++) {
+					if (dst_off < 0 || dst_off >= total)
+						break;
+					cg->pixels[dst_off] = (src_off >= 0 && src_off < total)
+						? cg->pixels[src_off] : 0;
 				}
-				// XXX: can't use memcpy or memmove here due to overlap. E.g.
-				//      a literal byte followed by a long run at that byte
-				//      (reading past the original `dst` location) is common.
-				//memcpy(dst, src, len);
 				col += len;
 			} else {
 				// literal byte
-				*dst = bitbuffer_read_number(&b, 8);
+				if (dst_off >= 0 && dst_off < total)
+					cg->pixels[dst_off] = bitbuffer_read_number(&b, 8);
+				else
+					(void)bitbuffer_read_number(&b, 8);
 				col++;
 			}
 		}
@@ -128,25 +135,32 @@ static void gpx_decode_vertical(struct cg *cg, uint8_t *data, size_t size)
 {
 	struct bitbuffer b;
 	bitbuffer_init(&b, data, size);
+	int64_t total = (int64_t)cg->metrics.w * (int64_t)cg->metrics.h;
 
 	for (int col = 0; col < cg->metrics.w; col++) {
 		for (int row = 0; row < cg->metrics.h;) {
-			uint8_t *dst = pixel_offset(cg, col, row);
+			int64_t dst_off = (int64_t)row * cg->metrics.w + col;
 			if (!bitbuffer_read_bit(&b)) {
 				// copy previously decoded bytes
 				int x_off, y_off;
 				gpx_decode_offset(&b, &y_off, &x_off);
-				uint8_t *src = pixel_offset(cg, col + x_off, row + y_off);
+				int64_t src_off = (int64_t)(row + y_off) * cg->metrics.w + (col + x_off);
 				int len = gpx_decode_run_length(&b);
-				for (int i = 0; i < len; i++) {
-					*dst = *src;
-					dst += cg->metrics.w;
-					src += cg->metrics.w;
+				if (len <= 0)
+					return;
+				for (int i = 0; i < len; i++, dst_off += cg->metrics.w, src_off += cg->metrics.w) {
+					if (dst_off < 0 || dst_off >= total)
+						break;
+					cg->pixels[dst_off] = (src_off >= 0 && src_off < total)
+						? cg->pixels[src_off] : 0;
 				}
 				row += len;
 			} else {
 				// literal byte
-				*dst = bitbuffer_read_number(&b, 8);
+				if (dst_off >= 0 && dst_off < total)
+					cg->pixels[dst_off] = bitbuffer_read_number(&b, 8);
+				else
+					(void)bitbuffer_read_number(&b, 8);
 				row++;
 			}
 		}
@@ -158,7 +172,7 @@ static void gpx_decode_vertical(struct cg *cg, uint8_t *data, size_t size)
  */
 struct cg *gpx_decode(uint8_t *data, size_t size)
 {
-	if (size < 0x2ce)
+	if (!data || size < 0x2ce)
 		return NULL;
 	struct cg *cg = xcalloc(1, sizeof(struct cg));
 	cg->metrics.x = le_get16(data, 0);
@@ -166,6 +180,11 @@ struct cg *gpx_decode(uint8_t *data, size_t size)
 	cg->metrics.w = le_get16(data, 4);
 	cg->metrics.h = le_get16(data, 6);
 	bool rotated = le_get16(data, 8);
+	if (!cg->metrics.w || !cg->metrics.h || cg->metrics.w > 8192 || cg->metrics.h > 8192) {
+		WARNING("Invalid GPX dimensions: %ux%u", cg->metrics.w, cg->metrics.h);
+		free(cg);
+		return NULL;
+	}
 
 	cg->palette = xcalloc(4, 256);
 	int c = 10; // why?

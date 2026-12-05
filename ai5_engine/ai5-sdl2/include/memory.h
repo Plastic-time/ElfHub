@@ -166,9 +166,11 @@ static inline void mem_set_sysvar32(unsigned i, uint32_t v)
 
 static inline char *mem_get_cstring(uint32_t ptr)
 {
+	if (ptr >= sizeof(struct memory))
+		return NULL;
 	uint8_t *p = memory_raw + ptr;
-	for (int i = 0; true; i++) {
-		if (p >= memory_end)
+	for (size_t i = 0; true; i++) {
+		if (p + i >= memory_end)
 			return NULL;
 		if (!p[i])
 			break;

@@ -424,13 +424,16 @@ void dbg_repl(void)
 
 static enum file_type filename_to_type(const char *filename)
 {
-	if (!strcasecmp(file_extension(filename), "A"))
+	const char *ext = file_extension(filename);
+	if (!ext)
+		return FILE_OTHER;
+	if (!strcasecmp(ext, "A"))
 		return FILE_A;
-	if (!strcasecmp(file_extension(filename), "A6"))
+	if (!strcasecmp(ext, "A6"))
 		return FILE_A6;
-	if (!strcasecmp(file_extension(filename), "MES"))
+	if (!strcasecmp(ext, "MES"))
 		return FILE_MES;
-	if (!strcasecmp(file_extension(filename), "S4"))
+	if (!strcasecmp(ext, "S4"))
 		return FILE_S4;
 	return FILE_OTHER;
 }

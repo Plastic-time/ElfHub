@@ -792,6 +792,9 @@ void read_cursors(struct buffer *b, struct resource *root)
 		cursors[i] = read_cursor(b, cur_res);
 	}
 
+	if (!icon || !group_icon)
+		return;
+
 	nr_icons = group_icon->nr_children;
 	icons = xcalloc(nr_icons, sizeof(struct SDL_Surface*));
 	icon_cgs = xcalloc(nr_icons, sizeof(struct cg*));

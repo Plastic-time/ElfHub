@@ -3,6 +3,7 @@ package io.github.elfhub
 import android.Manifest
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.ColorStateList
@@ -34,6 +35,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
@@ -109,7 +111,9 @@ internal fun Activity.createStorageOptions(publicSelected: Boolean, onSelection:
 class OnboardingActivity : ThemedActivity() {
     private var page = 0
     private var publicSelected = true
+    private var onlineEnabled = false
     private var awaitingPermission = false
+    private var disclaimer: AlertDialog? = null
     private var welcomeAnimation: ValueAnimator? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -121,9 +125,10 @@ class OnboardingActivity : ThemedActivity() {
         }
         actionBar?.hide()
         setContentView(R.layout.activity_onboarding)
-        findViewById<ProgressBar>(R.id.onboarding_progress)?.max = 2
+        findViewById<ProgressBar>(R.id.onboarding_progress)?.max = 3
         page = savedInstanceState?.getInt("page") ?: 0
         publicSelected = savedInstanceState?.getBoolean("public_selected") ?: true
+        onlineEnabled = savedInstanceState?.getBoolean("online_enabled") ?: AppSettings.isOnlineInstallEnabled(this)
         awaitingPermission = savedInstanceState?.getBoolean("awaiting_permission") ?: false
         showPage()
     }
@@ -132,11 +137,13 @@ class OnboardingActivity : ThemedActivity() {
         super.onSaveInstanceState(outState)
         outState.putInt("page", page)
         outState.putBoolean("public_selected", publicSelected)
+        outState.putBoolean("online_enabled", onlineEnabled)
         outState.putBoolean("awaiting_permission", awaitingPermission)
     }
 
     override fun onDestroy() {
         welcomeAnimation?.cancel()
+        disclaimer?.dismiss()
         super.onDestroy()
     }
 
@@ -154,20 +161,20 @@ class OnboardingActivity : ThemedActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == STORAGE_PERMISSION_REQUEST && awaitingPermission) finishOnboarding()
+        if (requestCode == STORAGE_PERMISSION_REQUEST && awaitingPermission) finishStorageSelection()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == STORAGE_PERMISSION_REQUEST && awaitingPermission) finishOnboarding()
+        if (requestCode == STORAGE_PERMISSION_REQUEST && awaitingPermission) finishStorageSelection()
     }
 
     override fun onResume() {
         super.onResume()
-        if (awaitingPermission && AppStorage.hasPermission(this)) finishOnboarding()
+        if (awaitingPermission && AppStorage.hasPermission(this)) finishStorageSelection()
     }
 
-    private fun finishOnboarding() {
+    private fun finishStorageSelection() {
         awaitingPermission = false
         if (publicSelected) {
             if (AppStorage.hasPermission(this)) {
@@ -185,10 +192,9 @@ class OnboardingActivity : ThemedActivity() {
                 ).show()
             }
         }
-        AppSettings.completeOnboarding(this)
         ErrorReportKit.markExistingCrashesSeen(this)
-        setResult(RESULT_OK)
-        finish()
+        page = 2
+        showPage()
     }
 
     private fun showPage(backward: Boolean = false) {
@@ -206,7 +212,7 @@ class OnboardingActivity : ThemedActivity() {
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         findViewById<ScrollView>(R.id.onboarding_scroll).scrollTo(0, 0)
-        findViewById<TextView>(R.id.onboarding_step).text = getString(R.string.onboarding_step, page + 1, 2)
+        findViewById<TextView>(R.id.onboarding_step).text = getString(R.string.onboarding_step, page + 1, 3)
         findViewById<ProgressBar>(R.id.onboarding_progress).setProgress(page + 1, true)
         findViewById<Button>(R.id.onboarding_back).apply {
             visibility = if (page == 0) View.INVISIBLE else View.VISIBLE
@@ -222,12 +228,25 @@ class OnboardingActivity : ThemedActivity() {
                 next.setText(R.string.onboarding_next)
                 next.setOnClickListener { page = 1; showPage() }
             }
-            else -> {
+            1 -> {
                 content.addPageIcon(R.drawable.ic_folder_open)
                 content.addHeading(R.string.storage_location, R.string.onboarding_storage_intro)
                 content.addView(createStorageOptions(publicSelected) { publicSelected = it })
+                next.setText(R.string.ok)
+                next.setOnClickListener { confirmStorageSelection(next) }
+            }
+            else -> {
+                showOnline(content)
                 next.setText(R.string.onboarding_finish)
-                next.setOnClickListener { confirmStorageAndFinish(next) }
+                next.setOnClickListener {
+                    AppSettings.completeOnboarding(this, onlineEnabled)
+                    if (onlineEnabled) {
+                        OnlineInstaller.refreshCatalogAsync(this, force = true)
+                    }
+                    ErrorReportKit.markExistingCrashesSeen(this)
+                    setResult(RESULT_OK)
+                    finish()
+                }
             }
         }
         if (page != 0 && ValueAnimator.areAnimatorsEnabled()) {
@@ -237,11 +256,45 @@ class OnboardingActivity : ThemedActivity() {
         }
     }
 
-    private fun confirmStorageAndFinish(next: Button) {
+    private fun confirmStorageSelection(next: Button) {
         AppSettings.setPublicStorage(this, publicSelected)
         awaitingPermission = publicSelected
         next.isEnabled = !awaitingPermission
-        if (!awaitingPermission || !requestSharedStorageAccess()) finishOnboarding()
+        if (!awaitingPermission || !requestSharedStorageAccess()) finishStorageSelection()
+    }
+
+    private fun showOnline(content: LinearLayout) {
+        content.addPageIcon(R.drawable.ic_cloud_download)
+        content.addHeading(R.string.settings_online_install, R.string.onboarding_online_intro)
+        val toggle = Switch(this).apply {
+            setBackgroundResource(R.drawable.bg_card)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            minHeight = dp(60)
+            setText(R.string.settings_online_install)
+            textSize = 16f
+            setTextColor(getColor(R.color.ui_text_primary))
+            UiKit.tintSwitch(this, UiKit.primaryColor(this@OnboardingActivity))
+            isChecked = onlineEnabled
+        }
+        toggle.setOnCheckedChangeListener { _, enabled ->
+            if (!enabled) {
+                onlineEnabled = false
+            } else if (!onlineEnabled) {
+                toggle.isChecked = false
+                disclaimer = AlertDialog.Builder(this)
+                    .setTitle(R.string.online_disclaimer_title)
+                    .setMessage(buildOnlineDisclaimerText())
+                    .setNegativeButton(R.string.cancel, null)
+                    .setPositiveButton(R.string.online_disclaimer_agree) { _, _ ->
+                        onlineEnabled = true
+                        toggle.isChecked = true
+                    }
+                    .show()
+                    .applyOnlineDisclaimerTypography()
+                    .also { UiKit.tintAlertDialog(it, UiKit.primaryColor(this)) }
+            }
+        }
+        content.addView(toggle)
     }
 
     private fun showIntro(content: LinearLayout) {

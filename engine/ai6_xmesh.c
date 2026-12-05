@@ -1,9 +1,14 @@
 #include "ai6_xmesh.h"
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
+
+#define AI6_XMESH_MAX_UNPACKED (64u * 1024u * 1024u)
+#define AI6_XMESH_MAX_DEPTH    64
+#define AI6_XMESH_MAX_ELEMS    (16u * 1024u * 1024u)
 
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 static uint32_t le32(const uint8_t *p) {
@@ -17,12 +22,13 @@ static float lef32(const uint8_t *p) {
 }
 
 static int unpack_mszip_x(const uint8_t *data, size_t size, uint8_t **out_buf, size_t *out_len) {
-    if (size < 20) return -1;
+    if (!data || size < 20) return -1;
     if (memcmp(data, "xof 0303bin ", 12) == 0 || memcmp(data, "xof 0302bin ", 12) == 0) {
         size_t n = size - 16;
-        uint8_t *b = (uint8_t *)malloc(n ? n : 1);
+        if (n > AI6_XMESH_MAX_UNPACKED) return -1;
+        uint8_t *b = (uint8_t *)malloc(n ? n : 1u);
         if (!b) return -1;
-        memcpy(b, data + 16, n);
+        if (n > 0) memcpy(b, data + 16, n);
         *out_buf = b;
         *out_len = n;
         return 0;
@@ -32,7 +38,11 @@ static int unpack_mszip_x(const uint8_t *data, size_t size, uint8_t **out_buf, s
     }
 
     uint32_t est = le32(data + 16);
-    size_t cap = est > 65536 ? (size_t)est + 65536 : 131072;
+    size_t cap = 131072u;
+    if (est > 65536u && est <= AI6_XMESH_MAX_UNPACKED) {
+        cap = (size_t)est + 65536u;
+        if (cap > AI6_XMESH_MAX_UNPACKED) cap = AI6_XMESH_MAX_UNPACKED;
+    }
     uint8_t *out = (uint8_t *)malloc(cap);
     if (!out) return -1;
     size_t len = 0;
@@ -41,42 +51,54 @@ static int unpack_mszip_x(const uint8_t *data, size_t size, uint8_t **out_buf, s
     size_t dict_len = 0;
     size_t pos = 20;
 
-    while (pos + 4 <= size) {
+    while (pos <= size && size - pos >= 4u) {
         uint16_t u_sz = le16(data + pos);
         uint16_t c_sz = le16(data + pos + 2);
-        pos += 4;
-        if (c_sz < 2 || pos + c_sz > size) break;
+        pos += 4u;
+        if (c_sz < 2u || (size_t)c_sz > size - pos) break;
         const uint8_t *blk = data + pos;
-        pos += c_sz;
+        pos += (size_t)c_sz;
         if (blk[0] != 'C' || blk[1] != 'K') { free(out); return -1; }
 
         size_t need = (u_sz > 0 ? (size_t)u_sz : 32768u);
-        if (len + need + 1024 > cap) {
-            cap = (len + need) * 2u + 65536u;
-            uint8_t *np = (uint8_t *)realloc(out, cap);
+        if (len >= AI6_XMESH_MAX_UNPACKED || need > AI6_XMESH_MAX_UNPACKED - len) {
+            free(out);
+            return -1;
+        }
+        if (cap - len < need + 1024u) {
+            size_t new_cap = (len + need) * 2u + 65536u;
+            if (new_cap < len + need || new_cap > AI6_XMESH_MAX_UNPACKED) {
+                new_cap = AI6_XMESH_MAX_UNPACKED;
+            }
+            if (new_cap < len + need) { free(out); return -1; }
+            uint8_t *np = (uint8_t *)realloc(out, new_cap);
             if (!np) { free(out); return -1; }
             out = np;
+            cap = new_cap;
         }
 
         z_stream zs;
         memset(&zs, 0, sizeof(zs));
         zs.next_in = (Bytef *)(blk + 2);
-        zs.avail_in = (uInt)(c_sz - 2);
+        zs.avail_in = (uInt)(c_sz - 2u);
         zs.next_out = out + len;
-        zs.avail_out = (uInt)(cap - len);
+        size_t avail_out = cap - len;
+        if (avail_out > (size_t)UINT_MAX) avail_out = (size_t)UINT_MAX;
+        zs.avail_out = (uInt)avail_out;
         if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) { free(out); return -1; }
         if (dict_len > 0) inflateSetDictionary(&zs, dict, (uInt)dict_len);
         int rc = inflate(&zs, Z_FINISH);
         size_t got = (size_t)zs.total_out;
         inflateEnd(&zs);
         if (rc != Z_STREAM_END && rc != Z_OK && got == 0) { free(out); return -1; }
+        if (got > cap - len || got > AI6_XMESH_MAX_UNPACKED - len) { free(out); return -1; }
 
-        if (got >= 32768) {
-            memcpy(dict, out + len + got - 32768, 32768);
-            dict_len = 32768;
+        if (got >= 32768u) {
+            memcpy(dict, out + len + got - 32768u, 32768u);
+            dict_len = 32768u;
         } else if (got > 0) {
-            if (dict_len + got > 32768) {
-                size_t drop = dict_len + got - 32768;
+            if (dict_len + got > 32768u) {
+                size_t drop = dict_len + got - 32768u;
                 memmove(dict, dict + drop, dict_len - drop);
                 dict_len -= drop;
             }
@@ -97,46 +119,94 @@ typedef struct {
     size_t pos;
 } XReader;
 
+static int has_bytes(const XReader *r, size_t n) {
+    return r->pos <= r->size && n <= r->size - r->pos;
+}
+
+static int has_u32_array(const XReader *r, uint32_t count) {
+    return r->pos <= r->size && (size_t)count <= (r->size - r->pos) / 4u;
+}
+
 static int next_tok(XReader *r, uint16_t *tok) {
-    if (r->pos + 2 > r->size) return -1;
+    if (!has_bytes(r, 2u)) return -1;
     *tok = le16(r->buf + r->pos);
-    r->pos += 2;
+    r->pos += 2u;
     return 0;
 }
 
 static int read_u32(XReader *r, uint32_t *out) {
-    if (r->pos + 4 > r->size) return -1;
+    if (!has_bytes(r, 4u)) return -1;
     *out = le32(r->buf + r->pos);
-    r->pos += 4;
+    r->pos += 4u;
     return 0;
 }
 
 static int read_name_str(XReader *r, char *dst, size_t cap) {
     uint32_t n = 0;
-    if (read_u32(r, &n) != 0 || r->pos + n > r->size) return -1;
-    size_t cp = n < cap - 1 ? n : cap - 1;
-    memcpy(dst, r->buf + r->pos, cp);
-    dst[cp] = 0;
-    r->pos += n;
+    if (read_u32(r, &n) != 0 || !has_bytes(r, (size_t)n)) return -1;
+    if (dst && cap > 0) {
+        size_t cp = (size_t)n < cap - 1u ? (size_t)n : cap - 1u;
+        memcpy(dst, r->buf + r->pos, cp);
+        dst[cp] = 0;
+    }
+    r->pos += (size_t)n;
     return 0;
 }
 
+static int skip_token_payload(XReader *r, uint16_t tok);
+
 static void skip_block(XReader *r) {
     int depth = 1;
-    while (depth > 0 && r->pos + 2 <= r->size) {
+    while (depth > 0 && has_bytes(r, 2u)) {
         uint16_t tok = 0;
         if (next_tok(r, &tok) != 0) break;
-        if (tok == 1) { uint32_t n = 0; if (read_u32(r, &n) == 0 && r->pos + n <= r->size) r->pos += n; else break; }
-        else if (tok == 2) { uint32_t n = 0; if (read_u32(r, &n) == 0 && r->pos + n + 2 <= r->size) r->pos += n + 2; else break; }
-        else if (tok == 3) { if (r->pos + 4 <= r->size) r->pos += 4; else break; }
-        else if (tok == 5) { if (r->pos + 16 <= r->size) r->pos += 16; else break; }
-        else if (tok == 6 || tok == 7) {
-            uint32_t c = 0;
-            if (read_u32(r, &c) == 0 && r->pos + (size_t)c * 4u <= r->size) r->pos += (size_t)c * 4u;
-            else break;
+        if (tok == 10) {
+            depth++;
+        } else if (tok == 11) {
+            depth--;
+        } else {
+            if (skip_token_payload(r, tok) != 0) break;
         }
-        else if (tok == 10) depth++;
-        else if (tok == 11) depth--;
+    }
+}
+
+static int skip_token_payload(XReader *r, uint16_t tok) {
+    switch (tok) {
+    case 1: { /* TOKEN_NAME */
+        uint32_t n = 0;
+        if (read_u32(r, &n) != 0 || !has_bytes(r, (size_t)n)) return -1;
+        r->pos += (size_t)n;
+        return 0;
+    }
+    case 2: { /* TOKEN_STRING: len + bytes + 2-byte terminator token */
+        uint32_t n = 0;
+        if (read_u32(r, &n) != 0 || !has_bytes(r, (size_t)n)) return -1;
+        r->pos += (size_t)n;
+        if (!has_bytes(r, 2u)) return -1;
+        r->pos += 2u;
+        return 0;
+    }
+    case 3: /* TOKEN_INTEGER */
+        if (!has_bytes(r, 4u)) return -1;
+        r->pos += 4u;
+        return 0;
+    case 5: /* TOKEN_GUID */
+        if (!has_bytes(r, 16u)) return -1;
+        r->pos += 16u;
+        return 0;
+    case 6: /* TOKEN_INTEGER_LIST */
+    case 7: { /* TOKEN_FLOAT_LIST */
+        uint32_t c = 0;
+        if (read_u32(r, &c) != 0 || !has_u32_array(r, c)) return -1;
+        r->pos += (size_t)c * 4u;
+        return 0;
+    }
+    case 10: /* TOKEN_OBRACE */
+        skip_block(r);
+        return 0;
+    default:
+        /* Punctuation & type keyword tokens carry no payload */
+        return 0;
     }
 }
 
@@ -177,32 +247,53 @@ static void mat4_xform_dir(const Mat4 *m, float x, float y, float z, float *ox, 
 }
 
 typedef struct {
-    Ai6XVertex *verts; uint32_t vc, vcap;
-    Ai6XTri    *tris;  uint32_t tc, tcap;
-    Ai6XMaterial *mats; uint32_t mc, mcap;
+    Ai6XVertex   *verts; uint32_t vc, vcap;
+    Ai6XTri      *tris;  uint32_t tc, tcap;
+    Ai6XMaterial *mats;  uint32_t mc, mcap;
+    int oom;
 } MeshBuilder;
 
-static void mb_push_vert(MeshBuilder *mb, const Ai6XVertex *v) {
+static int mb_push_vert(MeshBuilder *mb, const Ai6XVertex *v) {
+    if (mb->oom) return -1;
     if (mb->vc >= mb->vcap) {
-        mb->vcap = mb->vcap ? mb->vcap * 2u : 1024u;
-        mb->verts = (Ai6XVertex *)realloc(mb->verts, mb->vcap * sizeof(Ai6XVertex));
+        if (mb->vcap >= AI6_XMESH_MAX_ELEMS) { mb->oom = 1; return -1; }
+        uint32_t ncap = mb->vcap ? mb->vcap * 2u : 1024u;
+        if (ncap < mb->vcap || ncap > AI6_XMESH_MAX_ELEMS) ncap = AI6_XMESH_MAX_ELEMS;
+        Ai6XVertex *np = (Ai6XVertex *)realloc(mb->verts, (size_t)ncap * sizeof(Ai6XVertex));
+        if (!np) { mb->oom = 1; return -1; }
+        mb->verts = np;
+        mb->vcap = ncap;
     }
     mb->verts[mb->vc++] = *v;
+    return 0;
 }
 
-static void mb_push_tri(MeshBuilder *mb, uint32_t i0, uint32_t i1, uint32_t i2, int32_t mat) {
+static int mb_push_tri(MeshBuilder *mb, uint32_t i0, uint32_t i1, uint32_t i2, int32_t mat) {
+    if (mb->oom) return -1;
     if (mb->tc >= mb->tcap) {
-        mb->tcap = mb->tcap ? mb->tcap * 2u : 1024u;
-        mb->tris = (Ai6XTri *)realloc(mb->tris, mb->tcap * sizeof(Ai6XTri));
+        if (mb->tcap >= AI6_XMESH_MAX_ELEMS) { mb->oom = 1; return -1; }
+        uint32_t ncap = mb->tcap ? mb->tcap * 2u : 1024u;
+        if (ncap < mb->tcap || ncap > AI6_XMESH_MAX_ELEMS) ncap = AI6_XMESH_MAX_ELEMS;
+        Ai6XTri *np = (Ai6XTri *)realloc(mb->tris, (size_t)ncap * sizeof(Ai6XTri));
+        if (!np) { mb->oom = 1; return -1; }
+        mb->tris = np;
+        mb->tcap = ncap;
     }
     Ai6XTri t = { i0, i1, i2, mat };
     mb->tris[mb->tc++] = t;
+    return 0;
 }
 
 static int32_t mb_push_mat(MeshBuilder *mb, const Ai6XMaterial *m) {
+    if (mb->oom) return -1;
     if (mb->mc >= mb->mcap) {
-        mb->mcap = mb->mcap ? mb->mcap * 2u : 32u;
-        mb->mats = (Ai6XMaterial *)realloc(mb->mats, mb->mcap * sizeof(Ai6XMaterial));
+        if (mb->mcap >= 65536u) { mb->oom = 1; return -1; }
+        uint32_t ncap = mb->mcap ? mb->mcap * 2u : 32u;
+        if (ncap < mb->mcap || ncap > 65536u) ncap = 65536u;
+        Ai6XMaterial *np = (Ai6XMaterial *)realloc(mb->mats, (size_t)ncap * sizeof(Ai6XMaterial));
+        if (!np) { mb->oom = 1; return -1; }
+        mb->mats = np;
+        mb->mcap = ncap;
     }
     mb->mats[mb->mc] = *m;
     return (int32_t)(mb->mc++);
@@ -212,22 +303,49 @@ static int32_t mb_push_mat(MeshBuilder *mb, const Ai6XMaterial *m) {
 typedef struct {
     uint32_t *ints; uint32_t ic, icap;
     float    *flts; uint32_t fc, fcap;
+    int oom;
 } TokenStream;
 
 static void ts_free(TokenStream *ts) { free(ts->ints); free(ts->flts); memset(ts, 0, sizeof(*ts)); }
-static void ts_add_ints(TokenStream *ts, const uint8_t *p, uint32_t c) {
-    if (ts->ic + c > ts->icap) {
-        ts->icap = (ts->ic + c) * 2u + 64u;
-        ts->ints = (uint32_t *)realloc(ts->ints, ts->icap * sizeof(uint32_t));
+
+static int ts_add_ints(TokenStream *ts, const uint8_t *p, uint32_t c) {
+    if (ts->oom) return -1;
+    if (c == 0) return 0;
+    if ((size_t)c > (size_t)AI6_XMESH_MAX_ELEMS || (size_t)ts->ic > (size_t)AI6_XMESH_MAX_ELEMS - (size_t)c) {
+        ts->oom = 1;
+        return -1;
     }
-    for (uint32_t i = 0; i < c; i++) ts->ints[ts->ic++] = le32(p + i * 4u);
+    size_t need = (size_t)ts->ic + (size_t)c;
+    if (need > (size_t)ts->icap) {
+        size_t ncap = need * 2u + 64u;
+        if (ncap < need || ncap > (size_t)AI6_XMESH_MAX_ELEMS) ncap = (size_t)AI6_XMESH_MAX_ELEMS;
+        uint32_t *np = (uint32_t *)realloc(ts->ints, ncap * sizeof(uint32_t));
+        if (!np) { ts->oom = 1; return -1; }
+        ts->ints = np;
+        ts->icap = (uint32_t)ncap;
+    }
+    for (uint32_t i = 0; i < c; i++) ts->ints[ts->ic++] = le32(p + (size_t)i * 4u);
+    return 0;
 }
-static void ts_add_flts(TokenStream *ts, const uint8_t *p, uint32_t c) {
-    if (ts->fc + c > ts->fcap) {
-        ts->fcap = (ts->fc + c) * 2u + 64u;
-        ts->flts = (float *)realloc(ts->flts, ts->fcap * sizeof(float));
+
+static int ts_add_flts(TokenStream *ts, const uint8_t *p, uint32_t c) {
+    if (ts->oom) return -1;
+    if (c == 0) return 0;
+    if ((size_t)c > (size_t)AI6_XMESH_MAX_ELEMS || (size_t)ts->fc > (size_t)AI6_XMESH_MAX_ELEMS - (size_t)c) {
+        ts->oom = 1;
+        return -1;
     }
-    for (uint32_t i = 0; i < c; i++) ts->flts[ts->fc++] = lef32(p + i * 4u);
+    size_t need = (size_t)ts->fc + (size_t)c;
+    if (need > (size_t)ts->fcap) {
+        size_t ncap = need * 2u + 64u;
+        if (ncap < need || ncap > (size_t)AI6_XMESH_MAX_ELEMS) ncap = (size_t)AI6_XMESH_MAX_ELEMS;
+        float *np = (float *)realloc(ts->flts, ncap * sizeof(float));
+        if (!np) { ts->oom = 1; return -1; }
+        ts->flts = np;
+        ts->fcap = (uint32_t)ncap;
+    }
+    for (uint32_t i = 0; i < c; i++) ts->flts[ts->fc++] = lef32(p + (size_t)i * 4u);
+    return 0;
 }
 
 static void parse_material_block(XReader *r, MeshBuilder *mb) {
@@ -238,36 +356,38 @@ static void parse_material_block(XReader *r, MeshBuilder *mb) {
 
     TokenStream ts = {0};
     char last[128] = "";
-    while (r->pos + 2 <= r->size) {
+    while (has_bytes(r, 2u) && !mb->oom) {
         uint16_t tok = 0;
         if (next_tok(r, &tok) != 0) break;
         if (tok == 11) break; /* } */
         else if (tok == 1) {
             char nm[128];
-            if (read_name_str(r, nm, sizeof(nm)) == 0 && !last[0]) {
-                snprintf(last, sizeof(last), "%s", nm);
-            }
-        }
-        else if (tok == 7) {
+            if (read_name_str(r, nm, sizeof(nm)) != 0) break;
+            if (!last[0]) snprintf(last, sizeof(last), "%s", nm);
+        } else if (tok == 7) {
             uint32_t c = 0;
-            if (read_u32(r, &c) == 0 && r->pos + (size_t)c * 4u <= r->size) {
-                ts_add_flts(&ts, r->buf + r->pos, c);
-                r->pos += (size_t)c * 4u;
-            }
+            if (read_u32(r, &c) != 0 || !has_u32_array(r, c)) break;
+            if (ts_add_flts(&ts, r->buf + r->pos, c) != 0) { mb->oom = 1; break; }
+            r->pos += (size_t)c * 4u;
         } else if (tok == 10) {
             if (strcmp(last, "TextureFilename") == 0) {
-                while (r->pos + 2 <= r->size) {
+                while (has_bytes(r, 2u)) {
                     uint16_t t2 = 0;
                     if (next_tok(r, &t2) != 0 || t2 == 11) break;
                     if (t2 == 2) {
-                        read_name_str(r, mat.tex_name, sizeof(mat.tex_name));
-                        if (r->pos + 2 <= r->size) r->pos += 2;
-                    } else if (t2 == 10) skip_block(r);
+                        if (read_name_str(r, mat.tex_name, sizeof(mat.tex_name)) != 0) break;
+                        if (!has_bytes(r, 2u)) break;
+                        r->pos += 2u;
+                    } else {
+                        if (skip_token_payload(r, t2) != 0) break;
+                    }
                 }
             } else {
                 skip_block(r);
             }
             last[0] = 0;
+        } else {
+            if (skip_token_payload(r, tok) != 0) break;
         }
     }
     if (ts.fc >= 4) {
@@ -291,7 +411,7 @@ static void parse_mesh_block(XReader *r, const Mat4 *xform, MeshBuilder *mb) {
 
     char last[128] = "";
     char type_name[128] = "";
-    while (r->pos + 2 <= r->size) {
+    while (has_bytes(r, 2u) && !mb->oom) {
         uint16_t tok = 0;
         if (next_tok(r, &tok) != 0) break;
         if (tok == 11) break; /* } */
@@ -302,48 +422,71 @@ static void parse_mesh_block(XReader *r, const Mat4 *xform, MeshBuilder *mb) {
             snprintf(last, sizeof(last), "%s", nm);
         } else if (tok == 6) {
             uint32_t c = 0;
-            if (read_u32(r, &c) == 0 && r->pos + (size_t)c * 4u <= r->size) {
-                ts_add_ints(&main_ts, r->buf + r->pos, c);
-                r->pos += (size_t)c * 4u;
-            }
+            if (read_u32(r, &c) != 0 || !has_u32_array(r, c)) break;
+            if (ts_add_ints(&main_ts, r->buf + r->pos, c) != 0) { mb->oom = 1; break; }
+            r->pos += (size_t)c * 4u;
         } else if (tok == 7) {
             uint32_t c = 0;
-            if (read_u32(r, &c) == 0 && r->pos + (size_t)c * 4u <= r->size) {
-                ts_add_flts(&main_ts, r->buf + r->pos, c);
-                r->pos += (size_t)c * 4u;
-            }
+            if (read_u32(r, &c) != 0 || !has_u32_array(r, c)) break;
+            if (ts_add_flts(&main_ts, r->buf + r->pos, c) != 0) { mb->oom = 1; break; }
+            r->pos += (size_t)c * 4u;
         } else if (tok == 10) {
             if (strcmp(type_name, "MeshNormals") == 0) {
-                while (r->pos + 2 <= r->size) {
+                while (has_bytes(r, 2u) && !mb->oom) {
                     uint16_t t2 = 0;
                     if (next_tok(r, &t2) != 0 || t2 == 11) break;
-                    if (t2 == 6) { uint32_t c = 0; if (read_u32(r, &c) == 0 && r->pos + c*4u <= r->size) { ts_add_ints(&norm_ts, r->buf + r->pos, c); r->pos += c*4u; } }
-                    else if (t2 == 7) { uint32_t c = 0; if (read_u32(r, &c) == 0 && r->pos + c*4u <= r->size) { ts_add_flts(&norm_ts, r->buf + r->pos, c); r->pos += c*4u; } }
-                    else if (t2 == 10) skip_block(r);
+                    if (t2 == 6) {
+                        uint32_t c = 0;
+                        if (read_u32(r, &c) != 0 || !has_u32_array(r, c)) break;
+                        if (ts_add_ints(&norm_ts, r->buf + r->pos, c) != 0) { mb->oom = 1; break; }
+                        r->pos += (size_t)c * 4u;
+                    } else if (t2 == 7) {
+                        uint32_t c = 0;
+                        if (read_u32(r, &c) != 0 || !has_u32_array(r, c)) break;
+                        if (ts_add_flts(&norm_ts, r->buf + r->pos, c) != 0) { mb->oom = 1; break; }
+                        r->pos += (size_t)c * 4u;
+                    } else {
+                        if (skip_token_payload(r, t2) != 0) break;
+                    }
                 }
             } else if (strcmp(type_name, "MeshTextureCoords") == 0) {
-                while (r->pos + 2 <= r->size) {
+                while (has_bytes(r, 2u) && !mb->oom) {
                     uint16_t t2 = 0;
                     if (next_tok(r, &t2) != 0 || t2 == 11) break;
-                    if (t2 == 6) { uint32_t c = 0; if (read_u32(r, &c) == 0 && r->pos + c*4u <= r->size) { ts_add_ints(&uv_ts, r->buf + r->pos, c); r->pos += c*4u; } }
-                    else if (t2 == 7) { uint32_t c = 0; if (read_u32(r, &c) == 0 && r->pos + c*4u <= r->size) { ts_add_flts(&uv_ts, r->buf + r->pos, c); r->pos += c*4u; } }
-                    else if (t2 == 10) skip_block(r);
+                    if (t2 == 6) {
+                        uint32_t c = 0;
+                        if (read_u32(r, &c) != 0 || !has_u32_array(r, c)) break;
+                        if (ts_add_ints(&uv_ts, r->buf + r->pos, c) != 0) { mb->oom = 1; break; }
+                        r->pos += (size_t)c * 4u;
+                    } else if (t2 == 7) {
+                        uint32_t c = 0;
+                        if (read_u32(r, &c) != 0 || !has_u32_array(r, c)) break;
+                        if (ts_add_flts(&uv_ts, r->buf + r->pos, c) != 0) { mb->oom = 1; break; }
+                        r->pos += (size_t)c * 4u;
+                    } else {
+                        if (skip_token_payload(r, t2) != 0) break;
+                    }
                 }
             } else if (strcmp(type_name, "MeshMaterialList") == 0) {
                 char mtype[128] = "";
-                while (r->pos + 2 <= r->size) {
+                while (has_bytes(r, 2u) && !mb->oom) {
                     uint16_t t2 = 0;
                     if (next_tok(r, &t2) != 0 || t2 == 11) break;
                     if (t2 == 1) {
                         char mn[128];
-                        if (read_name_str(r, mn, sizeof(mn)) == 0 && !mtype[0]) snprintf(mtype, sizeof(mtype), "%s", mn);
+                        if (read_name_str(r, mn, sizeof(mn)) != 0) break;
+                        if (!mtype[0]) snprintf(mtype, sizeof(mtype), "%s", mn);
                     } else if (t2 == 6) {
                         uint32_t c = 0;
-                        if (read_u32(r, &c) == 0 && r->pos + c*4u <= r->size) { ts_add_ints(&mat_ts, r->buf + r->pos, c); r->pos += c*4u; }
+                        if (read_u32(r, &c) != 0 || !has_u32_array(r, c)) break;
+                        if (ts_add_ints(&mat_ts, r->buf + r->pos, c) != 0) { mb->oom = 1; break; }
+                        r->pos += (size_t)c * 4u;
                     } else if (t2 == 10) {
                         if (strcmp(mtype, "Material") == 0) { parse_material_block(r, mb); mat_count_local++; }
                         else skip_block(r);
                         mtype[0] = 0;
+                    } else {
+                        if (skip_token_payload(r, t2) != 0) break;
                     }
                 }
             } else {
@@ -351,50 +494,57 @@ static void parse_mesh_block(XReader *r, const Mat4 *xform, MeshBuilder *mb) {
             }
             type_name[0] = 0;
             last[0] = 0;
+        } else {
+            if (skip_token_payload(r, tok) != 0) break;
         }
     }
 
-    /* Assemble vertices & faces */
-    if (main_ts.ic >= 2) {
+    /* Assemble vertices & faces with overflow-safe checks */
+    if (!mb->oom && main_ts.ic >= 2u) {
         uint32_t nverts = main_ts.ints[0];
         uint32_t nfaces = main_ts.ints[1];
-        if (nverts > 0 && main_ts.fc >= nverts * 3u) {
+        if (nverts > 0 && (size_t)nverts <= (size_t)main_ts.fc / 3u) {
             uint32_t vbase = mb->vc;
+            int has_norms = ((size_t)nverts <= (size_t)norm_ts.fc / 3u);
+            int has_uvs   = ((size_t)nverts <= (size_t)uv_ts.fc / 2u);
             for (uint32_t i = 0; i < nverts; i++) {
                 Ai6XVertex v;
-                mat4_xform_pt(xform, main_ts.flts[i*3], main_ts.flts[i*3+1], main_ts.flts[i*3+2],
+                size_t i3 = (size_t)i * 3u;
+                mat4_xform_pt(xform, main_ts.flts[i3], main_ts.flts[i3 + 1u], main_ts.flts[i3 + 2u],
                               &v.x, &v.y, &v.z);
-                if (norm_ts.fc >= nverts * 3u) {
-                    mat4_xform_dir(xform, norm_ts.flts[i*3], norm_ts.flts[i*3+1], norm_ts.flts[i*3+2],
+                if (has_norms) {
+                    mat4_xform_dir(xform, norm_ts.flts[i3], norm_ts.flts[i3 + 1u], norm_ts.flts[i3 + 2u],
                                    &v.nx, &v.ny, &v.nz);
                 } else {
                     v.nx = 0.0f; v.ny = 1.0f; v.nz = 0.0f;
                 }
-                if (uv_ts.fc >= nverts * 2u) {
-                    v.u = uv_ts.flts[i*2];
-                    v.v = uv_ts.flts[i*2+1];
+                if (has_uvs) {
+                    size_t i2 = (size_t)i * 2u;
+                    v.u = uv_ts.flts[i2];
+                    v.v = uv_ts.flts[i2 + 1u];
                 } else {
                     v.u = v.v = 0.0f;
                 }
-                mb_push_vert(mb, &v);
+                if (mb_push_vert(mb, &v) != 0) break;
             }
-            uint32_t ip = 2;
-            uint32_t n_fmat = (mat_ts.ic >= 2) ? mat_ts.ints[1] : 0;
-            for (uint32_t f = 0; f < nfaces && ip < main_ts.ic; f++) {
+            uint32_t ip = 2u;
+            uint32_t n_fmat = (mat_ts.ic >= 2u) ? mat_ts.ints[1] : 0u;
+            for (uint32_t f = 0; !mb->oom && f < nfaces && ip < main_ts.ic; f++) {
                 uint32_t fcnt = main_ts.ints[ip++];
-                if (ip + fcnt > main_ts.ic) break;
+                if (fcnt > main_ts.ic - ip) break;
                 int32_t m_idx = -1;
                 if (mat_count_local > 0) {
-                    uint32_t local_m = (f < n_fmat && 2 + f < mat_ts.ic) ? mat_ts.ints[2 + f] : 0;
+                    uint32_t local_m = (f < n_fmat && mat_ts.ic >= 2u && f < mat_ts.ic - 2u)
+                                           ? mat_ts.ints[2u + f] : 0u;
                     if (local_m < (uint32_t)mat_count_local) m_idx = mat_base + (int32_t)local_m;
                     else m_idx = mat_base;
                 }
-                for (uint32_t k = 1; k + 1 < fcnt; k++) {
+                for (uint32_t k = 1u; fcnt >= 3u && k < fcnt - 1u; k++) {
                     uint32_t a = main_ts.ints[ip];
                     uint32_t b = main_ts.ints[ip + k];
-                    uint32_t c = main_ts.ints[ip + k + 1];
+                    uint32_t c = main_ts.ints[ip + k + 1u];
                     if (a < nverts && b < nverts && c < nverts) {
-                        mb_push_tri(mb, vbase + a, vbase + b, vbase + c, m_idx);
+                        if (mb_push_tri(mb, vbase + a, vbase + b, vbase + c, m_idx) != 0) break;
                     }
                 }
                 ip += fcnt;
@@ -408,10 +558,14 @@ static void parse_mesh_block(XReader *r, const Mat4 *xform, MeshBuilder *mb) {
     ts_free(&mat_ts);
 }
 
-static void parse_frame_block(XReader *r, const Mat4 *parent_xform, MeshBuilder *mb) {
+static void parse_frame_block(XReader *r, const Mat4 *parent_xform, MeshBuilder *mb, int depth) {
+    if (depth >= AI6_XMESH_MAX_DEPTH) {
+        skip_block(r);
+        return;
+    }
     Mat4 cur = *parent_xform;
     char type_name[128] = "";
-    while (r->pos + 2 <= r->size) {
+    while (has_bytes(r, 2u) && !mb->oom) {
         uint16_t tok = 0;
         if (next_tok(r, &tok) != 0) break;
         if (tok == 11) break; /* } */
@@ -425,31 +579,34 @@ static void parse_frame_block(XReader *r, const Mat4 *parent_xform, MeshBuilder 
         } else if (tok == 10) {
             if (strcmp(type_name, "FrameTransformMatrix") == 0) {
                 TokenStream ts = {0};
-                while (r->pos + 2 <= r->size) {
+                while (has_bytes(r, 2u) && !mb->oom) {
                     uint16_t t2 = 0;
                     if (next_tok(r, &t2) != 0 || t2 == 11) break;
                     if (t2 == 7) {
                         uint32_t c = 0;
-                        if (read_u32(r, &c) == 0 && r->pos + c*4u <= r->size) {
-                            ts_add_flts(&ts, r->buf + r->pos, c);
-                            r->pos += c*4u;
-                        }
-                    } else if (t2 == 10) skip_block(r);
+                        if (read_u32(r, &c) != 0 || !has_u32_array(r, c)) break;
+                        if (ts_add_flts(&ts, r->buf + r->pos, c) != 0) { mb->oom = 1; break; }
+                        r->pos += (size_t)c * 4u;
+                    } else {
+                        if (skip_token_payload(r, t2) != 0) break;
+                    }
                 }
-                if (ts.fc >= 16) {
+                if (ts.fc >= 16u) {
                     Mat4 loc;
-                    memcpy(loc.m, ts.flts, 16 * sizeof(float));
+                    memcpy(loc.m, ts.flts, 16u * sizeof(float));
                     cur = mat4_mul(&loc, parent_xform);
                 }
                 ts_free(&ts);
             } else if (strcmp(type_name, "Frame") == 0) {
-                parse_frame_block(r, &cur, mb);
+                parse_frame_block(r, &cur, mb, depth + 1);
             } else if (strcmp(type_name, "Mesh") == 0) {
                 parse_mesh_block(r, &cur, mb);
             } else {
                 skip_block(r);
             }
             type_name[0] = 0;
+        } else {
+            if (skip_token_payload(r, tok) != 0) break;
         }
     }
 }
@@ -473,7 +630,7 @@ int ai6_xmesh_parse(const char *name, const uint8_t *data, size_t size, Ai6XMesh
     Mat4 ident = mat4_ident();
 
     char type_name[128] = "";
-    while (r.pos + 2 <= r.size) {
+    while (has_bytes(&r, 2u) && !mb.oom) {
         uint16_t tok = 0;
         if (next_tok(&r, &tok) != 0) break;
         if (tok == 1) {
@@ -483,13 +640,22 @@ int ai6_xmesh_parse(const char *name, const uint8_t *data, size_t size, Ai6XMesh
         } else if (tok == 31) {
             snprintf(type_name, sizeof(type_name), "template");
         } else if (tok == 10) {
-            if (strcmp(type_name, "Frame") == 0) parse_frame_block(&r, &ident, &mb);
+            if (strcmp(type_name, "Frame") == 0) parse_frame_block(&r, &ident, &mb, 0);
             else if (strcmp(type_name, "Mesh") == 0) parse_mesh_block(&r, &ident, &mb);
             else skip_block(&r);
             type_name[0] = 0;
+        } else {
+            if (skip_token_payload(&r, tok) != 0) break;
         }
     }
     free(raw);
+
+    if (mb.oom) {
+        free(mb.verts);
+        free(mb.tris);
+        free(mb.mats);
+        return -1;
+    }
 
     snprintf(out->name, sizeof(out->name), "%s", name ? name : "");
     out->verts = mb.verts;

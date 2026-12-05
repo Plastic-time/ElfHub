@@ -135,6 +135,13 @@ static struct channel channels[] = {
 	[AUDIO_CH_VOICE1] = { .id = MIXER_VOICE },
 };
 
+void audio_fini(void)
+{
+	for (unsigned i = 0; i < ARRAY_SIZE(channels); i++)
+		channel_stop(&channels[i]);
+	mixer_fini();
+}
+
 void audio_update(void)
 {
 }

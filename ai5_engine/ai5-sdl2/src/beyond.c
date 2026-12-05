@@ -283,16 +283,16 @@ static void beyond_audio(struct param_list *params)
 static void beyond_voice(struct param_list *params)
 {
 	switch (vm_expr_param(params, 0)) {
-	default: VM_ERROR("System.Voice.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Voice.function[%u] not implemented",
+				 vm_expr_param(params, 0));
 	}
 }
 
 static void beyond_display(struct param_list *params)
 {
 	switch (vm_expr_param(params, 0)) {
-	default: VM_ERROR("System.Display.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Display.function[%u] not implemented",
+				 vm_expr_param(params, 0));
 	}
 }
 
@@ -438,7 +438,7 @@ static void beyond_get_ini_values(struct param_list *params)
 }
 
 struct game game_beyond = {
-	.id = 0,
+	.id = GAME_BEYOND,
 	.surface_sizes = {
 		{ 640, 480 },
 		{ 1280, 1280 },

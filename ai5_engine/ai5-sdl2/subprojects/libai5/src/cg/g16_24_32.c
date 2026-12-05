@@ -153,6 +153,10 @@ static uint8_t *rgba_to_bgra(uint8_t *data, struct cg_metrics *metrics)
 
 struct cg *gxx_decode(uint8_t *data, size_t size, unsigned bpp)
 {
+	if (!data || size < 8) {
+		WARNING("G%u file too small: %zu bytes", bpp, size);
+		return NULL;
+	}
 	struct cg *cg = xcalloc(1, sizeof(struct cg));
 	cg->metrics.x = le_get16(data, 0);
 	cg->metrics.y = le_get16(data, 2);
@@ -160,9 +164,19 @@ struct cg *gxx_decode(uint8_t *data, size_t size, unsigned bpp)
 	cg->metrics.h = le_get16(data, 6);
 	cg->metrics.bpp = bpp;
 	cg->metrics.has_alpha = false;
+	if (!cg->metrics.w || !cg->metrics.h || cg->metrics.w > 8192 || cg->metrics.h > 8192) {
+		WARNING("Invalid G%u dimensions: %ux%u", bpp, cg->metrics.w, cg->metrics.h);
+		free(cg);
+		return NULL;
+	}
 
-	size_t px_size = cg->metrics.w * cg->metrics.h * (bpp / 8);
+	size_t px_size = (size_t)cg->metrics.w * (size_t)cg->metrics.h * (bpp / 8);
 	uint8_t *px_data = lzss_decompress(data+8, size-8, &px_size);
+	if (!px_data) {
+		WARNING("Failed to decompress G%u pixel data", bpp);
+		free(cg);
+		return NULL;
+	}
 
 	if (bpp == 16)
 		cg->pixels = bgr555_to_rgba(px_data, px_size, &cg->metrics);

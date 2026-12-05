@@ -338,8 +338,22 @@ void gfx_set_icon(void)
 	SDL_SetWindowIcon(gfx.window, icon);
 }
 
+void gfx_recreate_texture(void)
+{
+	if (!gfx.renderer || !gfx_view.w || !gfx_view.h)
+		return;
+	if (gfx.texture) {
+		SDL_DestroyTexture(gfx.texture);
+		gfx.texture = NULL;
+	}
+	gfx.texture = gfx_create_texture(gfx_view.w, gfx_view.h);
+	gfx_screen_dirty();
+}
+
 void gfx_fini(void)
 {
+	gfx.hidden = false;
+	gfx.screen = 0;
 	if (gfx.display || gfx.window || gfx.renderer) {
 		for (int i = 0; i < GFX_NR_SURFACES; i++) {
 			if (gfx.surface[i].s) {
@@ -424,7 +438,7 @@ void gfx_init(const char *name)
 void gfx_update(void)
 {
 	struct gfx_surface *screen = &gfx.surface[gfx.screen];
-	if (gfx.hidden || !screen->dirty)
+	if (gfx.hidden || !screen->dirty || !gfx.renderer || !gfx.texture)
 		return;
 	SDL_Rect dst_r = screen->damaged;
 	// XXX: only shuusaku uses this...
@@ -476,12 +490,10 @@ void _gfx_display_fade_out(uint32_t vm_color, unsigned ms, bool(*cb)(void))
 		return;
 	gfx.hidden = true;
 
-	int step = roundf(256.f / ((ms * config.transition_speed) / FADE_FRAME_TIME));
-
 	// create mask texture with solid color
 	SDL_Color c;
 	if (game->bpp == 8) {
-		c = gfx.palette[vm_color];
+		c = gfx.palette[vm_color & 0xFF];
 	} else {
 		c = gfx_decode_direct(vm_color);
 	}
@@ -490,24 +502,29 @@ void _gfx_display_fade_out(uint32_t vm_color, unsigned ms, bool(*cb)(void))
 	SDL_CALL(SDL_UpdateTexture, mask, NULL, gfx.display->pixels, gfx.display->pitch);
 	SDL_CALL(SDL_SetTextureBlendMode, mask, SDL_BLENDMODE_BLEND);
 
-	vm_timer_t timer = vm_timer_create();
-	for (int i = 0; i < 256; i += step) {
-		SDL_CALL(SDL_SetTextureAlphaMod, mask, i);
-		SDL_CALL(SDL_RenderClear, gfx.renderer);
-		SDL_CALL(SDL_RenderCopy, gfx.renderer, gfx.texture, NULL, NULL);
-		SDL_CALL(SDL_RenderCopy, gfx.renderer, mask, NULL, NULL);
-		SDL_RenderPresent(gfx.renderer);
+	if (ms > 0 && config.transition_speed > 0.0) {
+		double denom = (ms * config.transition_speed) / FADE_FRAME_TIME;
+		int step = denom > 0.0 ? max(1, (int)roundf(256.f / (float)denom)) : 256;
+		vm_timer_t timer = vm_timer_create();
+		for (int i = 0; i < 256; i += step) {
+			SDL_CALL(SDL_SetTextureAlphaMod, mask, i);
+			SDL_CALL(SDL_RenderClear, gfx.renderer);
+			SDL_CALL(SDL_RenderCopy, gfx.renderer, gfx.texture, NULL, NULL);
+			SDL_CALL(SDL_RenderCopy, gfx.renderer, mask, NULL, NULL);
+			SDL_RenderPresent(gfx.renderer);
 
-		vm_peek();
-		vm_timer_tick(&timer, FADE_FRAME_TIME);
-		if (cb && !cb())
-			break;
+			vm_peek();
+			vm_timer_tick(&timer, FADE_FRAME_TIME);
+			if (cb && !cb())
+				break;
+		}
 	}
 
 	SDL_CALL(SDL_SetTextureAlphaMod, mask, 255);
 	SDL_CALL(SDL_RenderClear, gfx.renderer);
 	SDL_CALL(SDL_RenderCopy, gfx.renderer, mask, NULL, NULL);
 	SDL_RenderPresent(gfx.renderer);
+	SDL_DestroyTexture(mask);
 }
 
 void gfx_display_fade_out(uint32_t vm_color, unsigned ms)
@@ -519,7 +536,6 @@ void _gfx_display_fade_in(unsigned ms, bool(*cb)(void))
 {
 	GFX_LOG("gfx_display_fade_in(%u)", ms);
 
-	int step = roundf(256.f / ((ms * config.transition_speed) / FADE_FRAME_TIME));
 	SDL_Texture *mask = gfx_create_texture(gfx_view.w, gfx_view.h);
 	SDL_CALL(SDL_UpdateTexture, mask, NULL, gfx.display->pixels, gfx.display->pitch);
 	SDL_CALL(SDL_SetTextureBlendMode, mask, SDL_BLENDMODE_BLEND);
@@ -527,23 +543,28 @@ void _gfx_display_fade_in(unsigned ms, bool(*cb)(void))
 	SDL_CALL(SDL_BlitSurface, gfx.surface[gfx.screen].s, NULL, gfx.display, NULL);
 	SDL_CALL(SDL_UpdateTexture, gfx.texture, NULL, gfx.display->pixels, gfx.display->pitch);
 
-	vm_timer_t timer = vm_timer_create();
-	for (int i = 255; i >= 0; i -= step) {
-		SDL_CALL(SDL_SetTextureAlphaMod, mask, i);
-		SDL_CALL(SDL_RenderClear, gfx.renderer);
-		SDL_CALL(SDL_RenderCopy, gfx.renderer, gfx.texture, NULL, NULL);
-		SDL_CALL(SDL_RenderCopy, gfx.renderer, mask, NULL, NULL);
-		SDL_RenderPresent(gfx.renderer);
+	if (ms > 0 && config.transition_speed > 0.0) {
+		double denom = (ms * config.transition_speed) / FADE_FRAME_TIME;
+		int step = denom > 0.0 ? max(1, (int)roundf(256.f / (float)denom)) : 256;
+		vm_timer_t timer = vm_timer_create();
+		for (int i = 255; i >= 0; i -= step) {
+			SDL_CALL(SDL_SetTextureAlphaMod, mask, i);
+			SDL_CALL(SDL_RenderClear, gfx.renderer);
+			SDL_CALL(SDL_RenderCopy, gfx.renderer, gfx.texture, NULL, NULL);
+			SDL_CALL(SDL_RenderCopy, gfx.renderer, mask, NULL, NULL);
+			SDL_RenderPresent(gfx.renderer);
 
-		vm_peek();
-		vm_timer_tick(&timer, FADE_FRAME_TIME);
-		if (cb && !cb())
-			break;
+			vm_peek();
+			vm_timer_tick(&timer, FADE_FRAME_TIME);
+			if (cb && !cb())
+				break;
+		}
 	}
 
 	SDL_CALL(SDL_RenderClear, gfx.renderer);
 	SDL_CALL(SDL_RenderCopy, gfx.renderer, gfx.texture, NULL, NULL);
 	SDL_RenderPresent(gfx.renderer);
+	SDL_DestroyTexture(mask);
 
 	gfx.hidden = false;
 	gfx_screen_dirty();
@@ -591,7 +612,11 @@ static void read_palette(SDL_Color *dst, const uint8_t *src, unsigned n)
 
 void gfx_palette_copy(uint8_t *dst, unsigned start, unsigned n)
 {
-	for (int i = start; i < n; i++, dst += 4) {
+	if (unlikely(start >= 256))
+		return;
+	if (unlikely(n > 256))
+		n = 256;
+	for (unsigned i = start; i < n; i++, dst += 4) {
 		dst[0] = gfx.palette[i].b;
 		dst[1] = gfx.palette[i].g;
 		dst[2] = gfx.palette[i].r;
@@ -603,6 +628,10 @@ void _gfx_update_palette(int start, int n)
 {
 	if (game->bpp != 8)
 		return;
+	if (unlikely(start < 0 || start >= 256 || n <= 0))
+		return;
+	if (unlikely(start + n > 256))
+		n = 256 - start;
 	GFX_LOG("gfx_update_palette(%d, %d)", start, n);
 	SDL_CALL(SDL_SetPaletteColors, gfx_screen()->format->palette, gfx.palette+start, start, n);
 }
@@ -615,7 +644,14 @@ void gfx_update_palette(int start, int n)
 
 void _gfx_palette_set(const uint8_t *data, unsigned start, unsigned n)
 {
-	assert(start + n <= 256);
+	if (unlikely(start >= 256)) {
+		WARNING("Invalid palette start: %u", start);
+		return;
+	}
+	if (unlikely(start + n > 256)) {
+		WARNING("Palette range out of bounds: %u + %u", start, n);
+		n = 256 - start;
+	}
 	GFX_LOG("gfx_palette_set (%u, %u)", start, n);
 	read_palette(gfx.palette + start, data, n);
 }
@@ -771,7 +807,14 @@ void gfx_crossfade_colors(uint8_t *pal, uint8_t *colors_in, unsigned nr_colors_i
 
 void _gfx_palette_crossfade(SDL_Color *new, unsigned start, unsigned n, unsigned ms)
 {
-	assert(start + n <= 256);
+	if (unlikely(start >= 256)) {
+		WARNING("Invalid palette crossfade start: %u", start);
+		return;
+	}
+	if (unlikely(start + n > 256)) {
+		WARNING("Palette crossfade range out of bounds: %u + %u", start, n);
+		n = 256 - start;
+	}
 	SDL_Color old[256];
 	memcpy(old, gfx_screen()->format->palette->colors, sizeof(old));
 	memcpy(gfx.palette, old, sizeof(old));
@@ -1220,6 +1263,7 @@ void gfx_blend_masked(int src_x, int src_y, int w, int h, unsigned src_i, int ds
 		mask++;
 	);
 
+	gfx_copy_end(src, dst);
 	gfx_dirty(dst_i, dst_x, dst_y, w, h);
 }
 
@@ -1229,10 +1273,14 @@ void gfx_blend_with_mask_color_to(int a_x, int a_y, int w, int h, unsigned a_i, 
 {
 	GFX_LOG("gfx_blend_with_mask_color_to %u(%d,%d) + %u(%d,%d) -> %u(%d,%d) @ (%d,%d)",
 			a_i, a_x, a_y, b_i, b_x, b_y, dst_i, dst_x, dst_y, w, h);
+	if (unlikely(w <= 0 || h <= 0 || mask_w <= 0 || mask_h <= 0 || !mask))
+		return;
 	SDL_Surface *a = gfx_get_surface(a_i);
 	SDL_Surface *b = gfx_get_surface(b_i);
 	SDL_Surface *dst = gfx_get_surface(dst_i);
 	if (unlikely(a_x < 0 || a_y < 0 || a_x + w > a->w || a_y + h > a->h))
+		return;
+	if (unlikely(a_x + w > mask_w || a_y + h > mask_h))
 		return;
 	if (unlikely(b_x < 0 || b_y < 0 || b_x + w > b->w || b_y + h > b->h))
 		return;
@@ -1250,7 +1298,7 @@ void gfx_blend_with_mask_color_to(int a_x, int a_y, int w, int h, unsigned a_i, 
 		uint8_t *src_px = DIRECT_PIXEL_P(a, a_x, a_y + row);
 		uint8_t *new_px = DIRECT_PIXEL_P(b, b_x, b_y + row);
 		uint8_t *dst_px = DIRECT_PIXEL_P(dst, dst_x, dst_y + row);
-		uint8_t *mask_px = mask + a_y * mask_w + a_x;
+		uint8_t *mask_px = mask + (a_y + row) * mask_w + a_x;
 		for (int col = 0; col < w; col++, src_px += 3, new_px += 3, dst_px += 3, mask_px++) {
 			// FIXME: handle all mask types
 			if (*mask_px == 0) {
@@ -1258,7 +1306,7 @@ void gfx_blend_with_mask_color_to(int a_x, int a_y, int w, int h, unsigned a_i, 
 			} else if (*mask_px > 7) {
 				memcpy(dst_px, new_px, GFX_DIRECT_BPP / 8);
 			} else {
-				alpha_blend_to(dst_px, src_px, new_px, *mask_px * 32 - 16);
+				alpha_blend_to(src_px, new_px, dst_px, *mask_px * 32 - 16);
 			}
 		}
 	}
@@ -1269,6 +1317,7 @@ void gfx_blend_with_mask_color_to(int a_x, int a_y, int w, int h, unsigned a_i, 
 		SDL_UnlockSurface(b);
 	if (SDL_MUSTLOCK(dst))
 		SDL_UnlockSurface(dst);
+	gfx_dirty(dst_i, dst_x, dst_y, w, h);
 }
 
 void gfx_invert_colors(int x, int y, int w, int h, unsigned i)
@@ -1335,7 +1384,7 @@ _Static_assert(GFX_DIRECT_FORMAT == SDL_PIXELFORMAT_RGB24);
 static uint32_t gfx_direct_get_pixel(uint8_t *p)
 {
 	if (SDL_BYTEORDER == SDL_BIG_ENDIAN)
-		return (p[0] << 16) | (p[1] << 8) || p[2];
+		return (p[0] << 16) | (p[1] << 8) | p[2];
 	else
 		return p[0] | (p[1] << 8) | (p[2] << 16);
 }
@@ -1412,19 +1461,31 @@ void gfx_blend_fill(int x, int y, int w, int h, unsigned i, uint32_t c, uint8_t 
 static void gfx_indexed_draw_cg(SDL_Surface *s, struct cg *cg)
 {
 	unsigned screen_w = s->w;
-	attr_unused unsigned screen_h = s->h;
+	unsigned screen_h = s->h;
 	unsigned cg_x = cg->metrics.x;
 	unsigned cg_y = cg->metrics.y;
 	unsigned cg_w = cg->metrics.w;
 	unsigned cg_h = cg->metrics.h;
-	assert(cg_x + cg_w <= screen_w);
-	assert(cg_y + cg_h <= screen_h);
+	if (unlikely(cg_x >= screen_w || cg_y >= screen_h)) {
+		WARNING("CG origin (%u,%u) outside surface (%u,%u)", cg_x, cg_y, screen_w, screen_h);
+		return;
+	}
+	unsigned copy_w = cg_w;
+	unsigned copy_h = cg_h;
+	if (unlikely(cg_x + copy_w > screen_w)) {
+		WARNING("CG width (%u+%u) exceeds surface width (%u); clipping", cg_x, copy_w, screen_w);
+		copy_w = screen_w - cg_x;
+	}
+	if (unlikely(cg_y + copy_h > screen_h)) {
+		WARNING("CG height (%u+%u) exceeds surface height (%u); clipping", cg_y, copy_h, screen_h);
+		copy_h = screen_h - cg_y;
+	}
 
-	uint8_t *base = s->pixels + cg_y * screen_w + cg_x;
-	for (int row = 0; row < cg_h; row++) {
-		uint8_t *dst = base + row * s->pitch;
-		uint8_t *src = cg->pixels + row * cg_w;
-		memcpy(dst, src, cg_w);
+	uint8_t *base = (uint8_t*)s->pixels + (size_t)cg_y * s->pitch + cg_x;
+	for (unsigned row = 0; row < copy_h; row++) {
+		uint8_t *dst = base + (size_t)row * s->pitch;
+		uint8_t *src = cg->pixels + (size_t)row * cg_w;
+		memcpy(dst, src, copy_w);
 	}
 }
 

@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AI6_VM_MAX_MODULES 320
+#define AI6_VM_MAX_MODULES 512
 #define AI6_VM_STACK_CAP   4096
 #define AI6_VM_MAX_FUNCS   1024
 #define AI6_VM_MAX_FRAMES  64

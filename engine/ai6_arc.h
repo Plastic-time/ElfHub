@@ -9,7 +9,7 @@ typedef struct {
     char name[261];
     uint32_t packed;
     uint32_t size;
-    uint32_t offset;
+    uint64_t offset;
 } Ai6ArcEntry;
 
 typedef struct {
@@ -26,11 +26,12 @@ typedef struct {
     uint16_t method;
     uint32_t comp_size;
     uint32_t uncomp_size;
-    uint32_t local_header_off;
+    uint64_t local_header_off;
 } Ai6ZipEntry;
 
 typedef struct {
     FILE *fp;
+    uint64_t file_len;
     uint32_t count;
     Ai6ZipEntry *entries;
 } Ai6ZipOverlay;

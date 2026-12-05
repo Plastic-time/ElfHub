@@ -230,6 +230,8 @@ void shuusaku_schedule_set_flag(unsigned location, unsigned day, unsigned t, uin
  */
 static void blit_parts(int src_x, int src_y, int w, int h, int dst_x, int dst_y)
 {
+	if (!schedule.parts || !schedule.display)
+		return;
 	SDL_Rect src_r = { src_x, src_y, w, h };
 	SDL_Rect dst_r = { dst_x, dst_y, w, h };
 	SDL_CALL(SDL_BlitSurface, schedule.parts, &src_r, schedule.display, &dst_r);
@@ -237,7 +239,7 @@ static void blit_parts(int src_x, int src_y, int w, int h, int dst_x, int dst_y)
 
 void schedule_window_draw(void)
 {
-	if (!schedule.open)
+	if (!schedule.open || !schedule.parts || !schedule.display || !schedule.saved)
 		return;
 	unsigned day = mem_get_sysvar16(60);
 	unsigned rel_t = mem_get_sysvar16(61);
@@ -326,6 +328,14 @@ void schedule_window_draw(void)
 
 void schedule_window_init(void)
 {
+	memset(&schedule, 0, sizeof(schedule));
+	schedule.current_t = -1;
+	schedule.plan_t = -1;
+#ifdef __ANDROID__
+	/* Android SDL2 does not support multiple SDL_Windows; keep schedule subwindow disabled. */
+	shuusaku_init_away_events(away_events);
+	return;
+#else
 	int x, y;
 	SDL_GetWindowPosition(gfx.window, &x, &y);
 	SDL_CTOR(SDL_CreateWindow, schedule.window, "スケジュール表",
@@ -359,8 +369,11 @@ void schedule_window_init(void)
 		WARNING("Failed to load cg \"dialy.gpx\"");
 		return;
 	}
-	assert(cg->metrics.w <= SCHEDULE_WINDOW_W);
-	assert(cg->metrics.h <= SCHEDULE_WINDOW_H);
+	if (!cg->palette || cg->metrics.w > SCHEDULE_WINDOW_W || cg->metrics.h > SCHEDULE_WINDOW_H) {
+		WARNING("Invalid \"dialy.gpx\" metrics/palette (%ux%u)", cg->metrics.w, cg->metrics.h);
+		cg_free(cg);
+		return;
+	}
 	uint8_t *base = schedule.parts->pixels;
 	for (int row = 0; row < cg->metrics.h; row++) {
 		uint8_t *dst = base + row * schedule.parts->pitch;
@@ -368,7 +381,6 @@ void schedule_window_init(void)
 		memcpy(dst, src, cg->metrics.w);
 	}
 
-	assert(cg->palette);
 	uint8_t *c = cg->palette;
 	SDL_Color pal[256];
 	for (int i = 0; i < 256; i++, c += 4) {
@@ -386,8 +398,7 @@ void schedule_window_init(void)
 	blit_parts(0, 0, 160, SCHEDULE_WINDOW_H, 0, 0);
 
 	shuusaku_init_away_events(away_events);
-	schedule.current_t = -1;
-	schedule.plan_t = -1;
+#endif
 }
 
 static void update_time(void)
@@ -398,7 +409,8 @@ static void update_time(void)
 
 static void schedule_close(void)
 {
-	SDL_HideWindow(schedule.window);
+	if (schedule.window)
+		SDL_HideWindow(schedule.window);
 	audio_sysse_play("se03.wav", 0);
 	schedule.open = false;
 }
@@ -416,6 +428,8 @@ bool shuusaku_subwindow_valid(void)
 
 void shuusaku_schedule_window_toggle(void)
 {
+	if (!schedule.window || !schedule.renderer || !schedule.texture)
+		return;
 	if (schedule.open) {
 		schedule_close();
 	} else {
@@ -435,7 +449,7 @@ void shuusaku_schedule_window_toggle(void)
 
 void schedule_window_update(void)
 {
-	if (!schedule.open)
+	if (!schedule.open || !schedule.window || !schedule.renderer || !schedule.texture || !schedule.display)
 		return;
 	if (!shuusaku_subwindow_valid()) {
 		schedule_close();
@@ -457,7 +471,7 @@ void shuusaku_schedule_update(void)
 
 static void draw_current_time_box(void)
 {
-	if (!schedule.open)
+	if (!schedule.open || !schedule.parts || !schedule.display)
 		return;
 	int i = schedule.current_t - (int)schedule.start_t;
 	if (i < 0 || i >= 8)
@@ -470,7 +484,7 @@ static void draw_current_time_box(void)
 
 static void draw_plan_time_box(void)
 {
-	if (!schedule.open)
+	if (!schedule.open || !schedule.parts || !schedule.display)
 		return;
 	int i = schedule.plan_t - (int)schedule.start_t;
 	if (i < 0 || i >= 8)
@@ -483,7 +497,7 @@ static void draw_plan_time_box(void)
 
 static void clear_current_time_box(void)
 {
-	if (!schedule.open)
+	if (!schedule.open || !schedule.saved || !schedule.display)
 		return;
 	int i = schedule.current_t - (int)schedule.start_t;
 	if (i < 0 || i >= 8)
@@ -496,7 +510,7 @@ static void clear_current_time_box(void)
 
 static void clear_plan_time_box(void)
 {
-	if (!schedule.open)
+	if (!schedule.open || !schedule.saved || !schedule.display)
 		return;
 	int i = schedule.plan_t - (int)schedule.start_t;
 	if (i < 0 || i >= 8)
@@ -516,7 +530,8 @@ static void _load_image(const char *name, unsigned i, struct cg_metrics *metrics
 	}
 
 	gfx_draw_cg(i, cg);
-	memcpy(memory.palette + 10 * 4, cg->palette + 10 * 4, 236 * 4);
+	if (cg->palette)
+		memcpy(memory.palette + 10 * 4, cg->palette + 10 * 4, 236 * 4);
 	if (metrics)
 		*metrics = cg->metrics;
 	cg_free(cg);
@@ -712,7 +727,7 @@ static void scroll_right(void)
 
 bool shuusaku_schedule_window_event(SDL_Event *e)
 {
-	if (!schedule.open)
+	if (!schedule.open || !schedule.window)
 		return false;
 	switch (e->type) {
 	case SDL_WINDOWEVENT:
@@ -728,8 +743,8 @@ bool shuusaku_schedule_window_event(SDL_Event *e)
 			schedule_window_update();
 			return true;
 		case SDL_WINDOWEVENT_CLOSE:
-			assert(schedule.open);
-			shuusaku_schedule_window_toggle();
+			if (schedule.open)
+				shuusaku_schedule_window_toggle();
 			return true;
 		}
 		break;

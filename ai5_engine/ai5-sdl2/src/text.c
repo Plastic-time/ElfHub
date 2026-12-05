@@ -126,9 +126,14 @@ static const char *find_fallback_font_path(void)
 	static const char *candidates[] = {
 		"/system/fonts/NotoSansCJK-Regular.ttc",
 		"/system/fonts/NotoSerifCJK-Regular.ttc",
-		"/system/fonts/DroidSansFallback.ttf",
 		"/system/fonts/NotoSansSC-Regular.otf",
+		"/system/fonts/NotoSansHans-Regular.otf",
+		"/system/fonts/MiSans-Regular.ttf",
+		"/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+		"/system/fonts/SysSans-Hans-Regular.ttf",
+		"/system/fonts/OPPOSans-Regular.ttf",
 		"/system/fonts/NotoSansJP-Regular.otf",
+		"/system/fonts/DroidSansFallback.ttf",
 		"/system/fonts/Roboto-Regular.ttf",
 		AI5_DATA_DIR "/fonts/DotGothic16-Regular.ttf",
 		"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -252,8 +257,13 @@ void gfx_text_init(const char *font_path, int face)
 		init_fonts_standard();
 #endif // _WIN32
 	}
-	gfx_text_set_size(mem_get_sysvar16(mes_sysvar16_font_height),
-			mem_get_sysvar16(mes_sysvar16_font_weight));
+	int font_h = (mes_sysvar16_font_height != MES_CODE_INVALID)
+			? mem_get_sysvar16(mes_sysvar16_font_height) : 16;
+	if (font_h <= 0)
+		font_h = 16;
+	int font_w = (mes_sysvar16_font_weight != MES_CODE_INVALID)
+			? mem_get_sysvar16(mes_sysvar16_font_weight) : 0;
+	gfx_text_set_size(font_h, font_w);
 }
 
 void gfx_text_set_colors(uint32_t bg, uint32_t fg)
@@ -327,11 +337,16 @@ static void glyph_blit_indexed(SDL_Surface *glyph, int dst_x, int dst_y, SDL_Sur
 			if (*src_p != 0) {
 				*dst_p = gfx.text.fg;
 				if (text_shadow == TEXT_SHADOW_A) {
-					dst_p[1] = gfx.text.bg;
-					dst_p[2] = gfx.text.bg;
-					*(dst_p + s->pitch + 1) = gfx.text.bg;
+					if (dst_x + col + 1 < s->w) {
+						dst_p[1] = gfx.text.bg;
+						if (dst_y + row + 1 < s->h)
+							*(dst_p + s->pitch + 1) = gfx.text.bg;
+					}
+					if (dst_x + col + 2 < s->w)
+						dst_p[2] = gfx.text.bg;
 				} else if (text_shadow == TEXT_SHADOW_B) {
-					*(dst_p + s->pitch * 2 + 2) = gfx.text.bg;
+					if (dst_x + col + 2 < s->w && dst_y + row + 2 < s->h)
+						*(dst_p + s->pitch * 2 + 2) = gfx.text.bg;
 				}
 			}
 		}
@@ -346,11 +361,23 @@ static void glyph_blit_indexed(SDL_Surface *glyph, int dst_x, int dst_y, SDL_Sur
 static unsigned gfx_text_draw_glyph_indexed(SDL_Surface *dst, int x, int y, uint32_t ch,
 		SDL_Rect *damage_out)
 {
-	assert(gfx.text.fg < dst->format->palette->ncolors);
-	SDL_Color fg = dst->format->palette->colors[gfx.text.fg];
+	if (unlikely(!dst->format->palette || dst->format->palette->ncolors <= 0)) {
+		*damage_out = (SDL_Rect) { 0, 0, 0, 0 };
+		return 0;
+	}
+	uint32_t fg_idx = gfx.text.fg;
+	if (unlikely(fg_idx >= (uint32_t)dst->format->palette->ncolors)) {
+		WARNING("Text foreground index %u out of palette range (%d)",
+				fg_idx, dst->format->palette->ncolors);
+		fg_idx = (uint32_t)(dst->format->palette->ncolors - 1);
+	}
+	SDL_Color fg = dst->format->palette->colors[fg_idx];
 	SDL_Surface *s = TTF_RenderGlyph32_Solid(cur_font->id, ch, fg);
-	if (!s)
-		ERROR("TTF_RenderGlyph32_Solid: %s", TTF_GetError());
+	if (!s) {
+		WARNING("TTF_RenderGlyph32_Solid(U+%04X): %s", ch, TTF_GetError());
+		*damage_out = (SDL_Rect) { 0, 0, 0, 0 };
+		return 0;
+	}
 
 	y -= cur_font->y_off;
 	unsigned w = s->w;
@@ -374,8 +401,15 @@ static unsigned gfx_text_draw_glyph_direct(SDL_Surface *dst, int x, int y, uint3
 		outline = TTF_RenderGlyph32_Blended(cur_font->id_outline, ch, gfx.text.bg_color);
 		glyph = TTF_RenderGlyph32_Blended(cur_font->id, ch, gfx.text.fg_color);
 	}
-	if (!outline || !glyph)
-		ERROR("TTF_RenderGlyph32_Blended: %s", TTF_GetError());
+	if (!outline || !glyph) {
+		WARNING("TTF_RenderGlyph32(U+%04X): %s", ch, TTF_GetError());
+		if (glyph)
+			SDL_FreeSurface(glyph);
+		if (outline)
+			SDL_FreeSurface(outline);
+		*damage_out = (SDL_Rect) { 0, 0, 0, 0 };
+		return 0;
+	}
 
 	y -= cur_font->y_off;
 
@@ -443,10 +477,16 @@ static bool ui_font_init(void)
 
 void ui_draw_text(SDL_Surface *s, int x, int y, const char *text, SDL_Color color)
 {
+	if (!s || !text || !text[0])
+		return;
 	if (!ui_font && !ui_font_init()) {
 		return;
 	}
 	SDL_Surface *text_s = TTF_RenderUTF8_Solid(ui_font, text, color);
+	if (!text_s) {
+		WARNING("TTF_RenderUTF8_Solid: %s", TTF_GetError());
+		return;
+	}
 	SDL_Rect text_r = { x, y - (TTF_FontAscent(ui_font) - ui_ascent) - ui_ascent / 2, text_s->w, text_s->h };
 	SDL_CALL(SDL_BlitSurface, text_s, NULL, s, &text_r);
 	SDL_FreeSurface(text_s);
@@ -481,6 +521,8 @@ static void open_font(struct font_spec *spec, int size, TTF_Font **out, TTF_Font
 
 void gfx_text_set_size(int size, int weight)
 {
+	if (size <= 0)
+		size = 16;
 	struct font *font = font_lookup(size);
 	if (!font) {
 		TTF_Font *f;
@@ -498,6 +540,8 @@ void gfx_text_set_size(int size, int weight)
 
 void gfx_text_set_weight(int weight)
 {
+	if (!cur_font)
+		return;
 	int style = weight ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL;
 	if (TTF_GetFontStyle(cur_font->id) != style) {
 		TTF_SetFontStyle(cur_font->id, style);
@@ -507,6 +551,8 @@ void gfx_text_set_weight(int weight)
 
 unsigned gfx_text_size_char(uint32_t ch)
 {
+	if (!cur_font)
+		return 0;
 	int minx, maxx, miny, maxy, advance;
 	TTF_GlyphMetrics32(cur_font->id, ch, &minx, &maxx, &miny, &maxy, &advance);
 	return advance;

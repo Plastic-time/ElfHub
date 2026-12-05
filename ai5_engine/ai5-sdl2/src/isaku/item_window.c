@@ -17,6 +17,7 @@
 #include <SDL.h>
 #include "nulib.h"
 #include "ai5.h"
+#include "ai5_android.h"
 #include "cursor.h"
 #include "gfx_private.h"
 #include "input.h"
@@ -41,8 +42,16 @@ struct {
 	int selected;
 } item_window = {0};
 
+static void item_overlay_create(void);
+
 static void item_window_create(void)
 {
+#ifdef __ANDROID__
+	/* Android SDL2 only supports a single window; force overlay mode. */
+	item_window.use_overlay = true;
+	item_overlay_create();
+	return;
+#else
 	int x, y;
 	SDL_GetWindowPosition(gfx.window, &x, &y);
 	SDL_CTOR(SDL_CreateWindow, item_window.window, "Items",
@@ -56,6 +65,7 @@ static void item_window_create(void)
 	SDL_CTOR(SDL_CreateTexture, item_window.texture, item_window.renderer,
 			gfx.display->format->format, SDL_TEXTUREACCESS_STATIC,
 			ITEM_WINDOW_W, ITEM_WINDOW_H);
+#endif
 }
 
 static void item_overlay_create(void)
@@ -67,6 +77,9 @@ static void item_overlay_create(void)
 
 void isaku_item_window_create(void)
 {
+#ifdef __ANDROID__
+	item_window.use_overlay = true;
+#endif
 	if (item_window.use_overlay)
 		item_overlay_create();
 	else
@@ -78,6 +91,8 @@ void isaku_item_window_create(void)
 
 static void item_window_update(void)
 {
+	if (!item_window.renderer || !item_window.texture)
+		return;
 	SDL_CALL(SDL_UpdateTexture, item_window.texture, NULL, gfx.surface[7].s->pixels,
 			gfx.surface[7].s->pitch);
 	SDL_CALL(SDL_RenderClear, item_window.renderer);
@@ -110,14 +125,14 @@ void isaku_item_window_toggle(void)
 	if (item_window.opened) {
 		if (item_window.use_overlay)
 			gfx_overlay_disable(1);
-		else
+		else if (item_window.window)
 			SDL_HideWindow(item_window.window);
 		isaku_builtin_se_play("wincls.wav");
 		item_window.opened = false;
 	} else {
 		if (item_window.use_overlay)
 			gfx_overlay_enable(1);
-		else
+		else if (item_window.window)
 			SDL_ShowWindow(item_window.window);
 		isaku_builtin_se_play("winopn.wav");
 		item_window.opened = true;
@@ -189,8 +204,8 @@ static bool item_window_event(SDL_Event *e)
 			isaku_item_window_update();
 			break;
 		case SDL_WINDOWEVENT_CLOSE:
-			assert(item_window.opened);
-			isaku_item_window_toggle();
+			if (item_window.opened)
+				isaku_item_window_toggle();
 			break;
 		}
 		return true;
@@ -212,15 +227,52 @@ static bool item_window_event(SDL_Event *e)
 	return false;
 }
 
+static void item_overlay_touch_pos(float nx, float ny)
+{
+	int win_w = (int)gfx_view.w, win_h = (int)gfx_view.h;
+	if (gfx.window)
+		SDL_GetWindowSize(gfx.window, &win_w, &win_h);
+	int px = (int)(nx * (float)win_w);
+	int py = (int)(ny * (float)win_h);
+	float fx = (float)px, fy = (float)py;
+	if (gfx.renderer)
+		SDL_RenderWindowToLogical(gfx.renderer, px, py, &fx, &fy);
+	unsigned lx = fx < 0.0f ? 0u : (fx >= (float)gfx_view.w ? gfx_view.w - 1 : (unsigned)fx);
+	unsigned ly = fy < 0.0f ? 0u : (fy >= (float)gfx_view.h ? gfx_view.h - 1 : (unsigned)fy);
+	ai5_touch_set_pos(lx, ly);
+}
+
 static bool item_overlay_event(SDL_Event *e)
 {
-	assert(item_window.opened);
+	if (!item_window.opened)
+		return false;
 	switch (e->type) {
 	case SDL_MOUSEBUTTONDOWN:
 	case SDL_MOUSEBUTTONUP:
 		if (e->button.windowID != gfx.window_id)
 			return false;
+		ai5_touch_clear_active();
 		handle_button_event(&e->button);
+		return true;
+	case SDL_FINGERDOWN:
+		item_overlay_touch_pos(e->tfinger.x, e->tfinger.y);
+		if (SDL_GetNumTouchFingers(e->tfinger.touchId) >= 2) {
+			item_window.lmb_down = false;
+			item_window.rmb_down = true;
+		} else {
+			item_window.lmb_down = true;
+		}
+		return true;
+	case SDL_FINGERMOTION:
+		item_overlay_touch_pos(e->tfinger.x, e->tfinger.y);
+		return true;
+	case SDL_FINGERUP:
+		item_overlay_touch_pos(e->tfinger.x, e->tfinger.y);
+		if (item_window.rmb_down) {
+			item_window.rmb_down = false;
+		} else {
+			item_window.lmb_down = false;
+		}
 		return true;
 	}
 	return false;
@@ -267,13 +319,17 @@ void isaku_item_window_get_cursor_pos(int *x, int *y)
 		*x = ITEM_WINDOW_W;
 		*y = ITEM_WINDOW_H;
 	} else if (item_window.use_overlay) {
-		SDL_GetMouseState(x, y);
-		if (*x < OVERLAY_X)
+		unsigned ux = 0, uy = 0;
+		cursor_get_pos(&ux, &uy);
+		int cx = (int)ux;
+		int cy = (int)uy;
+		if (cx < OVERLAY_X || cy < OVERLAY_Y) {
 			*x = ITEM_WINDOW_W;
-		if (*y < OVERLAY_Y)
 			*y = ITEM_WINDOW_H;
-		*x -= OVERLAY_X;
-		*y -= OVERLAY_Y;
+		} else {
+			*x = cx - OVERLAY_X;
+			*y = cy - OVERLAY_Y;
+		}
 	} else if (!item_window.window || SDL_GetMouseFocus() != item_window.window) {
 		*x = ITEM_WINDOW_W;
 		*y = ITEM_WINDOW_H;
@@ -299,7 +355,7 @@ void isaku_item_window_disable(void)
 	if (item_window.opened) {
 		if (item_window.use_overlay)
 			gfx_overlay_disable(1);
-		else
+		else if (item_window.window)
 			SDL_HideWindow(item_window.window);
 		item_window.opened = false;
 	}
@@ -322,6 +378,7 @@ void isaku_item_window_get_mouse_state(bool *lmb_down, bool *rmb_down)
 
 void isaku_item_window_use_overlay(void)
 {
-	assert(!item_window.created);
+	if (item_window.created)
+		return;
 	item_window.use_overlay = true;
 }

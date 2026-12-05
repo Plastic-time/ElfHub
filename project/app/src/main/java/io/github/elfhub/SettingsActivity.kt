@@ -18,7 +18,11 @@ import android.graphics.drawable.RippleDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MenuItem
@@ -35,6 +39,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.RadioGroup
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -50,9 +55,13 @@ class SettingsActivity : ThemedActivity() {
     }
 
     private data class CacheScanResult(
-        val targets: List<File>,
-        val totalBytes: Long
-    )
+        val routineTargets: List<File>,
+        val routineBytes: Long,
+        val resumableTargets: List<File>,
+        val resumableBytes: Long
+    ) {
+        val totalBytes: Long get() = routineBytes + resumableBytes
+    }
 
     private data class PalettePreview(
         val primary: Int,
@@ -117,12 +126,17 @@ class SettingsActivity : ThemedActivity() {
             .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_tune, accent))
         findViewById<ImageView>(R.id.icon_settings_gamepad)
             .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_gamepad, accent))
+        findViewById<ImageView>(R.id.icon_settings_online)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_cloud_download, accent))
+        findViewById<ImageView>(R.id.icon_settings_download_concurrency)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_download_concurrency, accent))
         findViewById<ImageView>(R.id.icon_settings_storage)
             .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_folder_open, accent))
         findViewById<ImageView>(R.id.icon_settings_clear_cache)
             .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_clear_cache, accent))
 
         UiKit.tintSwitch(findViewById(R.id.switch_floating_menu), accent)
+        UiKit.tintSwitch(findViewById(R.id.switch_online_install), accent)
 
         val btnQqGroup = findViewById<Button>(R.id.btn_settings_qq_group)
         val btnErrorLogs = findViewById<Button>(R.id.btn_settings_error_logs)
@@ -148,6 +162,8 @@ class SettingsActivity : ThemedActivity() {
         findViewById<View>(R.id.row_settings_gamepad).setOnClickListener {
             startActivity(Intent(this, GamepadSettingsActivity::class.java))
         }
+        findViewById<View>(R.id.row_settings_online_install).setOnClickListener { onOnlineInstallClicked() }
+        findViewById<View>(R.id.row_settings_download_concurrency).setOnClickListener { showDownloadConcurrencyDialog() }
         findViewById<View>(R.id.row_settings_storage).setOnClickListener { showStorageLocationDialog() }
         findViewById<View>(R.id.row_settings_clear_cache).setOnClickListener { onClearCacheClicked() }
         btnQqGroup.setOnClickListener { showQqGroupDialog() }
@@ -349,6 +365,10 @@ class SettingsActivity : ThemedActivity() {
 
         findViewById<Switch>(R.id.switch_floating_menu).isChecked =
             AppSettings.isFloatingMenuEnabled(this)
+        findViewById<Switch>(R.id.switch_online_install).isChecked =
+            AppSettings.isOnlineInstallEnabled(this)
+        findViewById<TextView>(R.id.value_settings_download_concurrency).text =
+            downloadConcurrencyLabel(AppSettings.getDownloadConcurrency(this))
 
         val gp = GamepadBridge.loadProfile(this, null)
         val connectedPads = GamepadBridge.queryConnectedControllers(this).size
@@ -424,27 +444,79 @@ class SettingsActivity : ThemedActivity() {
                     Toast.makeText(this, R.string.settings_clear_cache_empty_toast, Toast.LENGTH_SHORT).show()
                     return@post
                 }
-                val sizeLabel = formatCacheSize(scan.totalBytes)
-                trackDialog(
-                    AlertDialog.Builder(this)
-                        .setTitle(R.string.settings_clear_cache)
-                        .setMessage(getString(R.string.settings_clear_cache_confirm_msg, sizeLabel))
-                        .setPositiveButton(R.string.ok) { _, _ -> performClearCache(scan.totalBytes) }
-                        .setNegativeButton(R.string.cancel, null)
-                        .show()
-                )
+                if (scan.routineBytes > 0L && scan.resumableBytes <= 0L) {
+                    val sizeLabel = formatCacheSize(scan.routineBytes)
+                    trackDialog(
+                        AlertDialog.Builder(this)
+                            .setTitle(R.string.settings_clear_cache)
+                            .setMessage(getString(R.string.settings_clear_cache_confirm_msg, sizeLabel))
+                            .setPositiveButton(R.string.ok) { _, _ ->
+                                performClearCache(includeResumable = false, expectedBytes = scan.routineBytes)
+                            }
+                            .setNegativeButton(R.string.cancel, null)
+                            .show()
+                    )
+                } else if (scan.routineBytes > 0L && scan.resumableBytes > 0L) {
+                    val routineLabel = formatCacheSize(scan.routineBytes)
+                    val resumableLabel = formatCacheSize(scan.resumableBytes)
+                    val msg = GamepadBridge.tr(
+                        this,
+                        "${getString(R.string.settings_clear_cache_confirm_msg, routineLabel)}\n\n已自动保留暂停的断点续传下载数据（$resumableLabel）。",
+                        "${getString(R.string.settings_clear_cache_confirm_msg, routineLabel)}\n\n一時停止中のダウンロードデータ（$resumableLabel）は保持されます。",
+                        "${getString(R.string.settings_clear_cache_confirm_msg, routineLabel)}\n\nPaused download progress ($resumableLabel) will be preserved."
+                    )
+                    val clearAllLabel = GamepadBridge.tr(this, "连同续传数据一起清除", "再開データも削除", "Also Clear Paused Data")
+                    trackDialog(
+                        AlertDialog.Builder(this)
+                            .setTitle(R.string.settings_clear_cache)
+                            .setMessage(msg)
+                            .setPositiveButton(R.string.ok) { _, _ ->
+                                performClearCache(includeResumable = false, expectedBytes = scan.routineBytes)
+                            }
+                            .setNeutralButton(clearAllLabel) { _, _ ->
+                                confirmDiscardResumableDownloads(true, scan.resumableBytes, scan.totalBytes)
+                            }
+                            .setNegativeButton(R.string.cancel, null)
+                            .show()
+                    )
+                } else {
+                    confirmDiscardResumableDownloads(false, scan.resumableBytes, scan.resumableBytes)
+                }
             }
         }
     }
 
-    private fun performClearCache(expectedBytes: Long) {
+    private fun confirmDiscardResumableDownloads(includeRoutine: Boolean, resumableBytes: Long, expectedTotalBytes: Long) {
+        val resumableLabel = formatCacheSize(resumableBytes)
+        val warnMsg = GamepadBridge.tr(
+            this,
+            "检测到 $resumableLabel 未完成的断点续传下载缓存。清除后下载进度将全部丢失，需要从头重新下载。确定要删除吗？",
+            "一時停止中のダウンロードデータ（$resumableLabel）があります。削除すると進捗が失われ、最初から再ダウンロードが必要になります。削除しますか？",
+            "Found $resumableLabel of paused download data. Deleting it will discard your download progress and require starting over. Delete anyway?"
+        )
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.settings_clear_cache)
+                .setMessage(warnMsg)
+                .setPositiveButton(R.string.ok) { _, _ ->
+                    performClearCache(includeResumable = true, expectedBytes = expectedTotalBytes, includeRoutine = includeRoutine)
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
+    }
+
+    private fun performClearCache(includeResumable: Boolean, expectedBytes: Long, includeRoutine: Boolean = true) {
         if (clearingCache || InstallManager.isInstalling()) return
         clearingCache = true
         val appCtx = applicationContext
         ioExecutor.execute {
             val (beforeTotal, afterTotal) = try {
                 val before = scanCacheTargets(appCtx)
-                for (target in before.targets) {
+                val toDelete = ArrayList<File>()
+                if (includeRoutine) toDelete.addAll(before.routineTargets)
+                if (includeResumable) toDelete.addAll(before.resumableTargets)
+                for (target in toDelete) {
                     runCatching { if (target.isDirectory) target.deleteRecursively() else target.delete() }
                 }
                 val after = scanCacheTargets(appCtx)
@@ -484,20 +556,28 @@ class SettingsActivity : ThemedActivity() {
 
     private fun scanCacheTargets(context: Context): CacheScanResult {
         val nowMs = System.currentTimeMillis()
-        val targets = LinkedHashSet<File>()
-        collectCacheRootChildren(context.cacheDir, nowMs, targets)
+        val routine = LinkedHashSet<File>()
+        val resumable = LinkedHashSet<File>()
+        collectCacheRootChildren(context.cacheDir, nowMs, routine)
         context.externalCacheDirs?.filterNotNull()?.forEach { dir ->
-            collectCacheRootChildren(dir, nowMs, targets)
+            collectCacheRootChildren(dir, nowMs, routine)
         }
         for (root in AppStorage.gameRoots(context)) {
             root.listFiles()?.forEach { f ->
                 val n = f.name
-                if (n.startsWith(".import_") || n.endsWith(".tmp")) {
-                    targets.add(f)
+                if (n.startsWith(".staging_")) {
+                    if (computeFileTreeBytes(f) > 0L) resumable.add(f) else routine.add(f)
+                } else if (n.startsWith(".import_") || n.endsWith(".tmp")) {
+                    routine.add(f)
                 }
             }
         }
-        return CacheScanResult(targets.toList(), targets.sumOf { computeFileTreeBytes(it) })
+        return CacheScanResult(
+            routineTargets = routine.toList(),
+            routineBytes = routine.sumOf { computeFileTreeBytes(it) },
+            resumableTargets = resumable.toList(),
+            resumableBytes = resumable.sumOf { computeFileTreeBytes(it) }
+        )
     }
 
     private fun computeFileTreeBytes(file: File): Long {
@@ -977,5 +1057,144 @@ class SettingsActivity : ThemedActivity() {
                 .setNegativeButton(R.string.cancel, null)
                 .show()
         )
+    }
+
+    private fun downloadConcurrencyLabel(count: Int): String =
+        getString(R.string.download_concurrency_value, AppSettings.normalizeDownloadConcurrency(count))
+
+    private fun showDownloadConcurrencyDialog() {
+        val minVal = AppSettings.MIN_DOWNLOAD_CONCURRENCY
+        val maxVal = AppSettings.MAX_DOWNLOAD_CONCURRENCY
+        var selected = AppSettings.getDownloadConcurrency(this)
+        val padH = UiKit.dpInt(this, 24)
+        val padV = UiKit.dpInt(this, 14)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padH, padV, padH, padV / 2)
+        }
+        val valueView = TextView(this).apply {
+            text = downloadConcurrencyLabel(selected)
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER_HORIZONTAL
+            setTextColor(getColor(R.color.ui_text_primary))
+        }
+        val seekBar = SeekBar(this).apply {
+            max = maxVal - minVal
+            progress = selected - minVal
+            UiKit.tintSeekBar(this, UiKit.primaryColor(this@SettingsActivity))
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    selected = AppSettings.normalizeDownloadConcurrency(minVal + progress)
+                    valueView.text = downloadConcurrencyLabel(selected)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        val ticksRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, UiKit.dpInt(this@SettingsActivity, 2), 0, UiKit.dpInt(this@SettingsActivity, 10))
+        }
+        val tickColor = getColor(R.color.ui_text_tertiary)
+        ticksRow.addView(TextView(this).apply {
+            text = minVal.toString()
+            textSize = 12f
+            setTextColor(tickColor)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        ticksRow.addView(TextView(this).apply {
+            text = AppSettings.DEFAULT_DOWNLOAD_CONCURRENCY.toString()
+            textSize = 12f
+            gravity = Gravity.CENTER_HORIZONTAL
+            setTextColor(tickColor)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        ticksRow.addView(TextView(this).apply {
+            text = maxVal.toString()
+            textSize = 12f
+            gravity = Gravity.END
+            setTextColor(tickColor)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val summaryView = TextView(this).apply {
+            text = getString(R.string.download_concurrency_summary)
+            textSize = 13f
+            setTextColor(getColor(R.color.ui_text_secondary))
+        }
+        container.addView(
+            valueView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = UiKit.dpInt(this@SettingsActivity, 10)
+            }
+        )
+        container.addView(seekBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        container.addView(ticksRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        container.addView(summaryView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.settings_download_concurrency)
+                .setView(container)
+                .setPositiveButton(R.string.ok) { _, _ ->
+                    AppSettings.setDownloadConcurrency(this, selected)
+                    refreshSettingsUi()
+                }
+                .setNeutralButton(R.string.download_concurrency_reset) { _, _ ->
+                    AppSettings.setDownloadConcurrency(this, AppSettings.DEFAULT_DOWNLOAD_CONCURRENCY)
+                    refreshSettingsUi()
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
+    }
+
+    private fun onOnlineInstallClicked() {
+        val currentlyEnabled = AppSettings.isOnlineInstallEnabled(this)
+        if (currentlyEnabled) {
+            AppSettings.setOnlineInstallEnabled(this, false)
+            refreshSettingsUi()
+            return
+        }
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.online_disclaimer_title)
+                .setMessage(buildOnlineDisclaimerText())
+                .setPositiveButton(R.string.online_disclaimer_agree) { _, _ ->
+                    AppSettings.setOnlineInstallEnabled(this, true)
+                    OnlineInstaller.refreshCatalogAsync(this, force = true)
+                    refreshSettingsUi()
+                }
+                .setNegativeButton(R.string.cancel) { _, _ -> refreshSettingsUi() }
+                .setOnCancelListener { refreshSettingsUi() }
+                .show()
+                .applyOnlineDisclaimerTypography()
+        )
+    }
+}
+
+internal fun Context.buildOnlineDisclaimerText(): CharSequence {
+    val raw = getString(R.string.online_disclaimer_msg)
+    val lines = raw.split('\n')
+    val sb = SpannableStringBuilder()
+    val headingColor = getColor(R.color.ui_text_primary)
+    for ((index, line) in lines.withIndex()) {
+        if (index > 0) sb.append('\n')
+        val start = sb.length
+        sb.append(line)
+        val end = sb.length
+        if (line.startsWith("第") || line.startsWith("Article ")) {
+            sb.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(ForegroundColorSpan(headingColor), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+    return sb
+}
+
+internal fun AlertDialog.applyOnlineDisclaimerTypography(): AlertDialog = apply {
+    findViewById<TextView>(android.R.id.message)?.apply {
+        textSize = 13.5f
+        setLineSpacing(0f, 1.28f)
     }
 }

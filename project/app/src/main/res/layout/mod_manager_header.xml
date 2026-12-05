@@ -34,6 +34,16 @@
             android:orientation="horizontal">
 
             <Button
+                android:id="@+id/btn_mod_mgr_online_cn"
+                style="@style/Widget.Launcher.Button.Filled"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_marginEnd="4dp"
+                android:layout_weight="1"
+                android:text="@string/mod_mgr_btn_install_online_cn"
+                android:visibility="gone" />
+
+            <Button
                 android:id="@+id/btn_mod_mgr_install"
                 style="@style/Widget.Launcher.Button.Filled"
                 android:layout_width="0dp"

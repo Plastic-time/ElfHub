@@ -69,6 +69,8 @@ typedef struct {
     int screen_h;
     Ai6Encoding encoding;
     int headless;
+    int initialized;
+    int vm_err_streak;
     int speed_mult; /* 1..4x */
 
     /* Archives */
@@ -162,6 +164,8 @@ typedef struct {
     int sl_is_save;
     int sl_page;
     int sl_from_title;
+    uint8_t sl_slot_exists[101];
+    int sl_cache_valid;
     int gallery_page;
     int gallery_view_group;
     int gallery_view_var;

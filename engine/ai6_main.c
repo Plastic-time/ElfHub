@@ -1,18 +1,47 @@
 #include "ai6_runtime.h"
 #include <SDL.h>
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #ifdef __ANDROID__
 #include <jni.h>
 #include <android/log.h>
-#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, "ElfHub-AI6", __VA_ARGS__)
+#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO,  "ElfHub-AI6", __VA_ARGS__)
+#define ALOGW(...) __android_log_print(ANDROID_LOG_WARN,  "ElfHub-AI6", __VA_ARGS__)
 #define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ElfHub-AI6", __VA_ARGS__)
 #else
 #define ALOGI(...) do { fprintf(stderr, "[AI6] " __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
+#define ALOGW(...) do { fprintf(stderr, "[AI6 WARN] " __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
 #define ALOGE(...) do { fprintf(stderr, "[AI6 ERR] " __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
 #endif
+
+static void log_crash_diag(const char *fmt, ...) {
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    ALOGE("%s", msg);
+
+    const char *crash_path = getenv("ELFHUB_CRASH_LOG_PATH");
+    if (crash_path && crash_path[0]) {
+        FILE *fp = fopen(crash_path, "ab");
+        if (fp) {
+            fprintf(fp, "[AI6WIN] %s\n", msg);
+            fflush(fp);
+            fclose(fp);
+        }
+    }
+}
 
 /* Thread-safe command queue from Android Java UI thread -> SDL engine loop */
 typedef enum {
@@ -39,30 +68,38 @@ typedef struct {
     char path[512];
 } EngineCmd;
 
+#ifndef _WIN32
+static pthread_mutex_t g_cmd_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int  cmd_lock(void)   { pthread_mutex_lock(&g_cmd_mtx); return 1; }
+static void cmd_unlock(void) { pthread_mutex_unlock(&g_cmd_mtx); }
+#else
 static SDL_mutex *g_cmd_mtx = NULL;
-static EngineCmd  g_cmds[64];
-static int        g_cmd_head = 0;
-static int        g_cmd_tail = 0;
-static volatile int g_quit_requested = 0;
+static int  cmd_lock(void)   { if (!g_cmd_mtx) return 0; SDL_LockMutex(g_cmd_mtx); return 1; }
+static void cmd_unlock(void) { if (g_cmd_mtx) SDL_UnlockMutex(g_cmd_mtx); }
+#endif
+
+static EngineCmd   g_cmds[64];
+static int         g_cmd_head = 0;
+static int         g_cmd_tail = 0;
+static _Atomic int g_quit_requested = 0;
+static _Atomic int g_app_paused = 0;
 
 static void push_cmd(const EngineCmd *c) {
-    if (!g_cmd_mtx) return;
-    SDL_LockMutex(g_cmd_mtx);
+    if (!cmd_lock()) return;
     int next = (g_cmd_head + 1) % 64;
     if (next != g_cmd_tail) {
         g_cmds[g_cmd_head] = *c;
         g_cmd_head = next;
     }
-    SDL_UnlockMutex(g_cmd_mtx);
+    cmd_unlock();
 }
 
 static void drain_cmds(Ai6Runtime *rt) {
-    if (!g_cmd_mtx) return;
-    SDL_LockMutex(g_cmd_mtx);
+    if (!cmd_lock()) return;
     while (g_cmd_tail != g_cmd_head) {
         EngineCmd c = g_cmds[g_cmd_tail];
         g_cmd_tail = (g_cmd_tail + 1) % 64;
-        SDL_UnlockMutex(g_cmd_mtx);
+        cmd_unlock();
         switch (c.type) {
         case CMD_TOGGLE_SKIP:  ai6_runtime_toggle_skip(rt); break;
         case CMD_TOGGLE_AUTO:  ai6_runtime_toggle_auto(rt); break;
@@ -76,12 +113,31 @@ static void drain_cmds(Ai6Runtime *rt) {
         case CMD_RETURN_TITLE: ai6_runtime_return_title(rt); break;
         case CMD_SCREENSHOT:   ai6_runtime_save_bmp(rt, c.path); break;
         case CMD_SEND_KEY:     ai6_runtime_key(rt, c.arg0, c.arg1); break;
-        case CMD_QUIT:         rt->mode = AI6_MODE_QUIT; g_quit_requested = 1; break;
+        case CMD_QUIT:         rt->mode = AI6_MODE_QUIT; atomic_store(&g_quit_requested, 1); break;
         default: break;
         }
-        SDL_LockMutex(g_cmd_mtx);
+        if (!cmd_lock()) return;
     }
-    SDL_UnlockMutex(g_cmd_mtx);
+    cmd_unlock();
+}
+
+static int SDLCALL app_event_watch(void *userdata, SDL_Event *ev) {
+    (void)userdata;
+    switch (ev->type) {
+    case SDL_APP_WILLENTERBACKGROUND:
+    case SDL_APP_DIDENTERBACKGROUND:
+        atomic_store(&g_app_paused, 1);
+        break;
+    case SDL_APP_DIDENTERFOREGROUND:
+        atomic_store(&g_app_paused, 0);
+        break;
+    case SDL_APP_TERMINATING:
+        atomic_store(&g_quit_requested, 1);
+        break;
+    default:
+        break;
+    }
+    return 1;
 }
 
 #ifdef __ANDROID__
@@ -125,27 +181,34 @@ JNIEXPORT void JNICALL Java_io_github_elfhub_ElfEngineBridge_nativeAi6SendKey(JN
     (void)e; (void)c; EngineCmd cmd = { CMD_SEND_KEY, (int)key, down ? 1 : 0, "" }; push_cmd(&cmd);
 }
 JNIEXPORT void JNICALL Java_io_github_elfhub_ElfEngineBridge_nativeAi6Quit(JNIEnv *e, jclass c) {
-    (void)e; (void)c; g_quit_requested = 1; EngineCmd cmd = { CMD_QUIT, 0, 0, "" }; push_cmd(&cmd);
+    (void)e; (void)c; atomic_store(&g_quit_requested, 1); EngineCmd cmd = { CMD_QUIT, 0, 0, "" }; push_cmd(&cmd);
 }
 #endif
 
-static void compute_viewport(int win_w, int win_h, SDL_Rect *dst) {
-    if (win_w <= 0 || win_h <= 0) { dst->x = 0; dst->y = 0; dst->w = AI6_SCREEN_W; dst->h = AI6_SCREEN_H; return; }
-    float sx = (float)win_w / (float)AI6_SCREEN_W;
-    float sy = (float)win_h / (float)AI6_SCREEN_H;
+static void compute_viewport(int out_w, int out_h, int log_w, int log_h, SDL_Rect *dst) {
+    if (log_w <= 0) log_w = AI6_SCREEN_W;
+    if (log_h <= 0) log_h = AI6_SCREEN_H;
+    if (out_w <= 0 || out_h <= 0) {
+        dst->x = 0; dst->y = 0; dst->w = log_w; dst->h = log_h;
+        return;
+    }
+    float sx = (float)out_w / (float)log_w;
+    float sy = (float)out_h / (float)log_h;
     float sc = sx < sy ? sx : sy;
-    dst->w = (int)((float)AI6_SCREEN_W * sc + 0.5f);
-    dst->h = (int)((float)AI6_SCREEN_H * sc + 0.5f);
-    dst->x = (win_w - dst->w) / 2;
-    dst->y = (win_h - dst->h) / 2;
+    dst->w = (int)((float)log_w * sc + 0.5f);
+    dst->h = (int)((float)log_h * sc + 0.5f);
+    dst->x = (out_w - dst->w) / 2;
+    dst->y = (out_h - dst->h) / 2;
 }
 
-static void map_to_logical(int px, int py, const SDL_Rect *vp, int *lx, int *ly) {
+static void map_to_logical(int px, int py, const SDL_Rect *vp, int log_w, int log_h, int *lx, int *ly) {
+    if (log_w <= 0) log_w = AI6_SCREEN_W;
+    if (log_h <= 0) log_h = AI6_SCREEN_H;
     if (vp->w <= 0 || vp->h <= 0) { *lx = px; *ly = py; return; }
-    *lx = ((px - vp->x) * AI6_SCREEN_W) / vp->w;
-    *ly = ((py - vp->y) * AI6_SCREEN_H) / vp->h;
-    if (*lx < 0) *lx = 0; else if (*lx >= AI6_SCREEN_W) *lx = AI6_SCREEN_W - 1;
-    if (*ly < 0) *ly = 0; else if (*ly >= AI6_SCREEN_H) *ly = AI6_SCREEN_H - 1;
+    *lx = ((px - vp->x) * log_w) / vp->w;
+    *ly = ((py - vp->y) * log_h) / vp->h;
+    if (*lx < 0) *lx = 0; else if (*lx >= log_w) *lx = log_w - 1;
+    if (*ly < 0) *ly = 0; else if (*ly >= log_h) *ly = log_h - 1;
 }
 
 static Ai6Encoding parse_enc(const char *s) {
@@ -161,24 +224,56 @@ int main(int argc, char **argv) {
     const char *save_dir = "";
     const char *font_path = "";
     const char *enc_str = "auto";
+    const char *game_id = "";
+    int has_explicit_game_dir = 0;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--game-dir") == 0 && i + 1 < argc) game_dir = argv[++i];
-        else if (strcmp(argv[i], "--save-dir") == 0 && i + 1 < argc) save_dir = argv[++i];
-        else if (strcmp(argv[i], "--font") == 0 && i + 1 < argc) font_path = argv[++i];
-        else if (strcmp(argv[i], "--encoding") == 0 && i + 1 < argc) enc_str = argv[++i];
-        else if (argv[i][0] != '-') game_dir = argv[i];
+        if (!argv[i]) continue;
+        if (strcmp(argv[i], "--game-dir") == 0 && i + 1 < argc) {
+            game_dir = argv[++i];
+            has_explicit_game_dir = 1;
+        } else if (strcmp(argv[i], "--save-dir") == 0 && i + 1 < argc) {
+            save_dir = argv[++i];
+        } else if (strcmp(argv[i], "--font") == 0 && i + 1 < argc) {
+            font_path = argv[++i];
+        } else if (strcmp(argv[i], "--encoding") == 0 && i + 1 < argc) {
+            enc_str = argv[++i];
+        } else if (strcmp(argv[i], "--game-id") == 0 && i + 1 < argc) {
+            game_id = argv[++i];
+        } else if (strncmp(argv[i], "--", 2) == 0) {
+            /* Unknown long option: skip following non-flag argument so it cannot clobber game_dir */
+            if (!strchr(argv[i], '=') && i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
+                i++;
+            }
+        } else if (argv[i][0] == '-') {
+            /* Ignore unknown short flags */
+        } else if (!has_explicit_game_dir && argv[i][0] != '\0') {
+            game_dir = argv[i];
+            has_explicit_game_dir = 1;
+        }
     }
 
-    ALOGI("Starting AI6WIN engine: game_dir=%s save_dir=%s enc=%s", game_dir, save_dir, enc_str);
-    g_quit_requested = 0;
-    g_cmd_head = g_cmd_tail = 0;
+    ALOGI("Starting AI6WIN engine: game_dir=%s save_dir=%s enc=%s game_id=%s",
+          game_dir, save_dir, enc_str, game_id);
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
-        ALOGE("SDL_Init failed: %s", SDL_GetError());
+    atomic_store(&g_quit_requested, 0);
+    atomic_store(&g_app_paused, 0);
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
+        log_crash_diag("SDL_Init(VIDEO|EVENTS) failed: %s", SDL_GetError());
         return 1;
     }
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        ALOGW("SDL_InitSubSystem(AUDIO) failed (continuing muted): %s", SDL_GetError());
+    }
+
+#ifdef _WIN32
     g_cmd_mtx = SDL_CreateMutex();
+#endif
+    if (cmd_lock()) {
+        g_cmd_head = g_cmd_tail = 0;
+        cmd_unlock();
+    }
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
 #ifdef SDL_HINT_TOUCH_MOUSE_EVENTS
@@ -192,71 +287,131 @@ int main(int argc, char **argv) {
     SDL_Window *win = SDL_CreateWindow("ElfHub AI6WIN", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        AI6_SCREEN_W, AI6_SCREEN_H, win_flags);
     if (!win) {
-        ALOGE("SDL_CreateWindow failed: %s", SDL_GetError());
+        log_crash_diag("SDL_CreateWindow failed: %s", SDL_GetError());
+#ifdef _WIN32
+        SDL_DestroyMutex(g_cmd_mtx); g_cmd_mtx = NULL;
+#endif
         SDL_Quit();
         return 1;
     }
+
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
-    SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
-                                         AI6_SCREEN_W, AI6_SCREEN_H);
+    if (!ren) {
+        log_crash_diag("SDL_CreateRenderer failed: %s", SDL_GetError());
+        SDL_DestroyWindow(win);
+#ifdef _WIN32
+        SDL_DestroyMutex(g_cmd_mtx); g_cmd_mtx = NULL;
+#endif
+        SDL_Quit();
+        return 1;
+    }
 
     Ai6Runtime *rt = ai6_runtime_create(game_dir, save_dir, font_path, parse_enc(enc_str), 0);
     if (!rt) {
-        ALOGE("Failed to initialize AI6WIN runtime for %s", game_dir);
-        SDL_DestroyTexture(tex);
+        log_crash_diag("Failed to initialize AI6WIN runtime for game_dir=%s", game_dir);
         SDL_DestroyRenderer(ren);
         SDL_DestroyWindow(win);
-        SDL_DestroyMutex(g_cmd_mtx);
+#ifdef _WIN32
+        SDL_DestroyMutex(g_cmd_mtx); g_cmd_mtx = NULL;
+#endif
         SDL_Quit();
         return 2;
     }
 
+#ifndef __ANDROID__
+    if (rt->screen_w != AI6_SCREEN_W || rt->screen_h != AI6_SCREEN_H) {
+        SDL_SetWindowSize(win, rt->screen_w, rt->screen_h);
+    }
+#endif
+
+    SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+                                         rt->screen_w, rt->screen_h);
+    if (!tex) {
+        log_crash_diag("SDL_CreateTexture(%dx%d) failed: %s", rt->screen_w, rt->screen_h, SDL_GetError());
+        ai6_runtime_destroy(rt);
+        SDL_DestroyRenderer(ren);
+        SDL_DestroyWindow(win);
+#ifdef _WIN32
+        SDL_DestroyMutex(g_cmd_mtx); g_cmd_mtx = NULL;
+#endif
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_AddEventWatch(app_event_watch, NULL);
+
     Uint32 last_ticks = SDL_GetTicks();
-    int paused = 0;
     int two_finger_down = 0;
 
-    while (!g_quit_requested) {
-        int win_w = AI6_SCREEN_W, win_h = AI6_SCREEN_H;
+    while (!atomic_load(&g_quit_requested)) {
+        int out_w = rt->screen_w, out_h = rt->screen_h;
+        if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) != 0 || out_w <= 0 || out_h <= 0) {
+            SDL_GetWindowSize(win, &out_w, &out_h);
+        }
+        int win_w = out_w, win_h = out_h;
         SDL_GetWindowSize(win, &win_w, &win_h);
-        SDL_Rect vp;
-        compute_viewport(win_w, win_h, &vp);
+        if (win_w <= 0 || win_h <= 0) { win_w = out_w; win_h = out_h; }
+
+        SDL_Rect vp, win_vp;
+        compute_viewport(out_w, out_h, rt->screen_w, rt->screen_h, &vp);
+        compute_viewport(win_w, win_h, rt->screen_w, rt->screen_h, &win_vp);
 
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             switch (ev.type) {
             case SDL_QUIT:
-                g_quit_requested = 1;
+            case SDL_APP_TERMINATING:
+                atomic_store(&g_quit_requested, 1);
                 break;
             case SDL_APP_WILLENTERBACKGROUND:
-                paused = 1;
-                ai6_audio_pause_all(rt->audio, 1);
-                ai6_save_write_global(rt->save_dir, rt->vm);
+                atomic_store(&g_app_paused, 1);
+                if (rt->audio) ai6_audio_pause_all(rt->audio, 1);
+                ai6_save_merge_global(rt->save_dir, rt->vm);
+                ai6_onemes_save(rt->save_dir, rt->onemes, sizeof(rt->onemes));
+                break;
+            case SDL_APP_DIDENTERBACKGROUND:
+                atomic_store(&g_app_paused, 1);
+                if (rt->audio) ai6_audio_pause_all(rt->audio, 1);
                 break;
             case SDL_APP_DIDENTERFOREGROUND:
-                paused = 0;
-                ai6_audio_pause_all(rt->audio, 0);
+                atomic_store(&g_app_paused, 0);
+                if (rt->audio) ai6_audio_pause_all(rt->audio, 0);
                 last_ticks = SDL_GetTicks();
+                break;
+            case SDL_RENDER_DEVICE_RESET:
+            case SDL_RENDER_TARGETS_RESET:
+                if (tex) { SDL_DestroyTexture(tex); tex = NULL; }
+                if (!atomic_load(&g_app_paused)) {
+                    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+                                            rt->screen_w, rt->screen_h);
+                    if (!tex) {
+                        ALOGE("Failed to recreate texture after render reset: %s", SDL_GetError());
+                    }
+                }
                 break;
             case SDL_MOUSEMOTION: {
                 int lx, ly;
-                map_to_logical(ev.motion.x, ev.motion.y, &vp, &lx, &ly);
+                map_to_logical(ev.motion.x, ev.motion.y, &win_vp, rt->screen_w, rt->screen_h, &lx, &ly);
                 ai6_runtime_mouse_move(rt, lx, ly);
                 break;
             }
             case SDL_MOUSEBUTTONDOWN:
             case SDL_MOUSEBUTTONUP: {
                 int lx, ly;
-                map_to_logical(ev.button.x, ev.button.y, &vp, &lx, &ly);
+                map_to_logical(ev.button.x, ev.button.y, &win_vp, rt->screen_w, rt->screen_h, &lx, &ly);
                 ai6_runtime_mouse_button(rt, ev.button.button, ev.type == SDL_MOUSEBUTTONDOWN, lx, ly);
                 break;
             }
             case SDL_FINGERDOWN: {
-                int px = (int)(ev.tfinger.x * (float)win_w);
-                int py = (int)(ev.tfinger.y * (float)win_h);
+                int px = (int)(ev.tfinger.x * (float)out_w);
+                int py = (int)(ev.tfinger.y * (float)out_h);
                 int lx, ly;
-                map_to_logical(px, py, &vp, &lx, &ly);
+                map_to_logical(px, py, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
                 if (SDL_GetNumTouchFingers(ev.tfinger.touchId) >= 2) {
+                    if (!two_finger_down) {
+                        ai6_runtime_mouse_button(rt, 1, 0, lx, ly);
+                    }
                     two_finger_down = 1;
                     ai6_runtime_mouse_button(rt, 3, 1, lx, ly);
                 } else {
@@ -266,19 +421,26 @@ int main(int argc, char **argv) {
                 break;
             }
             case SDL_FINGERMOTION: {
-                int px = (int)(ev.tfinger.x * (float)win_w);
-                int py = (int)(ev.tfinger.y * (float)win_h);
+                int px = (int)(ev.tfinger.x * (float)out_w);
+                int py = (int)(ev.tfinger.y * (float)out_h);
                 int lx, ly;
-                map_to_logical(px, py, &vp, &lx, &ly);
+                map_to_logical(px, py, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
                 ai6_runtime_mouse_move(rt, lx, ly);
                 break;
             }
             case SDL_FINGERUP: {
-                int px = (int)(ev.tfinger.x * (float)win_w);
-                int py = (int)(ev.tfinger.y * (float)win_h);
+                int px = (int)(ev.tfinger.x * (float)out_w);
+                int py = (int)(ev.tfinger.y * (float)out_h);
                 int lx, ly;
-                map_to_logical(px, py, &vp, &lx, &ly);
-                ai6_runtime_mouse_button(rt, two_finger_down ? 3 : 1, 0, lx, ly);
+                map_to_logical(px, py, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
+                if (two_finger_down) {
+                    ai6_runtime_mouse_button(rt, 3, 0, lx, ly);
+                    if (SDL_GetNumTouchFingers(ev.tfinger.touchId) == 0) {
+                        two_finger_down = 0;
+                    }
+                } else {
+                    ai6_runtime_mouse_button(rt, 1, 0, lx, ly);
+                }
                 break;
             }
             case SDL_MOUSEWHEEL:
@@ -295,9 +457,16 @@ int main(int argc, char **argv) {
 
         drain_cmds(rt);
 
-        if (paused) {
+        if (atomic_load(&g_quit_requested)) break;
+
+        if (atomic_load(&g_app_paused)) {
             SDL_Delay(50);
             continue;
+        }
+
+        if (!tex) {
+            tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+                                    rt->screen_w, rt->screen_h);
         }
 
         Uint32 now = SDL_GetTicks();
@@ -307,22 +476,27 @@ int main(int argc, char **argv) {
 
         if (ai6_runtime_tick(rt, dt) != 0) break;
 
-        SDL_UpdateTexture(tex, NULL, rt->screen.bgra, AI6_SCREEN_W * 4);
-        SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-        SDL_RenderClear(ren);
-        SDL_RenderCopy(ren, tex, NULL, &vp);
-        SDL_RenderPresent(ren);
+        if (tex && !atomic_load(&g_app_paused) && rt->screen.bgra) {
+            SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4);
+            SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+            SDL_RenderClear(ren);
+            SDL_RenderCopy(ren, tex, NULL, &vp);
+            SDL_RenderPresent(ren);
+        }
 
         Uint32 frame_ms = SDL_GetTicks() - now;
         if (frame_ms < 16) SDL_Delay(16 - frame_ms);
     }
 
+    SDL_DelEventWatch(app_event_watch, NULL);
     ai6_runtime_destroy(rt);
-    SDL_DestroyTexture(tex);
+    if (tex) SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
+#ifdef _WIN32
     SDL_DestroyMutex(g_cmd_mtx);
     g_cmd_mtx = NULL;
+#endif
     SDL_Quit();
     return 0;
 }

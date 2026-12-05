@@ -527,8 +527,12 @@ static uint32_t yume_text_loc_eng[] = {
 
 static int read_yume_text(char **dst)
 {
-	size_t size;
+	if (!config.exe_path || !config.exe_path[0])
+		return -1;
+	size_t size = 0;
 	uint8_t *exe = file_read(config.exe_path, &size);
+	if (!exe)
+		return -1;
 
 	uint32_t *addrs = yume_text_loc;
 	int nr_lines = ARRAY_SIZE(yume_text_loc);
@@ -560,6 +564,10 @@ static void util_yume(struct param_list *params)
 {
 	char *text[17];
 	int nr_lines = read_yume_text(text);
+	if (nr_lines <= 0) {
+		WARNING("Failed to read yume text from executable");
+		return;
+	}
 
 	const uint16_t start_x = mem_get_sysvar16(mes_sysvar16_text_start_x);
 	const uint16_t start_y = mem_get_sysvar16(mes_sysvar16_text_start_y);

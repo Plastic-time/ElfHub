@@ -95,19 +95,50 @@ class ElfGameActivity : SDLActivity() {
 
     private fun resolveEngineFromIntent(src: Intent? = intent): ElfEngine {
         val raw = src?.getStringExtra(EXTRA_ENGINE)
-        return ElfEngine.fromId(raw) ?: engineMode
+        ElfEngine.fromId(raw)?.let { return it }
+        val rawGameId = src?.getStringExtra(EXTRA_GAME_ID)?.trim().orEmpty()
+        if (rawGameId.isNotEmpty()) {
+            runCatching { GameList.findInstalledById(this, rawGameId) }.getOrNull()
+                ?.let { return it.effectiveEngine(this) }
+            GameCatalog.findById(rawGameId)?.let { return it.engine }
+        }
+        return engineMode
     }
 
     private fun readLaunchExtras(src: Intent?) {
-        engineMode = resolveEngineFromIntent(src)
-        gameDir = src?.getStringExtra(EXTRA_GAME_DIR)?.trim().orEmpty()
-        gameId = src?.getStringExtra(EXTRA_GAME_ID)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: File(gameDir).name.ifBlank { "elf_game" }
+        val rawGameDir = src?.getStringExtra(EXTRA_GAME_DIR)?.trim().orEmpty()
+        val rawGameId = src?.getStringExtra(EXTRA_GAME_ID)?.trim().orEmpty()
+        val fallbackGame = if (rawGameDir.isEmpty() && rawGameId.isNotEmpty()) {
+            runCatching { GameList.findInstalledById(this, rawGameId) }.getOrNull()
+        } else {
+            null
+        }
+
+        gameDir = rawGameDir.ifEmpty { fallbackGame?.gameRoot?.absolutePath.orEmpty() }
+        gameId = rawGameId.ifEmpty { File(gameDir).name.ifBlank { "elf_game" } }
+        engineMode = ElfEngine.fromId(src?.getStringExtra(EXTRA_ENGINE))
+            ?: fallbackGame?.effectiveEngine(this)
+            ?: GameCatalog.findById(gameId)?.engine
+            ?: engineMode
         saveDir = src?.getStringExtra(EXTRA_SAVE_DIR)?.trim()?.takeIf { it.isNotEmpty() }
             ?: AppStorage.gameSaveDir(this, gameId).absolutePath
-        encoding = AppSettings.normalizeEncoding(src?.getStringExtra(EXTRA_ENCODING))
-        ai5GameId = src?.getStringExtra(EXTRA_AI5_GAME_ID)?.trim().orEmpty()
+        val rawEncoding = src?.getStringExtra(EXTRA_ENCODING)?.trim()
+        encoding = if (!rawEncoding.isNullOrEmpty()) {
+            AppSettings.normalizeEncoding(rawEncoding)
+        } else {
+            fallbackGame?.effectiveEncoding(this) ?: AppSettings.getGameEncodingOverride(this, gameId)
+        }
+        val rawAi5Id = src?.getStringExtra(EXTRA_AI5_GAME_ID)?.trim()
+        ai5GameId = if (!rawAi5Id.isNullOrEmpty()) {
+            rawAi5Id
+        } else {
+            fallbackGame?.gameRoot?.let { GameCatalog.detectAi5GameId(it) }
+                ?: fallbackGame?.entry?.ai5GameId
+                ?: GameCatalog.findById(gameId)?.ai5GameId
+                ?: ""
+        }
         gameTitle = src?.getStringExtra(EXTRA_GAME_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackGame?.entry?.localizedTitle(this)
             ?: ElfRuntimeUtils.entryFor(this, gameId).localizedTitle(this)
     }
 
@@ -133,13 +164,17 @@ class ElfGameActivity : SDLActivity() {
         val fontPath = ElfRuntimeUtils.resolveFontPath(this)
         val crashLogPath = File(getExternalFilesDir(null) ?: filesDir, "crash.log").absolutePath
         runCatching { SDLActivity.nativeSetenv("ELFHUB_CRASH_LOG_PATH", crashLogPath) }
-        return arrayOf(
+        val args = mutableListOf(
             "--game-dir", gameDir,
             "--save-dir", saveDir,
             "--font", fontPath,
-            "--encoding", encoding,
-            "--game-id", ai5GameId
+            "--encoding", encoding
         )
+        if (engineMode == ElfEngine.AI5WIN && ai5GameId.isNotEmpty()) {
+            args += "--game-id"
+            args += ai5GameId
+        }
+        return args.toTypedArray()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -147,9 +182,13 @@ class ElfGameActivity : SDLActivity() {
         ErrorReportKit.ensureSeenBaselineInitialized(this, offsetMs = -1000L)
         readLaunchExtras(intent)
         ElfEngineBridge.setActiveEngine(engineMode)
+        ElfEngineBridge.setActiveGameId(gameId)
         super.onCreate(savedInstanceState)
 
         ElfEngineBridge.markEngineReady(!mBrokenLibraries)
+        if (mBrokenLibraries) {
+            return
+        }
         GamepadBridge.invalidateCanvasSizeCache()
         GamepadBridge.surfaceProvider = { mSurface }
         applyImmersiveFullscreen()
@@ -372,11 +411,25 @@ class ElfGameActivity : SDLActivity() {
     }
 
     private fun captureScreenshot() {
-        if (engineMode != ElfEngine.AI6WIN) return
+        if (engineMode == ElfEngine.AI5WIN) {
+            ElfEngineBridge.sendSdlKeySafe(ElfEngineBridge.SDLK_F10, true)
+            ElfEngineBridge.sendSdlKeySafe(ElfEngineBridge.SDLK_F10, false)
+            Toast.makeText(
+                this,
+                GamepadBridge.tr(
+                    this,
+                    "已触发截图（保存于游戏目录）",
+                    "スクリーンショットを撮影しました",
+                    "Screenshot captured"
+                ),
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         val dir = AppStorage.screenshotsDir(this)
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val safeId = gameId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val outFile = File(dir, "${safeId}_$ts.png")
+        val outFile = File(dir, "${safeId}_$ts.bmp")
         val rc = ElfEngineBridge.saveScreenshotSafe(outFile.absolutePath)
         val msg = if (rc == 0) {
             getString(R.string.ingame_screenshot_saved, outFile.name)

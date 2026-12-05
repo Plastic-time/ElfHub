@@ -477,7 +477,13 @@ object GamepadBridge {
             cachedCanvasH = surf.height
             return surf.width to surf.height
         }
-        return if (ElfEngineBridge.getActiveEngine() == ElfEngine.AI5WIN) 640 to 400 else 800 to 600
+        val entry = ElfEngineBridge.getActiveGameId()
+            .takeIf { it.isNotBlank() }
+            ?.let { GameCatalog.findById(it) }
+        if (entry != null && entry.width > 0 && entry.height > 0) {
+            return entry.width to entry.height
+        }
+        return if (ElfEngineBridge.getActiveEngine() == ElfEngine.AI5WIN) 640 to 480 else 800 to 600
     }
 
     private fun ensureCursorInitialized(cw: Int, ch: Int) {

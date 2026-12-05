@@ -873,6 +873,10 @@ static void kakyuusei_palette_blend_color(struct param_list *params)
 	int a = vm_expr_param(params, 6);
 	PALETTE_LOG("Palette.blend(%d,%d,%d,%d,%d,%d)", start, end, r, g, b, a);
 
+	start = clamp(0, 256, start);
+	end = clamp(0, 256, end);
+	a = clamp(0, 100, a);
+
 	for (int i = start; i < end; i++) {
 		int src_r = extra_palette_256[i*4+2];
 		int src_g = extra_palette_256[i*4+1];
@@ -957,6 +961,7 @@ static SDL_Texture *get_credits_texture(void)
 			SDL_TEXTUREACCESS_STATIC, 320, 864 * 4);
 	SDL_CALL(SDL_SetTextureBlendMode, t, SDL_BLENDMODE_BLEND);
 	SDL_CALL(SDL_UpdateTexture, t, NULL, dst->pixels, dst->pitch);
+	SDL_FreeSurface(dst);
 	return t;
 }
 
@@ -975,6 +980,7 @@ static SDL_Texture *get_bg_texture(void)
 	SDL_CTOR(SDL_CreateTexture, t, gfx.renderer, SDL_PIXELFORMAT_RGBA32,
 			SDL_TEXTUREACCESS_STATIC, 640, 400);
 	SDL_CALL(SDL_UpdateTexture, t, NULL, dst->pixels, dst->pitch);
+	SDL_FreeSurface(dst);
 	return t;
 }
 

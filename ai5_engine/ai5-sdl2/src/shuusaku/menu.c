@@ -71,7 +71,7 @@ static void init_menu_entry(unsigned frame_y, unsigned dst_y, unsigned w, uint8_
 }
 
 static void draw_scroll_button(struct menu_data *menu, unsigned src_y, unsigned dst_y,
-		const char *ch)
+		uint32_t ch)
 {
 	const unsigned w = (menu->chunk_w + 1) * 16;
 	const unsigned sel_y = dst_y + MENU_BUTTON_H * 2;
@@ -84,12 +84,8 @@ static void draw_scroll_button(struct menu_data *menu, unsigned src_y, unsigned 
 	// fill inside of button
 	gfx_fill(8, sel_y + 8, w - 16, MENU_BUTTON_H - 16, 5, 24);
 	// XXX: chunk_w is mult by 16, cursor_x is mult by 8 -> chunk_w = midpoint
-	mem_set_sysvar16(mes_sysvar16_text_cursor_x, menu->chunk_w);
-	mem_set_sysvar16(mes_sysvar16_text_cursor_y, dst_y + 8);
-	shuusaku_draw_text(ch);
-	mem_set_sysvar16(mes_sysvar16_text_cursor_x, menu->chunk_w);
-	mem_set_sysvar16(mes_sysvar16_text_cursor_y, dst_y + MENU_BUTTON_H * 2 + 8);
-	shuusaku_draw_text(ch);
+	gfx_text_draw_glyph(menu->chunk_w * 8, dst_y + 8, 5, ch);
+	gfx_text_draw_glyph(menu->chunk_w * 8, dst_y + MENU_BUTTON_H * 2 + 8, 5, ch);
 }
 
 static void draw_menu_text(uint32_t body_addr, unsigned chunk_w, unsigned dst_y)
@@ -114,8 +110,8 @@ static void draw_menu(struct menu_data *menu)
 		gfx_copy(0, MENU_BG_Y, w, MENU_BUTTON_H, 5, 0, 936, 5);
 		gfx_copy(0, MENU_BG_Y, w, MENU_BUTTON_H, 5, menu->x, menu->y, 0);
 	} else {
-		// up arrow
-		draw_scroll_button(menu, MENU_BG_Y, 936, "\x81\xa3");//"▲");
+		// up arrow ('▲')
+		draw_scroll_button(menu, MENU_BG_Y, 936, 0x25B2);
 		gfx_copy(0, 936, w, MENU_BUTTON_H, 5, menu->x, menu->y, 0);
 	}
 
@@ -162,10 +158,10 @@ static void draw_menu(struct menu_data *menu)
 		gfx_copy(0, MENU_BG_Y + y_off, w, MENU_BUTTON_H, 5, 0, 970, 5);
 		gfx_copy(0, MENU_BG_Y + y_off, w, MENU_BUTTON_H, 5, menu->x, menu->y + y_off, 0);
 	} else {
-		// down arrow
+		// down arrow ('▼')
 		const unsigned y_off = MENU_MAX_H - MENU_BUTTON_H;
 		draw_scroll_button(menu, MENU_BG_Y + MENU_BUTTON_H + MENU_ENTRY_H * 4, 970,
-				"\x81\xa5");//"▼");
+				0x25BC);
 		gfx_copy(0, 970, w, MENU_BUTTON_H, 5, menu->x, menu->y + y_off, 0);
 	}
 
@@ -232,8 +228,10 @@ static void menu_draw_selection(struct menu_data *menu, enum menu_button prev,
 
 static enum menu_button menu_get_selected(struct menu_data *menu)
 {
+#ifndef __ANDROID__
 	if (SDL_GetMouseFocus() != gfx.window)
 		return MENU_NONE;
+#endif
 
 	SDL_Point mouse;
 	cursor_get_pos((unsigned*)&mouse.x, (unsigned*)&mouse.y);
@@ -286,6 +284,8 @@ static unsigned menuexec_roulette(struct menu_entry *entries, unsigned nr_entrie
 
 unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsigned mode)
 {
+	if (nr_entries == 0)
+		return 0;
 	if (mode == 1) {
 		return menuexec_roulette(entries, nr_entries);
 	}

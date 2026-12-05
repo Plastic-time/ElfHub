@@ -451,6 +451,10 @@ void handle_events(void)
 			if (active_controller(e.cdevice.which))
 				controller_button_event(&e.cbutton);
 			break;
+		case SDL_RENDER_DEVICE_RESET:
+		case SDL_RENDER_TARGETS_RESET:
+			gfx_recreate_texture();
+			break;
 		default:
 			if (e.type == cursor_swap_event)
 				cursor_swap();

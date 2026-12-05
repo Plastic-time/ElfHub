@@ -55,6 +55,9 @@ int ai6_ax_control(Ai6AxPlayer *a, unsigned cmd, unsigned bank, unsigned cell) {
         c->ip = 0;
         c->delay = 0;
         c->boundary_delay = 0;
+        c->loop_ip[0] = c->loop_ip[1] = 0;
+        c->loop_rem[0] = c->loop_rem[1] = 0;
+        c->loop_total[0] = c->loop_total[1] = 0;
         c->state = 0;
     } else if (cmd == 2) {
         c->state = 1;
@@ -71,8 +74,9 @@ int ai6_ax_waiting(const Ai6AxPlayer *a) {
 }
 
 static int read_desc(const Ai6AxPlayer *a, uint32_t idx, Ai6AxDesc *out) {
+    if (a->size < 0x500u + 28u) return -1;
+    if ((uint64_t)idx > ((uint64_t)a->size - 0x500u - 28u) / 28u) return -1;
     size_t off = 0x500u + (size_t)idx * 28u;
-    if (off + 28u > a->size) return -1;
     const uint8_t *p = a->data + off;
     out->kind = (int32_t)le32(p + 0);
     out->sx   = (int32_t)le32(p + 4);
@@ -92,13 +96,16 @@ static void step_cell(Ai6AxPlayer *a, Ai6AxCell *c, Ai6AxDrawFn draw, void *ctx)
         c->boundary_delay--;
         return;
     }
-    if (c->start < 0x500 || c->start + c->ip >= a->size) { c->state = AI6_AX_STOPPED; return; }
-    uint8_t op = a->data[c->start + c->ip++];
+    if (c->start < 0x500u || (size_t)c->start >= a->size || (size_t)c->ip >= a->size - (size_t)c->start) {
+        c->state = AI6_AX_STOPPED;
+        return;
+    }
+    uint8_t op = a->data[(size_t)c->start + (size_t)c->ip++];
     uint32_t arg = 0;
     if (op == 1 || op == 2 || op == 5 || op == 7 || (op > 8 && op != 255)) {
-        if (c->start + c->ip + 4 > a->size) { c->state = AI6_AX_STOPPED; return; }
-        arg = le32(a->data + c->start + c->ip);
-        c->ip += 4;
+        if (a->size - (size_t)c->start - (size_t)c->ip < 4u) { c->state = AI6_AX_STOPPED; return; }
+        arg = le32(a->data + (size_t)c->start + (size_t)c->ip);
+        c->ip += 4u;
     }
     switch (op) {
     case 0: break;
@@ -118,8 +125,15 @@ static void step_cell(Ai6AxPlayer *a, Ai6AxCell *c, Ai6AxDrawFn draw, void *ctx)
     }
     case 6: case 8: {
         unsigned j = (op == 8) ? 1u : 0u;
-        if (c->loop_ip[j] && (!c->loop_total[j] || --c->loop_rem[j] > 0)) {
-            c->ip = c->loop_ip[j];
+        if (c->loop_ip[j]) {
+            if (c->loop_total[j] == 0) {
+                c->ip = c->loop_ip[j];
+            } else if (c->loop_rem[j] > 1u) {
+                c->loop_rem[j]--;
+                c->ip = c->loop_ip[j];
+            } else {
+                c->loop_rem[j] = 0;
+            }
         }
         break;
     }

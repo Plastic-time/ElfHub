@@ -209,28 +209,58 @@ object Iso9660Extractor {
         }
 
         tempScratchParent.mkdirs()
+        val safSize = ArchiveExtractor.querySafSizeBytes(context, uri)
+        val availBefore = try {
+            StatFs(tempScratchParent.absolutePath).availableBytes
+        } catch (_: Throwable) {
+            Long.MAX_VALUE
+        }
+        val requiredTemp = if (safSize > 0L) safSize + MIN_FREE_HEADROOM_BYTES else MIN_FREE_HEADROOM_BYTES
+        if (availBefore < requiredTemp) {
+            throw GameList.InstallFailureException(R.string.import_no_space)
+        }
+
         val tempIso = File(tempScratchParent, ".tmp_disc_${System.nanoTime()}.iso")
         try {
             val input = context.contentResolver.openInputStream(uri)
                 ?: throw IOException("Cannot open disc image URI")
-            input.use { src ->
-                tempIso.outputStream().buffered().use { dst ->
-                    val buf = ByteArray(256 * 1024)
-                    var copied = 0L
-                    var lastTick = 0L
-                    while (true) {
-                        checkCancelled?.invoke()
-                        val n = src.read(buf)
-                        if (n < 0) break
-                        dst.write(buf, 0, n)
-                        copied += n
-                        val now = monotonicTimeMs()
-                        if (onProgress != null && now - lastTick >= 200) {
-                            onProgress(copied, 0)
-                            lastTick = now
+            try {
+                input.use { src ->
+                    tempIso.outputStream().buffered().use { dst ->
+                        val buf = ByteArray(256 * 1024)
+                        var copied = 0L
+                        var lastSpaceCheck = 0L
+                        var lastTick = 0L
+                        while (true) {
+                            checkCancelled?.invoke()
+                            val n = src.read(buf)
+                            if (n < 0) break
+                            dst.write(buf, 0, n)
+                            copied += n
+                            if (copied - lastSpaceCheck >= 16L * 1024L * 1024L) {
+                                lastSpaceCheck = copied
+                                val availNow = try {
+                                    StatFs(tempScratchParent.absolutePath).availableBytes
+                                } catch (_: Throwable) {
+                                    Long.MAX_VALUE
+                                }
+                                if (availNow < MIN_FREE_HEADROOM_BYTES) {
+                                    throw GameList.InstallFailureException(R.string.import_no_space)
+                                }
+                            }
+                            val now = monotonicTimeMs()
+                            if (onProgress != null && now - lastTick >= 200) {
+                                onProgress(copied, 0)
+                                lastTick = now
+                            }
                         }
                     }
                 }
+            } catch (e: IOException) {
+                if (isNoSpaceException(e)) {
+                    throw GameList.InstallFailureException(R.string.import_no_space)
+                }
+                throw e
             }
             return extractFileToDirectory(
                 isoFile = tempIso,

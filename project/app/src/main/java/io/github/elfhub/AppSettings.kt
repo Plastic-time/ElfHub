@@ -36,6 +36,11 @@ object AppSettings {
     private const val KEY_FAVORITE_GAME_IDS = "favorite_game_ids"
     private const val KEY_ONBOARDING_COMPLETE = "onboarding_complete"
     private const val KEY_PUBLIC_STORAGE = "public_storage"
+    private const val KEY_ONLINE_INSTALL = "online_install_enabled"
+    private const val KEY_DOWNLOAD_CONCURRENCY = "download_concurrency"
+    private const val KEY_BASE_SIZE_PREFIX = "base_size_"
+    private const val KEY_ONLINE_CATALOG_JSON = "online_catalog_json"
+    private const val KEY_ONLINE_CATALOG_TS = "online_catalog_ts"
     private const val KEY_DEFAULT_ENCODING = "default_encoding"
     private const val KEY_GAME_ENCODING_PREFIX = "game_encoding_"
     private const val KEY_GAME_ENGINE_PREFIX = "game_engine_"
@@ -46,6 +51,7 @@ object AppSettings {
     private const val THEME_FILE_NAME = ".app_theme"
     private const val PALETTE_FILE_NAME = ".app_palette"
     private const val CUSTOM_PALETTE_COLOR_FILE_NAME = ".app_palette_color"
+    private const val FLOATING_MENU_FILE_NAME = ".floating_menu_enabled"
     private const val RUNNING_GAME_FILE_NAME = ".running_game_id"
     private const val GAME_PREFS_DIR_NAME = ".game_prefs"
 
@@ -80,6 +86,10 @@ object AppSettings {
     const val DEFAULT_SPEED_MULT = 1
     const val MIN_SPEED_MULT = 1
     const val MAX_SPEED_MULT = 4
+
+    const val MIN_DOWNLOAD_CONCURRENCY = 1
+    const val DEFAULT_DOWNLOAD_CONCURRENCY = 8
+    const val MAX_DOWNLOAD_CONCURRENCY = 16
 
     private val initialSystemLocale: Locale = try {
         Resources.getSystem()?.configuration?.locales?.takeIf { !it.isEmpty }?.get(0)
@@ -363,8 +373,9 @@ object AppSettings {
     fun isOnboardingComplete(context: Context): Boolean =
         prefs(context).getBoolean(KEY_ONBOARDING_COMPLETE, false)
 
-    fun completeOnboarding(context: Context) {
+    fun completeOnboarding(context: Context, onlineInstallEnabled: Boolean = false) {
         prefs(context).edit()
+            .putBoolean(KEY_ONLINE_INSTALL, onlineInstallEnabled)
             .putBoolean(KEY_ONBOARDING_COMPLETE, true)
             .apply()
     }
@@ -374,6 +385,52 @@ object AppSettings {
 
     fun setPublicStorage(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PUBLIC_STORAGE, enabled).apply()
+    }
+
+    // --- Online Download Settings & Catalog Cache ---
+
+    fun isOnlineInstallEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONLINE_INSTALL, false)
+
+    fun setOnlineInstallEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_ONLINE_INSTALL, enabled).apply()
+    }
+
+    fun normalizeDownloadConcurrency(raw: Int): Int =
+        raw.coerceIn(MIN_DOWNLOAD_CONCURRENCY, MAX_DOWNLOAD_CONCURRENCY)
+
+    fun getDownloadConcurrency(context: Context): Int =
+        normalizeDownloadConcurrency(prefs(context).getInt(KEY_DOWNLOAD_CONCURRENCY, DEFAULT_DOWNLOAD_CONCURRENCY))
+
+    fun setDownloadConcurrency(context: Context, concurrency: Int) {
+        prefs(context).edit().putInt(KEY_DOWNLOAD_CONCURRENCY, normalizeDownloadConcurrency(concurrency)).apply()
+    }
+
+    fun getCachedBaseGameSize(context: Context, cdnBaseUrl: String): Long {
+        val clean = cdnBaseUrl.trimEnd('/')
+        val saved = prefs(context).getLong(KEY_BASE_SIZE_PREFIX + clean, -1L)
+        if (saved > 0L) return saved
+        val slug = clean.substringAfterLast('/')
+        return OnlineInstaller.DEFAULT_ONLINE_GAMES[slug] ?: -1L
+    }
+
+    fun setCachedBaseGameSize(context: Context, cdnBaseUrl: String, totalBytes: Long) {
+        if (totalBytes <= 0L) return
+        val clean = cdnBaseUrl.trimEnd('/')
+        prefs(context).edit().putLong(KEY_BASE_SIZE_PREFIX + clean, totalBytes).apply()
+    }
+
+    fun getOnlineCatalogJson(context: Context): String? =
+        prefs(context).getString(KEY_ONLINE_CATALOG_JSON, null)?.takeIf { it.isNotBlank() }
+
+    fun getOnlineCatalogTimestamp(context: Context): Long =
+        prefs(context).getLong(KEY_ONLINE_CATALOG_TS, 0L)
+
+    fun setOnlineCatalogCache(context: Context, json: String, timestampMs: Long) {
+        prefs(context).edit()
+            .putString(KEY_ONLINE_CATALOG_JSON, json)
+            .putLong(KEY_ONLINE_CATALOG_TS, timestampMs)
+            .apply()
     }
 
     // --- Cross-process atomic file-backed settings ---
@@ -475,14 +532,27 @@ object AppSettings {
     // --- In-Game Floating Menu & Speed ---
 
     fun isFloatingMenuEnabled(context: Context): Boolean {
-        val raw = readGamePrefFile(context, KEY_FLOATING_MENU)
-        if (raw == "true") return true
-        if (raw == "false") return false
+        val fromRoot = try {
+            val f = File(context.applicationContext.filesDir, FLOATING_MENU_FILE_NAME)
+            if (f.isFile) f.readText(Charsets.UTF_8).trim() else null
+        } catch (_: Throwable) {
+            null
+        }
+        if (fromRoot == "true") return true
+        if (fromRoot == "false") return false
+        val legacy = readGamePrefFile(context, KEY_FLOATING_MENU)
+        if (legacy == "true") return true
+        if (legacy == "false") return false
         return prefs(context).getBoolean(KEY_FLOATING_MENU, true)
     }
 
     fun setFloatingMenuEnabled(context: Context, enabled: Boolean) {
-        writeGamePrefFile(context, KEY_FLOATING_MENU, enabled.toString())
+        val str = enabled.toString()
+        try {
+            writeFileAtomically(File(context.applicationContext.filesDir, FLOATING_MENU_FILE_NAME), str)
+        } catch (_: Throwable) {
+        }
+        writeGamePrefFile(context, KEY_FLOATING_MENU, str)
         prefs(context).edit().putBoolean(KEY_FLOATING_MENU, enabled).apply()
     }
 

@@ -24,7 +24,7 @@
         android:layout_marginTop="8dp"
         android:importantForAccessibility="no"
         android:indeterminate="false"
-        android:max="2" />
+        android:max="3" />
 
     <ScrollView
         android:id="@+id/onboarding_scroll"

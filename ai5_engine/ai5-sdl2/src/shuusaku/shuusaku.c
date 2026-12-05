@@ -108,22 +108,23 @@ void shuusaku_draw_text(const char *_text)
 	uint16_t y = mem_get_sysvar16(mes_sysvar16_text_cursor_y);
 
 	while (*text) {
-		// '％' = newline
-		if (text[0] == 0x81 && text[1] == 0x93) {
-			text += 2;
+		int ch = 0;
+		bool zenkaku = SJIS_2BYTE(*text);
+		const uint8_t *next = (const uint8_t*)sjis_char2unicode((const char*)text, &ch);
+		// '％' (U+FF05) = newline (encoding-aware: CP932 0x81 0x93, CP936 0xA3 0xA5, UTF-8 EF BC 85)
+		if (ch == 0xFF05) {
+			text = next;
 			x = start_x;
 			y += line_space;
 			continue;
 		}
-		int ch;
-		bool zenkaku = SJIS_2BYTE(*text);
 		uint16_t char_space = zenkaku ? 2 : 1;
 		if (x + char_space > end_x) {
 			x = start_x;
 			y += line_space;
 		}
 
-		text = (const uint8_t*)sjis_char2unicode((const char*)text, &ch);
+		text = next;
 		gfx_text_draw_glyph(x * 8, y, surface, ch);
 		x += char_space;
 	}
@@ -386,10 +387,12 @@ static void load_image(const char *name, unsigned i, unsigned x_off, unsigned y_
 	cg->metrics.x -= x_off;
 	cg->metrics.y -= y_off;
 
-	if (cg->palette && vm_flag_is_on(FLAG_LOAD_PALETTE)) {
-		memcpy(memory.palette, cg->palette, 256 * 4);
-	} else {
-		memcpy(extra_palette, cg->palette, sizeof(extra_palette));
+	if (cg->palette) {
+		if (vm_flag_is_on(FLAG_LOAD_PALETTE)) {
+			memcpy(memory.palette, cg->palette, 256 * 4);
+		} else {
+			memcpy(extra_palette, cg->palette, sizeof(extra_palette));
+		}
 	}
 
 	mem_set_sysvar16(mes_sysvar16_cg_x, cg->metrics.x / 8);
@@ -756,6 +759,7 @@ struct movie {
 	unsigned nr_frames;
 	unsigned w, h;
 	uint8_t *frame[100];
+	const uint8_t *end;
 };
 
 #define MOVIE_X 56
@@ -787,28 +791,51 @@ static void movie_draw_frame(struct movie *mov, unsigned frame)
 {
 	SDL_Surface *dst_s = gfx_get_surface(0);
 	uint8_t *src = mov->frame[frame];
-	uint8_t *dst_base = dst_s->pixels + MOVIE_Y * dst_s->pitch + MOVIE_X;
+	uint8_t *surf_start = (uint8_t*)dst_s->pixels;
+	uint8_t *surf_end = surf_start + (size_t)dst_s->h * dst_s->pitch;
+	uint8_t *dst_base = surf_start + MOVIE_Y * dst_s->pitch + MOVIE_X;
 
-	for (int row = 0; row < mov->h; row++) {
-		uint8_t *dst = dst_base + row * dst_s->pitch;
-		for (int col = 0; col < mov->w;) {
+	for (unsigned row = 0; row < mov->h; row++) {
+		uint8_t *dst = dst_base + (size_t)row * dst_s->pitch;
+		for (unsigned col = 0; col < mov->w;) {
+			if (unlikely(src >= mov->end)) {
+				WARNING("Truncated movie frame %u", frame);
+				goto done;
+			}
 			uint8_t b = *src++;
 			if (b & 0x80) {
+				if (unlikely(src >= mov->end)) {
+					WARNING("Truncated movie frame %u", frame);
+					goto done;
+				}
 				uint8_t *copy_src = decode_offset(dst, dst_s->pitch, b);
 				unsigned len = *src++ + 2;
 				for (unsigned i = 0; i < len; i++, col++) {
-					assert(col < mov->w);
-					*dst++ = *copy_src++;
+					if (unlikely(col >= mov->w)) {
+						WARNING("Movie frame %u row overflow (RLE)", frame);
+						break;
+					}
+					if (unlikely(copy_src < surf_start || copy_src >= surf_end)) {
+						WARNING("Movie frame %u back-reference OOB", frame);
+						*dst++ = 0;
+						copy_src++;
+					} else {
+						*dst++ = *copy_src++;
+					}
 				}
 			} else {
 				// literal bytes
 				for (unsigned i = 0; i < b; i++, col++) {
-					assert(col < mov->w);
+					if (unlikely(col >= mov->w || src >= mov->end)) {
+						WARNING("Movie frame %u row overflow (literal)", frame);
+						break;
+					}
 					*dst++ = *src++;
 				}
 			}
 		}
 	}
+done:
 	gfx_dirty(0, MOVIE_X, MOVIE_Y, mov->w, mov->h);
 }
 
@@ -825,21 +852,30 @@ void shuusaku_play_movie(const char *name)
 		goto invalid_movie;
 
 	// read header
-	struct movie mov;
+	struct movie mov = {0};
 	mov.nr_frames = le_get32(file->data, 0);
 	mov.w = le_get16(file->data, 4);
 	mov.h = le_get16(file->data, 6);
+	mov.end = file->data + file->size;
 
 	// validate header params
-	if (mov.nr_frames > 100)
+	if (mov.nr_frames == 0 || mov.nr_frames > 100)
 		goto invalid_movie;
-	if (MOVIE_X + mov.w > 640 || MOVIE_Y + mov.h > 480)
+	if (mov.w == 0 || mov.h == 0 || MOVIE_X + mov.w > 640 || MOVIE_Y + mov.h > 480)
+		goto invalid_movie;
+
+	size_t hdr_size = 8 + (size_t)mov.nr_frames * 4 + 708;
+	if (hdr_size > file->size)
 		goto invalid_movie;
 
 	// read frame offsets
-	uint8_t *data = file->data + 8 + mov.nr_frames * 4 + 708;
+	uint8_t *data = file->data + hdr_size;
+	size_t data_size = file->size - hdr_size;
 	for (unsigned i = 0; i < mov.nr_frames; i++) {
-		mov.frame[i] = data + le_get32(file->data, 8 + i * 4);
+		uint32_t off = le_get32(file->data, 8 + i * 4);
+		if ((size_t)off >= data_size)
+			goto invalid_movie;
+		mov.frame[i] = data + off;
 	}
 
 	// read/load palette

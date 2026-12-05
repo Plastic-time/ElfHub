@@ -111,12 +111,41 @@ object ElfRuntimeUtils {
         val systemCandidates = arrayOf(
             "/system/fonts/NotoSansCJK-Regular.ttc",
             "/system/fonts/NotoSerifCJK-Regular.ttc",
-            "/system/fonts/DroidSansFallback.ttf",
-            "/system/fonts/Roboto-Regular.ttf"
+            "/system/fonts/NotoSansSC-Regular.otf",
+            "/system/fonts/NotoSansHans-Regular.otf",
+            "/system/fonts/NotoSansJP-Regular.otf",
+            "/system/fonts/SEC-NotoSansCJK-Regular.ttc",
+            "/system/fonts/MiSans-Regular.ttf",
+            "/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+            "/system/fonts/SysSans-Hans-Regular.ttf",
+            "/system/fonts/OPPOSans-Regular.ttf",
+            "/system/fonts/DroidSansFallback.ttf"
         )
         for (path in systemCandidates) {
             if (File(path).isFile) return path
         }
+        val sysFontsDir = File("/system/fonts")
+        if (sysFontsDir.isDirectory) {
+            val scanned = sysFontsDir.listFiles()
+                ?.asSequence()
+                ?.filter { f ->
+                    if (!f.isFile) return@filter false
+                    val name = f.name
+                    val low = name.lowercase(Locale.ROOT)
+                    val extOk = low.endsWith(".ttf") || low.endsWith(".otf") || low.endsWith(".ttc")
+                    extOk && (
+                        low.contains("cjk") ||
+                            low.contains("hans") ||
+                            low.contains("fallback") ||
+                            name.contains("SC")
+                        )
+                }
+                ?.sortedBy { it.name }
+                ?.firstOrNull()
+            if (scanned != null) return scanned.absolutePath
+        }
+        val roboto = File("/system/fonts/Roboto-Regular.ttf")
+        if (roboto.isFile) return roboto.absolutePath
         return ""
     }
 

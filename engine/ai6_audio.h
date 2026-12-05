@@ -12,6 +12,7 @@ Ai6Audio *ai6_audio_create(int headless);
 void      ai6_audio_destroy(Ai6Audio *a);
 
 void ai6_audio_set_archives(Ai6Audio *a, Ai6Archive *music, Ai6Archive *effect, Ai6Archive *voice);
+void ai6_audio_set_zip_overlay(Ai6Audio *a, Ai6ZipOverlay *zip);
 void ai6_audio_set_volumes(Ai6Audio *a, int bgm_vol, int se_vol, int voice_vol);
 void ai6_audio_set_enables(Ai6Audio *a, int bgm_on, int se_on, int voice_on);
 

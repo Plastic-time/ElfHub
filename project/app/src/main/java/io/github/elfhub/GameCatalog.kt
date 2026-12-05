@@ -97,15 +97,26 @@ object GameCatalog {
                 "biniku_gaiden",
                 "biniku gaiden",
                 "biniku bangai",
+                "biniku fd",
+                "biniku_fd",
                 "ritsuko no tameiki",
                 "yuki no kaori",
                 "媚肉の香り 番外編",
                 "媚肉の香り番外編",
+                "媚肉の香りfd",
+                "媚肉の香り fd",
                 "律子の溜息",
                 "由紀の香り",
                 "媚肉之香番外篇",
                 "媚肉之香 番外篇",
                 "媚肉之香 番外编",
+                "媚肉之香 番外",
+                "媚肉之香番外",
+                "媚肉之香fd",
+                "媚肉之香 fd",
+                "媚肉之香外传",
+                "媚肉番外",
+                "媚肉番外篇",
                 "律子之叹",
                 "由纪之香",
                 "ネイキッド"
@@ -130,6 +141,7 @@ object GameCatalog {
                 "bokunokanojowagatenkei",
                 "gatenkei",
                 "ボクの彼女はガテン系",
+                "彼女がした事、僕がされた事",
                 "ボクの妻がアイツに寝取られました",
                 "巨乳妻完全捕獲計画",
                 "民工女友",
@@ -256,7 +268,9 @@ object GameCatalog {
                 "河原崎家の一族2",
                 "河原崎家の一族 2",
                 "河原崎家一族2",
-                "河原崎家的一族2"
+                "河原崎家一族 2",
+                "河原崎家的一族2",
+                "河原崎家的一族 2"
             ),
             accentColor = 0xFF8F3241.toInt()
         ),
@@ -820,7 +834,7 @@ object GameCatalog {
             titleJa = "勝　あしたの雪之丞２",
             year = 2002,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "yukinojou2",
             width = 640,
             height = 480,
             coverResName = "cover_yukinojou2",
@@ -833,9 +847,13 @@ object GameCatalog {
                 "yukinojou2",
                 "勝 あしたの雪之丞2",
                 "勝　あしたの雪之丞2",
+                "勝あしたの雪之丞2",
                 "あしたの雪之丞2",
+                "あしたの雪之丞 2",
                 "胜 明日的雪之丞2",
-                "明日的雪之丞2"
+                "胜明日的雪之丞2",
+                "明日的雪之丞2",
+                "明日的雪之丞 2"
             ),
             accentColor = 0xFFB03D57.toInt()
         ),
@@ -869,7 +887,7 @@ object GameCatalog {
             titleJa = "エルフオールスターズ脱衣雀2",
             year = 2001,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "datsuijan2",
             width = 640,
             height = 480,
             coverResName = "cover_datsuijan2",
@@ -894,7 +912,7 @@ object GameCatalog {
             titleJa = "WORDS・WORTH",
             year = 1993,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "words_worth",
             width = 640,
             height = 480,
             coverResName = "cover_words_worth",
@@ -905,6 +923,7 @@ object GameCatalog {
                 "words worth",
                 "wordsworth",
                 "ワーズ・ワース",
+                "ワーズワース",
                 "光与影的传说",
                 "光與影的傳說"
             ),
@@ -917,7 +936,7 @@ object GameCatalog {
             titleJa = "Words Worth",
             year = 1993,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "words_worth",
             width = 640,
             height = 480,
             coverResName = "cover_words_worth_classic",
@@ -928,7 +947,12 @@ object GameCatalog {
                 "words_worth_classic",
                 "words worth 99",
                 "words worth 1999",
-                "wordsworth99"
+                "words worth 1993",
+                "words worth win95",
+                "wordsworth win95",
+                "wordsworth99",
+                "ワーズ・ワース win95",
+                "ワーズ・ワース 1993"
             ),
             accentColor = 0xFFAC152A.toInt()
         ),
@@ -939,7 +963,7 @@ object GameCatalog {
             titleJa = "ドラゴンナイト4",
             year = 1994,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "dragon_knight4",
             width = 640,
             height = 480,
             coverResName = "cover_dragon_knight4",
@@ -965,7 +989,7 @@ object GameCatalog {
             titleJa = "リフレインブルー",
             year = 1999,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "refrain_blue",
             width = 640,
             height = 480,
             coverResName = "cover_refrain_blue",
@@ -988,7 +1012,7 @@ object GameCatalog {
             titleJa = "百鬼 ～淫黙された廃墟～",
             year = 2002,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "hyakki",
             width = 640,
             height = 480,
             coverResName = "cover_hyakki",
@@ -1012,7 +1036,7 @@ object GameCatalog {
             titleJa = "らいむいろ戦奇譚 ～明治日本、乙女防人ス。～",
             year = 2002,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "raimuiro_senkitan",
             width = 640,
             height = 480,
             coverResName = "cover_raimuiro_senkitan",
@@ -1035,7 +1059,7 @@ object GameCatalog {
             titleJa = "ELLE",
             year = 1991,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "elle",
             width = 640,
             height = 480,
             coverResName = "cover_elle",
@@ -1057,7 +1081,7 @@ object GameCatalog {
             titleJa = "盗作",
             year = 1995,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "tousaku",
             width = 640,
             height = 480,
             coverResName = "cover_tousaku",
@@ -1077,7 +1101,7 @@ object GameCatalog {
             titleJa = "同臭生",
             year = 1999,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "doushuusei",
             width = 640,
             height = 480,
             coverResName = "cover_doushuusei",
@@ -1097,7 +1121,7 @@ object GameCatalog {
             titleJa = "禿作",
             year = 2001,
             engine = ElfEngine.AI5WIN,
-            ai5GameId = null,
+            ai5GameId = "hagesaku",
             width = 640,
             height = 480,
             coverResName = "cover_hagesaku",
@@ -1220,9 +1244,37 @@ object GameCatalog {
         "game", "data", "bin", "files", "install", "disc", "disc1", "cd", "cd1", "dvd", "win", "windows", "app"
     )
 
+    private val ARCHIVE_EXTENSIONS = setOf(
+        "zip", "rar", "7z", "iso", "mdf", "bin", "img", "tar", "gz", "xz", "bz2", "zst", "cab", "part", "tmp"
+    )
+
+    private val FRANCHISE_FAMILIES: List<Set<String>> = listOf(
+        setOf("biniku", "biniku_gaiden"),
+        setOf("gatenkei", "maro1", "maro2", "maro3"),
+        setOf("words_worth", "words_worth_classic"),
+        setOf("doukyuusei", "doukyuusei2", "doushuusei"),
+        setOf("kakyuusei", "kakyuusei2"),
+        setOf("kawarazakike", "kawarazakike2"),
+        setOf("yukinojou", "yukinojou2"),
+        setOf("datsuijan", "datsuijan2", "datsuijan3"),
+        setOf("elf_wonderland", "elf_wonderland2"),
+        setOf("isaku", "shuusaku", "kisaku", "tousaku", "hagesaku"),
+        setOf("raimuiro_senkitan", "raimuiro_jankitan", "raimuiro_ryuukitan_x")
+    )
+
+    private val FD_WORD_REGEX = Regex("(^|[^a-z0-9])fd([^a-z0-9]|$)")
+
     fun findById(id: String): ElfCatalogEntry? = byId[id.trim().lowercase(Locale.ROOT)]
 
     fun findByGalGamesId(galGamesId: Int): ElfCatalogEntry? = byGalGamesId[galGamesId]
+
+    fun isSameFranchise(idA: String, idB: String): Boolean {
+        val a = idA.trim().lowercase(Locale.ROOT)
+        val b = idB.trim().lowercase(Locale.ROOT)
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b) return true
+        return FRANCHISE_FAMILIES.any { a in it && b in it }
+    }
 
     /**
      * Detects whether [gameDir] itself is an AI6WIN or AI5WIN Elf game root by inspecting
@@ -1278,12 +1330,12 @@ object GameCatalog {
     /**
      * Matches a local game directory against all 44 Elf catalog entries using INI `TITLE=`/`NAME=`
      * metadata, embedded PE executable title strings, structural fingerprints, engine consistency,
-     * and normalized keyword scoring.
+     * archive/folder hints, and normalized keyword scoring.
      */
-    fun matchDirectory(gameDir: File): ElfCatalogEntry? {
+    fun matchDirectory(gameDir: File, hints: List<String> = emptyList()): ElfCatalogEntry? {
         val scanDir = resolveEffectiveGameDir(gameDir)
         val detectedEngine = detectEngine(scanDir)
-        return matchDirectoryInternal(gameDir, detectedEngine)
+        return matchDirectoryInternal(gameDir, detectedEngine, hints)
     }
 
     /**
@@ -1293,7 +1345,7 @@ object GameCatalog {
     fun matchHintName(hintName: String?, detectedEngine: ElfEngine? = null): ElfCatalogEntry? {
         val raw = hintName?.trim().orEmpty()
         if (raw.isEmpty()) return null
-        val stem = raw.substringBeforeLast('.').ifBlank { raw }
+        val stem = stripArchiveExtension(raw)
         val corpus = normalizeForMatch(stem)
         if (corpus.isEmpty()) return null
         return scoreCorpus(corpus, emptyList(), detectedEngine)
@@ -1420,7 +1472,42 @@ object GameCatalog {
         }
     }
 
-    private fun matchDirectoryInternal(gameDir: File, detectedEngine: ElfEngine?): ElfCatalogEntry? {
+    private fun stripArchiveExtension(raw: String): String {
+        var cur = raw.trim()
+        while (true) {
+            val dot = cur.lastIndexOf('.')
+            if (dot <= 0 || dot >= cur.length - 1) break
+            val ext = cur.substring(dot + 1).lowercase(Locale.ROOT)
+            if (ext in ARCHIVE_EXTENSIONS) {
+                cur = cur.substring(0, dot).trim()
+            } else {
+                break
+            }
+        }
+        return cur.ifBlank { raw.trim() }
+    }
+
+    private fun hasBinikuGaidenIndicator(normalizedText: String): Boolean {
+        if (normalizedText.isEmpty()) return false
+        return normalizedText.contains("番外") ||
+            containsAsciiKeyword(normalizedText, "gaiden") ||
+            containsAsciiKeyword(normalizedText, "bangai") ||
+            normalizedText.contains("律子") ||
+            normalizedText.contains("由纪") ||
+            normalizedText.contains("由紀") ||
+            normalizedText.contains("ネイキッド") ||
+            containsAsciiKeyword(normalizedText, "ritsuko") ||
+            containsAsciiKeyword(normalizedText, "tameiki") ||
+            normalizedText.contains("外传") ||
+            normalizedText.contains("外傳") ||
+            FD_WORD_REGEX.containsMatchIn(normalizedText)
+    }
+
+    private fun matchDirectoryInternal(
+        gameDir: File,
+        detectedEngine: ElfEngine?,
+        hints: List<String>
+    ): ElfCatalogEntry? {
         val scanDir = resolveEffectiveGameDir(gameDir)
         val topFiles = scanDir.listFiles()?.filter { it.isFile }.orEmpty()
 
@@ -1433,16 +1520,29 @@ object GameCatalog {
             }
         }
 
-        // Exact structural fingerprints (unique per-game configs / patch overlays).
+        val normalizedHints = hints.mapNotNull { h ->
+            val cleaned = normalizeForMatch(stripArchiveExtension(h))
+            cleaned.takeIf { it.isNotEmpty() }
+        }
+        val preCheckText = buildList {
+            if (!gameDir.name.startsWith(".import_")) add(normalizeForMatch(gameDir.name))
+            if (scanDir != gameDir && !scanDir.name.startsWith(".import_")) add(normalizeForMatch(scanDir.name))
+            iniTitles.forEach { add(normalizeForMatch(it)) }
+            addAll(normalizedHints)
+        }.joinToString(" | ")
+        val gaidenIndicated = hasBinikuGaidenIndicator(preCheckText)
+
+        // Exact structural fingerprints (unique per-game configs / unique base VSDs).
         val fileNamesLower = topFiles.map { it.name.lowercase(Locale.ROOT) }.toSet()
         if ("syuusaku.ini" in fileNamesLower) return byId["shuusaku"]
         if ("ai5eng.ini" in fileNamesLower) return byId["yuno"]
         if ("event.arc" in fileNamesLower && "every.arc" in fileNamesLower && "ai5win.ini" in fileNamesLower) {
             return byId["kakyuusei"]
         }
-        if ("xermaoarchive.bin" in fileNamesLower ||
-            ("ev98a_l.vsd" in fileNamesLower && "ev98a_r.vsd" in fileNamesLower) ||
-            ("ev132a.vsd" in fileNamesLower && "ai6win.exe" in fileNamesLower)
+        if (!gaidenIndicated && (
+                ("ev98a_l.vsd" in fileNamesLower && "ev98a_r.vsd" in fileNamesLower) ||
+                    ("ev132a.vsd" in fileNamesLower && "ai6win.exe" in fileNamesLower)
+                )
         ) {
             return byId["biniku"]
         }
@@ -1454,7 +1554,7 @@ object GameCatalog {
             addAll(exeTitles)
         }.toList()
 
-        // 2. Build normalized search corpus from INI/EXE titles, folder name, and filenames.
+        // 2. Build normalized search corpus from INI/EXE titles, folder name, archive/folder hints, and filenames.
         val corpusParts = mutableListOf<String>()
         authoritativeTitles.forEach { corpusParts += normalizeForMatch(it) }
         if (!gameDir.name.startsWith(".import_")) {
@@ -1469,6 +1569,7 @@ object GameCatalog {
         if (scanDir != gameDir && !scanDir.name.startsWith(".import_")) {
             corpusParts += normalizeForMatch(scanDir.name)
         }
+        corpusParts.addAll(normalizedHints)
         topFiles.forEach { file ->
             val lower = file.name.lowercase(Locale.ROOT)
             if (lower.endsWith(".exe") || lower.endsWith(".ini") ||
@@ -1496,6 +1597,21 @@ object GameCatalog {
         normalizedTitleCorpus: List<String>,
         detectedEngine: ElfEngine?
     ): ElfCatalogEntry? {
+        val compactCorpus = fullCorpus.replace(" ", "")
+        val hasBinikuContext = containsAsciiKeyword(fullCorpus, "biniku") ||
+            fullCorpus.contains("媚肉") ||
+            fullCorpus.contains("meirou")
+        val hasGaidenIndicator = hasBinikuGaidenIndicator(fullCorpus)
+        val hasWordsWorthContext = containsAsciiKeyword(fullCorpus, "words worth") ||
+            containsAsciiKeyword(fullCorpus, "wordsworth") ||
+            fullCorpus.contains("ワーズ・ワース") ||
+            fullCorpus.contains("ワーズワース")
+        val hasClassicEditionHint = containsAsciiKeyword(fullCorpus, "classic") ||
+            containsAsciiKeyword(fullCorpus, "win95") ||
+            containsAsciiKeyword(fullCorpus, "1993") ||
+            containsAsciiKeyword(fullCorpus, "1999") ||
+            containsAsciiKeyword(fullCorpus, "99")
+
         var bestEntry: ElfCatalogEntry? = null
         var bestScore = 0
 
@@ -1503,7 +1619,7 @@ object GameCatalog {
             var score = 0
             var matchedAny = false
 
-            // Check authoritative INI/EXE titles first for exact/substring match.
+            // Check authoritative INI/EXE titles first for exact match.
             for (titleNorm in normalizedTitleCorpus) {
                 val jaNorm = normalizeForMatch(entry.titleJa)
                 val zhNorm = normalizeForMatch(entry.titleZh)
@@ -1513,8 +1629,9 @@ object GameCatalog {
                 }
             }
 
-            // Score all curated keywords (longer & more specific tokens outrank base substrings).
+            // Score all curated keywords plus normalized catalog slug ID.
             val candidates = buildList {
+                add(entry.id)
                 add(entry.titleJa)
                 add(entry.titleZh)
                 addAll(entry.matchKeywords)
@@ -1522,13 +1639,25 @@ object GameCatalog {
             for (rawKw in candidates) {
                 val kw = normalizeForMatch(rawKw)
                 if (kw.length < 2) continue
-                if (containsKeyword(fullCorpus, kw)) {
+                if (containsKeyword(fullCorpus, compactCorpus, kw)) {
                     matchedAny = true
                     val kwScore = kw.length * 12 + if (kw.any { it.isDigit() }) 24 else 0
                     if (kwScore > score) {
                         score = kwScore
                     }
                 }
+            }
+
+            // Fan-disc / spin-off disambiguation: biniku_gaiden frequently inherits base biniku's
+            // AI6WIN.exe & id.ini title; when gaiden indicators appear in corpus/hints, ensure
+            // biniku_gaiden decisively outranks base biniku's exact EXE title score.
+            if (entry.id == "biniku_gaiden" && hasGaidenIndicator && (matchedAny || hasBinikuContext)) {
+                matchedAny = true
+                score = maxOf(score, 1200)
+            }
+            if (entry.id == "words_worth_classic" && hasWordsWorthContext && hasClassicEditionHint) {
+                matchedAny = true
+                score = maxOf(score, 900)
             }
 
             if (!matchedAny) continue
@@ -1547,35 +1676,58 @@ object GameCatalog {
         return if (bestScore > 0) bestEntry else null
     }
 
-    /**
-     * Checks whether [corpus] contains [kw]. Pure ASCII keywords shorter than 5 chars require
-     * word boundaries (so e.g. "elle" doesn't falsely match "installer" or "shell").
-     */
-    private fun containsKeyword(corpus: String, kw: String): Boolean {
-        val isShortAscii = kw.length <= 5 && kw.all { it.code < 128 }
-        if (!isShortAscii) return corpus.contains(kw)
+    private fun isAsciiWordChar(ch: Char): Boolean =
+        ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9'
+
+    private fun containsAsciiKeyword(corpus: String, kw: String): Boolean {
         var start = 0
         while (true) {
             val idx = corpus.indexOf(kw, start)
             if (idx < 0) return false
-            val beforeOk = idx == 0 || !corpus[idx - 1].isLetterOrDigit()
+            val beforeOk = idx == 0 || !isAsciiWordChar(corpus[idx - 1])
             val afterIdx = idx + kw.length
-            val afterOk = afterIdx >= corpus.length || !corpus[afterIdx].isLetterOrDigit()
+            val afterOk = afterIdx >= corpus.length || !isAsciiWordChar(corpus[afterIdx])
             if (beforeOk && afterOk) return true
             start = idx + 1
         }
     }
 
     /**
-     * Normalizes full-width ASCII/digits, Roman numerals (`Ⅹ`->`x`), and repeated whitespace
-     * for reliable cross-locale title matching.
+     * Checks whether [corpus] contains [kw]. ALL pure-ASCII keywords require ASCII word boundaries
+     * (so e.g. "classmates" never matches "underclassmates" and "elle" never matches "installer").
+     * CJK / mixed-script keywords also support whitespace-stripped matching so spaced titles like
+     * "あしたの雪之丞 2" or "河原崎家の一族 2" match cleanly.
+     */
+    private fun containsKeyword(corpus: String, compactCorpus: String, kw: String): Boolean {
+        val isPureAscii = kw.all { it.code < 128 }
+        if (isPureAscii) {
+            return containsAsciiKeyword(corpus, kw)
+        }
+        if (corpus.contains(kw)) return true
+        val compactKw = kw.replace(" ", "")
+        if (compactKw.length >= 2 && compactKw != kw && compactCorpus.contains(compactKw)) {
+            return true
+        }
+        // Also match when corpus has extra spaces between CJK and digits (e.g. "あしたの雪之丞 2" vs "あしたの雪之丞2")
+        if (compactKw.length >= 2 && compactCorpus.contains(compactKw)) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Normalizes full-width ASCII/digits, `_` / `-` separators, Roman numerals (`Ⅹ`->`x`),
+     * and repeated whitespace for reliable cross-locale title matching.
      */
     private fun normalizeForMatch(raw: String): String {
         val sb = StringBuilder(raw.length)
         for (ch in raw) {
             val mapped = when (ch) {
-                in '\uFF01'..'\uFF5E' -> (ch.code - 0xFEE0).toChar()
-                '\u3000' -> ' '
+                in '\uFF01'..'\uFF5E' -> {
+                    val ascii = (ch.code - 0xFEE0).toChar()
+                    if (ascii == '_' || ascii == '-') ' ' else ascii
+                }
+                '_', '-', '\u3000' -> ' '
                 'Ⅹ', 'ⅹ' -> 'x'
                 'Ⅱ', 'ⅱ' -> '2'
                 'Ⅲ', 'ⅲ' -> '3'
@@ -1625,20 +1777,38 @@ object GameCatalog {
             val lower = file.name.lowercase(Locale.ROOT)
             lower.endsWith(".exe") && file.length() in 32_768L..(4L * 1024L * 1024L) &&
                 (lower.startsWith("ai6") || lower.startsWith("ai5") || lower == "menu.exe")
-        }.take(2)
+        }.sortedWith(
+            compareBy<File> { file ->
+                val lower = file.name.lowercase(Locale.ROOT)
+                when {
+                    lower.startsWith("ai6win") || lower.startsWith("ai5win") || lower.startsWith("ai5eng") -> 0
+                    lower.startsWith("ai6") || lower.startsWith("ai5") -> 1
+                    else -> 2
+                }
+            }.thenBy { it.name.lowercase(Locale.ROOT) }
+        ).take(4)
         if (exes.isEmpty()) return emptyList()
 
-        val marker = "Software\\elf".toByteArray(Charsets.UTF_16LE)
+        fun isUsefulExeTitle(s: String): Boolean {
+            if (s.length < 2) return false
+            val low = s.lowercase(Locale.ROOT)
+            if (low.contains("software\\elf") || low.contains("software/elf")) return false
+            if (low.endsWith(".dll") || low.endsWith(".exe") || low.endsWith(".ini")) return false
+            if (s.any { it.code >= 0x3000 }) return true
+            val asciiLetters = s.count { it in 'A'..'Z' || it in 'a'..'z' }
+            return asciiLetters >= 3 && '\\' !in s && '/' !in s
+        }
+
         val out = LinkedHashSet<String>()
         for (exe in exes) {
             val bytes = runCatching { exe.readBytes() }.getOrNull() ?: continue
-            val idx = indexOfBytes(bytes, marker)
+            val idx = indexOfUtf16LeIgnoreCase(bytes, "Software\\elf")
             if (idx < 0) continue
-            // Inspect a 512-byte window around `Software\elf` for length-prefixed/null-separated UTF-16LE strings.
-            val start = (idx - 256).coerceAtLeast(0) and 1.inv()
-            val end = (idx + 256).coerceAtMost(bytes.size) and 1.inv()
+            // Inspect a 512-byte window around `Software\elf`, keeping UTF-16LE parity aligned to `idx`.
+            var p = (idx - 256).coerceAtLeast(0)
+            if (((idx - p) and 1) != 0) p++
+            val end = (idx + 256).coerceAtMost(bytes.size)
             val sb = StringBuilder()
-            var p = start
             while (p + 1 < end) {
                 val ch = ((bytes[p].toInt() and 0xFF) or ((bytes[p + 1].toInt() and 0xFF) shl 8)).toChar()
                 p += 2
@@ -1649,7 +1819,7 @@ object GameCatalog {
                 } else {
                     if (sb.length >= 2) {
                         val s = sb.toString().trim()
-                        if (s.any { it.code >= 0x3000 } || s.contains("elf", ignoreCase = true)) {
+                        if (isUsefulExeTitle(s)) {
                             out += s
                         }
                     }
@@ -1658,19 +1828,27 @@ object GameCatalog {
             }
             if (sb.length >= 2) {
                 val s = sb.toString().trim()
-                if (s.any { it.code >= 0x3000 }) out += s
+                if (isUsefulExeTitle(s)) out += s
             }
         }
         return out.toList()
     }
 
-    private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {
-        if (needle.isEmpty() || haystack.size < needle.size) return -1
-        val limit = haystack.size - needle.size
+    private fun indexOfUtf16LeIgnoreCase(haystack: ByteArray, asciiNeedle: String): Int {
+        val needleLen = asciiNeedle.length
+        val byteLen = needleLen * 2
+        if (byteLen == 0 || haystack.size < byteLen) return -1
+        val lower = asciiNeedle.lowercase(Locale.ROOT)
+        val upper = asciiNeedle.uppercase(Locale.ROOT)
+        val limit = haystack.size - byteLen
         outer@ for (i in 0..limit) {
-            if (haystack[i] != needle[0]) continue
-            for (j in 1 until needle.size) {
-                if (haystack[i + j] != needle[j]) continue@outer
+            for (j in 0 until needleLen) {
+                val lo = haystack[i + j * 2].toInt() and 0xFF
+                val hi = haystack[i + j * 2 + 1].toInt() and 0xFF
+                if (hi != 0) continue@outer
+                val cLo = lower[j].code
+                val cHi = upper[j].code
+                if (lo != cLo && lo != cHi) continue@outer
             }
             return i
         }

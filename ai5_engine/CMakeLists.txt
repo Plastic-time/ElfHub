@@ -140,6 +140,7 @@ if(ANDROID)
         _DEFAULT_SOURCE
         EMBED_TAHOMA
         AI5_DATA_DIR="."
+        $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>:NDEBUG>
     )
 
     target_compile_options(ai5_engine PRIVATE
@@ -195,6 +196,7 @@ else()
         _DEFAULT_SOURCE
         EMBED_TAHOMA
         AI5_DATA_DIR="${AI5_SRC_DIR}"
+        $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>:NDEBUG>
     )
 
     target_compile_options(ai5_engine_host PRIVATE

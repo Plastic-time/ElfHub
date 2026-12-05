@@ -33,17 +33,18 @@ sealed class InstallState {
         val text: String,
         val permille: Int?,
         val cancellable: Boolean,
+        val resumable: Boolean = false,
         val backgrounded: Boolean
     ) : InstallState()
     data class Succeeded(val targetGameId: String?, val message: String) : InstallState()
     data class Failed(val targetGameId: String?, val errorMessage: String, val passwordProtected: Boolean = false) : InstallState()
-    data class Cancelled(val targetGameId: String?) : InstallState()
+    data class Cancelled(val targetGameId: String?, val paused: Boolean = false) : InstallState()
 }
 
 /**
- * Local-only background importer for ElfHub:
- * supports ZIP / RAR / 7z (via libarchive_jni), ISO / MDF / BIN+CUE (via Iso9660Extractor),
- * and SAF extracted folders.
+ * Singleton background installer coordinating OnlineInstaller, ArchiveExtractor,
+ * Iso9660Extractor, SAF folder import, InstallForegroundService notifications,
+ * LauncherActivity's banner, and GameHubActivity's progress dialog.
  */
 object InstallManager {
     private val executor = Executors.newSingleThreadExecutor()
@@ -54,6 +55,7 @@ object InstallManager {
     var state: InstallState = InstallState.Idle
         private set
 
+    private var activePaused: AtomicBoolean? = null
     private var activeCancelled: AtomicBoolean? = null
 
     private const val IMPORT_SPACE_MARGIN_BYTES = 32L * 1024L * 1024L
@@ -97,6 +99,10 @@ object InstallManager {
         }
     }
 
+    fun pauseCurrent() {
+        activePaused?.set(true)
+    }
+
     fun cancelCurrent() {
         activeCancelled?.set(true)
     }
@@ -104,6 +110,120 @@ object InstallManager {
     fun consumeTerminalState() {
         if (state !is InstallState.Installing) {
             publish(InstallState.Idle)
+        }
+    }
+
+    fun startOnlineInstall(context: Context, gameId: String) {
+        if (state is InstallState.Installing) return
+        val appCtx = context.applicationContext
+        val lctx = AppSettings.wrapThemeContext(appCtx)
+        if (ElfRuntimeUtils.isGameProcessRunning(appCtx) && AppSettings.getRunningGameId(appCtx) == gameId) {
+            mainHandler.post {
+                Toast.makeText(
+                    lctx,
+                    GamepadBridge.tr(
+                        lctx,
+                        "该游戏正在后台运行，请先退出游戏后再重新安装",
+                        "このゲームは実行中です。再インストール前にゲームを終了してください",
+                        "This game is currently running. Please exit the game before reinstalling."
+                    ),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
+        val entry = ElfRuntimeUtils.entryFor(lctx, gameId)
+        val title = "${lctx.getString(R.string.notif_title_base_online)} · ${entry.localizedTitle(lctx)}"
+        val initialText = lctx.getString(R.string.online_fetching_manifest)
+
+        val paused = AtomicBoolean(false)
+        val cancelled = AtomicBoolean(false)
+        activePaused = paused
+        activeCancelled = cancelled
+
+        InstallForegroundService.pauseCallback = { paused.set(true) }
+        InstallForegroundService.cancelCallback = { cancelled.set(true) }
+        InstallForegroundService.startSession(
+            context = appCtx,
+            title = title,
+            initialText = initialText,
+            initialPermille = null,
+            isCancellable = true,
+            isResumable = true,
+            targetGameId = gameId
+        )
+
+        publish(
+            InstallState.Installing(
+                targetGameId = gameId,
+                title = title,
+                text = initialText,
+                permille = null,
+                cancellable = true,
+                resumable = true,
+                backgrounded = false
+            )
+        )
+
+        executor.execute {
+            try {
+                OnlineInstaller.installGame(appCtx, gameId, paused, cancelled) { p ->
+                    val permille = if (p.totalBytes > 0L) {
+                        ((p.doneBytes * 1000L) / p.totalBytes).toInt().coerceIn(0, 1000)
+                    } else 0
+                    val doneMb = (p.doneBytes / (1024L * 1024L)).toInt()
+                    val totalMb = (p.totalBytes / (1024L * 1024L)).toInt().coerceAtLeast(1)
+                    val phaseLabel = when (p.phase) {
+                        "verify" -> GamepadBridge.tr(lctx, "校验中", "検証中", "Verifying")
+                        "extract" -> GamepadBridge.tr(lctx, "解压中", "展開中", "Extracting")
+                        "skip" -> GamepadBridge.tr(lctx, "已校验", "検証済", "Verified")
+                        else -> OnlineInstaller.formatSpeed(p.speedBps)
+                    }
+                    val pct = permille / 10
+                    val msg = lctx.getString(
+                        R.string.online_base_download_progress,
+                        p.fileIndex, p.fileCount, pct, phaseLabel, doneMb, totalMb, p.currentFile
+                    )
+                    InstallForegroundService.updateProgress(
+                        context = appCtx,
+                        text = msg,
+                        newPermille = permille,
+                        isCancellable = true,
+                        isResumable = true
+                    )
+                    val bg = (state as? InstallState.Installing)?.backgrounded == true
+                    publish(
+                        InstallState.Installing(
+                            targetGameId = gameId,
+                            title = title,
+                            text = msg,
+                            permille = permille,
+                            cancellable = true,
+                            resumable = true,
+                            backgrounded = bg
+                        )
+                    )
+                }
+                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                InstallForegroundService.finishSessionSucceeded(appCtx, postResultNotification = wasBackgrounded || listeners.isEmpty())
+                publish(InstallState.Succeeded(gameId, lctx.getString(R.string.install_done_toast)))
+            } catch (_: InstallPausedException) {
+                InstallForegroundService.finishSessionCancelled(appCtx)
+                publish(InstallState.Cancelled(gameId, paused = true))
+            } catch (_: InstallCancelledException) {
+                InstallForegroundService.finishSessionCancelled(appCtx)
+                publish(InstallState.Cancelled(gameId, paused = false))
+            } catch (e: Exception) {
+                val errMsg = e.message ?: "unknown"
+                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
+                publish(InstallState.Failed(gameId, errMsg))
+            } finally {
+                activePaused = null
+                activeCancelled = null
+                InstallForegroundService.pauseCallback = null
+                InstallForegroundService.cancelCallback = null
+            }
         }
     }
 
@@ -120,8 +240,10 @@ object InstallManager {
         val initialText = lctx.getString(R.string.import_extracting)
 
         val cancelled = AtomicBoolean(false)
+        activePaused = null
         activeCancelled = cancelled
 
+        InstallForegroundService.pauseCallback = null
         InstallForegroundService.cancelCallback = { cancelled.set(true) }
         InstallForegroundService.startSession(
             context = appCtx,
@@ -129,6 +251,7 @@ object InstallManager {
             initialText = initialText,
             initialPermille = null,
             isCancellable = true,
+            isResumable = false,
             targetGameId = targetGameId
         )
 
@@ -139,6 +262,7 @@ object InstallManager {
                 text = initialText,
                 permille = null,
                 cancellable = true,
+                resumable = false,
                 backgrounded = false
             )
         )
@@ -154,7 +278,8 @@ object InstallManager {
                         context = appCtx,
                         text = msg,
                         newPermille = null,
-                        isCancellable = true
+                        isCancellable = true,
+                        isResumable = false
                     )
                     val bg = (state as? InstallState.Installing)?.backgrounded == true
                     publish(
@@ -164,24 +289,36 @@ object InstallManager {
                             text = msg,
                             permille = null,
                             cancellable = true,
+                            resumable = false,
                             backgrounded = bg
                         )
                     )
                 }
 
                 val displayName = ArchiveExtractor.querySafDisplayName(appCtx, uri)
-                val treatAsDisc = Iso9660Extractor.isIsoOrMdfUri(appCtx, uri) ||
-                    (Iso9660Extractor.isDiscImageName(displayName) && Iso9660Extractor.isIsoOrMdfUri(appCtx, uri))
+                val treatAsDisc = Iso9660Extractor.isDiscImageName(displayName) ||
+                    Iso9660Extractor.isIsoOrMdfUri(appCtx, uri)
 
+                var usedDiscExtractor = false
                 if (treatAsDisc) {
-                    Iso9660Extractor.extractUriToDirectory(
-                        context = appCtx,
-                        uri = uri,
-                        outDir = staging,
-                        checkCancelled = { if (cancelled.get()) throw InstallCancelledException() },
-                        onProgress = emitExtractProgress
-                    )
-                } else {
+                    try {
+                        Iso9660Extractor.extractUriToDirectory(
+                            context = appCtx,
+                            uri = uri,
+                            outDir = staging,
+                            checkCancelled = { if (cancelled.get()) throw InstallCancelledException() },
+                            onProgress = emitExtractProgress
+                        )
+                        usedDiscExtractor = true
+                    } catch (e: IOException) {
+                        val isBinFallback = displayName?.lowercase(Locale.ROOT)?.endsWith(".bin") == true &&
+                            e.message?.contains("Unsupported or invalid ISO9660", ignoreCase = true) == true
+                        if (!isBinFallback) throw e
+                        runCatching { staging.deleteRecursively() }
+                        staging.mkdirs()
+                    }
+                }
+                if (!usedDiscExtractor) {
                     val res = ArchiveExtractor.extractUriToDirectory(
                         context = appCtx,
                         uri = uri,
@@ -259,7 +396,7 @@ object InstallManager {
                 publish(InstallState.Succeeded(destId, successMsg))
             } catch (_: InstallCancelledException) {
                 InstallForegroundService.finishSessionCancelled(appCtx)
-                publish(InstallState.Cancelled(targetGameId))
+                publish(InstallState.Cancelled(targetGameId, paused = false))
             } catch (e: GameList.InstallFailureException) {
                 val errMsg = lctx.getString(e.messageRes)
                 val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
@@ -310,11 +447,20 @@ object InstallManager {
 
     private fun looksLikeElfGameFileSet(fileNames: Collection<String>): Boolean {
         val low = fileNames.map { it.lowercase(Locale.ROOT) }.toSet()
-        if ("ai6win.exe" in low || "ai5win.exe" in low || "ai6win_cn.ini" in low || "xermaoarchive.bin" in low) {
+        if ("ai6win.exe" in low || "ai6win_cn.exe" in low || "ai6win_chs.exe" in low ||
+            "ai5win.exe" in low || "ai5eng.exe" in low ||
+            "ai6win.ini" in low || "ai6win_cn.ini" in low || "ai6win_chs.ini" in low ||
+            "ai5win.ini" in low || "ai5eng.ini" in low || "syuusaku.ini" in low || "aiwin.ini" in low ||
+            "xermaoarchive.bin" in low ||
+            "mes.arc" in low || "data.arc" in low || "layer.arc" in low ||
+            "bg.arc" in low || "bgm.arc" in low || "pic.arc" in low || "start.mes" in low
+        ) {
             return true
         }
+        if ("music.arc" in low && "effect.arc" in low) return true
         return low.any {
-            it.endsWith(".arc") || it.endsWith(".mes") || it == "mes.arc" || it == "data.arc" || it == "layer.arc"
+            it.startsWith("ai6win") || it.startsWith("ai5win") || it.startsWith("ai5eng") ||
+                it.endsWith(".gpx") || it.endsWith(".gp8") || it.endsWith(".gcc")
         }
     }
 
@@ -325,7 +471,7 @@ object InstallManager {
         hints: List<String>,
         targetGameId: String?
     ): Pair<String, ElfCatalogEntry?> {
-        var matched = GameCatalog.matchDirectory(gameRoot)
+        var matched = GameCatalog.matchDirectory(gameRoot, hints)
         if (matched == null) {
             for (h in hints) {
                 val candidate = GameCatalog.matchHintName(h, detectedEngine)
@@ -336,8 +482,17 @@ object InstallManager {
             }
         }
         if (!targetGameId.isNullOrBlank()) {
-            if (ElfRuntimeUtils.isBuiltInGameId(targetGameId) && matched != null && matched.id != targetGameId) {
-                throw IOException(lctx.getString(R.string.import_wrong_game))
+            if (ElfRuntimeUtils.isBuiltInGameId(targetGameId)) {
+                val hintMatchesTarget = hints.any { h ->
+                    val c = GameCatalog.matchHintName(h, detectedEngine)
+                    c != null && (c.id == targetGameId || GameCatalog.isSameFranchise(c.id, targetGameId))
+                }
+                val dirMatchesTargetOrFranchise = matched == null ||
+                    matched.id == targetGameId ||
+                    GameCatalog.isSameFranchise(matched.id, targetGameId)
+                if (!hintMatchesTarget && !dirMatchesTargetOrFranchise) {
+                    throw IOException(lctx.getString(R.string.import_wrong_game))
+                }
             }
             return targetGameId to (GameCatalog.findById(targetGameId) ?: matched)
         }
@@ -487,8 +642,10 @@ object InstallManager {
         val initialText = lctx.getString(R.string.import_scanning_folder)
 
         val cancelled = AtomicBoolean(false)
+        activePaused = null
         activeCancelled = cancelled
 
+        InstallForegroundService.pauseCallback = null
         InstallForegroundService.cancelCallback = { cancelled.set(true) }
         InstallForegroundService.startSession(
             context = appCtx,
@@ -496,6 +653,7 @@ object InstallManager {
             initialText = initialText,
             initialPermille = null,
             isCancellable = true,
+            isResumable = false,
             targetGameId = targetGameId
         )
 
@@ -506,6 +664,7 @@ object InstallManager {
                 text = initialText,
                 permille = null,
                 cancellable = true,
+                resumable = false,
                 backgrounded = false
             )
         )
@@ -579,6 +738,7 @@ object InstallManager {
                         text = msg,
                         newPermille = permille,
                         isCancellable = true,
+                        isResumable = false,
                         forceImmediate = force
                     )
                     val bg = (state as? InstallState.Installing)?.backgrounded == true
@@ -589,6 +749,7 @@ object InstallManager {
                             text = msg,
                             permille = permille,
                             cancellable = true,
+                            resumable = false,
                             backgrounded = bg
                         )
                     )
@@ -621,6 +782,7 @@ object InstallManager {
 
                     val input = appCtx.contentResolver.openInputStream(item.uri)
                         ?: throw IOException("Cannot open ${item.displayName}")
+                    var fileCopied = 0L
                     input.use { src ->
                         BufferedOutputStream(FileOutputStream(targetFile), FOLDER_COPY_BUFFER_BYTES).use { out ->
                             while (true) {
@@ -628,10 +790,14 @@ object InstallManager {
                                 val count = src.read(buffer)
                                 if (count < 0) break
                                 out.write(buffer, 0, count)
+                                fileCopied += count
                                 copied += count
                                 emitProgress(item.displayName)
                             }
                         }
+                    }
+                    if (item.size > 0L && fileCopied != item.size) {
+                        throw IOException("Incomplete copy for ${item.displayName} ($fileCopied / ${item.size} bytes)")
                     }
                 }
 
@@ -666,7 +832,12 @@ object InstallManager {
                 publish(InstallState.Succeeded(destId, successMsg))
             } catch (_: InstallCancelledException) {
                 InstallForegroundService.finishSessionCancelled(appCtx)
-                publish(InstallState.Cancelled(targetGameId))
+                publish(InstallState.Cancelled(targetGameId, paused = false))
+            } catch (e: GameList.InstallFailureException) {
+                val errMsg = lctx.getString(e.messageRes)
+                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
+                publish(InstallState.Failed(targetGameId, errMsg))
             } catch (e: Exception) {
                 val errMsg = e.message ?: "unknown"
                 val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
@@ -676,7 +847,9 @@ object InstallManager {
                 staging?.let { dir ->
                     if (dir.exists()) runCatching { dir.deleteRecursively() }
                 }
+                activePaused = null
                 activeCancelled = null
+                InstallForegroundService.pauseCallback = null
                 InstallForegroundService.cancelCallback = null
             }
         }
@@ -722,9 +895,14 @@ object InstallManager {
         }
         dlg.findViewById<Button>(R.id.btn_bg_install)?.apply {
             visibility = View.VISIBLE
+            setTextColor(onColor)
             setOnClickListener { moveToBackground(activity) }
         }
-        dlg.findViewById<View>(R.id.btn_pause_install)?.visibility = View.GONE
+        dlg.findViewById<Button>(R.id.btn_pause_install)?.apply {
+            visibility = if (st.cancellable && st.resumable) View.VISIBLE else View.GONE
+            setTextColor(onColor)
+            setOnClickListener { pauseCurrent() }
+        }
         dlg.findViewById<Button>(R.id.btn_cancel_install)?.apply {
             visibility = if (st.cancellable) View.VISIBLE else View.GONE
             setOnClickListener { cancelCurrent() }

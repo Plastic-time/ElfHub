@@ -137,6 +137,9 @@ static uint32_t vm_stack_pop(void)
 
 void vm_load_file(struct archive_data *file, uint32_t offset)
 {
+	if (unlikely(offset > MEMORY_FILE_DATA_SIZE || file->size > MEMORY_FILE_DATA_SIZE - offset))
+		VM_ERROR("File \"%s\" (%zu bytes) exceeds memory buffer at offset 0x%x",
+				file->name ? file->name : "<unknown>", file->size, offset);
 	dbg_invalidate(offsetof(struct memory, file_data) + offset, file->size);
 	memcpy(memory.file_data + offset, file->data, file->size);
 	dbg_load_file(file->name, offsetof(struct memory, file_data) + offset, file->size);
@@ -161,10 +164,12 @@ end:
 void vm_load_mes(char *name)
 {
 	char *mem_name = mem_mes_name();
-	if (name != mem_name)
-		strcpy(mem_name, name);
+	if (name != mem_name) {
+		size_t max_name = game_is_aiwin() ? 32 : 128;
+		snprintf(mem_name, max_name, "%s", name);
+	}
 	for (int i = 0; mem_name[i]; i++) {
-		mem_name[i] = toupper(mem_name[i]);
+		mem_name[i] = toupper((unsigned char)mem_name[i]);
 	}
 	struct archive_data *file = asset_mes_load(name);
 	if (!file)
@@ -386,7 +391,7 @@ static void read_string_param(char *str, uint8_t term)
 	size_t str_i = 0;
 	uint8_t c;
 	for (str_i = 0; (c = vm_read_byte()) != term; str_i++) {
-		if (unlikely(str_i >= STRING_PARAM_SIZE))
+		if (unlikely(str_i >= STRING_PARAM_SIZE - 1))
 			VM_ERROR("String parameter overflowed buffer");
 		str[str_i] = c;
 	}
@@ -432,49 +437,57 @@ void vm_read_params_aiw(struct param_list *params)
 
 char *vm_string_param(struct param_list *params, int i)
 {
-	if (params->nr_params < i)
+	if (i < 0 || params->nr_params <= (unsigned)i)
 		VM_ERROR("Too few parameters");
 	if (params->params[i].type != MES_PARAM_STRING)
 		VM_ERROR("Expected string parameter");
 	return params->params[i].str;
 }
 
-static uint16_t char_opener[] = {
-	0x69, // （
-	0x6b, // 〔
-	0x6d, // ［
-	0x6f, // ｛
-	0x71, // 〈
-	0x73, // 《
-	0x75, // 「
-	0x77, // 『
-	0x79, // 【
+static const int unicode_opener[] = {
+	0xFF08, // （
+	0x3014, // 〔
+	0xFF3B, // ［
+	0xFF5B, // ｛
+	0x3008, // 〈
+	0x300A, // 《
+	0x300C, // 「
+	0x300E, // 『
+	0x3010, // 【
+	0x2018, // ‘
+	0x201C, // “
 };
 
-static uint16_t char_closer[] = {
-	0x41, // 、
-	0x42, // 。
-	0x45, // ・
-	0x48, // ？
-	0x49, // ！
-	0x6a, // ）
-	0x6c, // 〕
-	0x6e, // ］
-	0x70, // ｝
-	0x72, // 〉
-	0x74, // 》
-	0x76, // 」
-	0x78, // 』
-	0x7a, // 】
+static const int unicode_closer[] = {
+	0x3001, // 、
+	0x3002, // 。
+	0x30FB, // ・
+	0xFF0C, // ，
+	0xFF1A, // ：
+	0xFF1B, // ；
+	0xFF1F, // ？
+	0xFF01, // ！
+	0xFF09, // ）
+	0x3015, // 〕
+	0xFF3D, // ］
+	0xFF5D, // ｝
+	0x3009, // 〉
+	0x300B, // 》
+	0x300D, // 」
+	0x300F, // 』
+	0x3011, // 】
+	0x2019, // ’
+	0x201D, // ”
 };
 
 bool char_is_opener(const char *_ch)
 {
-	const uint8_t *ch = (const uint8_t*)_ch;
-	if (ch[0] != 0x81 || ch[1] < 0x69 || ch[1] > 0x79)
+	if (!_ch || !*_ch)
 		return false;
-	for (int i = 0; i < ARRAY_SIZE(char_opener); i++) {
-		if (char_opener[i] == ch[1])
+	int cp = 0;
+	sjis_char2unicode(_ch, &cp);
+	for (unsigned i = 0; i < ARRAY_SIZE(unicode_opener); i++) {
+		if (unicode_opener[i] == cp)
 			return true;
 	}
 	return false;
@@ -482,12 +495,12 @@ bool char_is_opener(const char *_ch)
 
 bool char_is_closer(const char *_ch)
 {
-	const uint8_t *ch = (const uint8_t*)_ch;
-	if (ch[0] != 0x81 || ch[1] < 0x41 || ch[1] > 0x7a)
+	if (!_ch || !*_ch)
 		return false;
-
-	for (int i = 0; i < ARRAY_SIZE(char_closer); i++) {
-		if (char_closer[i] == ch[1])
+	int cp = 0;
+	sjis_char2unicode(_ch, &cp);
+	for (unsigned i = 0; i < ARRAY_SIZE(unicode_closer); i++) {
+		if (unicode_closer[i] == cp)
 			return true;
 	}
 	return false;
@@ -497,6 +510,8 @@ bool han_line_breaks = false;
 
 void vm_draw_text(const char *text, unsigned mult)
 {
+	if (!mult)
+		mult = 1;
 	const uint16_t surface = mem_get_sysvar16(mes_sysvar16_dst_surface);
 	const uint16_t start_x = mem_get_sysvar16(mes_sysvar16_text_start_x);
 	const uint16_t end_x = mem_get_sysvar16(mes_sysvar16_text_end_x);
@@ -523,7 +538,7 @@ void vm_draw_text(const char *text, unsigned mult)
 
 		// closer at start of line: go to last column of previous line
 		// (game allows some extra space for this)
-		if (x == start_x && !last_char_is_close && char_is_closer(text)) {
+		if (x == start_x && !last_char_is_close && char_is_closer(text) && y >= line_space) {
 			x = this_x;
 			y -= line_space;
 			last_char_is_close = true;
@@ -549,16 +564,32 @@ static void read_zenkaku(char *str)
 			goto unterminated;
 		if (utf8) {
 			uint8_t b0 = vm_read_byte();
-			str[str_i++] = b0;
 			int extra = 0;
 			if ((b0 & 0xE0) == 0xC0) extra = 1;
 			else if ((b0 & 0xF0) == 0xE0) extra = 2;
 			else if ((b0 & 0xF8) == 0xF0) extra = 3;
-			for (int k = 0; k < extra && vm_peek_byte(); k++)
-				str[str_i++] = vm_read_byte();
+			if (unlikely(str_i + 1 + extra >= VM_TXT_BUF_SIZE)) {
+				WARNING("Zenkaku text exceeded VM_TXT_BUF_SIZE");
+				for (int k = 0; k < extra && vm_peek_byte(); k++)
+					vm_read_byte();
+			} else {
+				str[str_i++] = b0;
+				for (int k = 0; k < extra && vm_peek_byte(); k++)
+					str[str_i++] = vm_read_byte();
+			}
 		} else {
-			str[str_i++] = vm_read_byte();
-			str[str_i++] = vm_read_byte();
+			uint8_t b0 = vm_read_byte();
+			if (unlikely(!vm_peek_byte())) {
+				WARNING("Truncated 2-byte zenkaku character");
+				break;
+			}
+			uint8_t b1 = vm_read_byte();
+			if (unlikely(str_i + 2 >= VM_TXT_BUF_SIZE)) {
+				WARNING("Zenkaku text exceeded VM_TXT_BUF_SIZE");
+			} else {
+				str[str_i++] = b0;
+				str[str_i++] = b1;
+			}
 		}
 	}
 	vm_read_byte();
@@ -573,8 +604,11 @@ static void read_hankaku(char *str)
 	while ((c = vm_peek_byte())) {
 		if (unlikely(!mes_char_is_hankaku(c)))
 			goto unterminated;
-		str[str_i++] = c;
 		vm_read_byte();
+		if (unlikely(str_i + 1 >= VM_TXT_BUF_SIZE))
+			WARNING("Hankaku text exceeded VM_TXT_BUF_SIZE");
+		else
+			str[str_i++] = c;
 	}
 	vm_read_byte();
 unterminated:
@@ -585,14 +619,40 @@ void vm_read_text_aiw(char *str, uint8_t term)
 {
 	uint8_t c;
 	int str_i = 0;
+	bool utf8 = (ai5_encoding_effective() == AI5_ENC_UTF8);
 	while ((c = vm_read_byte()) != term) {
-		str[str_i++] = c;
-		if (unlikely(vm_peek_byte() == term)) {
-			WARNING("String is not word-aligned");
-			str[str_i++] = ' ';
-			break;
+		if (utf8) {
+			int extra = 0;
+			if ((c & 0xE0) == 0xC0) extra = 1;
+			else if ((c & 0xF0) == 0xE0) extra = 2;
+			else if ((c & 0xF8) == 0xF0) extra = 3;
+			if (unlikely(str_i + 1 + extra >= VM_TXT_BUF_SIZE)) {
+				WARNING("AIWIN text exceeded VM_TXT_BUF_SIZE");
+				for (int k = 0; k < extra && vm_peek_byte() != term; k++)
+					vm_read_byte();
+			} else {
+				str[str_i++] = c;
+				for (int k = 0; k < extra && vm_peek_byte() != term; k++)
+					str[str_i++] = vm_read_byte();
+			}
+		} else {
+			if (unlikely(vm_peek_byte() == term)) {
+				WARNING("String is not word-aligned");
+				if (str_i + 2 < VM_TXT_BUF_SIZE) {
+					str[str_i++] = c;
+					str[str_i++] = ' ';
+				}
+				vm_read_byte();
+				break;
+			}
+			uint8_t c2 = vm_read_byte();
+			if (unlikely(str_i + 2 >= VM_TXT_BUF_SIZE)) {
+				WARNING("AIWIN text exceeded VM_TXT_BUF_SIZE");
+			} else {
+				str[str_i++] = c;
+				str[str_i++] = c2;
+			}
 		}
-		str[str_i++] = vm_read_byte();
 	}
 	str[str_i] = '\0';
 }
@@ -606,7 +666,8 @@ void vm_stmt_txt_no_log(void)
 	read_zenkaku(str);
 	texthook_push(str);
 
-	gfx_text_set_weight(mem_get_sysvar16(mes_sysvar16_font_weight));
+	if (mes_sysvar16_font_weight != MES_CODE_INVALID)
+		gfx_text_set_weight(mem_get_sysvar16(mes_sysvar16_font_weight));
 	if (game->draw_text_zen)
 		game->draw_text_zen(str);
 	else
@@ -622,7 +683,8 @@ void vm_stmt_str_no_log(void)
 	read_hankaku(str);
 	texthook_push(str);
 
-	gfx_text_set_weight(mem_get_sysvar16(mes_sysvar16_font_weight));
+	if (mes_sysvar16_font_weight != MES_CODE_INVALID)
+		gfx_text_set_weight(mem_get_sysvar16(mes_sysvar16_font_weight));
 	if (game->draw_text_han)
 		game->draw_text_han(str);
 	else

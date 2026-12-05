@@ -31,6 +31,7 @@
 typedef char * string;
 
 extern bool ai5_encoding_is_2byte(uint8_t b);
+extern unsigned ai5_encoding_char_len(const char *s);
 #define SJIS_2BYTE(b) ai5_encoding_is_2byte((uint8_t)(b))
 
 extern string sjis_cstring_to_utf8(const char *src, size_t len);
@@ -55,8 +56,8 @@ extern char* sjis_toupper2(const char *src, size_t len);
 // Returns (big-endian) SJIS codepoint for first character in a string.
 static inline uint16_t sjis_code(const char *_str)
 {
-	uint8_t *str = (uint8_t*)_str;
-	if (SJIS_2BYTE(*str)) {
+	const uint8_t *str = (const uint8_t*)_str;
+	if (SJIS_2BYTE(*str) && str[1]) {
 		return (*str << 8) | *(str+1);
 	}
 	return *str;
@@ -64,7 +65,8 @@ static inline uint16_t sjis_code(const char *_str)
 
 static inline char *sjis_skip_char(const char *str)
 {
-	return (char*)(str + (SJIS_2BYTE(*str) ? 2 : 1));
+	unsigned step = ai5_encoding_char_len(str);
+	return (char*)(str + (step ? step : 1));
 }
 
 #endif // NULIB_UTFSJIS

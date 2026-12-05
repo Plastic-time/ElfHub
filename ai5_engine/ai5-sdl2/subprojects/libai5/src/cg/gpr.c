@@ -81,22 +81,29 @@ static void gpr_decode_pixels_horizontal(struct cg *cg, uint8_t *data, size_t si
 {
 	struct bitbuffer b;
 	bitbuffer_init(&b, data, size);
+	int64_t total = (int64_t)cg->metrics.w * (int64_t)cg->metrics.h;
 
 	for (int row = 0; row < cg->metrics.h; row++) {
 		for (int col = 0; col < cg->metrics.w;) {
-			uint8_t *dst = pixel_offset(cg, col, row);
+			int64_t dst_idx = (int64_t)row * cg->metrics.w + col;
 			switch (bitbuffer_read_ones(&b, 2)) {
-			case 0:
+			case 0: {
 				// literal pixel
-				write_bgr555(dst, bitbuffer_read_number(&b, 15));
+				uint16_t px = bitbuffer_read_number(&b, 15);
+				if (dst_idx >= 0 && dst_idx < total)
+					write_bgr555(cg->pixels + dst_idx * 4, px);
 				col++;
 				break;
+			}
 			case 1: {
 				// single pixel at (x,y) offset from dst
 				unsigned i = bitbuffer_read_number(&b, 6);
-				uint8_t *src = pixel_offset(cg, col + point_offset[i].x,
-						row + point_offset[i].y);
-				memcpy(dst, src, 4);
+				if (i < ARRAY_SIZE(point_offset) && dst_idx >= 0 && dst_idx < total) {
+					int64_t src_idx = (int64_t)(row + point_offset[i].y) * cg->metrics.w
+						+ (col + point_offset[i].x);
+					if (src_idx >= 0 && src_idx < total)
+						memcpy(cg->pixels + dst_idx * 4, cg->pixels + src_idx * 4, 4);
+				}
 				col++;
 				break;
 			}
@@ -104,10 +111,15 @@ static void gpr_decode_pixels_horizontal(struct cg *cg, uint8_t *data, size_t si
 				// copy previously decoded bytes
 				int x, y;
 				gpx_decode_offset(&b, &x, &y);
-				uint8_t *src = pixel_offset(cg, col + x, row + y);
+				int64_t src_idx = (int64_t)(row + y) * cg->metrics.w + (col + x);
 				int len = gpx_decode_run_length(&b);
-				for (int i = 0; i < len; i++, dst+=4, src+=4) {
-					memcpy(dst, src, 4);
+				if (len <= 0)
+					return;
+				for (int i = 0; i < len; i++, dst_idx++, src_idx++) {
+					if (dst_idx < 0 || dst_idx >= total)
+						break;
+					if (src_idx >= 0 && src_idx < total)
+						memcpy(cg->pixels + dst_idx * 4, cg->pixels + src_idx * 4, 4);
 				}
 				col += len;
 				break;
@@ -121,32 +133,42 @@ static void gpr_decode_pixels_vertical(struct cg *cg, uint8_t *data, size_t size
 {
 	struct bitbuffer b;
 	bitbuffer_init(&b, data, size);
+	int64_t total = (int64_t)cg->metrics.w * (int64_t)cg->metrics.h;
 
 	for (int col = 0; col < cg->metrics.w; col++) {
 		for (int row = 0; row < cg->metrics.h;) {
-			uint8_t *dst = pixel_offset(cg, col, row);
+			int64_t dst_idx = (int64_t)row * cg->metrics.w + col;
 			switch (bitbuffer_read_ones(&b, 2)) {
-			case 0:
-				write_bgr555(dst, bitbuffer_read_number(&b, 15));
+			case 0: {
+				uint16_t px = bitbuffer_read_number(&b, 15);
+				if (dst_idx >= 0 && dst_idx < total)
+					write_bgr555(cg->pixels + dst_idx * 4, px);
 				row++;
 				break;
+			}
 			case 1: {
 				unsigned i = bitbuffer_read_number(&b, 6);
-				uint8_t *src = pixel_offset(cg, col + point_offset_v[i].y,
-						row + point_offset_v[i].x);
-				memcpy(dst, src, 4);
+				if (i < ARRAY_SIZE(point_offset_v) && dst_idx >= 0 && dst_idx < total) {
+					int64_t src_idx = (int64_t)(row + point_offset_v[i].x) * cg->metrics.w
+						+ (col + point_offset_v[i].y);
+					if (src_idx >= 0 && src_idx < total)
+						memcpy(cg->pixels + dst_idx * 4, cg->pixels + src_idx * 4, 4);
+				}
 				row++;
 				break;
 			}
 			case 2: {
 				int x, y;
 				gpx_decode_offset(&b, &y, &x);
-				uint8_t *src = pixel_offset(cg, col + x, row + y);
+				int64_t src_idx = (int64_t)(row + y) * cg->metrics.w + (col + x);
 				int len = gpx_decode_run_length(&b);
-				for (int i = 0; i < len; i++) {
-					memcpy(dst, src, 4);
-					dst += cg->metrics.w * 4;
-					src += cg->metrics.w * 4;
+				if (len <= 0)
+					return;
+				for (int i = 0; i < len; i++, dst_idx += cg->metrics.w, src_idx += cg->metrics.w) {
+					if (dst_idx < 0 || dst_idx >= total)
+						break;
+					if (src_idx >= 0 && src_idx < total)
+						memcpy(cg->pixels + dst_idx * 4, cg->pixels + src_idx * 4, 4);
 				}
 				row += len;
 				break;
@@ -162,25 +184,32 @@ static void gpr_decode_mask_horizontal(struct cg *cg, uint8_t *data, size_t size
 {
 	struct bitbuffer b;
 	bitbuffer_init(&b, data, size);
+	int64_t total = (int64_t)cg->metrics.w * (int64_t)cg->metrics.h;
 
 	for (int row = 0; row < cg->metrics.h; row++) {
 		for (int col = 0; col < cg->metrics.w;) {
-			uint8_t *dst = pixel_offset(cg, col, row);
+			int64_t dst_idx = (int64_t)row * cg->metrics.w + col;
 			if (!bitbuffer_read_bit(&b)) {
 				// copy previously decoded bytes
 				int x, y;
 				gpx_decode_offset(&b, &x, &y);
-				uint8_t *src = pixel_offset(cg, col + x, row + y);
+				int64_t src_idx = (int64_t)(row + y) * cg->metrics.w + (col + x);
 				int len = gpx_decode_run_length(&b);
-				for (int i = 0; i < len; i++, dst+=4, src+=4) {
-					dst[3] = src[3];
+				if (len <= 0)
+					return;
+				for (int i = 0; i < len; i++, dst_idx++, src_idx++) {
+					if (dst_idx < 0 || dst_idx >= total)
+						break;
+					if (src_idx >= 0 && src_idx < total)
+						cg->pixels[dst_idx * 4 + 3] = cg->pixels[src_idx * 4 + 3];
 				}
 				col += len;
 			} else {
 				// literal byte
 				uint8_t a = bitbuffer_read_number(&b, 8);
 				a = a == 0x20 ? 255 : a * 8;
-				dst[3] = 255 - a;
+				if (dst_idx >= 0 && dst_idx < total)
+					cg->pixels[dst_idx * 4 + 3] = 255 - a;
 				col++;
 			}
 		}
@@ -193,27 +222,32 @@ static void gpr_decode_mask_vertical(struct cg *cg, uint8_t *data, size_t size)
 {
 	struct bitbuffer b;
 	bitbuffer_init(&b, data, size);
+	int64_t total = (int64_t)cg->metrics.w * (int64_t)cg->metrics.h;
 
 	for (int col = 0; col < cg->metrics.w; col++) {
 		for (int row = 0; row < cg->metrics.h;) {
-			uint8_t *dst = pixel_offset(cg, col, row);
+			int64_t dst_idx = (int64_t)row * cg->metrics.w + col;
 			if (!bitbuffer_read_bit(&b)) {
 				// copy previously decoded bytes
 				int x, y;
 				gpx_decode_offset(&b, &y, &x);
-				uint8_t *src = pixel_offset(cg, col + x, row + y);
+				int64_t src_idx = (int64_t)(row + y) * cg->metrics.w + (col + x);
 				int len = gpx_decode_run_length(&b);
-				for (int i = 0; i < len; i++) {
-					dst[3] = src[3];
-					dst += cg->metrics.w * 4;
-					src += cg->metrics.w * 4;
+				if (len <= 0)
+					return;
+				for (int i = 0; i < len; i++, dst_idx += cg->metrics.w, src_idx += cg->metrics.w) {
+					if (dst_idx < 0 || dst_idx >= total)
+						break;
+					if (src_idx >= 0 && src_idx < total)
+						cg->pixels[dst_idx * 4 + 3] = cg->pixels[src_idx * 4 + 3];
 				}
 				row += len;
 			} else {
 				// literal byte
 				uint8_t a = bitbuffer_read_number(&b, 8);
 				a = a == 0x20 ? 255 : a * 8;
-				dst[3] = 255 - a;
+				if (dst_idx >= 0 && dst_idx < total)
+					cg->pixels[dst_idx * 4 + 3] = 255 - a;
 				row++;
 			}
 		}
@@ -222,7 +256,7 @@ static void gpr_decode_mask_vertical(struct cg *cg, uint8_t *data, size_t size)
 
 struct cg *gpr_decode(uint8_t *data, size_t size)
 {
-	if (size < 12)
+	if (!data || size < 14)
 		return NULL;
 
 	bool mask;
@@ -233,12 +267,20 @@ struct cg *gpr_decode(uint8_t *data, size_t size)
 	else
 		return NULL;
 
+	if (mask && size < 18)
+		return NULL;
+
 	struct cg *cg = xcalloc(1, sizeof(struct cg));
 	cg->metrics.x = le_get16(data, 4);
 	cg->metrics.y = le_get16(data, 6);
 	cg->metrics.w = le_get16(data, 8);
 	cg->metrics.h = le_get16(data, 10);
 	uint16_t vertical = le_get16(data, 12);
+	if (!cg->metrics.w || !cg->metrics.h || cg->metrics.w > 8192 || cg->metrics.h > 8192) {
+		WARNING("Invalid GPR dimensions: %ux%u", cg->metrics.w, cg->metrics.h);
+		free(cg);
+		return NULL;
+	}
 
 	cg->pixels = xcalloc(cg->metrics.w * 4, cg->metrics.h);
 	if (mask) {

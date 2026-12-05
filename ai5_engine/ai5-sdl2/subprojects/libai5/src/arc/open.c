@@ -584,11 +584,11 @@ struct archive *archive_open(const char *path, unsigned flags)
 
 	bool meta_ok;
 	const char *ext = file_extension(path);
-	if (!strcasecmp(ext, "dat")) {
+	if (ext && !strcasecmp(ext, "dat")) {
 		meta_ok = dat_get_metadata(fp, &arc->meta);
-	} else if (!strcasecmp(ext, "awd")) {
+	} else if (ext && !strcasecmp(ext, "awd")) {
 		meta_ok = awd_get_metadata(fp, &arc->meta);
-	} else if (!strcasecmp(ext, "awf")) {
+	} else if (ext && !strcasecmp(ext, "awf")) {
 		meta_ok = awf_get_metadata(fp, &arc->meta);
 	} else {
 		meta_ok = arc_get_metadata(fp, &arc->meta);
@@ -747,9 +747,12 @@ static void archive_cache_add(struct archive_data *data)
 	if (!arc || !(arc->flags & ARCHIVE_CACHE))
 		return;
 
-	// already cached: move to font
+	// already cached: move to front
 	if (data->cached) {
-		assert(data->ref);
+		if (!data->ref) {
+			WARNING("Cached archive entry \"%s\" had ref == 0", data->name ? data->name : "");
+			data->ref = 1;
+		}
 		if (data != TAILQ_FIRST(&arc->cache)) {
 			TAILQ_REMOVE(&arc->cache, data, entry);
 			TAILQ_INSERT_HEAD(&arc->cache, data, entry);
@@ -781,10 +784,20 @@ bool archive_data_load(struct archive_data *data)
 		data->ref++;
 		return true;
 	}
-	assert(!data->cached);
-	archive_cache_add(data);
-
-	assert(!data->data);
+	if (data->cached) {
+		WARNING("Unreferenced archive entry \"%s\" still marked cached", data->name ? data->name : "");
+		data->cached = 0;
+	}
+	if (data->data) {
+		WARNING("Unreferenced archive entry \"%s\" still has data pointer", data->name ? data->name : "");
+		if (!data->mapped)
+			free(data->data);
+		data->data = NULL;
+		data->size = 0;
+		data->mapped = 0;
+	}
+	if (!data->archive)
+		return false;
 
 	// load data
 	if (data->archive->mapped) {
@@ -797,9 +810,10 @@ bool archive_data_load(struct archive_data *data)
 			return false;
 		}
 		data->data = xmalloc(data->raw_size);
-		if (fread(data->data, data->raw_size, 1, data->archive->fp) != 1) {
+		if (data->raw_size > 0 && fread(data->data, data->raw_size, 1, data->archive->fp) != 1) {
 			WARNING("fread: %s", strerror(errno));
 			free(data->data);
+			data->data = NULL;
 			return false;
 		}
 		data->size = data->raw_size;
@@ -808,6 +822,7 @@ bool archive_data_load(struct archive_data *data)
 	if (!data_decompress(data))
 		return false;
 
+	archive_cache_add(data);
 	data->ref++;
 	return true;
 }
@@ -862,7 +877,9 @@ void archive_data_release(struct archive_data *data)
 			free(data->data);
 		data->data = NULL;
 		data->size = 0;
-		if (data->allocated)
+		if (data->allocated) {
+			string_free(data->name);
 			free(data);
+		}
 	}
 }

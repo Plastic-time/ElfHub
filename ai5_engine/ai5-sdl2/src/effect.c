@@ -179,7 +179,7 @@ void gfx_fade_down(int x, int y, int w, int h, unsigned dst_i, int src_i)
 		int fade_start = FADE_SIZE - i;
 
 		// solid fill above fade pattern
-		for (; fade_start < 0; fade_start++, row++) {
+		for (; fade_start < 0 && row < r.h; fade_start++, row++) {
 			uint8_t *dst = base + row * s->pitch;
 			if (src_s) {
 				uint8_t *src = get_pixel_p(src_s, r.x, r.y + row);
@@ -234,7 +234,7 @@ void gfx_fade_right(int x, int y, int w, int h, unsigned dst_i, int src_i)
 
 			// solid fill left of fade pattern
 			if (fade_start < 0) {
-				int nr_cols = abs(fade_start);
+				int nr_cols = min(abs(fade_start), r.w);
 				if (src_s) {
 					uint8_t *p = get_pixel_p(src_s, r.x, r.y + row);
 					memcpy(dst, p, nr_cols);
@@ -337,8 +337,9 @@ void gfx_blink_fade(int x, int y, int w, int h, unsigned dst_i)
 		uint8_t *top = base + row_top * s->pitch;
 		uint8_t *bot = base + row_bot * s->pitch;
 		for (int i = 0; i < 4; i++) {
-			memset(top + i * s->pitch, 0, r.w);
-			if (row_bot + i < r.h)
+			if (row_top + (unsigned)i < (unsigned)r.h)
+				memset(top + i * s->pitch, 0, r.w);
+			if (row_bot + (unsigned)i < (unsigned)r.h)
 				memset(bot + i * s->pitch, 0, r.w);
 		}
 		transition_update(&timer, dst_i, 4);
@@ -475,7 +476,10 @@ void gfx_pixel_crossfade(int src_x, int src_y, int w, int h, unsigned src_i, int
 void gfx_pixel_crossfade_masked_indexed(int src_x, int src_y, int w, int h, unsigned src_i,
 		int dst_x, int dst_y, unsigned dst_i, uint8_t mask_color)
 {
-	assert(game->bpp == 8);
+	if (unlikely(game->bpp != 8)) {
+		WARNING("Invalid bpp for gfx_pixel_crossfade_masked_indexed: %u", game->bpp);
+		return;
+	}
 	const SDL_Point offsets[] = {
 		{ 0, 0 }, { 1, 2 }, { 2, 1 }, { 3, 3 },
 		{ 0, 3 }, { 1, 0 }, { 2, 3 }, { 3, 0 },
@@ -519,7 +523,10 @@ void gfx_pixel_crossfade_masked_indexed(int src_x, int src_y, int w, int h, unsi
 void gfx_pixel_crossfade_masked_indexed_8x8(int src_x, int src_y, int w, int h, unsigned src_i,
 		int dst_x, int dst_y, unsigned dst_i, uint8_t mask_color, unsigned frame_ms)
 {
-	assert(game->bpp == 8);
+	if (unlikely(game->bpp != 8)) {
+		WARNING("Invalid bpp for gfx_pixel_crossfade_masked_indexed_8x8: %u", game->bpp);
+		return;
+	}
 	const SDL_Point offsets[] = {
 		{ 0, 0 }, { 1, 2 }, { 2, 1 }, { 3, 3 },
 		{ 0, 3 }, { 1, 0 }, { 2, 3 }, { 3, 0 },
@@ -590,10 +597,10 @@ void gfx_pixel_crossfade_masked(int src_x, int src_y, int w, int h, unsigned src
 		return;
 	}
 
-	SDL_Color mask;
+	SDL_Color mask = { 0, 0, 0, 0 };
 	if (game->bpp == 16)
 		mask = gfx_decode_bgr555(mask_color);
-	if (game->bpp == 24)
+	else if (game->bpp == 24)
 		mask = gfx_decode_bgr(mask_color);
 
 	vm_timer_t timer = vm_timer_create();
@@ -652,25 +659,27 @@ void gfx_scale_h(unsigned i, int mag)
 void gfx_zoom(int src_x, int src_y, int w, int h, unsigned src_i, unsigned dst_i,
 		unsigned ms)
 {
-	unsigned steps = roundf((float)ms / 32.f);
+	unsigned steps = (unsigned)roundf((float)ms / 32.f);
 
 	vm_timer_t timer = vm_timer_create();
 	SDL_Surface *dst = gfx_get_surface(dst_i);
 	SDL_Surface *src = gfx_get_surface(src_i);
-	float step_x = (float)src_x * (1.f / (float)steps);
-	float step_y = (float)src_y * (1.f / (float)steps);
-	float step_w = (640 - w) * (1.f / (float)steps);
-	float step_h = (480 - h) * (1.f / (float)steps);
-	for (unsigned i = 1; i < steps; i++) {
-		SDL_Rect src_r = { 0, 0, 640, 480 };
-		SDL_Rect dst_r = {
-			.x = src_x - step_x * i,
-			.y = src_y - step_y * i,
-			.w = w + step_w * i,
-			.h = h + step_h * i
-		};
-		SDL_CALL(SDL_BlitScaled, src, &src_r, dst, &dst_r);
-		transition_update(&timer, dst_i, 32);
+	if (steps > 1) {
+		float step_x = (float)src_x * (1.f / (float)steps);
+		float step_y = (float)src_y * (1.f / (float)steps);
+		float step_w = (640 - w) * (1.f / (float)steps);
+		float step_h = (480 - h) * (1.f / (float)steps);
+		for (unsigned i = 1; i < steps; i++) {
+			SDL_Rect src_r = { 0, 0, 640, 480 };
+			SDL_Rect dst_r = {
+				.x = src_x - step_x * i,
+				.y = src_y - step_y * i,
+				.w = w + step_w * i,
+				.h = h + step_h * i
+			};
+			SDL_CALL(SDL_BlitScaled, src, &src_r, dst, &dst_r);
+			transition_update(&timer, dst_i, 32);
+		}
 	}
 	SDL_CALL(SDL_BlitSurface, src, NULL, dst, NULL);
 	gfx_whole_surface_dirty(dst_i);

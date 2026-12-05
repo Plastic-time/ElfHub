@@ -8,6 +8,8 @@
     <string name="action_settings">设置</string>
     <string name="action_import_other_game">导入游戏</string>
     <string name="action_local_install">本地导入</string>
+    <string name="action_online_install">在线安装</string>
+    <string name="action_online_install_with_size">在线安装 · %1$s</string>
     <string name="action_save_manager">存档管理</string>
     <string name="action_delete_base_game">删除游戏本体</string>
     <string name="delete_base_game_message">确定删除 %1$s 游戏本体吗？存档会保留。</string>
@@ -26,6 +28,7 @@
     <string name="hub_btn_start_game">开始游戏</string>
     <string name="hub_btn_resume_game">继续游戏</string>
     <string name="hub_btn_install_first">导入本地游戏</string>
+    <string name="hub_btn_install_game">安装游戏</string>
     <string name="status_installed">已安装</string>
     <string name="status_not_installed">未安装</string>
     <string name="game_status_installed">已安装</string>
@@ -54,16 +57,23 @@
     <string name="active_install_banner_text">后台导入中 · 点击查看进度</string>
     <string name="install_btn_background">后台</string>
     <string name="install_background_toast">已转入后台运行</string>
-    <string name="notif_channel_progress_name">导入进度</string>
-    <string name="notif_channel_result_name">导入结果</string>
+    <string name="notif_channel_progress_name">安装进度</string>
+    <string name="notif_channel_result_name">安装结果</string>
+    <string name="notif_title_base_online">正在下载游戏</string>
     <string name="notif_title_local_game">正在导入游戏</string>
     <string name="notif_action_pause">暂停</string>
-    <string name="notif_done_title">导入完成</string>
+    <string name="notif_done_title">安装完成</string>
     <string name="notif_done_msg">%1$s 已完成</string>
-    <string name="notif_failed_title">导入失败</string>
+    <string name="notif_failed_title">安装失败</string>
+    <string name="online_fetching_manifest">正在获取资源信息…</string>
+    <string name="online_base_confirm_title">在线安装</string>
+    <string name="online_base_confirm_msg">下载并安装 %1$s？支持断点续传。</string>
+    <string name="online_base_confirm_msg_size">下载并安装 %1$s？约 %2$s，支持断点续传。</string>
+    <string name="online_base_download_progress">下载中 %1$d/%2$d · %3$d%% · %4$s\n%5$d / %6$d MB · %7$s</string>
     <string name="import_extract_progress">已解压 %1$d MB · %2$d 个文件</string>
+    <string name="online_download_paused_toast">已暂停，可随时继续下载</string>
     <string name="install_cancelled_toast">已取消</string>
-    <string name="install_done_toast">导入完成</string>
+    <string name="install_done_toast">安装完成</string>
 
     <!-- Common buttons -->
     <string name="cancel">取消</string>
@@ -74,6 +84,12 @@
     <!-- Mod / Patch manager -->
     <string name="mod_mgr_activity_title">补丁 / MOD 管理</string>
     <string name="mod_mgr_btn_install_latest">导入本地补丁 / 汉化包</string>
+    <string name="mod_mgr_btn_install_online_cn">在线汉化</string>
+    <string name="mod_mgr_online_fetching">正在获取在线汉化补丁信息…</string>
+    <string name="mod_mgr_online_not_found">暂未找到该游戏的在线汉化补丁</string>
+    <string name="mod_mgr_online_downloading">正在下载汉化补丁（%1$s / %2$s）…</string>
+    <string name="mod_mgr_online_verifying">正在校验补丁完整性…</string>
+    <string name="mod_mgr_online_applying">正在解压并安装汉化补丁…</string>
     <string name="mod_mgr_applying">正在应用补丁…</string>
     <string name="mod_mgr_restore_backup">卸载补丁</string>
     <string name="mod_mgr_empty">未安装托管补丁</string>
@@ -107,7 +123,7 @@
 
     <!-- Settings sections & items -->
     <string name="settings_section_appearance">外观与显示</string>
-    <string name="settings_section_storage">储存</string>
+    <string name="settings_section_storage">下载与储存</string>
     <string name="settings_section_controls">引擎与操控</string>
     <string name="settings_section_about">关于</string>
     <string name="settings_language">语言</string>
@@ -117,12 +133,17 @@
     <string name="settings_default_encoding">默认文字编码</string>
     <string name="settings_floating_menu">游戏内悬浮菜单按钮</string>
     <string name="settings_gamepad">虚拟与实体手柄</string>
+    <string name="settings_online_install">在线安装</string>
+    <string name="settings_download_concurrency">下载并发数</string>
+    <string name="download_concurrency_value">%1$d 并发</string>
+    <string name="download_concurrency_summary">同时下载的文件连接数（默认 8），网络不稳定时可适当调低。</string>
+    <string name="download_concurrency_reset">恢复默认 (8)</string>
     <string name="storage_location">储存位置</string>
     <string name="settings_clear_cache">清空缓存</string>
     <string name="settings_clear_cache_confirm_msg">确定清空全部临时缓存吗？将释放 %1$s 空间。</string>
     <string name="settings_clear_cache_done_toast">已清空缓存，释放 %1$s</string>
     <string name="settings_clear_cache_empty_toast">缓存已为空</string>
-    <string name="settings_clear_cache_busy_toast">请先等待或取消正在进行的导入任务</string>
+    <string name="settings_clear_cache_busy_toast">请先暂停或取消正在进行的安装任务</string>
 
     <!-- Theme / Language / Palette / Sort options -->
     <string name="theme_auto">自动</string>
@@ -183,11 +204,17 @@
     <string name="storage_path_directory">目录：%1$s</string>
     <string name="storage_path_games_and_saves">游戏：%1$s\n存档：%2$s</string>
     <string name="public_storage_settings_unavailable">无法打开文件访问权限设置。</string>
+    <string name="onboarding_online_intro">直接在 ElfHub 中下载已收录的游戏，之后可在设置中随时开启或关闭。</string>
+
+    <!-- Online disclaimer -->
+    <string name="online_disclaimer_title">免责声明与使用条款</string>
+    <string name="online_disclaimer_agree">已阅读并同意</string>
+    <string name="online_disclaimer_msg">开启并使用「在线安装」功能前，请您完整阅读并确认以下全部条款。点击「已阅读并同意」即视为您已充分理解并自愿受本条款约束。\n\n第一条 · 应用性质与非商业声明\n1. ElfHub 为免费开源的跨平台运行环境与本地文件管理工具，仅用于引擎兼容性研究、个人技术学习及本地资源管理。\n2. 本应用安装包本身不包含、不内置、不附带任何商业游戏本体、剧本、图像、音频、字体或其他受著作权保护的资产。\n3. 本项目为非营利开源项目，开发者不提供任何付费会员、有偿资源、代下载或商业化服务。任何以本应用名义进行的收费、倒卖或引流行为均与开发者无关。\n\n第二条 · 远程资源与知识产权归属\n1. 「在线安装」默认处于关闭状态，仅在用户主动阅读同意本条款并手动触发下载后，按用户指令连接远程索引与文件节点获取数据。\n2. 通过该通道获取的数据包、汉化补丁、MOD、扩展补丁及相关元信息均整理或来源于互联网公开渠道及第三方社区，开发者不制作、不主张、不享有上述内容的任何权利。\n3. 相关游戏作品及其美术、音乐、文本、商标与程序之全部知识产权均归原著作权人、发行商及对应制作团队所有。ElfHub 及其开发者与原权利人无任何隶属、授权、背书或合作关系。\n\n第三条 · 合法授权与禁止行为\n1. 用户声明并保证，仅在已通过合法渠道取得对应作品正版授权的前提下，将本功能用于个人跨平台运行验证、兼容性测试与个人备份恢复。\n2. 若您尚未取得对应作品的合法授权，请通过官方渠道购买正版，不得下载、使用或留存相关文件；如不慎下载，应立即停止使用并彻底删除本地全部相关数据。\n3. 严禁将本应用及通过本功能获取的任何文件用于商业用途、有偿代装、打包售卖、付费群分发、广告引流、二次打包再分发、公开传播下载链接，或用于公开直播、公开录屏及其他侵犯权利人权益的行为。\n\n第四条 · 年龄分级与地区法律合规\n1. 部分游戏作品及相关扩展内容可能包含仅面向成年人的题材或画面。\n2. 用户确认自身已年满所在国家或司法辖区规定的法定成年年龄（不低于 18 周岁，如当地法律规定更高年龄标准则从其规定），具备完全民事行为能力，并承诺不向未成年人展示、提供或传播相关内容。\n3. 用户须自行确认并严格遵守所在国家或地区关于数字内容访问、下载、存储及使用的全部适用法律法规。如当地法律禁止使用相关功能或持有相关内容，请立即停止使用。\n\n第五条 · 权利人通知与下架处理\n如任何著作权人或合法权利人认为本应用在线索引中包含涉嫌侵犯其合法权益的条目或链接，请通过项目 GitHub 仓库或公开联系方式提供有效权属证明及具体条目信息。开发者在核实后将第一时间断开对应索引或移除相关条目，且不因此承担任何额外赔偿责任。\n\n第六条 · 隐私、网络与风险免责\n1. 开启本功能后，应用仅在用户主动刷新目录、检查资源或下载文件时发起必要网络请求，不收集用户个人身份信息，不上传用户本地游戏文件或个人存档。\n2. 在线通道、第三方补丁及 MOD 均按「现状」与「现有可用状态」提供，开发者不对网络连通性、下载速度、文件完整性、安全性、适配稳定性及持续可用性作任何明示或暗示担保。\n3. 开发者有权在无需事先通知的情况下，随时对在线通道进行维护、限流、调整条目、暂停或永久终止服务。\n4. 因使用本功能或第三方补丁/MOD 导致的设备异常、存储占用、流量费用、存档损坏或数据丢失，以及因用户违反法律法规或本条款引发的一切纠纷、索赔与法律责任，均由用户本人独立承担，与 ElfHub 及其开发者无关。\n\n第七条 · 条款生效、变更与可分割性\n1. 点击「已阅读并同意」即表示您已完整阅读、充分理解并无条件接受本条款全部内容；如不同意任何一条，请点击「取消」保持关闭状态。\n2. 您可随时在应用设置中关闭「在线安装」功能，关闭后已下载到本地的文件需由您自行管理或删除。\n3. 开发者有权根据法律法规变化或项目需要随时修订本条款，修订后继续使用本功能即视为接受更新后的条款。\n4. 如本条款中任何部分在特定司法辖区被认定为无效或不可执行，该部分应在法律允许范围内作最小限度调整或视为可分割，不影响其余条款的效力与执行。</string>
 
     <!-- Import & Encoding -->
     <string name="import_no_space">存储空间不足</string>
     <string name="import_dialog_title">本地导入</string>
-    <string name="import_option_archive">从压缩包或光盘镜像导入（ZIP / RAR / 7z / ISO / MDF / BIN）</string>
+    <string name="import_option_archive">从压缩包或光盘镜像导入</string>
     <string name="import_option_folder">从已解压文件夹导入</string>
     <string name="import_scanning_folder">正在扫描文件夹…</string>
     <string name="import_copy_progress">已复制 %1$d / %2$d MB\n%3$s</string>

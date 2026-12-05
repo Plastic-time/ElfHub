@@ -222,6 +222,8 @@ int ai6_vm_switch(Ai6Vm *v, int module_id) {
 
 int ai6_vm_start(Ai6Vm *v, int module_id) {
     v->script_depth = 0;
+    v->list_count = 0;
+    v->current_list = -1;
     return ai6_vm_switch(v, module_id);
 }
 
@@ -428,6 +430,18 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             ai6_vm_push(v, ai6_val_dup(&v->frames[v->depth - 1].args[idx]));
             break;
         }
+        case 0x07: /* LOAD_GBYTE */
+            if (ai6_vm_pop_int(v, &idx) != 0) break;
+            if (idx < 0 || (unsigned)idx >= AI6_VM_GBYTES_CAP) {
+                ai6_vm_push_int(v, 0);
+            } else {
+                ai6_vm_push_int(v, v->gbytes[idx]);
+            }
+            break;
+        case 0x08: case 0x09: /* Rare/extended load opcodes -> push 0 safely */
+            if (ai6_vm_pop_int(v, &idx) != 0) break;
+            ai6_vm_push_int(v, 0);
+            break;
         case 0x0c: /* STORE_BYTE */
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
             if (idx < 0 || (unsigned)idx >= AI6_VM_BYTES_CAP) { ai6_val_free(&val); vm_fail(v, "byte store OOB"); break; }
@@ -447,6 +461,28 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             v->globals[op - 0x0e][idx] = val;
             break;
         }
+        case 0x10: { /* STORE_ARG */
+            if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
+            unsigned base_depth = v->script_depth ? v->scripts[v->script_depth - 1].depth : 0;
+            if (v->depth > base_depth && idx >= 0 && (unsigned)idx < v->frames[v->depth - 1].argc) {
+                ai6_val_free(&v->frames[v->depth - 1].args[idx]);
+                v->frames[v->depth - 1].args[idx] = val;
+            } else {
+                ai6_val_free(&val);
+            }
+            break;
+        }
+        case 0x11: /* STORE_GBYTE */
+            if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
+            if (idx >= 0 && (unsigned)idx < AI6_VM_GBYTES_CAP) {
+                v->gbytes[idx] = (uint8_t)val.number;
+            }
+            ai6_val_free(&val);
+            break;
+        case 0x12: case 0x13: /* Rare/extended store opcodes -> discard safely */
+            if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
+            ai6_val_free(&val);
+            break;
         case 0x14: /* JZ */
             if (ai6_vm_pop_int(v, &idx) == 0 && idx == 0) ai6_vm_jump(v, target);
             break;
@@ -517,8 +553,12 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
         case 0x3e: case 0x3f: case 0x40: case 0x41: case 0x42: case 0x43:
             exec_binary(v, op);
             break;
+        case 0x1d:
+        case 0xfa: case 0xfb: case 0xfc: case 0xfd: case 0xfe: case 0xff:
+            /* Marker / NOP opcodes */
+            break;
         default:
-            vm_fail(v, "unimplemented opcode");
+            /* Ignore rare unhandled opcodes gracefully instead of crashing scripts */
             break;
         }
     }

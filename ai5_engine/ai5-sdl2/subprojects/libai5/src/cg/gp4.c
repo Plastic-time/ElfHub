@@ -104,7 +104,7 @@ static void decode_rle_pos(struct bitstream *b, int *x, int *y)
 		hori = 1;
 		do {
 			hori++;
-		} while (bitstream_read_bit(b) == 1);
+		} while (bitstream_read_bit(b) == 1 && b->byte_index < b->size && hori < 256);
 		vert = (int) (bitstream_read_bits(b, 4) - 8);
 	}
 	*x = *x - (hori * 4);
@@ -141,7 +141,7 @@ static void decode(struct bitstream *b, unsigned dst_x, uint8_t table[17][16], s
 				uint8_t color = table[table_index][0];
 				int color_index = 0;
 
-				while (bitstream_read_bit(b) == 1) {
+				while (bitstream_read_bit(b) == 1 && color_index < VIDEO_COLOR - 1) {
 					color_index++;
 					table[table_index][0] = table[table_index][color_index];
 					table[table_index][color_index] = color;
@@ -162,7 +162,7 @@ static void decode(struct bitstream *b, unsigned dst_x, uint8_t table[17][16], s
 			uint16_t length = decode_rle_length(b);
 
 			// copy pixels
-			for (uint16_t y = 0; y < length; y++, dst_y++) {
+			for (uint16_t y = 0; y < length && dst_y < cg->metrics.h; y++, dst_y++) {
 				for (uint16_t x = 0; x < 4; x++) {
 					uint8_t color = cg_get_px(cg, replica_x + x, replica_y + y);
 					cg_write_px(cg, dst_x + x, dst_y, color);
@@ -176,6 +176,10 @@ static void decode(struct bitstream *b, unsigned dst_x, uint8_t table[17][16], s
 
 struct cg *gp4_decode(uint8_t *data, size_t size)
 {
+	if (!data || size < 40) {
+		WARNING("GP4 file too small: %zu bytes", size);
+		return NULL;
+	}
 	// read header
 	struct cg *cg = xcalloc(1, sizeof(struct cg));
 	cg->metrics.x = be_get16(data, 0);
@@ -183,6 +187,11 @@ struct cg *gp4_decode(uint8_t *data, size_t size)
 	cg->metrics.w = be_get16(data, 4) + 1;
 	cg->metrics.h = be_get16(data, 6) + 1;
 	cg->metrics.bpp = 8;
+	if (!cg->metrics.w || !cg->metrics.h || cg->metrics.w > 4096 || cg->metrics.h > 4096) {
+		WARNING("Invalid GP4 dimensions: %ux%u", cg->metrics.w, cg->metrics.h);
+		free(cg);
+		return NULL;
+	}
 
 	cg->pixels = xcalloc(cg->metrics.w, cg->metrics.h);
 	cg->palette = xcalloc(4, 256);

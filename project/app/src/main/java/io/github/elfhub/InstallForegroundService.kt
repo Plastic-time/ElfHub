@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -26,6 +27,7 @@ class InstallForegroundService : Service() {
 
         private const val TAG = "InstallFgService"
         private const val ACTION_START_FOREGROUND = "io.github.elfhub.ACTION_START_INSTALL_FG"
+        private const val ACTION_PAUSE_INSTALL = "io.github.elfhub.ACTION_PAUSE_INSTALL"
         private const val ACTION_CANCEL_INSTALL = "io.github.elfhub.ACTION_CANCEL_INSTALL"
         private const val ACTION_STOP = "io.github.elfhub.ACTION_STOP_INSTALL_FG"
 
@@ -48,10 +50,12 @@ class InstallForegroundService : Service() {
         @Volatile private var progressText: String = ""
         @Volatile private var permille: Int? = null
         @Volatile private var cancellable: Boolean = false
+        @Volatile private var resumable: Boolean = false
         @Volatile private var hubTargetGameId: String? = null
         @Volatile private var lastNotifyElapsedMs: Long = 0L
         @Volatile private var runningInstance: InstallForegroundService? = null
 
+        @Volatile var pauseCallback: (() -> Unit)? = null
         @Volatile var cancelCallback: (() -> Unit)? = null
 
         fun requestNotificationPermissionIfNeeded(activity: Activity) {
@@ -74,6 +78,7 @@ class InstallForegroundService : Service() {
             initialText: String?,
             initialPermille: Int?,
             isCancellable: Boolean,
+            isResumable: Boolean = false,
             targetGameId: String? = null
         ) {
             val appCtx = context.applicationContext
@@ -88,6 +93,7 @@ class InstallForegroundService : Service() {
                 progressText = initialText ?: ""
                 permille = initialPermille
                 cancellable = isCancellable
+                resumable = isResumable
                 hubTargetGameId = targetGameId
                 lastNotifyElapsedMs = SystemClock.elapsedRealtime()
                 activeSession = true
@@ -111,12 +117,14 @@ class InstallForegroundService : Service() {
             text: String?,
             newPermille: Int?,
             isCancellable: Boolean,
+            isResumable: Boolean = false,
             forceImmediate: Boolean = false
         ) {
             if (!activeSession) return
             if (text != null) progressText = text
             permille = newPermille
             cancellable = isCancellable
+            resumable = isResumable
 
             val now = SystemClock.elapsedRealtime()
             if (forceImmediate || now - lastNotifyElapsedMs >= NOTIFY_INTERVAL_MS) {
@@ -253,7 +261,9 @@ class InstallForegroundService : Service() {
             } else {
                 baseTitle
             }
-            val rawBody = progressText.ifBlank { lctx.getString(R.string.import_extracting) }
+            val rawBody = progressText.ifBlank {
+                lctx.getString(if (resumable) R.string.online_fetching_manifest else R.string.import_extracting)
+            }
             val singleLineBody = rawBody.lineSequence().firstOrNull()?.trim().orEmpty().ifEmpty { rawBody }
 
             val builder = Notification.Builder(context, CHANNEL_PROGRESS)
@@ -277,6 +287,21 @@ class InstallForegroundService : Service() {
             }
 
             if (cancellable) {
+                if (resumable) {
+                    val pauseIntent = Intent(context, InstallForegroundService::class.java).apply {
+                        action = ACTION_PAUSE_INSTALL
+                    }
+                    val pausePi = PendingIntent.getService(
+                        context, 3, pauseIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    builder.addAction(
+                        Notification.Action.Builder(
+                            null as Icon?, lctx.getString(R.string.notif_action_pause), pausePi
+                        ).build()
+                    )
+                }
+
                 val cancelIntent = Intent(context, InstallForegroundService::class.java).apply {
                     action = ACTION_CANCEL_INSTALL
                 }
@@ -330,6 +355,7 @@ class InstallForegroundService : Service() {
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var promotedInForeground: Boolean = false
 
     override fun onCreate() {
@@ -343,14 +369,26 @@ class InstallForegroundService : Service() {
         runningInstance = this
         val action = intent?.action
 
-        if (action == ACTION_CANCEL_INSTALL) {
-            cancelCallback?.let { cb ->
-                Handler(Looper.getMainLooper()).post { cb() }
+        when (action) {
+            ACTION_PAUSE_INSTALL -> {
+                (pauseCallback ?: cancelCallback)?.let { cb ->
+                    Handler(Looper.getMainLooper()).post { cb() }
+                }
+                val needsPromote = synchronized(stateLock) { pendingForegroundStarts > 0 }
+                if (!needsPromote && !promotedInForeground) {
+                    if (!activeSession || pendingStop) stopSelf(startId)
+                    return START_NOT_STICKY
+                }
             }
-            val needsPromote = synchronized(stateLock) { pendingForegroundStarts > 0 }
-            if (!needsPromote && !promotedInForeground) {
-                if (!activeSession || pendingStop) stopSelf(startId)
-                return START_NOT_STICKY
+            ACTION_CANCEL_INSTALL -> {
+                cancelCallback?.let { cb ->
+                    Handler(Looper.getMainLooper()).post { cb() }
+                }
+                val needsPromote = synchronized(stateLock) { pendingForegroundStarts > 0 }
+                if (!needsPromote && !promotedInForeground) {
+                    if (!activeSession || pendingStop) stopSelf(startId)
+                    return START_NOT_STICKY
+                }
             }
         }
 
@@ -381,7 +419,7 @@ class InstallForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int) {
-        cancelCallback?.let { cb ->
+        (pauseCallback ?: cancelCallback)?.let { cb ->
             Handler(Looper.getMainLooper()).post { cb() }
         }
         synchronized(stateLock) {
@@ -459,12 +497,29 @@ class InstallForegroundService : Service() {
                 if (wakeLock?.isHeld == false) wakeLock?.acquire(MAX_LOCK_TIMEOUT_MS)
             } catch (_: Throwable) {
             }
+            try {
+                if (wifiLock == null) {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    @Suppress("DEPRECATION")
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm?.createWifiLock(mode, "elfhub:InstallWifiLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wifiLock?.isHeld == false) wifiLock?.acquire()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     private fun releaseLocks() {
         synchronized(stateLock) {
             try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Throwable) {}
+            try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Throwable) {}
         }
     }
 }

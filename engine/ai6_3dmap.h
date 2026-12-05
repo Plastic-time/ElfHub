@@ -70,7 +70,9 @@ typedef struct {
     int show_minimap;
     int light_mode;   /* 0=day, 1=evening, 2=night */
 
-    float *zbuf;      /* 800x600 depth buffer */
+    float *zbuf;      /* dynamic depth buffer matching dst->w * dst->h */
+    int zbuf_w;
+    int zbuf_h;
 } Ai63dMap;
 
 void ai6_3dmap_init(Ai63dMap *m);

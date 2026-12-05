@@ -202,6 +202,7 @@ char *path_dirname(const char *path)
 {
 	static char buf[PATH_MAX];
 	strncpy(buf, path, PATH_MAX-1);
+	buf[PATH_MAX-1] = '\0';
 	return dirname(buf);
 }
 
@@ -209,6 +210,7 @@ char *path_basename(const char *path)
 {
 	static char buf[PATH_MAX];
 	strncpy(buf, path, PATH_MAX-1);
+	buf[PATH_MAX-1] = '\0';
 	return basename(buf);
 }
 #endif
@@ -248,7 +250,7 @@ void *file_read(const char *path, size_t *len_out)
 
 	buf = xmalloc(len + 1);
 	// codechecker_suppress [alpha.unix.Stream]
-	if (fread(buf, len, 1, fp) != 1) {
+	if (len > 0 && fread(buf, len, 1, fp) != 1) {
 		WARNING("fread: %s", strerror(errno));
 		goto error;
 	}
@@ -320,11 +322,29 @@ char *path_join(const char *dir, const char *base)
 
 char *path_get_icase(const char *path)
 {
-	const char *dir_name = path_dirname(path);
-	const char *base_name = path_basename(path);
-	DIR *d = opendir(dir_name);
+	if (!*path)
+		return NULL;
+	if (file_exists(path))
+		return xstrdup(path);
+
+	char *dir_copy = xstrdup(path_dirname(path));
+	char *base_copy = xstrdup(path_basename(path));
+	char *actual_dir = dir_copy;
+	char *resolved_dir = NULL;
+
+	DIR *d = opendir(actual_dir);
+	if (!d && strcmp(dir_copy, ".") != 0 && strcmp(dir_copy, "/") != 0
+			&& strcmp(dir_copy, path) != 0) {
+		resolved_dir = path_get_icase(dir_copy);
+		if (resolved_dir) {
+			actual_dir = resolved_dir;
+			d = opendir(actual_dir);
+		}
+	}
 	if (!d) {
-		// FIXME: shouldn't assume case of dir_name is correct
+		free(resolved_dir);
+		free(dir_copy);
+		free(base_copy);
 		return NULL;
 	}
 
@@ -334,14 +354,20 @@ char *path_get_icase(const char *path)
 			continue;
 		}
 
-		if (!strcasecmp(dir->d_name, base_name)) {
-			char *r = path_join(dir_name, dir->d_name);
+		if (!strcasecmp(dir->d_name, base_copy)) {
+			char *r = path_join(actual_dir, dir->d_name);
 			closedir(d);
+			free(resolved_dir);
+			free(dir_copy);
+			free(base_copy);
 			return r;
 		}
 	}
 
 	closedir(d);
+	free(resolved_dir);
+	free(dir_copy);
+	free(base_copy);
 	return NULL;
 }
 
@@ -363,10 +389,11 @@ string file_replace_extension(const char *file, const char *ext)
 	const char *src_ext = strrchr(file, '.');
 
 	if (!src_ext) {
-		string dst = string_new_len(NULL, file_len + ext_len + 2);
+		string dst = string_new_len(NULL, file_len + ext_len + 1);
 		memcpy(dst, file, file_len);
 		dst[file_len] = '.';
-		memcpy(dst + file_len + 1, ext, ext_len + 1);
+		memcpy(dst + file_len + 1, ext, ext_len);
+		dst[file_len + ext_len + 1] = '\0';
 		return dst;
 	}
 
@@ -379,12 +406,14 @@ string file_replace_extension(const char *file, const char *ext)
 	// with the correct extension
 	src_ext = strrchr(dst, '.');
 	if (src_ext && !strcasecmp(src_ext+1, ext)) {
-		dst[file_len] = '\0';
+		string_update_len(dst);
 		return dst;
 	}
 
 	dst[base_len] = '.';
-	memcpy(dst + base_len + 1, ext, ext_len + 1);
+	memcpy(dst + base_len + 1, ext, ext_len);
+	dst[base_len + ext_len + 1] = '\0';
+	string_update_len(dst);
 	return dst;
 }
 
@@ -429,8 +458,12 @@ int mkdir_p(const char *path)
 			*p = '\0';
 
 			if (make_dir(_path, S_IRWXU) != 0) {
-				if (errno != EEXIST)
-					return -1;
+				if (errno != EEXIST) {
+					ustat st;
+					if (errno != EACCES && errno != EROFS && errno != EPERM
+							&& !(stat_utf8(_path, &st) == 0 && S_ISDIR(st.st_mode)))
+						return -1;
+				}
 			}
 
 			*p = '/';
@@ -438,8 +471,11 @@ int mkdir_p(const char *path)
 	}
 
 	if (make_dir(_path, S_IRWXU) != 0) {
-		if (errno != EEXIST)
-			return -1;
+		if (errno != EEXIST) {
+			ustat st;
+			if (!(stat_utf8(_path, &st) == 0 && S_ISDIR(st.st_mode)))
+				return -1;
+		}
 	}
 
 	return 0;

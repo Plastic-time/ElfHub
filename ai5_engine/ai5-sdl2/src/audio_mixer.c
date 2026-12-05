@@ -145,11 +145,18 @@ static int cb_read_frames(struct mixer_stream *ch, float *out, sf_count_t frame_
 {
 	*num_read = 0;
 
-	// handle case where chunk crosses loop point (seamless)
+	// handle case where chunk is at/past or crosses loop point (seamless)
 	// NOTE: it's assumed that the length of the loop is greater than the chunk length
-	if (ch->frame + frame_count >= ch->loop_end) {
+	if (ch->frame >= ch->loop_end) {
+		// seek to loop_start
+		if (!cb_loop(ch))
+			return STS_STREAM_COMPLETE;
+	} else if (ch->frame + frame_count >= ch->loop_end) {
 		// read frames up to loop_end
-		*num_read = sf_readf_float(ch->file, out, ch->loop_end - ch->frame);
+		sf_count_t to_read = ch->loop_end - ch->frame;
+		if (to_read > frame_count)
+			to_read = frame_count;
+		*num_read = sf_readf_float(ch->file, out, to_read);
 		// adjust parameters for later
 		ch->frame += *num_read;
 		out += (*num_read) * ch->info.channels;
@@ -157,11 +164,9 @@ static int cb_read_frames(struct mixer_stream *ch, float *out, sf_count_t frame_
 		// seek to loop_start
 		if (!cb_loop(ch))
 			return STS_STREAM_COMPLETE;
-	} else if (ch->frame >= ch->loop_end) {
-		// seek to loop_start
-		if (!cb_loop(ch))
-			return STS_STREAM_COMPLETE;
 	}
+	if (frame_count <= 0)
+		return STS_STREAM_CONTINUE;
 
 	// read remaining data
 	sf_count_t n = sf_readf_float(ch->file, out, frame_count);
@@ -226,9 +231,11 @@ static int refill_stream(sts_mixer_sample_t *sample, void *data)
 	}
 
 	// set gain for fade
+	int voice = ch->voice;
 	if (ch->fade.fading) {
 		float gain = cb_calc_fade(&ch->fade);
-		mixers[ch->mixer_no].mixer.voices[ch->voice].gain = gain;
+		if (voice >= 0 && voice < STS_MIXER_VOICES)
+			mixers[ch->mixer_no].mixer.voices[voice].gain = gain;
 		ch->volume = gain * 100.0;
 
 		ch->fade.elapsed += frames_read;
@@ -242,7 +249,8 @@ static int refill_stream(sts_mixer_sample_t *sample, void *data)
 		}
 	} else {
 		float gain = ch->volume / 100.0;
-		mixers[ch->mixer_no].mixer.voices[ch->voice].gain = gain;
+		if (voice >= 0 && voice < STS_MIXER_VOICES)
+			mixers[ch->mixer_no].mixer.voices[voice].gain = gain;
 	}
 
 	if (r == STS_STREAM_COMPLETE) {
@@ -508,12 +516,12 @@ struct mixer_stream *mixer_stream_open(struct archive_data *dfile, enum mix_chan
 
 	// open file
 	ch->file = sf_open_virtual(&mixer_stream_vio, SFM_READ, &ch->info, ch);
-	if (sf_error(ch->file) != SF_ERR_NO_ERROR) {
+	if (!ch->file || sf_error(ch->file) != SF_ERR_NO_ERROR) {
 		WARNING("sf_open_virtual failed: %s", sf_strerror(ch->file));
 		goto error;
 	}
-	if (ch->info.channels > 2) {
-		WARNING("Audio file has more than 2 channels");
+	if (ch->info.channels < 1 || ch->info.channels > 2) {
+		WARNING("Audio file has unsupported channel count: %d", ch->info.channels);
 		goto error;
 	}
 
@@ -566,6 +574,8 @@ struct mixer_stream *mixer_stream_open(struct archive_data *dfile, enum mix_chan
 	return ch;
 
 error:
+	if (ch->file)
+		sf_close(ch->file);
 	archive_data_release(dfile);
 	free(ch);
 	return NULL;
@@ -573,8 +583,11 @@ error:
 
 void mixer_stream_close(struct mixer_stream *ch)
 {
+	if (!ch)
+		return;
 	mixer_stream_stop(ch);
-	sf_close(ch->file);
+	if (ch->file)
+		sf_close(ch->file);
 	archive_data_release(ch->dfile);
 	free(ch);
 }

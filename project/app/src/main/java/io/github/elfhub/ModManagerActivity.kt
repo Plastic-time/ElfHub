@@ -10,6 +10,7 @@ import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Bundle
 import android.os.StatFs
+import android.os.SystemClock
 import android.view.LayoutInflater
 import android.view.MenuItem
 import android.view.View
@@ -44,6 +45,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         private const val PATCH_SPACE_MARGIN_BYTES = 48L * 1024L * 1024L
         private const val APPLY_SPACE_MARGIN_BYTES = 24L * 1024L * 1024L
         private val PAYLOAD_DIR_NAMES = setOf("data", "mes", "layer", "music", "voice", "effect", "cg", "bgm", "se", "script", "patch")
+        private val DOC_ONLY_EXTENSIONS = setOf("txt", "md", "html", "htm", "url", "rtf", "nfo", "pdf", "lnk")
     }
 
     private enum class ApplyResult { APPLIED, WIN_ONLY }
@@ -104,12 +106,25 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         summaryView = header.findViewById(R.id.mod_mgr_summary)
         emptyView = header.findViewById(R.id.mod_mgr_empty_view)
 
+        val btnOnlineCn = header.findViewById<Button>(R.id.btn_mod_mgr_online_cn)
         val btnInstall = header.findViewById<Button>(R.id.btn_mod_mgr_install)
         val btnDir = header.findViewById<Button>(R.id.btn_mod_mgr_switch_game)
         val btnRestore = header.findViewById<Button>(R.id.btn_mod_mgr_restore)
 
-        btnInstall.background = UiKit.accentButtonBackground(this, accent, 14f)
-        btnInstall.setTextColor(UiKit.contrastOn(accent))
+        val cdnBase = if (OnlineInstaller.hasOnlineCnPatch(this, gameId)) OnlineInstaller.cdnUrlForGame(gameId) else null
+        if (cdnBase != null) {
+            btnOnlineCn.visibility = View.VISIBLE
+            btnOnlineCn.background = UiKit.accentButtonBackground(this, accent, 14f)
+            btnOnlineCn.setTextColor(UiKit.contrastOn(accent))
+            btnOnlineCn.setOnClickListener { onOnlineCnPatchClicked(cdnBase) }
+            UiKit.styleTonalAccentButton(btnInstall, accent)
+            (btnInstall.layoutParams as? ViewGroup.MarginLayoutParams)?.marginStart = UiKit.dpInt(this, 4)
+        } else {
+            btnOnlineCn.visibility = View.GONE
+            btnInstall.background = UiKit.accentButtonBackground(this, accent, 14f)
+            btnInstall.setTextColor(UiKit.contrastOn(accent))
+            (btnInstall.layoutParams as? ViewGroup.MarginLayoutParams)?.marginStart = 0
+        }
         btnInstall.setOnClickListener { pickPatchArchive() }
 
         UiKit.styleTonalAccentButton(btnDir, accent)
@@ -281,6 +296,176 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         try { if (dlg.isShowing) dlg.dismiss() } catch (_: Throwable) {}
     }
 
+    private fun onOnlineCnPatchClicked(cdnBase: String) {
+        if (gameRoot == null || activeCancelFlag != null || blockIfGameRunning()) return
+        if (!AppSettings.isOnlineInstallEnabled(this)) {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.online_disclaimer_title)
+                .setMessage(buildOnlineDisclaimerText())
+                .setPositiveButton(R.string.online_disclaimer_agree) { _, _ ->
+                    AppSettings.setOnlineInstallEnabled(this, true)
+                    installOnlineCnPatch(cdnBase)
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+                .applyOnlineDisclaimerTypography()
+                .also { UiKit.tintAlertDialog(it, entry.accentColor) }
+            return
+        }
+        installOnlineCnPatch(cdnBase)
+    }
+
+    private fun installOnlineCnPatch(cdnBase: String) {
+        val root = gameRoot ?: return
+        if (activeCancelFlag != null || blockIfGameRunning()) return
+        val cancelled = AtomicBoolean(false)
+        val opState = AtomicInteger(STATE_RUNNING)
+        activeCancelFlag = cancelled
+
+        val onColor = UiKit.accentOnSurface(this, entry.accentColor)
+        val dlg = Dialog(this).apply {
+            setContentView(R.layout.progress_dialog)
+            setTitle(R.string.mod_mgr_activity_title)
+            setCancelable(false)
+            setCanceledOnTouchOutside(false)
+            findViewById<TextView>(R.id.text)?.text = getString(R.string.mod_mgr_online_fetching)
+            findViewById<ProgressBar>(R.id.progress_bar)?.apply {
+                visibility = View.VISIBLE
+                isIndeterminate = true
+                indeterminateTintList = ColorStateList.valueOf(onColor)
+                progressTintList = ColorStateList.valueOf(onColor)
+            }
+            findViewById<View>(R.id.btn_bg_install)?.visibility = View.GONE
+            findViewById<View>(R.id.btn_pause_install)?.visibility = View.GONE
+            findViewById<Button>(R.id.btn_cancel_install)?.apply {
+                visibility = View.VISIBLE
+                setOnClickListener {
+                    if (opState.compareAndSet(STATE_RUNNING, STATE_CANCELLED)) {
+                        cancelled.set(true)
+                        isEnabled = false
+                    }
+                }
+            }
+        }
+        activeProgressDialog = dlg
+        if (!isFinishing && !isDestroyed) dlg.show()
+
+        val textView = dlg.findViewById<TextView>(R.id.text)
+        val bar = dlg.findViewById<ProgressBar>(R.id.progress_bar)
+        val cancelBtn = dlg.findViewById<Button>(R.id.btn_cancel_install)
+        var lastUiUpdateMs = 0L
+
+        ioExecutor.execute {
+            val cacheDir = AppStorage.cacheDir(this)
+            val stage = File(cacheDir, "online_patch_${System.currentTimeMillis()}")
+            try {
+                val manifest = OnlineInstaller.fetchManifest(cdnBase)
+                if (cancelled.get()) throw InstallCancelledException()
+                val cnEntries = OnlineInstaller.findOnlineCnPatchEntries(manifest)
+                if (cnEntries.isEmpty()) {
+                    runOnUiThread {
+                        safeDismissActiveProgress(dlg)
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(this, R.string.mod_mgr_online_not_found, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    return@execute
+                }
+                val archiveTotalBytes = cnEntries.sumOf { it.size.coerceAtLeast(0L) }
+                val preflightNeeded = archiveTotalBytes * 2L + PATCH_SPACE_MARGIN_BYTES
+                ensureSpaceAvailable(cacheDir, preflightNeeded)
+                ensureSpaceAvailable(root, preflightNeeded)
+
+                val zipDir = File(stage, ".zips").apply { mkdirs() }
+                val extractDir = File(stage, "payload").apply { mkdirs() }
+                for (patchEntry in cnEntries) {
+                    if (cancelled.get()) throw InstallCancelledException()
+                    val destZip = File(zipDir, patchEntry.path.substringAfterLast('/'))
+                    OnlineInstaller.downloadAndVerifyPatchZip(
+                        cdnBase = cdnBase,
+                        entry = patchEntry,
+                        destZip = destZip,
+                        cancelled = cancelled
+                    ) { done, total, phase ->
+                        val now = SystemClock.elapsedRealtime()
+                        if (phase == "download" && now - lastUiUpdateMs < 150L && done < total) return@downloadAndVerifyPatchZip
+                        lastUiUpdateMs = now
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed || !dlg.isShowing) return@runOnUiThread
+                            if (phase == "verify") {
+                                bar?.isIndeterminate = true
+                                textView?.text = getString(R.string.mod_mgr_online_verifying)
+                            } else {
+                                bar?.isIndeterminate = false
+                                bar?.progress = if (total > 0L) ((done * 1000L) / total).toInt().coerceIn(0, 1000) else 0
+                                textView?.text = getString(
+                                    R.string.mod_mgr_online_downloading,
+                                    OnlineInstaller.formatSize(done),
+                                    OnlineInstaller.formatSize(total)
+                                )
+                            }
+                        }
+                    }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed || !dlg.isShowing) return@runOnUiThread
+                        bar?.isIndeterminate = true
+                        textView?.text = getString(R.string.mod_mgr_online_applying)
+                    }
+                    OnlineInstaller.extractVerifiedZip(destZip, extractDir, cancelled)
+                    destZip.delete()
+                }
+                if (cancelled.get() || !opState.compareAndSet(STATE_RUNNING, STATE_APPLYING)) {
+                    throw InstallCancelledException()
+                }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && dlg.isShowing) {
+                        cancelBtn?.isEnabled = false
+                    }
+                }
+                val applyResult = applyStagedPatchDir(extractDir, root)
+                stage.deleteRecursively()
+                runOnUiThread {
+                    safeDismissActiveProgress(dlg)
+                    if (!isFinishing && !isDestroyed) {
+                        when (applyResult) {
+                            ApplyResult.WIN_ONLY -> {
+                                AlertDialog.Builder(this)
+                                    .setTitle(R.string.mod_mgr_activity_title)
+                                    .setMessage(R.string.mod_mgr_win_only_error)
+                                    .setPositiveButton(R.string.ok, null)
+                                    .show()
+                                    .also { UiKit.tintAlertDialog(it, entry.accentColor) }
+                            }
+                            ApplyResult.APPLIED -> {
+                                refresh()
+                                Toast.makeText(this, R.string.mod_mgr_applied_toast, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+            } catch (_: InstallCancelledException) {
+                stage.deleteRecursively()
+                runOnUiThread {
+                    safeDismissActiveProgress(dlg)
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, R.string.install_cancelled_toast, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Exception) {
+                stage.deleteRecursively()
+                runOnUiThread {
+                    safeDismissActiveProgress(dlg)
+                    if (!isFinishing && !isDestroyed) {
+                        refresh()
+                        Toast.makeText(this, getString(R.string.import_failed, e.message ?: "unknown"), Toast.LENGTH_LONG).show()
+                    }
+                }
+            } finally {
+                if (activeCancelFlag === cancelled) activeCancelFlag = null
+            }
+        }
+    }
+
     private fun installPatchArchive(uri: Uri) {
         val root = gameRoot ?: return
         if (activeCancelFlag != null || blockIfGameRunning()) return
@@ -403,9 +588,10 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         var hasWinBin = false
         for (f in patchFiles) {
             val low = f.name.lowercase(Locale.ROOT)
+            val ext = low.substringAfterLast('.', "")
             if (low.endsWith(".exe") || low.endsWith(".dll")) {
                 hasWinBin = true
-            } else if (!low.startsWith(".") && low != "thumbs.db" && low != "desktop.ini") {
+            } else if (!low.startsWith(".") && low != "thumbs.db" && low != "desktop.ini" && ext !in DOC_ONLY_EXTENSIONS) {
                 hasUsableAsset = true
             }
         }
@@ -427,6 +613,8 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         data class PlannedOp(val src: File, val dst: File, val variants: List<File>)
         val ops = mutableListOf<PlannedOp>()
         var totalCopyBytes = 0L
+        var backupBytes = 0L
+        val countedBackupPaths = HashSet<String>()
 
         for (src in patchFiles) {
             val low = src.name.lowercase(Locale.ROOT)
@@ -440,40 +628,72 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             val actualRelLow = actualRel.lowercase(Locale.ROOT)
             val exactBak = File(bdir, actualRel)
             if (!dst.exists() && !exactBak.exists() && actualRel !in addedSet &&
-                (variants.isNotEmpty() || (backupResolver.findExistingFile(actualRel) == null && actualRelLow !in addedLowerSet))
+                variants.isEmpty() && backupResolver.findExistingFile(actualRel) == null && actualRelLow !in addedLowerSet
             ) {
                 addedSet.add(actualRel)
                 addedLowerSet.add(actualRelLow)
             }
-            totalCopyBytes += src.length()
+            for (variant in variants) {
+                if (!variant.isFile) continue
+                val variantRel = variant.relativeTo(canonRoot).path.replace('\\', '/')
+                val bak = File(bdir, variantRel)
+                if (!bak.exists() && variantRel !in addedSet && countedBackupPaths.add(variant.canonicalPath)) {
+                    backupBytes += variant.length().coerceAtLeast(0L)
+                }
+            }
+            totalCopyBytes += src.length().coerceAtLeast(0L)
             ops.add(PlannedOp(src, dst, variants))
         }
 
-        ensureSpaceAvailable(root, totalCopyBytes + APPLY_SPACE_MARGIN_BYTES)
+        ensureSpaceAvailable(root, totalCopyBytes + backupBytes + APPLY_SPACE_MARGIN_BYTES)
 
-        if (addedSet.isNotEmpty()) {
-            writeFileAtomically(File(bdir, ADDED_MANIFEST), addedSet.sorted().joinToString("\n") + "\n")
-        }
-
+        // Phase 1: Back up ALL overwritten originals atomically before touching any live file.
         for (op in ops) {
             for (variant in op.variants) {
                 if (!variant.isFile) continue
                 val variantRel = variant.relativeTo(canonRoot).path.replace('\\', '/')
                 val bak = File(bdir, variantRel)
                 if (!bak.exists() && variantRel !in addedSet) {
-                    bak.parentFile?.mkdirs()
-                    variant.copyTo(bak, overwrite = false)
-                }
-                if (variant.canonicalFile != op.dst.canonicalFile) {
-                    variant.delete()
+                    val bakParent = bak.parentFile
+                    bakParent?.mkdirs()
+                    val bakTmp = File(bakParent, ".${bak.name}.bak.tmp")
+                    try {
+                        variant.copyTo(bakTmp, overwrite = true)
+                        if (!bakTmp.renameTo(bak)) {
+                            bakTmp.copyTo(bak, overwrite = true)
+                            bakTmp.delete()
+                        }
+                    } catch (t: Throwable) {
+                        runCatching { bakTmp.delete() }
+                        runCatching { if (bak.exists()) bak.delete() }
+                        throw t
+                    }
                 }
             }
+        }
+
+        // Phase 2: Persist added-files manifest, then write patched payloads and delete colliding case variants.
+        if (addedSet.isNotEmpty()) {
+            writeFileAtomically(File(bdir, ADDED_MANIFEST), addedSet.sorted().joinToString("\n") + "\n")
+        }
+
+        for (op in ops) {
             op.dst.parentFile?.mkdirs()
             val tmp = File(op.dst.parentFile, ".${op.dst.name}.patch.tmp")
-            op.src.copyTo(tmp, overwrite = true)
-            if (!tmp.renameTo(op.dst)) {
-                tmp.copyTo(op.dst, overwrite = true)
-                tmp.delete()
+            try {
+                op.src.copyTo(tmp, overwrite = true)
+                if (!tmp.renameTo(op.dst)) {
+                    tmp.copyTo(op.dst, overwrite = true)
+                    tmp.delete()
+                }
+            } catch (t: Throwable) {
+                runCatching { tmp.delete() }
+                throw t
+            }
+            for (variant in op.variants) {
+                if (variant.isFile && variant.canonicalFile != op.dst.canonicalFile) {
+                    runCatching { variant.delete() }
+                }
             }
         }
         return ApplyResult.APPLIED
@@ -494,7 +714,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
 
     private fun confirmRestore() {
         val root = gameRoot ?: return
-        if (blockIfGameRunning()) return
+        if (activeCancelFlag != null || blockIfGameRunning()) return
         val snap = latestSnapshot
         val hasManaged = (snap?.backedUpFiles?.isNotEmpty() == true) || ((snap?.addedCount ?: 0) > 0)
         if (!hasManaged) {
@@ -511,6 +731,9 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun performRestore(root: File) {
+        if (activeCancelFlag != null || blockIfGameRunning()) return
+        val restoreGuard = AtomicBoolean(false)
+        activeCancelFlag = restoreGuard
         val dlg = InstallManager.showIndefiniteDialog(
             this,
             getString(R.string.action_uninstall_mod),
@@ -524,25 +747,44 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 val canonRoot = root.canonicalFile
                 val canonPrefix = canonRoot.path + File.separator
 
-                // 1. Delete files added by patch
+                // 1. Delete files added by patch and prune empty directories left behind.
                 val added = readAddedManifest(bdir)
                 for (rel in added) {
                     val f = File(canonRoot, rel).canonicalFile
                     if (f.path.startsWith(canonPrefix) && f.isFile) {
                         f.delete()
+                        var parent = f.parentFile?.canonicalFile
+                        while (parent != null && parent != canonRoot && parent.path.startsWith(canonPrefix)) {
+                            val remaining = parent.listFiles()
+                            if (remaining != null && remaining.isEmpty()) {
+                                if (!parent.delete()) break
+                                parent = parent.parentFile?.canonicalFile
+                            } else {
+                                break
+                            }
+                        }
                     }
                 }
-                // 2. Restore backed up originals
+                // 2. Restore backed up originals atomically (copy-then-delete backup so originals are never lost).
                 val backups = listBackedUpFiles(bdir)
                 for (bak in backups) {
                     val rel = bak.relativeTo(bdir).path
                     val dst = File(canonRoot, rel).canonicalFile
                     if (!dst.path.startsWith(canonPrefix)) continue
                     dst.parentFile?.mkdirs()
-                    if (dst.exists()) dst.delete()
                     if (!bak.renameTo(dst)) {
-                        bak.copyTo(dst, overwrite = true)
-                        bak.delete()
+                        val tmp = File(dst.parentFile, ".${dst.name}.restore.tmp")
+                        try {
+                            bak.copyTo(tmp, overwrite = true)
+                            if (!tmp.renameTo(dst)) {
+                                tmp.copyTo(dst, overwrite = true)
+                                tmp.delete()
+                            }
+                            bak.delete()
+                        } catch (t: Throwable) {
+                            runCatching { tmp.delete() }
+                            throw t
+                        }
                     }
                 }
                 bdir.deleteRecursively()
@@ -562,6 +804,8 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                         Toast.makeText(this, getString(R.string.import_failed, e.message ?: "unknown"), Toast.LENGTH_LONG).show()
                     }
                 }
+            } finally {
+                if (activeCancelFlag === restoreGuard) activeCancelFlag = null
             }
         }
     }

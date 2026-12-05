@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -68,10 +69,11 @@ static int load_texture_rmt(Ai63dMap *m, Ai6Archive *layer_arc, Ai6ZipOverlay *z
     if (!tex_name || !tex_name[0]) return -1;
     const char *bn = strip_path(tex_name);
     char rmt_name[128];
-    snprintf(rmt_name, sizeof(rmt_name), "%s", bn);
-    char *dot = strrchr(rmt_name, '.');
-    if (dot) strcpy(dot, ".rmt");
-    else strncat(rmt_name, ".rmt", sizeof(rmt_name) - strlen(rmt_name) - 1);
+    const char *dot = strrchr(bn, '.');
+    size_t stem_len = dot ? (size_t)(dot - bn) : strlen(bn);
+    if (stem_len > sizeof(rmt_name) - 5u) stem_len = sizeof(rmt_name) - 5u;
+    memcpy(rmt_name, bn, stem_len);
+    memcpy(rmt_name + stem_len, ".rmt", 5u);
 
     for (int i = 0; i < m->tex_count; i++) {
         if (strcasecmp(m->textures[i].name, rmt_name) == 0) return i;
@@ -107,29 +109,34 @@ int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
 
     uint8_t *buf = NULL;
     size_t sz = 0;
-    if (ai6_arc_read_name(data_arc, NULL, filename, &buf, &sz) != 0 || sz < 32) {
+    if (ai6_arc_read_name(data_arc, zip_overlay, filename, &buf, &sz) != 0 || sz < 32) {
         free(buf);
         return -1;
     }
 
-    int ver = buf[0];
-    int gw = buf[4];
-    int gh = buf[8];
-    int n1 = buf[12];
-    int n2 = buf[16];
-    int n3 = buf[20];
-    int n4 = buf[24];
-    size_t off = (ver >= 7) ? 32u : 28u;
-    float yoff = (ver >= 7) ? lef32(buf + 28) : 0.0f;
+    uint32_t ver = le32(buf + 0);
+    uint32_t gw  = le32(buf + 4);
+    uint32_t gh  = le32(buf + 8);
+    uint32_t n1  = le32(buf + 12);
+    uint32_t n2  = le32(buf + 16);
+    uint32_t n3  = le32(buf + 20);
+    uint32_t n4  = le32(buf + 24);
+    if (gw > 1024u || gh > 1024u || n1 > 4096u || n2 > 4096u || n3 > 4096u || n4 > 4096u) {
+        free(buf);
+        return -1;
+    }
+    size_t off = (ver >= 7u) ? 32u : 28u;
+    float yoff = (ver >= 7u) ? lef32(buf + 28) : 0.0f;
+    if (!isfinite(yoff)) yoff = 0.0f;
 
-    m->version = ver;
-    m->grid_w = gw * 2;
-    m->grid_h = gh * 2;
+    m->version = (int)ver;
+    m->grid_w = (int)(gw * 2u);
+    m->grid_h = (int)(gh * 2u);
     m->y_offset = yoff;
-    snprintf(m->map_name, sizeof(m->map_name), "%s", strip_path(filename));
+    snprintf(m->map_name, sizeof(m->map_name), "%.63s", strip_path(filename));
 
     /* Section 1: n1 objects (stride 0x410) */
-    for (int i = 0; i < n1 && off + 0x410u <= sz; i++, off += 0x410u) {
+    for (uint32_t i = 0; i < n1 && off <= sz && sz - off >= 0x410u; i++, off += 0x410u) {
         const uint8_t *p = buf + off;
         char xname[65];
         memcpy(xname, p, 64);
@@ -156,7 +163,7 @@ int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
         if (!is_tone) {
             uint8_t *xd = NULL;
             size_t xsz = 0;
-            if (ai6_arc_read_name(data_arc, NULL, bn, &xd, &xsz) == 0) {
+            if (ai6_arc_read_name(data_arc, zip_overlay, bn, &xd, &xsz) == 0) {
                 if (ai6_xmesh_parse(bn, xd, xsz, &o->mesh) == 0) {
                     bind_mesh_textures(m, &o->mesh, layer_arc, zip_overlay);
                     m->obj_count++;
@@ -167,10 +174,14 @@ int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
     }
 
     /* Section 2: n2 lights (stride 0x10c) */
-    off += (size_t)n2 * 0x10cu;
+    {
+        size_t sec2 = (size_t)n2 * 0x10cu;
+        if (off > sz || sec2 > sz - off) off = sz;
+        else off += sec2;
+    }
 
     /* Section 3: n3 events (stride 0x124) */
-    for (int i = 0; i < n3 && off + 0x124u <= sz; i++, off += 0x124u) {
+    for (uint32_t i = 0; i < n3 && off <= sz && sz - off >= 0x124u; i++, off += 0x124u) {
         if (m->event_count >= AI6_3DM_MAX_EVENTS) continue;
         const uint8_t *p = buf + off;
         Ai63dEvent *ev = &m->events[m->event_count++];
@@ -188,7 +199,7 @@ int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
     }
 
     /* Section 4: n4 background architecture .x meshes (stride 0x40) */
-    for (int i = 0; i < n4 && off + 0x40u <= sz; i++, off += 0x40u) {
+    for (uint32_t i = 0; i < n4 && off <= sz && sz - off >= 0x40u; i++, off += 0x40u) {
         char xname[65];
         memcpy(xname, buf + off, 64);
         xname[64] = 0;
@@ -198,7 +209,7 @@ int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
 
         uint8_t *xd = NULL;
         size_t xsz = 0;
-        if (ai6_arc_read_name(data_arc, NULL, bn, &xd, &xsz) == 0) {
+        if (ai6_arc_read_name(data_arc, zip_overlay, bn, &xd, &xsz) == 0) {
             Ai63dObj *o = &m->bg_meshes[m->bg_count];
             memset(o, 0, sizeof(*o));
             snprintf(o->mesh_name, sizeof(o->mesh_name), "%.63s", bn);
@@ -213,16 +224,18 @@ int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
 
     /* Tail: walk_grid (grid_w * grid_h bytes) */
     size_t cells = (size_t)m->grid_w * (size_t)m->grid_h;
-    m->walk_grid = (uint8_t *)calloc(cells ? cells : 1, 1);
-    m->visited   = (uint8_t *)calloc(cells ? cells : 1, 1);
-    if (m->walk_grid && off + cells <= sz) {
+    m->walk_grid = (uint8_t *)calloc(cells ? cells : 1u, 1);
+    m->visited   = (uint8_t *)calloc(cells ? cells : 1u, 1);
+    if (m->walk_grid && cells > 0 && off <= sz && cells <= sz - off) {
         memcpy(m->walk_grid, buf + off, cells);
-    } else if (m->walk_grid) {
+    } else if (m->walk_grid && cells > 0) {
         memset(m->walk_grid, 1, cells);
     }
     free(buf);
 
-    m->zbuf = (float *)malloc(800u * 600u * sizeof(float));
+    m->zbuf = NULL;
+    m->zbuf_w = 0;
+    m->zbuf_h = 0;
     m->loaded = 1;
     m->last_event_id = 0xFFFF;
     return 0;
@@ -463,12 +476,20 @@ static void render_mesh(const Ai63dMap *m, const Ai63dObj *obj, Ai6Image *dst,
     int has_rot = (fabsf(obj->rot_y) > 0.01f);
 
     /* Quick bounding-sphere distance/behind-camera cull */
-    float midx = 0.5f * (mesh->bmin[0] + mesh->bmax[0]) + ox - m->cam_x;
-    float midz = 0.5f * (mesh->bmin[2] + mesh->bmax[2]) + oz - m->cam_z;
+    float lmidx = 0.5f * (mesh->bmin[0] + mesh->bmax[0]);
+    float lmidz = 0.5f * (mesh->bmin[2] + mesh->bmax[2]);
+    if (has_rot) {
+        float rx = lmidx * ocos + lmidz * osin;
+        float rz = -lmidx * osin + lmidz * ocos;
+        lmidx = rx;
+        lmidz = rz;
+    }
+    float midx = lmidx + ox - m->cam_x;
+    float midz = lmidz + oz - m->cam_z;
     float rad = 0.5f * sqrtf((mesh->bmax[0] - mesh->bmin[0]) * (mesh->bmax[0] - mesh->bmin[0]) +
                              (mesh->bmax[1] - mesh->bmin[1]) * (mesh->bmax[1] - mesh->bmin[1]) +
                              (mesh->bmax[2] - mesh->bmin[2]) * (mesh->bmax[2] - mesh->bmin[2]));
-    float cam_mid_z = -midx * sin_y + midz * cos_y;
+    float cam_mid_z = midx * sin_y + midz * cos_y;
     if (cam_mid_z + rad < 0.1f) return;
 
     /* Ambient/tint by time of day */
@@ -570,7 +591,16 @@ static void draw_rect_alpha(Ai6Image *dst, int x, int y, int w, int h,
 }
 
 void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc) {
-    if (!m || !m->loaded || !dst || !dst->bgra || !m->zbuf) return;
+    if (!m || !m->loaded || !dst || !dst->bgra || dst->w <= 0 || dst->h <= 0) return;
+    if (!m->zbuf || m->zbuf_w != dst->w || m->zbuf_h != dst->h) {
+        size_t need = (size_t)dst->w * (size_t)dst->h;
+        float *nz = (float *)malloc(need * sizeof(float));
+        if (!nz) return;
+        free(m->zbuf);
+        m->zbuf = nz;
+        m->zbuf_w = dst->w;
+        m->zbuf_h = dst->h;
+    }
     /* Clear background sky/ceiling gradient & Z-buffer */
     for (int y = 0; y < dst->h; y++) {
         uint8_t r, g, b;
@@ -649,8 +679,7 @@ void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc
         ai6_font_draw_text(font, dst, 22, 20, 224, 20, hud, AI6_ENC_UTF8, 240, 240, 245, 1);
         if (room) {
             draw_rect_alpha(dst, 14, 50, 240, 28, 10, 12, 18, 165);
-            ai6_font_draw_text(font, dst, 22, 54, 224, 20, room, AI6_ENC_CP932, 255, 220, 140, 1);
+            ai6_font_draw_text(font, dst, 22, 54, 224, 20, room, enc, 255, 220, 140, 1);
         }
-        (void)enc;
     }
 }

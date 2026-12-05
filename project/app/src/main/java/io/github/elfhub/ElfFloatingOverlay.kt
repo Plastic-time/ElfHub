@@ -279,8 +279,8 @@ class ElfFloatingOverlay(
         }
         entries += activity.getString(R.string.ingame_gamepad) to { onOpenGamepadConfig() }
 
+        entries += activity.getString(R.string.ingame_screenshot) to { onScreenshot() }
         if (engine == ElfEngine.AI6WIN) {
-            entries += activity.getString(R.string.ingame_screenshot) to { onScreenshot() }
             entries += activity.getString(R.string.ingame_return_title) to { onReturnToTitle() }
         }
         entries += activity.getString(R.string.ingame_exit) to { onExitGame() }

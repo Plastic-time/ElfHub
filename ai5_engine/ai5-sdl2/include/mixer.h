@@ -28,6 +28,7 @@ enum mix_channel {
 };
 
 void mixer_init(void);
+void mixer_fini(void);
 int mixer_get_numof(void);
 const char *mixer_get_name(int n);
 int mixer_set_name(int n, const char *name);

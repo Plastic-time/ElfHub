@@ -8,6 +8,8 @@
     <string name="action_settings">設定</string>
     <string name="action_import_other_game">ゲームを導入</string>
     <string name="action_local_install">ローカル導入</string>
+    <string name="action_online_install">オンライン導入</string>
+    <string name="action_online_install_with_size">オンライン導入 · %1$s</string>
     <string name="action_save_manager">セーブ管理</string>
     <string name="action_delete_base_game">ゲーム本体を削除</string>
     <string name="delete_base_game_message">%1$s のゲーム本体を削除しますか？セーブは保持されます。</string>
@@ -26,6 +28,7 @@
     <string name="hub_btn_start_game">ゲーム開始</string>
     <string name="hub_btn_resume_game">ゲーム再開</string>
     <string name="hub_btn_install_first">ゲームを導入</string>
+    <string name="hub_btn_install_game">ゲームを導入</string>
     <string name="status_installed">導入済</string>
     <string name="status_not_installed">未導入</string>
     <string name="game_status_installed">導入済</string>
@@ -56,14 +59,21 @@
     <string name="install_background_toast">バックグラウンドで実行中</string>
     <string name="notif_channel_progress_name">導入進捗</string>
     <string name="notif_channel_result_name">導入完了通知</string>
+    <string name="notif_title_base_online">ゲームをダウンロード中</string>
     <string name="notif_title_local_game">ゲームを導入中</string>
     <string name="notif_action_pause">一時停止</string>
     <string name="notif_done_title">導入完了</string>
     <string name="notif_done_msg">%1$s が完了しました</string>
     <string name="notif_failed_title">導入失敗</string>
+    <string name="online_fetching_manifest">情報取得中…</string>
+    <string name="online_base_confirm_title">オンライン導入</string>
+    <string name="online_base_confirm_msg">%1$s をダウンロードして導入しますか？レジュームに対応しています。</string>
+    <string name="online_base_confirm_msg_size">%1$s を導入しますか？約 %2$s、レジュームに対応しています。</string>
+    <string name="online_base_download_progress">ダウンロード中 %1$d/%2$d · %3$d%% · %4$s\n%5$d / %6$d MB · %7$s</string>
     <string name="import_extract_progress">%1$d MB 展開済 · %2$d ファイル</string>
+    <string name="online_download_paused_toast">一時停止しました。再開可能です</string>
     <string name="install_cancelled_toast">キャンセルしました</string>
-    <string name="install_done_toast">インポート完了</string>
+    <string name="install_done_toast">インストール完了</string>
 
     <!-- Common buttons -->
     <string name="cancel">キャンセル</string>
@@ -74,6 +84,12 @@
     <!-- Mod / Patch manager -->
     <string name="mod_mgr_activity_title">パッチ / MOD 管理</string>
     <string name="mod_mgr_btn_install_latest">パッチアーカイブを導入</string>
+    <string name="mod_mgr_btn_install_online_cn">オンライン中国語化</string>
+    <string name="mod_mgr_online_fetching">オンラインパッチ情報を取得中…</string>
+    <string name="mod_mgr_online_not_found">このゲームのオンライン中国語化パッチが見つかりません</string>
+    <string name="mod_mgr_online_downloading">パッチをダウンロード中（%1$s / %2$s）…</string>
+    <string name="mod_mgr_online_verifying">パッチの整合性を検証中…</string>
+    <string name="mod_mgr_online_applying">パッチを展開・適用中…</string>
     <string name="mod_mgr_applying">パッチを適用中…</string>
     <string name="mod_mgr_restore_backup">パッチを解除</string>
     <string name="mod_mgr_empty">パッチ未導入</string>
@@ -107,7 +123,7 @@
 
     <!-- Settings sections & items -->
     <string name="settings_section_appearance">外観と表示</string>
-    <string name="settings_section_storage">ストレージ</string>
+    <string name="settings_section_storage">ダウンロードと保存</string>
     <string name="settings_section_controls">エンジンと操作</string>
     <string name="settings_section_about">このアプリについて</string>
     <string name="settings_language">言語</string>
@@ -117,12 +133,17 @@
     <string name="settings_default_encoding">既定の文字コード</string>
     <string name="settings_floating_menu">ゲーム内フローティングメニュー</string>
     <string name="settings_gamepad">仮想・物理パッド設定</string>
+    <string name="settings_online_install">オンライン導入</string>
+    <string name="settings_download_concurrency">同時ダウンロード数</string>
+    <string name="download_concurrency_value">%1$d 並列</string>
+    <string name="download_concurrency_summary">ファイルの同時ダウンロード接続数（既定値 8）。回線が不安定な場合は下げてください。</string>
+    <string name="download_concurrency_reset">既定値 (8)</string>
     <string name="storage_location">保存先</string>
     <string name="settings_clear_cache">キャッシュを削除</string>
     <string name="settings_clear_cache_confirm_msg">一時キャッシュをすべて削除しますか？%1$s の空き容量が確保されます。</string>
     <string name="settings_clear_cache_done_toast">キャッシュを削除しました（%1$s 解放）</string>
     <string name="settings_clear_cache_empty_toast">キャッシュは空です</string>
-    <string name="settings_clear_cache_busy_toast">進行中のインポートを完了またはキャンセルしてください</string>
+    <string name="settings_clear_cache_busy_toast">進行中のインストールを一時停止またはキャンセルしてください</string>
 
     <!-- Theme / Language / Palette / Sort options -->
     <string name="theme_auto">自動</string>
@@ -183,11 +204,17 @@
     <string name="storage_path_directory">パス: %1$s</string>
     <string name="storage_path_games_and_saves">ゲーム: %1$s\nセーブ: %2$s</string>
     <string name="public_storage_settings_unavailable">ファイルアクセス権限設定を開けません。</string>
+    <string name="onboarding_online_intro">ElfHub から対応ゲームを直接ダウンロードできます。設定でいつでも変更できます。</string>
+
+    <!-- Online disclaimer -->
+    <string name="online_disclaimer_title">免責事項および利用規約</string>
+    <string name="online_disclaimer_agree">同意して有効化</string>
+    <string name="online_disclaimer_msg">「オンラインインストール」を有効にして利用する前に、以下のすべての条項を最後までお読みになり、内容をご確認ください。「同意して有効化」を選択すると、本規約を十分に理解し、自らの意思でこれに拘束されることに同意したものとみなします。\n\n第1条 · 本アプリの性質と非商用に関する声明\n1. ElfHub は、無料かつオープンソースのクロスプラットフォーム実行環境およびローカルファイル管理ツールです。エンジンの互換性研究、個人の技術学習およびローカルリソース管理のみを目的としています。\n2. 本アプリのインストールパッケージには、商用ゲーム本体、シナリオ、画像、音声、フォントその他著作権で保護される素材は一切含まれず、内蔵も同梱もされていません。\n3. 本プロジェクトは非営利のオープンソースプロジェクトです。開発者は有料会員制度、有料リソース、ダウンロード代行または商用サービスを提供しません。本アプリの名を使った料金の徴収、転売、他のサイトやサービスへの誘導は、開発者とは一切関係ありません。\n\n第2条 · リモートリソースと知的財産権の帰属\n1. 「オンラインインストール」は初期状態では無効です。利用者が自ら本規約を読み、同意し、手動でダウンロードを開始した場合にのみ、利用者の指示に従ってリモートのインデックスおよびファイル配信サーバーに接続し、データを取得します。\n2. この経路で取得されるデータパッケージ、中国語化パッチ、MOD、拡張パッチおよび関連メタデータは、インターネット上の公開情報源や第三者のコミュニティから収集されたもの、またはそれらを出所とするものです。開発者はこれらを制作せず、これらに関するいかなる権利も主張せず、保有しません。\n3. 対象ゲームならびにその画像、音楽、テキスト、商標およびプログラムに関するすべての知的財産権は、原著作権者、販売元および各制作チームに帰属します。ElfHub およびその開発者は、原権利者に所属せず、その許諾や推奨を受けておらず、提携関係にもありません。\n\n第3条 · 正規ライセンスと禁止行為\n1. 利用者は、正規の経路で対象作品の有効なライセンスを取得した場合に限り、個人でのクロスプラットフォーム動作検証、互換性テストおよび個人バックアップの復元に本機能を利用することを表明し、保証します。\n2. 対象作品の正規ライセンスを取得していない場合は、公式の販売経路で正規版を購入してください。関連ファイルのダウンロード、使用または保管は禁止します。誤ってダウンロードした場合は、直ちに使用を中止し、端末上の関連データをすべて完全に削除してください。\n3. 本アプリおよび本機能を通じて取得したファイルの商用利用、有償でのインストール代行、パッケージにまとめての販売、有料グループでの配布、広告への誘導、再パッケージ化しての再配布、ダウンロードリンクの公開、公開ライブ配信、画面録画の公開、その他権利者の権利や利益を侵害する行為を固く禁じます。\n\n第4条 · 年齢区分と地域の法令遵守\n1. 一部のゲームおよび関連する拡張コンテンツには、成人のみを対象とした題材や映像が含まれる場合があります。\n2. 利用者は、所在する国または法域で定められた法定成年年齢（満18歳以上とし、現地法がそれより高い年齢を定める場合はその年齢）に達し、完全な民事上の行為能力を有することを確認し、未成年者に関連コンテンツを見せたり、提供したり、配布したりしないことを約束します。\n3. 利用者は、所在する国または地域におけるデジタルコンテンツへのアクセス、ダウンロード、保存および利用に関するすべての適用法令を自ら確認し、厳格に遵守してください。現地法が本機能の利用または関連コンテンツの所持を禁じている場合は、直ちに利用を中止してください。\n\n第5条 · 権利者からの通知と削除対応\n著作権者または正当な権利者が、本アプリのオンラインインデックスに自己の正当な権利や利益を侵害するおそれのある項目やリンクが含まれていると考える場合は、プロジェクトの GitHub リポジトリまたは公開されている連絡先を通じて、権利を証明する有効な資料と対象項目の詳細をご提供ください。開発者は確認後、速やかに該当するインデックスのリンクを無効にするか、対象項目を削除します。この対応により追加の賠償責任を負うことはありません。\n\n第6条 · プライバシー、ネットワークおよびリスクに関する免責\n1. 本機能を有効にした場合、本アプリは利用者が自らカタログを更新し、リソースを確認し、またはファイルをダウンロードするときに限り、必要な通信を行います。利用者個人を識別できる情報を収集せず、端末上のゲームファイルや個人のセーブデータをアップロードすることもありません。\n2. オンライン機能、第三者のパッチおよび MOD は「現状有姿」かつ「提供可能な状態」で提供されます。開発者は、ネットワーク接続、ダウンロード速度、ファイルの完全性、安全性、互換性や安定性、継続的な利用可能性について、明示または黙示を問わず、いかなる保証も行いません。\n3. 開発者は、事前の通知なく、いつでもオンライン機能の保守、通信制限、掲載項目の変更、サービスの一時停止または恒久的な終了を行うことができます。\n4. 本機能または第三者のパッチや MOD の利用によって生じる端末の不具合、ストレージの使用、通信料金、セーブデータの破損やデータの消失、および利用者の法令違反または本規約違反に起因する一切の紛争、請求および法的責任は、利用者本人のみが負担し、ElfHub およびその開発者は責任を負いません。\n\n第7条 · 規約の発効、変更および分離可能性\n1. 「同意して有効化」を選択すると、本規約のすべてを最後まで読み、十分に理解し、無条件で受け入れたものとみなします。いずれかの条項に同意しない場合は、「キャンセル」を選択し、無効のままにしてください。\n2. 「オンラインインストール」は、アプリの設定からいつでも無効にできます。すでに端末にダウンロードしたファイルは、ご自身で管理または削除してください。\n3. 開発者は、法令の変更やプロジェクトの必要に応じて、いつでも本規約を改定することができます。改定後も本機能を利用し続ける場合は、改定後の規約に同意したものとみなします。\n4. 特定の法域において本規約の一部が無効または執行不能と判断された場合、その部分は法令で認められる範囲で必要最小限の修正が加えられるか、分離されたものとみなします。その他の条項の有効性および執行可能性には影響しません。</string>
 
     <!-- Import & Encoding -->
     <string name="import_no_space">空き容量が不足しています</string>
     <string name="import_dialog_title">ローカル導入</string>
-    <string name="import_option_archive">アーカイブまたはディスクイメージから導入（ZIP / RAR / 7z / ISO / MDF / BIN）</string>
+    <string name="import_option_archive">アーカイブまたはディスクイメージから導入</string>
     <string name="import_option_folder">フォルダから導入</string>
     <string name="import_scanning_folder">フォルダをスキャン中…</string>
     <string name="import_copy_progress">%1$d / %2$d MB コピー済\n%3$s</string>
