@@ -84,7 +84,6 @@ class LauncherActivity : ThemedActivity() {
         AppSettings.applyPlatformNightMode(this)
         setContentView(R.layout.launcher)
         title = getString(R.string.select_game_title)
-        actionBar?.subtitle = getString(R.string.app_subtitle)
 
         onboardingLaunched = savedInstanceState?.getBoolean(STATE_ONBOARDING_LAUNCHED) == true
         activeFilter = savedInstanceState?.getInt(STATE_ENGINE_FILTER, FILTER_ALL) ?: FILTER_ALL

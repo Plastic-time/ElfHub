@@ -2,7 +2,6 @@
 <resources>
     <string name="app_name">ElfHub</string>
     <string name="select_game_title">ElfHub</string>
-    <string name="app_subtitle">elf AI5WIN / AI6WIN 安卓原生启动器</string>
 
     <!-- Top bar & actions -->
     <string name="action_search">搜索</string>
