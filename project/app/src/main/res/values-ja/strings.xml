@@ -12,6 +12,7 @@
     <string name="action_delete_base_game">ゲーム本体を削除</string>
     <string name="delete_base_game_message">%1$s のゲーム本体を削除しますか？セーブは保持されます。</string>
     <string name="action_uninstall_mod">パッチを解除</string>
+    <string name="action_qq_group">QQ交流グループ</string>
     <string name="action_error_logs">エラーログ</string>
     <string name="action_licenses">オープンソースライセンス</string>
 

@@ -12,6 +12,7 @@
     <string name="action_delete_base_game">删除游戏本体</string>
     <string name="delete_base_game_message">确定删除 %1$s 游戏本体吗？存档会保留。</string>
     <string name="action_uninstall_mod">卸载补丁</string>
+    <string name="action_qq_group">QQ交流群</string>
     <string name="action_error_logs">错误日志</string>
     <string name="action_licenses">开源许可证</string>
 

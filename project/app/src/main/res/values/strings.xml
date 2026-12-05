@@ -12,6 +12,7 @@
     <string name="action_delete_base_game">Delete Game Files</string>
     <string name="delete_base_game_message">Delete %1$s game files? Saves will be kept.</string>
     <string name="action_uninstall_mod">Uninstall Patch</string>
+    <string name="action_qq_group">QQ Group</string>
     <string name="action_error_logs">Error Logs</string>
     <string name="action_licenses">Open Source Licenses</string>
 

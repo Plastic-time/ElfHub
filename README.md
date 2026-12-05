@@ -9,6 +9,12 @@
   AI6WIN + AI5WIN / AIWIN 原生引擎 · AliceHub 风格界面 · <code>arm64-v8a</code> (Android 8.0+ / 16KB 页对齐)
 </p>
 
+<p align="center">
+  <a href="https://github.com/TomorrowX6/ElfHub/actions/workflows/build.yml"><img src="https://github.com/TomorrowX6/ElfHub/actions/workflows/build.yml/badge.svg" alt="Build" /></a>
+  <a href="https://github.com/TomorrowX6/ElfHub/releases"><img src="https://img.shields.io/badge/Platform-Android%20%28arm64--v8a%29-3DDC84.svg" alt="Android arm64-v8a" /></a>
+  <img src="https://img.shields.io/badge/QQ%20%E4%BA%A4%E6%B5%81%E7%BE%A4-383917628-12B7F5.svg" alt="QQ 交流群: 383917628" />
+</p>
+
 ---
 
 ## 核心特性
