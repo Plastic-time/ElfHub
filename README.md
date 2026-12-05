@@ -17,6 +17,14 @@
 
 ---
 
+## 下载
+
+前往 [最新 Release](https://github.com/TomorrowX6/ElfHub/releases/latest) 获取安装包（开发构建见 [Actions → Build ElfHub Android APK](https://github.com/TomorrowX6/ElfHub/actions/workflows/build.yml)）。[v1.1.0](https://github.com/TomorrowX6/ElfHub/releases/tag/v1.1.0) 安装包如下：
+
+| 平台 | 系统要求 | 安装包 |
+| :--- | :--- | :--- |
+| **Android** | Android 8.0+ · `arm64-v8a` | [ElfHub-v1.1.0-arm64-v8a.apk](https://github.com/TomorrowX6/ElfHub/releases/download/v1.1.0/ElfHub-v1.1.0-arm64-v8a.apk) |
+
 ## 核心特性
 
 - **双原生 SDL2 引擎 (`arm64-v8a`)**
@@ -32,7 +40,7 @@
     - 内置 CP932 / CP936 / UTF-8 编码自动探测、FreeType2 描边字体层与 WAV / Ogg / MP3 (`dr_mp3`) 音频混音
 - **AliceHub 风格纯原生安卓 UI**
   - 完整收录 **44 款 elf 游戏目录** 与精简 WebP 封面，支持按引擎筛选（全部 / 已安装 / AI6WIN / AI5WIN）、收藏、搜索与排序
-  - 内置原生 `libarchive_jni.so` 与 ISO9660 解析器，支持 **ZIP / RAR / 7z / ISO / MDF / BIN+CUE / 本地文件夹** 直接导入，自动识别引擎、标题与中文汉化补丁
+  - 内置原生 `libarchive_jni.so` 与 ISO9660 解析器，支持 **ZIP / RAR / 7z / ISO / MDF / BIN+CUE / 本地文件夹** 导入及**在线下载**（支持并发下载、断点续传与 SHA-256 校验），自动识别引擎、标题与中文汉化补丁
   - 浅色 / 深色 / 自定义调色板主题、中/日/英三语界面、存档管理（ZIP 备份恢复）、MOD/补丁无损管理（`.elfhub_backup/`）
   - 局内悬浮快捷菜单（快进、自动、回看、快存/快读、1x–4x 倍速、截图、返回标题）与可编辑虚拟手柄（含 **3D 探索方向键预设**）及蓝牙/USB 手柄支持
 
