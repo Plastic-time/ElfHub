@@ -223,10 +223,19 @@ object InstallManager {
                         found = GameList.findElfGameRoot(discOut, 3)
                     }
                 }
-                val (gameRoot, _) = found
+                val (gameRoot, detectedEngine) = found
                     ?: throw IOException(lctx.getString(R.string.directory_no_game))
 
-                val destId = resolveImportTargetId(lctx, gameRoot, displayName, targetGameId)
+                val hints = buildList {
+                    if (gameRoot.canonicalFile != staging.canonicalFile && !gameRoot.name.startsWith(".import_")) {
+                        add(gameRoot.name)
+                        gameRoot.parentFile
+                            ?.takeIf { it.canonicalFile != staging.canonicalFile && !it.name.startsWith(".import_") }
+                            ?.let { add(it.name) }
+                    }
+                    displayName?.let { add(it) }
+                }
+                val (destId, matchedEntry) = resolveImportTarget(lctx, gameRoot, detectedEngine, hints, targetGameId)
                 if (cancelled.get()) throw InstallCancelledException()
                 if (ElfRuntimeUtils.isGameProcessRunning(appCtx) && AppSettings.getRunningGameId(appCtx) == destId) {
                     throw IOException(
@@ -244,9 +253,10 @@ object InstallManager {
                 val finalDir = File(gamesDir, destId)
                 replaceDirectoryAtomically(sourceToMove, finalDir)
 
+                val successMsg = buildImportSuccessMessage(lctx, matchedEntry, targetGameId)
                 val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
                 InstallForegroundService.finishSessionSucceeded(appCtx, postResultNotification = wasBackgrounded || listeners.isEmpty())
-                publish(InstallState.Succeeded(destId, lctx.getString(R.string.import_success)))
+                publish(InstallState.Succeeded(destId, successMsg))
             } catch (_: InstallCancelledException) {
                 InstallForegroundService.finishSessionCancelled(appCtx)
                 publish(InstallState.Cancelled(targetGameId))
@@ -308,33 +318,58 @@ object InstallManager {
         }
     }
 
-    private fun resolveImportTargetId(
+    private fun resolveImportTarget(
         lctx: Context,
         gameRoot: File,
-        hintName: String?,
+        detectedEngine: ElfEngine?,
+        hints: List<String>,
         targetGameId: String?
-    ): String {
-        val matched = GameCatalog.matchDirectory(gameRoot)
-            ?: hintName?.let { raw ->
-                val base = raw.substringBeforeLast('.').lowercase(Locale.ROOT)
-                GameCatalog.entries.firstOrNull { entry ->
-                    base.contains(entry.id.lowercase(Locale.ROOT)) ||
-                        entry.dirHints.any { base.contains(it.lowercase(Locale.ROOT)) }
+    ): Pair<String, ElfCatalogEntry?> {
+        var matched = GameCatalog.matchDirectory(gameRoot)
+        if (matched == null) {
+            for (h in hints) {
+                val candidate = GameCatalog.matchHintName(h, detectedEngine)
+                if (candidate != null) {
+                    matched = candidate
+                    break
                 }
             }
+        }
         if (!targetGameId.isNullOrBlank()) {
             if (ElfRuntimeUtils.isBuiltInGameId(targetGameId) && matched != null && matched.id != targetGameId) {
                 throw IOException(lctx.getString(R.string.import_wrong_game))
             }
-            return targetGameId
+            return targetGameId to (GameCatalog.findById(targetGameId) ?: matched)
         }
-        if (matched != null) return matched.id
-        val baseHint = (hintName?.substringBeforeLast('.') ?: gameRoot.name)
+        if (matched != null) return matched.id to matched
+        val baseHint = (hints.firstOrNull()?.substringBeforeLast('.') ?: gameRoot.name)
             .lowercase(Locale.ROOT)
             .replace(Regex("[^a-z0-9_]"), "_")
             .trim('_')
             .take(36)
-        return if (baseHint.isNotBlank()) "imported_$baseHint" else "imported_${System.currentTimeMillis()}"
+        val id = if (baseHint.isNotBlank() && !baseHint.startsWith("import_")) {
+            "imported_$baseHint"
+        } else {
+            "imported_${System.currentTimeMillis()}"
+        }
+        return id to null
+    }
+
+    private fun buildImportSuccessMessage(
+        lctx: Context,
+        matchedEntry: ElfCatalogEntry?,
+        explicitTargetGameId: String?
+    ): String {
+        if (explicitTargetGameId.isNullOrBlank() && matchedEntry != null) {
+            val title = matchedEntry.localizedTitle(lctx)
+            return GamepadBridge.tr(
+                lctx,
+                "已自动识别并添加到《$title》",
+                "「$title」として自動認識・追加しました",
+                "Auto-detected and added to \"$title\""
+            )
+        }
+        return lctx.getString(R.string.import_success)
     }
 
     private fun replaceDirectoryAtomically(staging: File, finalDir: File) {
@@ -601,9 +636,14 @@ object InstallManager {
                 }
 
                 if (cancelled.get()) throw InstallCancelledException()
-                val (stagedRoot, _) = GameList.findElfGameRoot(stageDir, 3)
+                val (stagedRoot, detectedEngine) = GameList.findElfGameRoot(stageDir, 3)
                     ?: throw IOException(lctx.getString(R.string.directory_no_game))
-                val destId = resolveImportTargetId(lctx, stagedRoot, gameRoot.folderName, targetGameId)
+                val rootFolderName = rootDocId.substringAfterLast(':').substringAfterLast('/')
+                val folderHints = buildList {
+                    if (gameRoot.folderName.isNotBlank()) add(gameRoot.folderName)
+                    if (rootFolderName.isNotBlank() && rootFolderName != gameRoot.folderName) add(rootFolderName)
+                }
+                val (destId, matchedEntry) = resolveImportTarget(lctx, stagedRoot, detectedEngine, folderHints, targetGameId)
 
                 if (ElfRuntimeUtils.isGameProcessRunning(appCtx) && AppSettings.getRunningGameId(appCtx) == destId) {
                     throw IOException(
@@ -616,12 +656,14 @@ object InstallManager {
                     )
                 }
 
+                val sourceToMove = if (stagedRoot.canonicalFile != stageDir.canonicalFile) stagedRoot else stageDir
                 val finalDir = File(gamesDir, destId)
-                replaceDirectoryAtomically(stageDir, finalDir)
+                replaceDirectoryAtomically(sourceToMove, finalDir)
 
+                val successMsg = buildImportSuccessMessage(lctx, matchedEntry, targetGameId)
                 val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
                 InstallForegroundService.finishSessionSucceeded(appCtx, postResultNotification = wasBackgrounded || listeners.isEmpty())
-                publish(InstallState.Succeeded(destId, lctx.getString(R.string.import_success)))
+                publish(InstallState.Succeeded(destId, successMsg))
             } catch (_: InstallCancelledException) {
                 InstallForegroundService.finishSessionCancelled(appCtx)
                 publish(InstallState.Cancelled(targetGameId))

@@ -1276,13 +1276,27 @@ object GameCatalog {
     }
 
     /**
-     * Matches a local game directory against all 44 Elf catalog entries using INI `TITLE=`
-     * metadata, engine fingerprint consistency, and normalized keyword scoring.
+     * Matches a local game directory against all 44 Elf catalog entries using INI `TITLE=`/`NAME=`
+     * metadata, embedded PE executable title strings, structural fingerprints, engine consistency,
+     * and normalized keyword scoring.
      */
     fun matchDirectory(gameDir: File): ElfCatalogEntry? {
         val scanDir = resolveEffectiveGameDir(gameDir)
         val detectedEngine = detectEngine(scanDir)
         return matchDirectoryInternal(gameDir, detectedEngine)
+    }
+
+    /**
+     * Matches an archive/folder display name against all 44 Elf catalog entries using the same
+     * normalized, sequel-aware scorer as [matchDirectory].
+     */
+    fun matchHintName(hintName: String?, detectedEngine: ElfEngine? = null): ElfCatalogEntry? {
+        val raw = hintName?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val stem = raw.substringBeforeLast('.').ifBlank { raw }
+        val corpus = normalizeForMatch(stem)
+        if (corpus.isEmpty()) return null
+        return scoreCorpus(corpus, emptyList(), detectedEngine)
     }
 
     /**
@@ -1410,7 +1424,7 @@ object GameCatalog {
         val scanDir = resolveEffectiveGameDir(gameDir)
         val topFiles = scanDir.listFiles()?.filter { it.isFile }.orEmpty()
 
-        // 1. Exact INI TITLE= check (highest precision).
+        // 1. Exact INI TITLE=/NAME= check (highest precision — includes id.ini [CDINFO] NAME=).
         val iniTitles = extractIniTitles(topFiles)
         for (rawTitle in iniTitles) {
             val trimmed = rawTitle.trim()
@@ -1419,39 +1433,69 @@ object GameCatalog {
             }
         }
 
-        // Exact syuusaku.ini / Kakyuusei archive pair check.
+        // Exact structural fingerprints (unique per-game configs / patch overlays).
         val fileNamesLower = topFiles.map { it.name.lowercase(Locale.ROOT) }.toSet()
         if ("syuusaku.ini" in fileNamesLower) return byId["shuusaku"]
         if ("ai5eng.ini" in fileNamesLower) return byId["yuno"]
         if ("event.arc" in fileNamesLower && "every.arc" in fileNamesLower && "ai5win.ini" in fileNamesLower) {
             return byId["kakyuusei"]
         }
-
-        // 2. Build normalized search corpus from INI titles, folder name, and executable/INI stems.
-        val corpusParts = mutableListOf<String>()
-        iniTitles.forEach { corpusParts += normalizeForMatch(it) }
-        val dirNorm = normalizeForMatch(gameDir.name)
-        corpusParts += dirNorm
-        if (scanDir != gameDir) {
-            corpusParts += normalizeForMatch(scanDir.name)
+        if ("xermaoarchive.bin" in fileNamesLower ||
+            ("ev98a_l.vsd" in fileNamesLower && "ev98a_r.vsd" in fileNamesLower) ||
+            ("ev132a.vsd" in fileNamesLower && "ai6win.exe" in fileNamesLower)
+        ) {
+            return byId["biniku"]
         }
-        if (dirNorm in GENERIC_SUBDIR_NAMES) {
-            gameDir.parentFile?.name?.let { corpusParts += normalizeForMatch(it) }
+
+        // Extract embedded UTF-16LE title strings from AI6WIN/AI5WIN/Menu executables.
+        val exeTitles = extractExeTitles(topFiles)
+        val authoritativeTitles = LinkedHashSet<String>().apply {
+            addAll(iniTitles)
+            addAll(exeTitles)
+        }.toList()
+
+        // 2. Build normalized search corpus from INI/EXE titles, folder name, and filenames.
+        val corpusParts = mutableListOf<String>()
+        authoritativeTitles.forEach { corpusParts += normalizeForMatch(it) }
+        if (!gameDir.name.startsWith(".import_")) {
+            val dirNorm = normalizeForMatch(gameDir.name)
+            corpusParts += dirNorm
+            if (dirNorm in GENERIC_SUBDIR_NAMES) {
+                gameDir.parentFile?.name
+                    ?.takeIf { !it.startsWith(".import_") }
+                    ?.let { corpusParts += normalizeForMatch(it) }
+            }
+        }
+        if (scanDir != gameDir && !scanDir.name.startsWith(".import_")) {
+            corpusParts += normalizeForMatch(scanDir.name)
         }
         topFiles.forEach { file ->
             val lower = file.name.lowercase(Locale.ROOT)
-            if (lower.endsWith(".exe") || lower.endsWith(".ini")) {
+            if (lower.endsWith(".exe") || lower.endsWith(".ini") ||
+                lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".url")
+            ) {
                 val stem = lower.substringBeforeLast('.')
-                if (!stem.startsWith("ai5") && !stem.startsWith("ai6") && stem != "setup" && stem != "uninst") {
+                if (!stem.startsWith("ai5") && !stem.startsWith("ai6") &&
+                    stem != "setup" && stem != "uninst" && stem != "copying" &&
+                    stem != "readme" && stem != "ogglicensej" && stem != "menu" &&
+                    stem != "3dconfig" && stem != "id"
+                ) {
                     corpusParts += normalizeForMatch(stem)
                 }
             }
         }
 
-        val normalizedIniCorpus = iniTitles.map { normalizeForMatch(it) }.filter { it.isNotEmpty() }
+        val normalizedTitleCorpus = authoritativeTitles.map { normalizeForMatch(it) }.filter { it.isNotEmpty() }
         val fullCorpus = corpusParts.filter { it.isNotEmpty() }.joinToString(" | ")
         if (fullCorpus.isEmpty()) return null
+        return scoreCorpus(fullCorpus, normalizedTitleCorpus, detectedEngine)
+    }
 
+    private fun scoreCorpus(
+        fullCorpus: String,
+        normalizedTitleCorpus: List<String>,
+        detectedEngine: ElfEngine?
+    ): ElfCatalogEntry? {
         var bestEntry: ElfCatalogEntry? = null
         var bestScore = 0
 
@@ -1459,12 +1503,12 @@ object GameCatalog {
             var score = 0
             var matchedAny = false
 
-            // Check INI titles first for exact/strong match.
-            for (iniNorm in normalizedIniCorpus) {
+            // Check authoritative INI/EXE titles first for exact/substring match.
+            for (titleNorm in normalizedTitleCorpus) {
                 val jaNorm = normalizeForMatch(entry.titleJa)
                 val zhNorm = normalizeForMatch(entry.titleZh)
-                if (iniNorm == jaNorm || iniNorm == zhNorm) {
-                    score = maxOf(score, 600 + iniNorm.length * 10)
+                if (titleNorm == jaNorm || titleNorm == zhNorm) {
+                    score = maxOf(score, 600 + titleNorm.length * 10)
                     matchedAny = true
                 }
             }
@@ -1560,7 +1604,9 @@ object GameCatalog {
                     val eq = line.indexOf('=')
                     if (eq <= 0) return@forEach
                     val key = line.substring(0, eq).trim().lowercase(Locale.ROOT)
-                    if (key == "title" || key == "gametitle" || key == "windowtitle" || key == "gamename") {
+                    if (key == "title" || key == "gametitle" || key == "windowtitle" ||
+                        key == "gamename" || key == "name"
+                    ) {
                         val value = line.substring(eq + 1).trim().trim('"')
                         if (value.isNotEmpty()) titles += value
                     }
@@ -1568,6 +1614,67 @@ object GameCatalog {
             }
         }
         return titles.toList()
+    }
+
+    /**
+     * Scans AI6WIN/AI5WIN/Menu PE executables for UTF-16LE window-title strings stored next to
+     * Elf's `Software\elf` registry key in `.rsrc` StringTable blocks.
+     */
+    private fun extractExeTitles(files: List<File>): List<String> {
+        val exes = files.filter { file ->
+            val lower = file.name.lowercase(Locale.ROOT)
+            lower.endsWith(".exe") && file.length() in 32_768L..(4L * 1024L * 1024L) &&
+                (lower.startsWith("ai6") || lower.startsWith("ai5") || lower == "menu.exe")
+        }.take(2)
+        if (exes.isEmpty()) return emptyList()
+
+        val marker = "Software\\elf".toByteArray(Charsets.UTF_16LE)
+        val out = LinkedHashSet<String>()
+        for (exe in exes) {
+            val bytes = runCatching { exe.readBytes() }.getOrNull() ?: continue
+            val idx = indexOfBytes(bytes, marker)
+            if (idx < 0) continue
+            // Inspect a 512-byte window around `Software\elf` for length-prefixed/null-separated UTF-16LE strings.
+            val start = (idx - 256).coerceAtLeast(0) and 1.inv()
+            val end = (idx + 256).coerceAtMost(bytes.size) and 1.inv()
+            val sb = StringBuilder()
+            var p = start
+            while (p + 1 < end) {
+                val ch = ((bytes[p].toInt() and 0xFF) or ((bytes[p + 1].toInt() and 0xFF) shl 8)).toChar()
+                p += 2
+                val printable = ch.code >= 0x20 && ch.code != 0x7F &&
+                    (ch.code < 0x80 || ch.code in 0x3000..0x9FFF || ch.code in 0xFF00..0xFFEF)
+                if (printable) {
+                    sb.append(ch)
+                } else {
+                    if (sb.length >= 2) {
+                        val s = sb.toString().trim()
+                        if (s.any { it.code >= 0x3000 } || s.contains("elf", ignoreCase = true)) {
+                            out += s
+                        }
+                    }
+                    sb.setLength(0)
+                }
+            }
+            if (sb.length >= 2) {
+                val s = sb.toString().trim()
+                if (s.any { it.code >= 0x3000 }) out += s
+            }
+        }
+        return out.toList()
+    }
+
+    private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {
+        if (needle.isEmpty() || haystack.size < needle.size) return -1
+        val limit = haystack.size - needle.size
+        outer@ for (i in 0..limit) {
+            if (haystack[i] != needle[0]) continue
+            for (j in 1 until needle.size) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return i
+        }
+        return -1
     }
 
     private fun readTextCandidates(file: File): List<String> {
