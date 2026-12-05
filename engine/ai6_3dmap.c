@@ -675,11 +675,16 @@ void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc
         }
         char hud[128];
         snprintf(hud, sizeof(hud), "%s (%d, %d)", m->map_name, m->tile_x, m->tile_z);
-        draw_rect_alpha(dst, 14, 14, 240, 32, 10, 12, 18, 165);
-        ai6_font_draw_text(font, dst, 22, 20, 224, 20, hud, AI6_ENC_UTF8, 240, 240, 245, 1);
+        int hud_w = (dst->w >= 640) ? 264 : 220;
+        if (hud_w > dst->w - 28) hud_w = dst->w - 28;
+        draw_rect_alpha(dst, 14, 14, hud_w, 32, 10, 12, 18, 165);
+        ai6_font_draw_text(font, dst, 22, 20, hud_w - 16, 20, hud, AI6_ENC_UTF8, 240, 240, 245, 1);
         if (room) {
-            draw_rect_alpha(dst, 14, 50, 240, 28, 10, 12, 18, 165);
-            ai6_font_draw_text(font, dst, 22, 54, 224, 20, room, enc, 255, 220, 140, 1);
+            /* .3dm event labels live in data.arc as Shift-JIS unless explicitly translated */
+            (void)enc;
+            Ai6Encoding room_enc = ai6_detect_text_encoding(room, strlen(room), AI6_ENC_CP932);
+            draw_rect_alpha(dst, 14, 50, hud_w, 28, 10, 12, 18, 165);
+            ai6_font_draw_text(font, dst, 22, 54, hud_w - 16, 20, room, room_enc, 255, 220, 140, 1);
         }
     }
 }

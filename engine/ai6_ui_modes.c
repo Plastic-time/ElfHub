@@ -171,11 +171,12 @@ static void draw_message_box(Ai6Runtime *rt, float dt_sec) {
     ai6_ui_draw_border(&rt->screen, bx, by, bw, bh, 210, 175, 190, 160);
 
     /* Advance text reveal */
+    Ai6Encoding text_enc = ai6_detect_text_encoding(rt->cur_text, rt->cur_text_len, rt->encoding);
     size_t total_cps = 0;
     {
         size_t p = 0;
         while (p < rt->cur_text_len) {
-            if (ai6_decode_next(rt->cur_text, rt->cur_text_len, &p, rt->encoding) == 0) break;
+            if (ai6_decode_next(rt->cur_text, rt->cur_text_len, &p, text_enc) == 0) break;
             total_cps++;
         }
     }
@@ -198,7 +199,7 @@ static void draw_message_box(Ai6Runtime *rt, float dt_sec) {
         size_t p = 0, drawn = 0;
         size_t limit = (size_t)rt->text_reveal_chars;
         while (p < rt->cur_text_len && drawn < limit) {
-            uint32_t cp = ai6_decode_next(rt->cur_text, rt->cur_text_len, &p, rt->encoding);
+            uint32_t cp = ai6_decode_next(rt->cur_text, rt->cur_text_len, &p, text_enc);
             if (cp == 0) break;
             drawn++;
             if (cp == '\n') { cx = bx + pad_x; cy += lh; continue; }
@@ -389,8 +390,9 @@ static void update_draw_choice(Ai6Runtime *rt) {
         ai6_ui_draw_border(&rt->screen, bx, y, bw, bh, hov ? 255 : 180, hov ? 200 : 150, hov ? 225 : 175, 220);
         if (rt->font) {
             ai6_font_set_size(rt->font, fsz);
+            Ai6Encoding c_enc = ai6_detect_text_encoding(rt->choices[i].label, strlen(rt->choices[i].label), rt->encoding);
             ai6_font_draw_text(rt->font, &rt->screen, bx + 18, y + (bh - fsz) / 2 - 2, bw - 36, fsz + 4,
-                               rt->choices[i].label, rt->encoding, 255, 250, 255, 1);
+                               rt->choices[i].label, c_enc, 255, 250, 255, 1);
         }
         if (rt->mouse_clicked && pt_in(rt->mouse_x, rt->mouse_y, bx, y, bw, bh)) {
             ai6_vm_push_int(rt->vm, rt->choices[i].value);
@@ -622,8 +624,9 @@ static void update_draw_backlog(Ai6Runtime *rt) {
         }
         if (rt->font) {
             ai6_font_set_size(rt->font, text_fsz);
+            Ai6Encoding b_enc = ai6_detect_text_encoding(it->text, strlen(it->text), rt->encoding);
             ai6_font_draw_text(rt->font, &rt->screen, margin + 14, y + 10, text_w, text_lh,
-                               it->text, rt->encoding, 245, 242, 248, 1);
+                               it->text, b_enc, 245, 242, 248, 1);
         }
     }
 
@@ -865,9 +868,10 @@ void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
         draw_message_box(rt, dt_sec);
         if (handle_message_toolbar_click(rt)) break;
 
+        Ai6Encoding wait_enc = ai6_detect_text_encoding(rt->cur_text, rt->cur_text_len, rt->encoding);
         size_t total_cps = 0, p = 0;
         while (p < rt->cur_text_len) {
-            if (ai6_decode_next(rt->cur_text, rt->cur_text_len, &p, rt->encoding) == 0) break;
+            if (ai6_decode_next(rt->cur_text, rt->cur_text_len, &p, wait_enc) == 0) break;
             total_cps++;
         }
         int text_done = ((size_t)rt->text_reveal_chars >= total_cps);

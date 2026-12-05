@@ -95,3 +95,119 @@ size_t ai6_to_utf8(const char *src, size_t src_len, Ai6Encoding enc, char *dst, 
     dst[out] = 0;
     return out;
 }
+
+static int is_strict_multibyte_utf8(const uint8_t *u, size_t len) {
+    size_t i = 0;
+    int mb_count = 0;
+    while (i < len && u[i] != 0) {
+        uint8_t b0 = u[i];
+        if (b0 < 0x80) {
+            i++;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= len || (u[i + 1] & 0xC0) != 0x80) return 0;
+            mb_count++;
+            i += 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= len || (u[i + 1] & 0xC0) != 0x80 || (u[i + 2] & 0xC0) != 0x80) return 0;
+            uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(u[i + 1] & 0x3F) << 6) | (uint32_t)(u[i + 2] & 0x3F);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+            mb_count++;
+            i += 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= len || (u[i + 1] & 0xC0) != 0x80 || (u[i + 2] & 0xC0) != 0x80 || (u[i + 3] & 0xC0) != 0x80) return 0;
+            uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(u[i + 1] & 0x3F) << 12) |
+                          ((uint32_t)(u[i + 2] & 0x3F) << 6) | (uint32_t)(u[i + 3] & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF) return 0;
+            mb_count++;
+            i += 4;
+        } else {
+            return 0;
+        }
+    }
+    return mb_count > 0;
+}
+
+Ai6Encoding ai6_detect_text_encoding(const char *s, size_t len, Ai6Encoding default_enc) {
+    if (!s || len == 0 || default_enc == AI6_ENC_UTF8) return default_enc;
+    const uint8_t *u = (const uint8_t *)s;
+
+    /* Clamp len at first NUL */
+    size_t n = 0;
+    while (n < len && u[n] != 0) n++;
+    if (n == 0) return default_enc;
+
+    /* Pass 1: inspect GBK (CP936) structure */
+    int gb2312_pairs = 0;
+    int invalid_936 = 0;
+    for (size_t i = 0; i < n; ) {
+        uint8_t b0 = u[i];
+        if (b0 < 0x80) {
+            i++;
+        } else if (b0 >= 0x81 && b0 <= 0xFE && i + 1 < n && u[i + 1] >= 0x40 && u[i + 1] <= 0xFE) {
+            uint8_t b1 = u[i + 1];
+            uint16_t cp = k_cp936_double[b0 - 0x81][b1 - 0x40];
+            if (!cp) invalid_936++;
+            else if (b0 >= 0xA1 && b0 <= 0xF7 && b1 >= 0xA1 && b1 <= 0xFE) gb2312_pairs++;
+            i += 2;
+        } else {
+            invalid_936++;
+            i++;
+        }
+    }
+
+    /* Pass 2: inspect Shift-JIS (CP932) structure */
+    int sj_kana = 0;
+    int sj_mb = 0;
+    int sj_hw_kana = 0;
+    int invalid_932 = 0;
+    for (size_t i = 0; i < n; ) {
+        uint8_t b0 = u[i];
+        if (b0 < 0x80) {
+            i++;
+        } else if (b0 >= 0xA1 && b0 <= 0xDF) {
+            sj_hw_kana++;
+            i++;
+        } else if (((b0 >= 0x81 && b0 <= 0x9F) || (b0 >= 0xE0 && b0 <= 0xFC)) &&
+                   i + 1 < n && u[i + 1] >= 0x40 && u[i + 1] <= 0xFC && u[i + 1] != 0x7F) {
+            uint8_t b1 = u[i + 1];
+            int row = (b0 <= 0x9F) ? (b0 - 0x81) : (31 + (b0 - 0xE0));
+            uint16_t cp = k_cp932_double[row][b1 - 0x40];
+            if (!cp) {
+                invalid_932++;
+            } else {
+                sj_mb++;
+                if ((b0 == 0x82 && b1 >= 0x9F && b1 <= 0xF1) ||
+                    (b0 == 0x83 && b1 >= 0x40 && b1 <= 0x96)) {
+                    sj_kana++;
+                }
+            }
+            i += 2;
+        } else {
+            invalid_932++;
+            i++;
+        }
+    }
+
+    if (default_enc == AI6_ENC_CP936) {
+        /* Rescue untranslated Japanese Shift-JIS lines/choices inside GBK-patched scripts */
+        if (gb2312_pairs == 0 && invalid_932 == 0 && sj_hw_kana == 0 &&
+            (sj_kana >= 2 || (sj_kana >= 1 && sj_mb >= 2))) {
+            return AI6_ENC_CP932;
+        }
+        return AI6_ENC_CP936;
+    }
+
+    if (default_enc == AI6_ENC_CP932) {
+        /* Keep CP932 by default (including pure-kanji .3dm labels like 玄関 / 書斎 / 風呂場);
+         * only switch to UTF-8 or CP936 when bytes clearly belong to a translated .3dm asset. */
+        if (invalid_932 > 0) {
+            if (is_strict_multibyte_utf8(u, n)) return AI6_ENC_UTF8;
+            if (invalid_936 == 0 && gb2312_pairs > 0) return AI6_ENC_CP936;
+        } else if (gb2312_pairs > 0 && sj_kana == 0 && sj_hw_kana > 0 && invalid_936 == 0) {
+            return AI6_ENC_CP936;
+        }
+        return AI6_ENC_CP932;
+    }
+
+    return default_enc;
+}
