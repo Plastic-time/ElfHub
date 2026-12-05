@@ -1,0 +1,259 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ElfHub</string>
+    <string name="select_game_title">ElfHub</string>
+    <string name="app_subtitle">elf AI5WIN / AI6WIN 安卓原生启动器</string>
+
+    <!-- Top bar & actions -->
+    <string name="action_search">搜索</string>
+    <string name="action_settings">设置</string>
+    <string name="action_import_other_game">导入游戏</string>
+    <string name="action_local_install">本地导入</string>
+    <string name="action_save_manager">存档管理</string>
+    <string name="action_delete_base_game">删除游戏本体</string>
+    <string name="delete_base_game_message">确定删除 %1$s 游戏本体吗？存档会保留。</string>
+    <string name="action_uninstall_mod">卸载补丁</string>
+    <string name="action_error_logs">错误日志</string>
+    <string name="action_licenses">开源许可证</string>
+
+    <!-- Engine filters -->
+    <string name="filter_engine_all">全部</string>
+    <string name="filter_installed_only">已安装</string>
+
+    <!-- Game status & hub -->
+    <string name="play_game">开始游戏</string>
+    <string name="install_first">请先导入游戏</string>
+    <string name="hub_btn_start_game">开始游戏</string>
+    <string name="hub_btn_resume_game">继续游戏</string>
+    <string name="hub_btn_install_first">导入本地游戏</string>
+    <string name="status_installed">已安装</string>
+    <string name="status_not_installed">未安装</string>
+    <string name="game_status_installed">已安装</string>
+    <string name="game_status_not_installed">未安装</string>
+    <string name="game_status_installing">导入中…</string>
+    <string name="game_status_running">运行中</string>
+    <string name="game_status_error">资源异常</string>
+    <string name="game_translation_cn">已汉化</string>
+    <string name="game_translation_raw">日文原版</string>
+
+    <!-- Search -->
+    <string name="search_games_hint">搜索 elf 游戏名称、原名或目录</string>
+    <string name="search_close">清空或关闭搜索</string>
+    <string name="search_empty">未找到匹配的游戏</string>
+
+    <!-- Hub detail rows -->
+    <string name="hub_boot_entry">文字编码</string>
+    <string name="hub_engine_btn">切换引擎</string>
+    <string name="engine_dialog_title">运行引擎</string>
+    <string name="engine_auto">自动 (%1$s)</string>
+    <string name="engine_ai6win">AI6WIN 原生引擎</string>
+    <string name="engine_ai5win">AI5WIN (ai5-sdl2)</string>
+
+    <!-- Install progress & notifications -->
+    <string name="install_dialog_title">正在导入…</string>
+    <string name="active_install_banner_text">后台导入中 · 点击查看进度</string>
+    <string name="install_btn_background">后台</string>
+    <string name="install_background_toast">已转入后台运行</string>
+    <string name="notif_channel_progress_name">导入进度</string>
+    <string name="notif_channel_result_name">导入结果</string>
+    <string name="notif_title_local_game">正在导入游戏</string>
+    <string name="notif_action_pause">暂停</string>
+    <string name="notif_done_title">导入完成</string>
+    <string name="notif_done_msg">%1$s 已完成</string>
+    <string name="notif_failed_title">导入失败</string>
+    <string name="import_extract_progress">已解压 %1$d MB · %2$d 个文件</string>
+    <string name="install_cancelled_toast">已取消</string>
+    <string name="install_done_toast">导入完成</string>
+
+    <!-- Common buttons -->
+    <string name="cancel">取消</string>
+    <string name="ok">确定</string>
+    <string name="confirm">确认</string>
+    <string name="error">出错了</string>
+
+    <!-- Mod / Patch manager -->
+    <string name="mod_mgr_activity_title">补丁 / MOD 管理</string>
+    <string name="mod_mgr_btn_install_latest">导入本地补丁 / 汉化包</string>
+    <string name="mod_mgr_applying">正在应用补丁…</string>
+    <string name="mod_mgr_restore_backup">卸载补丁</string>
+    <string name="mod_mgr_empty">未安装托管补丁</string>
+    <string name="mod_mgr_status_none">未安装补丁</string>
+    <string name="mod_mgr_status_installed">已安装补丁</string>
+    <string name="mod_mgr_status_cn_installed">检测到汉化补丁</string>
+    <string name="mod_mgr_status_files">已安装补丁 · %1$d 个文件</string>
+    <string name="mod_mgr_applied_toast">补丁安装完成</string>
+    <string name="mod_mgr_restored_toast">已卸载补丁并还原原版文件</string>
+    <string name="mod_mgr_restore_confirm">确定卸载补丁并还原原版文件吗？存档会保留。</string>
+    <string name="mod_mgr_no_backup_toast">当前没有可还原的补丁备份</string>
+    <string name="mod_mgr_win_only_error">该压缩包仅包含 Windows 可执行文件或 DLL，无法在安卓端直接加载。</string>
+    <string name="mod_mgr_tag_backup">备份</string>
+
+    <!-- Save manager -->
+    <string name="save_manager_import">导入存档</string>
+    <string name="save_manager_export">备份导出</string>
+    <string name="save_manager_clear">清空存档</string>
+    <string name="save_manager_switch_dir">存档目录</string>
+    <string name="mod_mgr_game_dir">游戏目录</string>
+    <string name="save_manager_empty">存档目录为空</string>
+    <string name="save_manager_dir_summary">%1$d 个文件 · %2$s</string>
+    <string name="save_clear_confirm_msg">确定清空全部 %1$d 个存档文件吗？此操作不可恢复。</string>
+    <string name="save_cleared_toast">已清空存档</string>
+    <string name="save_import_done_toast">已导入 %1$d 个存档文件</string>
+    <string name="save_export_done_toast">已导出 %1$d 个存档文件</string>
+    <string name="save_import_failed_toast">导入失败</string>
+    <string name="save_export_failed_toast">导出失败</string>
+    <string name="save_delete">删除</string>
+    <string name="save_tag_log">日志</string>
+
+    <!-- Settings sections & items -->
+    <string name="settings_section_appearance">外观与显示</string>
+    <string name="settings_section_storage">储存</string>
+    <string name="settings_section_controls">引擎与操控</string>
+    <string name="settings_section_about">关于</string>
+    <string name="settings_language">语言</string>
+    <string name="settings_theme">主题</string>
+    <string name="settings_color_palette">主题配色</string>
+    <string name="settings_game_sort">游戏排序</string>
+    <string name="settings_default_encoding">默认文字编码</string>
+    <string name="settings_floating_menu">游戏内悬浮菜单按钮</string>
+    <string name="settings_gamepad">虚拟与实体手柄</string>
+    <string name="storage_location">储存位置</string>
+    <string name="settings_clear_cache">清空缓存</string>
+    <string name="settings_clear_cache_confirm_msg">确定清空全部临时缓存吗？将释放 %1$s 空间。</string>
+    <string name="settings_clear_cache_done_toast">已清空缓存，释放 %1$s</string>
+    <string name="settings_clear_cache_empty_toast">缓存已为空</string>
+    <string name="settings_clear_cache_busy_toast">请先等待或取消正在进行的导入任务</string>
+
+    <!-- Theme / Language / Palette / Sort options -->
+    <string name="theme_auto">自动</string>
+    <string name="theme_light">亮色</string>
+    <string name="theme_dark">深色</string>
+    <string name="lang_auto">跟随系统</string>
+    <string name="lang_zh" translatable="false">简体中文</string>
+    <string name="lang_ja" translatable="false">日本語</string>
+    <string name="lang_en" translatable="false">English</string>
+
+    <string name="palette_monet">莫奈取色</string>
+    <string name="palette_monet_short">莫奈</string>
+    <string name="palette_indigo">经典靛蓝</string>
+    <string name="palette_indigo_short">靛蓝</string>
+    <string name="palette_sakura">樱花粉</string>
+    <string name="palette_sakura_short">樱粉</string>
+    <string name="palette_ocean">晴海蓝</string>
+    <string name="palette_ocean_short">晴海</string>
+    <string name="palette_forest">森屿绿</string>
+    <string name="palette_forest_short">森绿</string>
+    <string name="palette_amber">琥珀金</string>
+    <string name="palette_amber_short">琥珀</string>
+    <string name="palette_violet">丁香紫</string>
+    <string name="palette_violet_short">丁香</string>
+    <string name="palette_custom">自定义</string>
+    <string name="palette_custom_short">自定义</string>
+    <string name="custom_palette_title">自定义调色板</string>
+    <string name="custom_palette_hex_label">十六进制色值</string>
+    <string name="custom_palette_preview_primary">主色</string>
+    <string name="custom_palette_preview_container">容器</string>
+    <string name="custom_palette_preview_surface">背景</string>
+    <string name="custom_palette_apply">应用</string>
+
+    <string name="game_sort_catalog">默认（已安装优先）</string>
+    <string name="game_sort_name">名称（升序）</string>
+    <string name="game_sort_release_date">发行年份（由新到旧）</string>
+    <string name="game_sort_catalog_short">默认</string>
+    <string name="game_sort_name_short">名称</string>
+    <string name="game_sort_release_date_short">发行年份</string>
+
+    <!-- Onboarding & Storage -->
+    <string name="onboarding_step">初始设置 · %1$d / %2$d</string>
+    <string name="onboarding_welcome">欢迎使用 ElfHub</string>
+    <string name="onboarding_intro">elf AI5WIN / AI6WIN 安卓原生启动器。支持本地导入压缩包、光盘镜像或游戏文件夹即可畅玩。</string>
+    <string name="onboarding_back">上一步</string>
+    <string name="onboarding_next">下一步</string>
+    <string name="onboarding_finish">开始使用 ElfHub</string>
+    <string name="onboarding_storage_intro">请选择游戏和存档的储存位置，之后也可以在设置中更改。</string>
+    <string name="public_storage_option">使用公共储存目录\n<small>需要授予所有文件访问权限</small></string>
+    <string name="public_storage_benefits">• 卸载应用后仍保留 ElfHub 文件夹中的数据\n• 方便在电脑间拷贝游戏、备份存档或放入自定义字体</string>
+    <string name="private_storage_option">使用应用专属目录\n<small>无需授予额外储存权限</small></string>
+    <string name="private_storage_drawbacks">• 卸载 ElfHub 会删除此处的游戏和存档\n• 使用文件管理器或电脑备份、转移不够方便</string>
+    <string name="storage_option_shared_directory">公共储存目录</string>
+    <string name="storage_option_app_directory">应用专属目录</string>
+    <string name="storage_location_public">公共储存</string>
+    <string name="storage_location_private">应用专属</string>
+    <string name="storage_location_pending">待授权</string>
+    <string name="storage_path_directory">目录：%1$s</string>
+    <string name="storage_path_games_and_saves">游戏：%1$s\n存档：%2$s</string>
+    <string name="public_storage_settings_unavailable">无法打开文件访问权限设置。</string>
+
+    <!-- Import & Encoding -->
+    <string name="import_no_space">存储空间不足</string>
+    <string name="import_dialog_title">本地导入</string>
+    <string name="import_option_archive">从压缩包或光盘镜像导入（ZIP / RAR / 7z / ISO / MDF / BIN）</string>
+    <string name="import_option_folder">从已解压文件夹导入</string>
+    <string name="import_scanning_folder">正在扫描文件夹…</string>
+    <string name="import_copy_progress">已复制 %1$d / %2$d MB\n%3$s</string>
+    <string name="import_copy_progress_unknown">已复制 %1$d MB\n%2$s</string>
+    <string name="directory_no_game">未找到有效的 elf AI5WIN / AI6WIN 游戏文件</string>
+    <string name="import_wrong_game">所选资源与当前游戏不匹配</string>
+    <string name="picker_unavailable">当前设备无法打开文件选择器</string>
+    <string name="import_extracting">正在解压…</string>
+    <string name="import_success">导入完成</string>
+    <string name="import_failed">导入失败：%1$s</string>
+    <string name="import_encrypted_hint">该压缩包已加密，请先在设备上解压，再选择「从已解压文件夹导入」。</string>
+
+    <string name="encoding_dialog_title">文字编码</string>
+    <string name="encoding_auto">自动检测</string>
+    <string name="encoding_sjis">日文 (Shift-JIS / CP932)</string>
+    <string name="encoding_gbk">中文 (GBK / CP936)</string>
+    <string name="encoding_utf8">UTF-8</string>
+    <string name="encoding_cn_patch">自动（已检测到汉化补丁）</string>
+
+    <!-- In-game menu -->
+    <string name="ingame_menu_title">菜单</string>
+    <string name="ingame_skip">快进 / 跳过</string>
+    <string name="ingame_auto">自动阅读</string>
+    <string name="ingame_backlog">历史回看</string>
+    <string name="ingame_quick_save">快速存档 (Q.Save)</string>
+    <string name="ingame_quick_load">快速读档 (Q.Load)</string>
+    <string name="ingame_save_menu">存档界面</string>
+    <string name="ingame_load_menu">读档界面</string>
+    <string name="ingame_config">引擎设置</string>
+    <string name="ingame_speed">游戏倍速</string>
+    <string name="ingame_gamepad">虚拟手柄配置</string>
+    <string name="ingame_toggle_vpad">显隐虚拟手柄</string>
+    <string name="ingame_screenshot">游戏截图</string>
+    <string name="ingame_screenshot_saved">截图已保存：%1$s</string>
+    <string name="ingame_screenshot_failed">截图保存失败</string>
+    <string name="ingame_return_title">返回标题画面</string>
+    <string name="ingame_exit">退出到 ElfHub</string>
+
+    <!-- Game exit confirmation -->
+    <string name="game_exit_title">退出到 ElfHub</string>
+    <string name="game_exit_message">要结束当前游戏并返回 ElfHub 吗？\n※未保存的进度将会丢失</string>
+
+    <!-- Error reports -->
+    <string name="error_report_title">错误报告</string>
+    <string name="error_report_kind_fatal">致命错误</string>
+    <string name="error_report_kind_signal">异常崩溃</string>
+    <string name="error_report_kind_script">脚本错误</string>
+    <string name="error_report_kind_runtime">运行异常</string>
+    <string name="error_report_details_label">诊断详情</string>
+    <string name="error_report_lines_meta">%1$d 行 · %2$s</string>
+    <string name="error_report_btn_export">导出</string>
+    <string name="error_report_btn_share">分享</string>
+    <string name="error_report_btn_close">关闭</string>
+    <string name="error_report_exported_toast">已导出错误报告</string>
+    <string name="error_report_export_failed_toast">导出失败</string>
+    <string name="error_report_share_failed_toast">无法调起系统分享</string>
+    <string name="error_report_view">查看错误报告</string>
+    <string name="error_report_share">分享错误报告</string>
+    <string name="error_report_empty_toast">暂无错误日志</string>
+
+    <!-- Favorites -->
+    <string name="action_favorite">收藏</string>
+    <string name="action_unfavorite">取消收藏</string>
+    <string name="favorite_added_toast">已添加到我的收藏</string>
+    <string name="favorite_removed_toast">已取消收藏</string>
+    <string name="launcher_section_favorites">我的收藏</string>
+    <string name="launcher_section_installed">已安装游戏</string>
+    <string name="launcher_section_all_games">全部 elf 作品</string>
+</resources>

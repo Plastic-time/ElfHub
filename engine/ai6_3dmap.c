@@ -1,0 +1,656 @@
+#include "ai6_3dmap.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static uint32_t le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static float lef32(const uint8_t *p) {
+    uint32_t u = le32(p);
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+static const char *strip_path(const char *p) {
+    const char *s = p;
+    for (const char *c = p; *c; c++) {
+        if (*c == '/' || *c == '\\') s = c + 1;
+    }
+    return s;
+}
+
+static float dir_to_yaw(int dir) {
+    switch (dir & 3) {
+    case 0: return 0.0f;
+    case 1: return -90.0f;
+    case 2: return 180.0f;
+    case 3: return 90.0f;
+    default: return 0.0f;
+    }
+}
+
+/* Forward tile delta for dir 0..3 matching DirectX LH yaw rotation around +Y:
+ * yaw=0 -> (0, +1), yaw=-90 -> (-1, 0), yaw=180 -> (0, -1), yaw=90 -> (+1, 0) */
+static void dir_to_delta(int dir, int *dx, int *dz) {
+    switch (dir & 3) {
+    case 0: *dx = 0;  *dz = 1;  break;
+    case 1: *dx = -1; *dz = 0;  break;
+    case 2: *dx = 0;  *dz = -1; break;
+    case 3: *dx = 1;  *dz = 0;  break;
+    default: *dx = 0; *dz = 0;  break;
+    }
+}
+
+void ai6_3dmap_init(Ai63dMap *m) {
+    memset(m, 0, sizeof(*m));
+    m->last_event_id = 0xFFFF;
+    m->show_minimap = 1;
+}
+
+void ai6_3dmap_unload(Ai63dMap *m) {
+    if (!m) return;
+    for (int i = 0; i < m->obj_count; i++) ai6_xmesh_free(&m->objs[i].mesh);
+    for (int i = 0; i < m->bg_count; i++) ai6_xmesh_free(&m->bg_meshes[i].mesh);
+    for (int i = 0; i < m->tex_count; i++) ai6_image_free(&m->textures[i].img);
+    free(m->walk_grid);
+    free(m->visited);
+    free(m->zbuf);
+    ai6_3dmap_init(m);
+}
+
+static int load_texture_rmt(Ai63dMap *m, Ai6Archive *layer_arc, Ai6ZipOverlay *zip, const char *tex_name) {
+    if (!tex_name || !tex_name[0]) return -1;
+    const char *bn = strip_path(tex_name);
+    char rmt_name[128];
+    snprintf(rmt_name, sizeof(rmt_name), "%s", bn);
+    char *dot = strrchr(rmt_name, '.');
+    if (dot) strcpy(dot, ".rmt");
+    else strncat(rmt_name, ".rmt", sizeof(rmt_name) - strlen(rmt_name) - 1);
+
+    for (int i = 0; i < m->tex_count; i++) {
+        if (strcasecmp(m->textures[i].name, rmt_name) == 0) return i;
+    }
+    if (m->tex_count >= AI6_3DM_MAX_TEX) return -1;
+
+    uint8_t *raw = NULL;
+    size_t sz = 0;
+    if (ai6_arc_read_name(layer_arc, zip, rmt_name, &raw, &sz) != 0) return -1;
+    Ai6Image img;
+    int rc = ai6_rmt_decode(raw, sz, &img);
+    free(raw);
+    if (rc != 0) return -1;
+
+    int id = m->tex_count++;
+    snprintf(m->textures[id].name, sizeof(m->textures[id].name), "%.63s", rmt_name);
+    m->textures[id].img = img;
+    return id;
+}
+
+static void bind_mesh_textures(Ai63dMap *m, Ai6XMesh *mesh, Ai6Archive *layer_arc, Ai6ZipOverlay *zip) {
+    for (uint32_t i = 0; i < mesh->mat_count; i++) {
+        if (mesh->mats[i].tex_name[0]) {
+            mesh->mats[i].tex_idx = load_texture_rmt(m, layer_arc, zip, mesh->mats[i].tex_name);
+        }
+    }
+}
+
+int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
+                   Ai6ZipOverlay *zip_overlay, const char *filename) {
+    if (!m || !data_arc || !filename) return -1;
+    ai6_3dmap_unload(m);
+
+    uint8_t *buf = NULL;
+    size_t sz = 0;
+    if (ai6_arc_read_name(data_arc, NULL, filename, &buf, &sz) != 0 || sz < 32) {
+        free(buf);
+        return -1;
+    }
+
+    int ver = buf[0];
+    int gw = buf[4];
+    int gh = buf[8];
+    int n1 = buf[12];
+    int n2 = buf[16];
+    int n3 = buf[20];
+    int n4 = buf[24];
+    size_t off = (ver >= 7) ? 32u : 28u;
+    float yoff = (ver >= 7) ? lef32(buf + 28) : 0.0f;
+
+    m->version = ver;
+    m->grid_w = gw * 2;
+    m->grid_h = gh * 2;
+    m->y_offset = yoff;
+    snprintf(m->map_name, sizeof(m->map_name), "%s", strip_path(filename));
+
+    /* Section 1: n1 objects (stride 0x410) */
+    for (int i = 0; i < n1 && off + 0x410u <= sz; i++, off += 0x410u) {
+        const uint8_t *p = buf + off;
+        char xname[65];
+        memcpy(xname, p, 64);
+        xname[64] = 0;
+        const char *bn = strip_path(xname);
+        if (m->obj_count >= AI6_3DM_MAX_OBJS) continue;
+
+        /* Skip toon outline/light proxy meshes for crisp textured walls */
+        int is_tone = (strstr(bn, "_tone") != NULL || strstr(bn, "_light") != NULL);
+        Ai63dObj *o = &m->objs[m->obj_count];
+        memset(o, 0, sizeof(*o));
+        snprintf(o->mesh_name, sizeof(o->mesh_name), "%.63s", bn);
+        o->pos[0] = lef32(p + 0x400);
+        o->pos[1] = lef32(p + 0x404);
+        o->pos[2] = lef32(p + 0x408);
+        o->rot_y  = lef32(p + 0x40c);
+        if (!isfinite(o->pos[0])) o->pos[0] = 0.0f;
+        if (!isfinite(o->pos[1])) o->pos[1] = 0.0f;
+        if (!isfinite(o->pos[2])) o->pos[2] = 0.0f;
+        if (!isfinite(o->rot_y))  o->rot_y  = 0.0f;
+        o->visible = !is_tone;
+        o->is_tone = is_tone;
+
+        if (!is_tone) {
+            uint8_t *xd = NULL;
+            size_t xsz = 0;
+            if (ai6_arc_read_name(data_arc, NULL, bn, &xd, &xsz) == 0) {
+                if (ai6_xmesh_parse(bn, xd, xsz, &o->mesh) == 0) {
+                    bind_mesh_textures(m, &o->mesh, layer_arc, zip_overlay);
+                    m->obj_count++;
+                }
+                free(xd);
+            }
+        }
+    }
+
+    /* Section 2: n2 lights (stride 0x10c) */
+    off += (size_t)n2 * 0x10cu;
+
+    /* Section 3: n3 events (stride 0x124) */
+    for (int i = 0; i < n3 && off + 0x124u <= sz; i++, off += 0x124u) {
+        if (m->event_count >= AI6_3DM_MAX_EVENTS) continue;
+        const uint8_t *p = buf + off;
+        Ai63dEvent *ev = &m->events[m->event_count++];
+        memset(ev, 0, sizeof(*ev));
+        ev->event_id = le32(p + 0);
+        ev->x0 = (int)floorf(lef32(p + 4));
+        ev->z0 = (int)floorf(lef32(p + 12));
+        ev->x1 = (int)floorf(lef32(p + 16));
+        ev->z1 = (int)floorf(lef32(p + 24));
+        ev->y_val = lef32(p + 28);
+        ev->dir_flag = p[0x20];
+        ev->enabled = 1;
+        memcpy(ev->label, p + 0x24, 63);
+        ev->label[63] = 0;
+    }
+
+    /* Section 4: n4 background architecture .x meshes (stride 0x40) */
+    for (int i = 0; i < n4 && off + 0x40u <= sz; i++, off += 0x40u) {
+        char xname[65];
+        memcpy(xname, buf + off, 64);
+        xname[64] = 0;
+        const char *bn = strip_path(xname);
+        if (strstr(bn, "_tone") != NULL) continue; /* skip silhouette pass */
+        if (m->bg_count >= AI6_3DM_MAX_BGMESH) continue;
+
+        uint8_t *xd = NULL;
+        size_t xsz = 0;
+        if (ai6_arc_read_name(data_arc, NULL, bn, &xd, &xsz) == 0) {
+            Ai63dObj *o = &m->bg_meshes[m->bg_count];
+            memset(o, 0, sizeof(*o));
+            snprintf(o->mesh_name, sizeof(o->mesh_name), "%.63s", bn);
+            o->visible = 1;
+            if (ai6_xmesh_parse(bn, xd, xsz, &o->mesh) == 0) {
+                bind_mesh_textures(m, &o->mesh, layer_arc, zip_overlay);
+                m->bg_count++;
+            }
+            free(xd);
+        }
+    }
+
+    /* Tail: walk_grid (grid_w * grid_h bytes) */
+    size_t cells = (size_t)m->grid_w * (size_t)m->grid_h;
+    m->walk_grid = (uint8_t *)calloc(cells ? cells : 1, 1);
+    m->visited   = (uint8_t *)calloc(cells ? cells : 1, 1);
+    if (m->walk_grid && off + cells <= sz) {
+        memcpy(m->walk_grid, buf + off, cells);
+    } else if (m->walk_grid) {
+        memset(m->walk_grid, 1, cells);
+    }
+    free(buf);
+
+    m->zbuf = (float *)malloc(800u * 600u * sizeof(float));
+    m->loaded = 1;
+    m->last_event_id = 0xFFFF;
+    return 0;
+}
+
+static void mark_visited(Ai63dMap *m, int tx, int tz) {
+    if (!m->visited) return;
+    for (int dz = -1; dz <= 1; dz++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int x = tx + dx, z = tz + dz;
+            if (x >= 0 && x < m->grid_w && z >= 0 && z < m->grid_h) {
+                m->visited[z * m->grid_w + x] = 1;
+            }
+        }
+    }
+}
+
+void ai6_3dmap_set_pos(Ai63dMap *m, int tx, int tz, int dir) {
+    if (!m) return;
+    if (tx >= 0) m->tile_x = tx;
+    if (tz >= 0) m->tile_z = tz;
+    if (dir >= 0) m->dir = dir & 3;
+    m->cam_x = m->target_x = (float)m->tile_x + 0.5f;
+    m->cam_y = m->y_offset + 1.5f;
+    m->cam_z = m->target_z = (float)m->tile_z + 0.5f;
+    m->cam_yaw = m->target_yaw = dir_to_yaw(m->dir);
+    m->cam_pitch = 0.0f;
+    m->moving = 0;
+    mark_visited(m, m->tile_x, m->tile_z);
+    /* Seed current event so spawning directly inside an event doesn't immediately re-trigger */
+    m->last_event_id = 0xFFFF;
+    for (int i = 0; i < m->event_count; i++) {
+        const Ai63dEvent *e = &m->events[i];
+        if (!e->enabled) continue;
+        if (m->tile_x >= e->x0 && m->tile_x < e->x1 && m->tile_z >= e->z0 && m->tile_z < e->z1) {
+            m->last_event_id = (int)e->event_id;
+            break;
+        }
+    }
+}
+
+void ai6_3dmap_set_tile_walkable(Ai63dMap *m, int tx, int tz, int walkable) {
+    if (!m || !m->walk_grid) return;
+    if (tx >= 0 && tx < m->grid_w && tz >= 0 && tz < m->grid_h) {
+        m->walk_grid[tz * m->grid_w + tx] = walkable ? 1 : 0;
+    }
+}
+
+int ai6_3dmap_can_walk(const Ai63dMap *m, int tx, int tz) {
+    if (!m || !m->walk_grid) return 0;
+    if (tx < 0 || tx >= m->grid_w || tz < 0 || tz >= m->grid_h) return 0;
+    /* Note: in floor00.3dm the walk_grid is mostly 0 (unpainted exterior), allow if event exists there or walk_grid==1 */
+    if (m->walk_grid[tz * m->grid_w + tx] != 0) return 1;
+    for (int i = 0; i < m->event_count; i++) {
+        const Ai63dEvent *e = &m->events[i];
+        if (e->enabled && tx >= e->x0 && tx < e->x1 && tz >= e->z0 && tz < e->z1) return 1;
+    }
+    return 0;
+}
+
+int ai6_3dmap_check_event(Ai63dMap *m) {
+    if (!m || !m->loaded) return 0xFFFF;
+    for (int i = 0; i < m->event_count; i++) {
+        const Ai63dEvent *e = &m->events[i];
+        if (!e->enabled) continue;
+        if (m->tile_x >= e->x0 && m->tile_x < e->x1 && m->tile_z >= e->z0 && m->tile_z < e->z1) {
+            if ((int)e->event_id != m->last_event_id) {
+                m->last_event_id = (int)e->event_id;
+                return (int)e->event_id;
+            }
+            return 0xFFFF;
+        }
+    }
+    m->last_event_id = 0xFFFF;
+    return 0xFFFF;
+}
+
+int ai6_3dmap_action(Ai63dMap *m, int action) {
+    if (!m || !m->loaded) return 0;
+    if (action == 0 || action == 1) {
+        int dx = 0, dz = 0;
+        dir_to_delta(m->dir, &dx, &dz);
+        if (action == 1) { dx = -dx; dz = -dz; }
+        int nx = m->tile_x + dx;
+        int nz = m->tile_z + dz;
+        if (ai6_3dmap_can_walk(m, nx, nz)) {
+            m->tile_x = nx;
+            m->tile_z = nz;
+            m->target_x = (float)nx + 0.5f;
+            m->target_z = (float)nz + 0.5f;
+            m->moving = 1;
+            mark_visited(m, nx, nz);
+            return 1;
+        }
+        return 0;
+    } else if (action == 2) {
+        /* Turn left: -90 deg (dir: 0->1->2->3->0) */
+        m->dir = (m->dir + 1) & 3;
+        m->target_yaw -= 90.0f;
+        m->moving = 1;
+        return 1;
+    } else if (action == 3) {
+        /* Turn right: +90 deg (dir: 0->3->2->1->0) */
+        m->dir = (m->dir + 3) & 3;
+        m->target_yaw += 90.0f;
+        m->moving = 1;
+        return 1;
+    }
+    return 0;
+}
+
+void ai6_3dmap_step_anim(Ai63dMap *m, float dt_sec) {
+    if (!m || !m->moving) return;
+    float alpha = dt_sec * 12.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+    m->cam_x += (m->target_x - m->cam_x) * alpha;
+    m->cam_z += (m->target_z - m->cam_z) * alpha;
+    m->cam_yaw += (m->target_yaw - m->cam_yaw) * alpha;
+    if (fabsf(m->target_x - m->cam_x) < 0.01f &&
+        fabsf(m->target_z - m->cam_z) < 0.01f &&
+        fabsf(m->target_yaw - m->cam_yaw) < 0.5f) {
+        m->cam_x = m->target_x;
+        m->cam_z = m->target_z;
+        m->cam_yaw = dir_to_yaw(m->dir);
+        m->target_yaw = m->cam_yaw;
+        m->moving = 0;
+    }
+}
+
+/* ---- Perspective-Correct Textured Z-Buffered 3D Software Rasterizer ---- */
+
+typedef struct {
+    float x, y, z; /* view-space or projected screen x, y, inv_z */
+    float u, v;    /* u*inv_z, v*inv_z after projection */
+    float shade;
+} ClipVert;
+
+static ClipVert lerp_v(const ClipVert *a, const ClipVert *b, float t) {
+    ClipVert r;
+    r.x = a->x + (b->x - a->x) * t;
+    r.y = a->y + (b->y - a->y) * t;
+    r.z = a->z + (b->z - a->z) * t;
+    r.u = a->u + (b->u - a->u) * t;
+    r.v = a->v + (b->v - a->v) * t;
+    r.shade = a->shade + (b->shade - a->shade) * t;
+    return r;
+}
+
+static void raster_tri(Ai6Image *dst, float *zbuf, const ClipVert *p0, const ClipVert *p1, const ClipVert *p2,
+                       const Ai6Image *tex, float mr, float mg, float mb) {
+    const int W = dst->w, H = dst->h;
+    /* Backface / degenerate check (screen-space signed area) */
+    float area = (p1->x - p0->x) * (p2->y - p0->y) - (p2->x - p0->x) * (p1->y - p0->y);
+    if (fabsf(area) < 0.5f) return;
+    /* Ensure counter-clockwise orientation in screen coords for edge functions */
+    const ClipVert *v0 = p0, *v1 = p1, *v2 = p2;
+    if (area < 0.0f) { v1 = p2; v2 = p1; area = -area; }
+    float inv_area = 1.0f / area;
+
+    int minx = (int)floorf(fminf(v0->x, fminf(v1->x, v2->x)));
+    int maxx = (int)ceilf(fmaxf(v0->x, fmaxf(v1->x, v2->x)));
+    int miny = (int)floorf(fminf(v0->y, fminf(v1->y, v2->y)));
+    int maxy = (int)ceilf(fmaxf(v0->y, fmaxf(v1->y, v2->y)));
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx >= W) maxx = W - 1;
+    if (maxy >= H) maxy = H - 1;
+    if (minx > maxx || miny > maxy) return;
+
+    float dx12 = v2->x - v1->x, dy12 = v2->y - v1->y;
+    float dx20 = v0->x - v2->x, dy20 = v0->y - v2->y;
+    float dx01 = v1->x - v0->x, dy01 = v1->y - v0->y;
+
+    int tw = tex ? tex->w : 0;
+    int th = tex ? tex->h : 0;
+    const uint8_t *tpx = tex ? tex->bgra : NULL;
+
+    for (int y = miny; y <= maxy; y++) {
+        float py = (float)y + 0.5f;
+        float px0 = (float)minx + 0.5f;
+        float w0 = (py - v1->y) * dx12 - (px0 - v1->x) * dy12;
+        float w1 = (py - v2->y) * dx20 - (px0 - v2->x) * dy20;
+        float w2 = (py - v0->y) * dx01 - (px0 - v0->x) * dy01;
+
+        size_t row_off = (size_t)y * (size_t)W;
+        for (int x = minx; x <= maxx; x++, w0 -= dy12, w1 -= dy20, w2 -= dy01) {
+            if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+            float b0 = w0 * inv_area;
+            float b1 = w1 * inv_area;
+            float b2 = w2 * inv_area;
+
+            float inv_z = b0 * v0->z + b1 * v1->z + b2 * v2->z; /* z stores 1/z_view */
+            size_t idx = row_off + (size_t)x;
+            if (inv_z <= zbuf[idx]) continue; /* larger 1/z = closer */
+
+            float z = 1.0f / inv_z;
+            float sh = (b0 * v0->shade + b1 * v1->shade + b2 * v2->shade);
+            /* Subtle distance fog for mansion atmosphere */
+            float fog = 1.0f - fminf(fmaxf((z - 8.0f) / 36.0f, 0.0f), 0.72f);
+            sh *= fog;
+
+            uint8_t cr, cg, cb;
+            if (tpx && tw > 0 && th > 0) {
+                float u = (b0 * v0->u + b1 * v1->u + b2 * v2->u) * z;
+                float v = (b0 * v0->v + b1 * v1->v + b2 * v2->v) * z;
+                u = u - floorf(u);
+                v = v - floorf(v);
+                int tx = (int)(u * (float)tw);
+                int ty = (int)(v * (float)th);
+                if (tx < 0) tx = 0; else if (tx >= tw) tx = tw - 1;
+                if (ty < 0) ty = 0; else if (ty >= th) ty = th - 1;
+                const uint8_t *sp = tpx + ((size_t)ty * (size_t)tw + (size_t)tx) * 4u;
+                if (sp[3] < 64) continue; /* alpha-test cutout (railing/foliage) */
+                cb = (uint8_t)fminf(255.0f, sp[0] * mb * sh);
+                cg = (uint8_t)fminf(255.0f, sp[1] * mg * sh);
+                cr = (uint8_t)fminf(255.0f, sp[2] * mr * sh);
+            } else {
+                cb = (uint8_t)fminf(255.0f, 200.0f * mb * sh);
+                cg = (uint8_t)fminf(255.0f, 200.0f * mg * sh);
+                cr = (uint8_t)fminf(255.0f, 200.0f * mr * sh);
+            }
+
+            zbuf[idx] = inv_z;
+            uint8_t *dp = dst->bgra + idx * 4u;
+            dp[0] = cb; dp[1] = cg; dp[2] = cr; dp[3] = 255;
+        }
+    }
+}
+
+static void render_mesh(const Ai63dMap *m, const Ai63dObj *obj, Ai6Image *dst,
+                        float cos_y, float sin_y, float fx, float fy, float cx, float cy) {
+    const Ai6XMesh *mesh = &obj->mesh;
+    if (!obj->visible || mesh->tri_count == 0) return;
+
+    float ox = obj->pos[0], oy = obj->pos[1], oz = obj->pos[2];
+    float orad = obj->rot_y * (float)(M_PI / 180.0);
+    float ocos = cosf(orad), osin = sinf(orad);
+    int has_rot = (fabsf(obj->rot_y) > 0.01f);
+
+    /* Quick bounding-sphere distance/behind-camera cull */
+    float midx = 0.5f * (mesh->bmin[0] + mesh->bmax[0]) + ox - m->cam_x;
+    float midz = 0.5f * (mesh->bmin[2] + mesh->bmax[2]) + oz - m->cam_z;
+    float rad = 0.5f * sqrtf((mesh->bmax[0] - mesh->bmin[0]) * (mesh->bmax[0] - mesh->bmin[0]) +
+                             (mesh->bmax[1] - mesh->bmin[1]) * (mesh->bmax[1] - mesh->bmin[1]) +
+                             (mesh->bmax[2] - mesh->bmin[2]) * (mesh->bmax[2] - mesh->bmin[2]));
+    float cam_mid_z = -midx * sin_y + midz * cos_y;
+    if (cam_mid_z + rad < 0.1f) return;
+
+    /* Ambient/tint by time of day */
+    float amb = (m->light_mode == 2) ? 0.42f : (m->light_mode == 1) ? 0.55f : 0.62f;
+    float tr = (m->light_mode == 1) ? 1.05f : (m->light_mode == 2) ? 0.78f : 1.0f;
+    float tg = (m->light_mode == 1) ? 0.88f : (m->light_mode == 2) ? 0.84f : 1.0f;
+    float tb = (m->light_mode == 1) ? 0.76f : (m->light_mode == 2) ? 1.02f : 1.0f;
+
+    const float znear = 0.15f;
+
+    for (uint32_t ti = 0; ti < mesh->tri_count; ti++) {
+        const Ai6XTri *t = &mesh->tris[ti];
+        const Ai6XVertex *sv[3] = { &mesh->verts[t->i0], &mesh->verts[t->i1], &mesh->verts[t->i2] };
+        ClipVert cv[3];
+        int inside = 0;
+        for (int k = 0; k < 3; k++) {
+            float wx = sv[k]->x, wy = sv[k]->y, wz = sv[k]->z;
+            if (has_rot) {
+                float rx = wx * ocos + wz * osin;
+                float rz = -wx * osin + wz * ocos;
+                wx = rx; wz = rz;
+            }
+            wx += ox - m->cam_x;
+            wy += oy - m->cam_y;
+            wz += oz - m->cam_z;
+            /* Left-handed view transform: camera forward = (sin_y, 0, cos_y), right = (cos_y, 0, -sin_y) */
+            float vx =  wx * cos_y - wz * sin_y;
+            float vy =  wy;
+            float vz =  wx * sin_y + wz * cos_y;
+            cv[k].x = vx; cv[k].y = vy; cv[k].z = vz;
+            cv[k].u = sv[k]->u; cv[k].v = sv[k]->v;
+            /* Soft directional + hemisphere lighting */
+            float ndl = sv[k]->nx * 0.35f + sv[k]->ny * 0.80f + sv[k]->nz * 0.45f;
+            if (ndl < 0.0f) ndl = -ndl * 0.25f;
+            cv[k].shade = amb + (1.0f - amb) * fminf(1.0f, ndl);
+            if (vz >= znear) inside++;
+        }
+        if (inside == 0) continue;
+
+        /* Clip triangle against z = znear */
+        ClipVert poly[4];
+        int pcnt = 0;
+        for (int k = 0; k < 3; k++) {
+            const ClipVert *a = &cv[k];
+            const ClipVert *b = &cv[(k + 1) % 3];
+            int ia = (a->z >= znear);
+            int ib = (b->z >= znear);
+            if (ia) poly[pcnt++] = *a;
+            if (ia != ib) {
+                float frac = (znear - a->z) / (b->z - a->z);
+                poly[pcnt++] = lerp_v(a, b, frac);
+            }
+        }
+        if (pcnt < 3) continue;
+
+        /* Project to 800x600 screen */
+        for (int k = 0; k < pcnt; k++) {
+            float inv_z = 1.0f / poly[k].z;
+            poly[k].x = cx + poly[k].x * fx * inv_z;
+            poly[k].y = cy - poly[k].y * fy * inv_z;
+            poly[k].z = inv_z;
+            poly[k].u *= inv_z;
+            poly[k].v *= inv_z;
+        }
+
+        const Ai6Image *tex = NULL;
+        float mr = tr, mg = tg, mb_c = tb;
+        if (t->mat >= 0 && (uint32_t)t->mat < mesh->mat_count) {
+            const Ai6XMaterial *mt = &mesh->mats[t->mat];
+            mr *= mt->diffuse[0];
+            mg *= mt->diffuse[1];
+            mb_c *= mt->diffuse[2];
+            if (mt->tex_idx >= 0 && mt->tex_idx < m->tex_count) {
+                tex = &m->textures[mt->tex_idx].img;
+            }
+        }
+
+        raster_tri(dst, m->zbuf, &poly[0], &poly[1], &poly[2], tex, mr, mg, mb_c);
+        if (pcnt == 4) {
+            raster_tri(dst, m->zbuf, &poly[0], &poly[2], &poly[3], tex, mr, mg, mb_c);
+        }
+    }
+}
+
+static void draw_rect_alpha(Ai6Image *dst, int x, int y, int w, int h,
+                            uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    for (int py = y; py < y + h; py++) {
+        if (py < 0 || py >= dst->h) continue;
+        for (int px = x; px < x + w; px++) {
+            if (px < 0 || px >= dst->w) continue;
+            uint8_t *dp = dst->bgra + ((size_t)py * (size_t)dst->w + (size_t)px) * 4u;
+            unsigned inv = 255u - a;
+            dp[0] = (uint8_t)((b * a + dp[0] * inv + 127u) / 255u);
+            dp[1] = (uint8_t)((g * a + dp[1] * inv + 127u) / 255u);
+            dp[2] = (uint8_t)((r * a + dp[2] * inv + 127u) / 255u);
+            dp[3] = 255;
+        }
+    }
+}
+
+void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc) {
+    if (!m || !m->loaded || !dst || !dst->bgra || !m->zbuf) return;
+    /* Clear background sky/ceiling gradient & Z-buffer */
+    for (int y = 0; y < dst->h; y++) {
+        uint8_t r, g, b;
+        if (m->light_mode == 2) { r = 12; g = 14; b = 26; }
+        else if (m->light_mode == 1) { r = 56; g = 32; b = 28; }
+        else { r = (uint8_t)(28 + (y * 18) / dst->h); g = (uint8_t)(24 + (y * 14) / dst->h); b = (uint8_t)(26 + (y * 16) / dst->h); }
+        uint8_t *row = dst->bgra + (size_t)y * (size_t)dst->w * 4u;
+        for (int x = 0; x < dst->w; x++, row += 4) {
+            row[0] = b; row[1] = g; row[2] = r; row[3] = 255;
+        }
+    }
+    memset(m->zbuf, 0, (size_t)dst->w * (size_t)dst->h * sizeof(float));
+
+    float yaw_rad = m->cam_yaw * (float)(M_PI / 180.0);
+    float cos_y = cosf(yaw_rad);
+    float sin_y = sinf(yaw_rad);
+    /* Vertical FOV ~52 degrees */
+    float fy = (float)dst->h / (2.0f * tanf(26.0f * (float)(M_PI / 180.0)));
+    float fx = fy;
+    float cx = (float)dst->w * 0.5f;
+    float cy = (float)dst->h * 0.5f;
+
+    for (int i = 0; i < m->bg_count; i++) {
+        render_mesh(m, &m->bg_meshes[i], dst, cos_y, sin_y, fx, fy, cx, cy);
+    }
+    for (int i = 0; i < m->obj_count; i++) {
+        render_mesh(m, &m->objs[i], dst, cos_y, sin_y, fx, fy, cx, cy);
+    }
+
+    /* Draw translucent minimap + directional HUD in top-right corner */
+    if (m->show_minimap && m->walk_grid) {
+        int cell = 3;
+        int mw = m->grid_w * cell;
+        int mh = m->grid_h * cell;
+        if (mw > 180) { cell = 2; mw = m->grid_w * cell; mh = m->grid_h * cell; }
+        int mx = dst->w - mw - 18;
+        int my = 18;
+        draw_rect_alpha(dst, mx - 6, my - 6, mw + 12, mh + 12, 10, 12, 18, 170);
+        for (int z = 0; z < m->grid_h; z++) {
+            for (int x = 0; x < m->grid_w; x++) {
+                if (!m->walk_grid[z * m->grid_w + x]) continue;
+                int px = mx + x * cell;
+                int py = my + (m->grid_h - 1 - z) * cell;
+                draw_rect_alpha(dst, px, py, cell, cell, 95, 118, 145, 200);
+            }
+        }
+        /* Event markers */
+        for (int i = 0; i < m->event_count; i++) {
+            const Ai63dEvent *e = &m->events[i];
+            if (!e->enabled) continue;
+            int px = mx + e->x0 * cell;
+            int py = my + (m->grid_h - 1 - e->z0) * cell;
+            draw_rect_alpha(dst, px, py, cell + 1, cell + 1, 255, 196, 64, 230);
+        }
+        /* Player dot */
+        int ppx = mx + m->tile_x * cell;
+        int ppy = my + (m->grid_h - 1 - m->tile_z) * cell;
+        draw_rect_alpha(dst, ppx - 1, ppy - 1, cell + 2, cell + 2, 240, 75, 120, 255);
+    }
+
+    /* Subtle touch-navigation arrows & current room hint */
+    if (font) {
+        ai6_font_set_size(font, 16);
+        const char *room = NULL;
+        for (int i = 0; i < m->event_count; i++) {
+            const Ai63dEvent *e = &m->events[i];
+            if (e->enabled && m->tile_x >= e->x0 - 1 && m->tile_x <= e->x1 &&
+                m->tile_z >= e->z0 - 1 && m->tile_z <= e->z1 && e->label[0]) {
+                room = e->label;
+                break;
+            }
+        }
+        char hud[128];
+        snprintf(hud, sizeof(hud), "%s (%d, %d)", m->map_name, m->tile_x, m->tile_z);
+        draw_rect_alpha(dst, 14, 14, 240, 32, 10, 12, 18, 165);
+        ai6_font_draw_text(font, dst, 22, 20, 224, 20, hud, AI6_ENC_UTF8, 240, 240, 245, 1);
+        if (room) {
+            draw_rect_alpha(dst, 14, 50, 240, 28, 10, 12, 18, 165);
+            ai6_font_draw_text(font, dst, 22, 54, 224, 20, room, AI6_ENC_CP932, 255, 220, 140, 1);
+        }
+        (void)enc;
+    }
+}

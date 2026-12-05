@@ -1,0 +1,370 @@
+package io.github.elfhub
+
+import android.app.AlertDialog
+import android.app.Dialog
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
+import android.view.ContextThemeWrapper
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.math.abs
+
+/**
+ * AliceHub-styled draggable in-game floating button (ElfHub crest icon + live speed badge)
+ * plus a rich dual-engine quick menu triggered from the floating button or Android Back button.
+ */
+class ElfFloatingOverlay(
+    private val activity: ElfGameActivity,
+    private val gameId: String,
+    private val gameTitle: String,
+    private val engine: ElfEngine,
+    private val onToggleSkip: () -> Boolean,
+    private val onToggleAuto: () -> Boolean,
+    private val onOpenBacklog: () -> Unit,
+    private val onQuickSave: () -> Unit,
+    private val onQuickLoad: () -> Unit,
+    private val onOpenSaveMenu: (Boolean) -> Unit,
+    private val onOpenConfig: () -> Unit,
+    private val onSpeedChanged: (Int) -> Unit,
+    private val onToggleVirtualPad: () -> Boolean,
+    private val onOpenGamepadConfig: () -> Unit,
+    private val onScreenshot: () -> Unit,
+    private val onReturnToTitle: () -> Unit,
+    private val onExitGame: () -> Unit
+) {
+    private var rootOverlay: FrameLayout? = null
+    private var floatingBtn: View? = null
+    private var speedBadge: TextView? = null
+    private var speedBadgeBg: GradientDrawable? = null
+    private var skipLatched: Boolean = false
+    private var autoLatched: Boolean = false
+    private var virtualPadVisible: Boolean = false
+    private val trackedDialogs = mutableListOf<Dialog>()
+
+    private fun dp(v: Int): Int = UiKit.dpInt(activity, v)
+
+    private fun gameAccent(): Int = ElfRuntimeUtils.entryFor(activity, gameId).accentColor
+
+    private fun themedContext(): ContextThemeWrapper = ContextThemeWrapper(
+        AppSettings.wrapThemeContext(activity),
+        AppSettings.resolveThemeRes(activity)
+    )
+
+    private fun showDialogSafely(builder: AlertDialog.Builder): AlertDialog? {
+        if (activity.isFinishing || activity.isDestroyed) return null
+        val accent = gameAccent()
+        return try {
+            val dlg = builder.create()
+            dlg.show()
+            UiKit.tintAlertDialog(dlg, accent)
+            trackedDialogs.removeAll { !it.isShowing }
+            trackedDialogs.add(dlg)
+            dlg
+        } catch (_: WindowManager.BadTokenException) {
+            null
+        }
+    }
+
+    fun isMenuShowing(): Boolean = trackedDialogs.any { it.isShowing }
+
+    fun attach(parent: FrameLayout) {
+        val container = FrameLayout(activity).apply {
+            isClickable = false
+            isFocusable = false
+        }
+        rootOverlay = container
+
+        val btn = buildFloatingButton()
+        floatingBtn = btn
+        container.addView(btn)
+
+        parent.addView(
+            container,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        syncVisibility()
+        refreshSpeedBadge()
+    }
+
+    fun detach() {
+        val copy = trackedDialogs.toList()
+        trackedDialogs.clear()
+        for (dlg in copy) {
+            try { if (!activity.isDestroyed && dlg.isShowing) dlg.dismiss() } catch (_: Throwable) {}
+        }
+        GamepadConfigDialog.dismissForContext(activity)
+        speedBadge = null
+        speedBadgeBg = null
+        floatingBtn = null
+        rootOverlay = null
+    }
+
+    fun syncVisibility() {
+        floatingBtn?.visibility = if (AppSettings.isFloatingMenuEnabled(activity)) View.VISIBLE else View.GONE
+    }
+
+    fun setSkipLatched(latched: Boolean) {
+        skipLatched = latched
+    }
+
+    fun setAutoLatched(latched: Boolean) {
+        autoLatched = latched
+    }
+
+    fun setVirtualPadVisible(visible: Boolean) {
+        virtualPadVisible = visible
+    }
+
+    fun refreshSpeedBadge(previewMult: Int? = null) {
+        val badge = speedBadge ?: return
+        val mult = AppSettings.clampSpeedMult(previewMult ?: AppSettings.getGameSpeedMult(activity, gameId))
+        if (mult <= 1 || engine != ElfEngine.AI6WIN) {
+            badge.visibility = View.GONE
+            return
+        }
+        val accent = gameAccent()
+        badge.text = "${mult}x"
+        badge.setTextColor(UiKit.contrastOn(accent))
+        val bg = speedBadgeBg ?: GradientDrawable().apply {
+            cornerRadius = dp(8).toFloat()
+            setStroke(dp(1).coerceAtLeast(1), 0xAA000000.toInt())
+        }.also {
+            speedBadgeBg = it
+            badge.background = it
+        }
+        bg.setColor(accent)
+        badge.visibility = View.VISIBLE
+    }
+
+    fun openMainMenu() {
+        showMainMenuDialog()
+    }
+
+    private fun buildFloatingButton(): View {
+        val sizePx = dp(42)
+        val padPx = dp(4)
+        val wrapper = FrameLayout(activity).apply {
+            alpha = 0.84f
+            clipChildren = false
+            clipToPadding = false
+            contentDescription = activity.getString(R.string.ingame_menu_title)
+        }
+
+        val iconView = ImageView(activity).apply {
+            setImageResource(R.drawable.ic_launcher)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(padPx, padPx, padPx, padPx)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(21).toFloat()
+                setColor(0x9912161E.toInt())
+                setStroke(dp(1), 0x66FFFFFF)
+            }
+            layoutParams = FrameLayout.LayoutParams(sizePx, sizePx, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        }
+        wrapper.addView(iconView)
+
+        val badge = TextView(activity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setPadding(dp(5), dp(1), dp(5), dp(1))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { topMargin = dp(32) }
+        }
+        speedBadge = badge
+        wrapper.addView(badge)
+
+        wrapper.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.START
+        ).apply {
+            leftMargin = dp(12)
+            topMargin = dp(12)
+        }
+
+        attachDraggableClick(wrapper) { showMainMenuDialog() }
+        return wrapper
+    }
+
+    private fun attachDraggableClick(target: View, onClick: () -> Unit) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startLeft = 0
+        var startTop = 0
+        var dragging = false
+
+        target.setOnTouchListener { v, event ->
+            val params = v.layoutParams as FrameLayout.LayoutParams
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startLeft = params.leftMargin
+                    startTop = params.topMargin
+                    dragging = false
+                    v.alpha = 1.0f
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).toInt()
+                    val dy = (event.rawY - downRawY).toInt()
+                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) dragging = true
+                    if (dragging) {
+                        val parentW = rootOverlay?.width ?: activity.resources.displayMetrics.widthPixels
+                        val parentH = rootOverlay?.height ?: activity.resources.displayMetrics.heightPixels
+                        params.leftMargin = (startLeft + dx).coerceIn(0, (parentW - v.width).coerceAtLeast(0))
+                        params.topMargin = (startTop + dy).coerceIn(0, (parentH - v.height).coerceAtLeast(0))
+                        v.layoutParams = params
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.alpha = 0.84f
+                    if (!dragging) onClick()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.alpha = 0.84f
+                    dragging = false
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun showMainMenuDialog() {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val curSpeed = AppSettings.getGameSpeedMult(activity, gameId)
+        val entries = mutableListOf<Pair<String, () -> Unit>>()
+
+        entries += "${activity.getString(R.string.ingame_skip)} · ${if (skipLatched) "ON" else "OFF"}" to {
+            skipLatched = onToggleSkip()
+        }
+        if (engine == ElfEngine.AI6WIN) {
+            entries += "${activity.getString(R.string.ingame_auto)} · ${if (autoLatched) "ON" else "OFF"}" to {
+                autoLatched = onToggleAuto()
+            }
+            entries += activity.getString(R.string.ingame_backlog) to { onOpenBacklog() }
+            entries += "${activity.getString(R.string.ingame_quick_save)} / ${activity.getString(R.string.ingame_quick_load)}" to {
+                showQuickSaveLoadDialog()
+            }
+            entries += "${activity.getString(R.string.ingame_save_menu)} / ${activity.getString(R.string.ingame_load_menu)}" to {
+                showSaveLoadMenuDialog()
+            }
+            entries += "${activity.getString(R.string.ingame_speed)} · ${curSpeed}x" to {
+                showSpeedPickerDialog()
+            }
+            entries += activity.getString(R.string.ingame_config) to { onOpenConfig() }
+        }
+
+        entries += "${activity.getString(R.string.ingame_toggle_vpad)} · ${if (virtualPadVisible) "ON" else "OFF"}" to {
+            virtualPadVisible = onToggleVirtualPad()
+        }
+        entries += activity.getString(R.string.ingame_gamepad) to { onOpenGamepadConfig() }
+
+        if (engine == ElfEngine.AI6WIN) {
+            entries += activity.getString(R.string.ingame_screenshot) to { onScreenshot() }
+            entries += activity.getString(R.string.ingame_return_title) to { onReturnToTitle() }
+        }
+        entries += activity.getString(R.string.ingame_exit) to { onExitGame() }
+
+        showDialogSafely(
+            AlertDialog.Builder(themedContext())
+                .setTitle("$gameTitle · ${engine.displayName}")
+                .setItems(entries.map { it.first }.toTypedArray()) { _, which ->
+                    entries[which].second.invoke()
+                }
+                .setNegativeButton(R.string.cancel, null)
+        )
+    }
+
+    private fun showQuickSaveLoadDialog() {
+        val options = arrayOf(
+            activity.getString(R.string.ingame_quick_save),
+            activity.getString(R.string.ingame_quick_load)
+        )
+        showDialogSafely(
+            AlertDialog.Builder(themedContext())
+                .setTitle("${activity.getString(R.string.ingame_quick_save)} / ${activity.getString(R.string.ingame_quick_load)}")
+                .setItems(options) { _, which ->
+                    if (which == 0) onQuickSave() else onQuickLoad()
+                }
+                .setNegativeButton(R.string.cancel, null)
+        )
+    }
+
+    private fun showSaveLoadMenuDialog() {
+        val options = arrayOf(
+            activity.getString(R.string.ingame_save_menu),
+            activity.getString(R.string.ingame_load_menu)
+        )
+        showDialogSafely(
+            AlertDialog.Builder(themedContext())
+                .setTitle("${activity.getString(R.string.ingame_save_menu)} / ${activity.getString(R.string.ingame_load_menu)}")
+                .setItems(options) { _, which ->
+                    onOpenSaveMenu(which == 0)
+                }
+                .setNegativeButton(R.string.cancel, null)
+        )
+    }
+
+    private fun showSpeedPickerDialog() {
+        val ctx = themedContext()
+        val accent = gameAccent()
+        val cur = AppSettings.getGameSpeedMult(activity, gameId)
+
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(16), dp(20), dp(12))
+        }
+
+        var dlgRef: AlertDialog? = null
+        for (mult in 1..4) {
+            val btn = Button(ctx).apply {
+                text = "${mult}x"
+                textSize = 15f
+                isAllCaps = false
+                if (mult == cur) {
+                    background = UiKit.accentButtonBackground(ctx, accent, 12f)
+                    setTextColor(UiKit.contrastOn(accent))
+                } else {
+                    UiKit.styleTonalAccentButton(this, accent)
+                }
+                setOnClickListener {
+                    AppSettings.setGameSpeedMult(activity, gameId, mult)
+                    refreshSpeedBadge(mult)
+                    onSpeedChanged(mult)
+                    dlgRef?.dismiss()
+                }
+            }
+            row.addView(btn, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                if (mult < 4) marginEnd = dp(8)
+            })
+        }
+
+        dlgRef = showDialogSafely(
+            AlertDialog.Builder(ctx)
+                .setTitle(R.string.ingame_speed)
+                .setView(row)
+                .setNegativeButton(R.string.cancel, null)
+        )
+    }
+}

@@ -1,0 +1,259 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ElfHub</string>
+    <string name="select_game_title">ElfHub</string>
+    <string name="app_subtitle">elf AI5WIN / AI6WIN Native Android Launcher</string>
+
+    <!-- Top bar & actions -->
+    <string name="action_search">Search</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_import_other_game">Import Game</string>
+    <string name="action_local_install">Local Import</string>
+    <string name="action_save_manager">Save Manager</string>
+    <string name="action_delete_base_game">Delete Game Files</string>
+    <string name="delete_base_game_message">Delete %1$s game files? Saves will be kept.</string>
+    <string name="action_uninstall_mod">Uninstall Patch</string>
+    <string name="action_error_logs">Error Logs</string>
+    <string name="action_licenses">Open Source Licenses</string>
+
+    <!-- Engine filters -->
+    <string name="filter_engine_all">All</string>
+    <string name="filter_installed_only">Installed</string>
+
+    <!-- Game status & hub -->
+    <string name="play_game">Start Game</string>
+    <string name="install_first">Import Game First</string>
+    <string name="hub_btn_start_game">Start Game</string>
+    <string name="hub_btn_resume_game">Resume Game</string>
+    <string name="hub_btn_install_first">Import Game</string>
+    <string name="status_installed">Installed</string>
+    <string name="status_not_installed">Not Installed</string>
+    <string name="game_status_installed">Installed</string>
+    <string name="game_status_not_installed">Not Installed</string>
+    <string name="game_status_installing">Importing…</string>
+    <string name="game_status_running">Running</string>
+    <string name="game_status_error">Invalid Files</string>
+    <string name="game_translation_cn">CN Patch</string>
+    <string name="game_translation_raw">Original</string>
+
+    <!-- Search -->
+    <string name="search_games_hint">Search elf games or folders</string>
+    <string name="search_close">Clear or close search</string>
+    <string name="search_empty">No matching games</string>
+
+    <!-- Hub detail rows -->
+    <string name="hub_boot_entry">Encoding</string>
+    <string name="hub_engine_btn">Engine</string>
+    <string name="engine_dialog_title">Runtime Engine</string>
+    <string name="engine_auto">Auto (%1$s)</string>
+    <string name="engine_ai6win">AI6WIN (Native)</string>
+    <string name="engine_ai5win">AI5WIN (ai5-sdl2)</string>
+
+    <!-- Install progress & notifications -->
+    <string name="install_dialog_title">Importing…</string>
+    <string name="active_install_banner_text">Importing in background · Tap to view</string>
+    <string name="install_btn_background">Background</string>
+    <string name="install_background_toast">Running in background</string>
+    <string name="notif_channel_progress_name">Import Progress</string>
+    <string name="notif_channel_result_name">Import Alerts</string>
+    <string name="notif_title_local_game">Importing Game</string>
+    <string name="notif_action_pause">Pause</string>
+    <string name="notif_done_title">Import Complete</string>
+    <string name="notif_done_msg">%1$s finished</string>
+    <string name="notif_failed_title">Import Failed</string>
+    <string name="import_extract_progress">Extracted %1$d MB · %2$d files</string>
+    <string name="install_cancelled_toast">Cancelled</string>
+    <string name="install_done_toast">Import complete</string>
+
+    <!-- Common buttons -->
+    <string name="cancel">Cancel</string>
+    <string name="ok">OK</string>
+    <string name="confirm">Confirm</string>
+    <string name="error">Error</string>
+
+    <!-- Mod / Patch manager -->
+    <string name="mod_mgr_activity_title">Patch / MOD Manager</string>
+    <string name="mod_mgr_btn_install_latest">Install Patch / MOD Archive</string>
+    <string name="mod_mgr_applying">Applying patch…</string>
+    <string name="mod_mgr_restore_backup">Uninstall Patch</string>
+    <string name="mod_mgr_empty">No patches installed</string>
+    <string name="mod_mgr_status_none">No Patch</string>
+    <string name="mod_mgr_status_installed">Patch Installed</string>
+    <string name="mod_mgr_status_cn_installed">Chinese Patch Detected</string>
+    <string name="mod_mgr_status_files">Patch Installed · %1$d files</string>
+    <string name="mod_mgr_applied_toast">Patch installed</string>
+    <string name="mod_mgr_restored_toast">Patch uninstalled and original files restored</string>
+    <string name="mod_mgr_restore_confirm">Uninstall patch and restore original files? Saves will be kept.</string>
+    <string name="mod_mgr_no_backup_toast">No managed patch backup found</string>
+    <string name="mod_mgr_win_only_error">This archive only contains Windows executables/DLLs and cannot be loaded directly on Android.</string>
+    <string name="mod_mgr_tag_backup">Backup</string>
+
+    <!-- Save manager -->
+    <string name="save_manager_import">Import ZIP</string>
+    <string name="save_manager_export">Backup ZIP</string>
+    <string name="save_manager_clear">Clear Saves</string>
+    <string name="save_manager_switch_dir">Directory</string>
+    <string name="mod_mgr_game_dir">Game Directory</string>
+    <string name="save_manager_empty">Save directory is empty</string>
+    <string name="save_manager_dir_summary">%1$d files · %2$s</string>
+    <string name="save_clear_confirm_msg">Delete all %1$d save files? This cannot be undone.</string>
+    <string name="save_cleared_toast">Saves cleared</string>
+    <string name="save_import_done_toast">Imported %1$d save files</string>
+    <string name="save_export_done_toast">Exported %1$d save files</string>
+    <string name="save_import_failed_toast">Import failed</string>
+    <string name="save_export_failed_toast">Export failed</string>
+    <string name="save_delete">Delete</string>
+    <string name="save_tag_log">Log</string>
+
+    <!-- Settings sections & items -->
+    <string name="settings_section_appearance">Appearance &amp; Display</string>
+    <string name="settings_section_storage">Storage</string>
+    <string name="settings_section_controls">Engine &amp; Controls</string>
+    <string name="settings_section_about">About</string>
+    <string name="settings_language">Language</string>
+    <string name="settings_theme">Theme</string>
+    <string name="settings_color_palette">Color Palette</string>
+    <string name="settings_game_sort">Game Sorting</string>
+    <string name="settings_default_encoding">Default Text Encoding</string>
+    <string name="settings_floating_menu">In-Game Floating Menu</string>
+    <string name="settings_gamepad">Virtual &amp; Physical Gamepad</string>
+    <string name="storage_location">Storage Location</string>
+    <string name="settings_clear_cache">Clear Cache</string>
+    <string name="settings_clear_cache_confirm_msg">Clear all temporary cache files to free up %1$s?</string>
+    <string name="settings_clear_cache_done_toast">Cache cleared · Freed %1$s</string>
+    <string name="settings_clear_cache_empty_toast">Cache is already empty</string>
+    <string name="settings_clear_cache_busy_toast">Wait for or cancel the active import first</string>
+
+    <!-- Theme / Language / Palette / Sort options -->
+    <string name="theme_auto">Auto</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+    <string name="lang_auto">System</string>
+    <string name="lang_zh" translatable="false">简体中文</string>
+    <string name="lang_ja" translatable="false">日本語</string>
+    <string name="lang_en" translatable="false">English</string>
+
+    <string name="palette_monet">Monet Dynamic</string>
+    <string name="palette_monet_short">Monet</string>
+    <string name="palette_indigo">Classic Indigo</string>
+    <string name="palette_indigo_short">Indigo</string>
+    <string name="palette_sakura">Sakura Pink</string>
+    <string name="palette_sakura_short">Sakura</string>
+    <string name="palette_ocean">Ocean Blue</string>
+    <string name="palette_ocean_short">Ocean</string>
+    <string name="palette_forest">Forest Green</string>
+    <string name="palette_forest_short">Forest</string>
+    <string name="palette_amber">Warm Amber</string>
+    <string name="palette_amber_short">Amber</string>
+    <string name="palette_violet">Soft Violet</string>
+    <string name="palette_violet_short">Violet</string>
+    <string name="palette_custom">Custom</string>
+    <string name="palette_custom_short">Custom</string>
+    <string name="custom_palette_title">Custom Color Palette</string>
+    <string name="custom_palette_hex_label">Hex color</string>
+    <string name="custom_palette_preview_primary">Primary</string>
+    <string name="custom_palette_preview_container">Tonal</string>
+    <string name="custom_palette_preview_surface">Canvas</string>
+    <string name="custom_palette_apply">Apply</string>
+
+    <string name="game_sort_catalog">Default (installed first)</string>
+    <string name="game_sort_name">Name (A–Z)</string>
+    <string name="game_sort_release_date">Release year (newest first)</string>
+    <string name="game_sort_catalog_short">Default</string>
+    <string name="game_sort_name_short">Name</string>
+    <string name="game_sort_release_date_short">Release year</string>
+
+    <!-- Onboarding & Storage -->
+    <string name="onboarding_step">SETUP · %1$d / %2$d</string>
+    <string name="onboarding_welcome">Welcome to ElfHub</string>
+    <string name="onboarding_intro">Native Android launcher for elf AI5WIN &amp; AI6WIN games. Import your local game archives, disc images, or folders to play.</string>
+    <string name="onboarding_back">Back</string>
+    <string name="onboarding_next">Next</string>
+    <string name="onboarding_finish">Start using ElfHub</string>
+    <string name="onboarding_storage_intro">Choose where to store imported games and saves. You can change this later in Settings.</string>
+    <string name="public_storage_option">Use Shared Storage\n<small>Requires All-Files storage access</small></string>
+    <string name="public_storage_benefits">• Keeps data in the ElfHub folder even if the app is uninstalled\n• Easy to back up saves, copy games from PC, or add custom fonts</string>
+    <string name="private_storage_option">Use App-Private Storage\n<small>No extra storage permission required</small></string>
+    <string name="private_storage_drawbacks">• Uninstalling ElfHub deletes games and saves stored here\n• Harder to back up or transfer via PC or file managers</string>
+    <string name="storage_option_shared_directory">Shared Storage Directory</string>
+    <string name="storage_option_app_directory">App-Private Directory</string>
+    <string name="storage_location_public">Shared</string>
+    <string name="storage_location_private">App-Private</string>
+    <string name="storage_location_pending">Pending</string>
+    <string name="storage_path_directory">Path: %1$s</string>
+    <string name="storage_path_games_and_saves">Games: %1$s\nSaves: %2$s</string>
+    <string name="public_storage_settings_unavailable">Could not open file access settings.</string>
+
+    <!-- Import & Encoding -->
+    <string name="import_no_space">Insufficient storage space</string>
+    <string name="import_dialog_title">Local Import</string>
+    <string name="import_option_archive">From Archive or Disc Image (ZIP / RAR / 7z / ISO / MDF / BIN)</string>
+    <string name="import_option_folder">From Extracted Folder</string>
+    <string name="import_scanning_folder">Scanning folder…</string>
+    <string name="import_copy_progress">Copied %1$d / %2$d MB\n%3$s</string>
+    <string name="import_copy_progress_unknown">Copied %1$d MB\n%2$s</string>
+    <string name="directory_no_game">No valid elf AI5WIN/AI6WIN game files found</string>
+    <string name="import_wrong_game">Selected files do not match this game</string>
+    <string name="picker_unavailable">No file picker app available on this device</string>
+    <string name="import_extracting">Extracting…</string>
+    <string name="import_success">Import complete</string>
+    <string name="import_failed">Import failed: %1$s</string>
+    <string name="import_encrypted_hint">This archive is password-protected. Extract it on your device first, then choose “From Extracted Folder”.</string>
+
+    <string name="encoding_dialog_title">Text Encoding</string>
+    <string name="encoding_auto">Auto</string>
+    <string name="encoding_sjis">Japanese (Shift-JIS / CP932)</string>
+    <string name="encoding_gbk">Chinese (GBK / CP936)</string>
+    <string name="encoding_utf8">UTF-8</string>
+    <string name="encoding_cn_patch">Auto (Chinese Patch)</string>
+
+    <!-- In-game menu -->
+    <string name="ingame_menu_title">Menu</string>
+    <string name="ingame_skip">Fast-Forward / Skip</string>
+    <string name="ingame_auto">Auto-Read</string>
+    <string name="ingame_backlog">Backlog</string>
+    <string name="ingame_quick_save">Quick Save</string>
+    <string name="ingame_quick_load">Quick Load</string>
+    <string name="ingame_save_menu">Save Menu</string>
+    <string name="ingame_load_menu">Load Menu</string>
+    <string name="ingame_config">Engine Config</string>
+    <string name="ingame_speed">Game Speed</string>
+    <string name="ingame_gamepad">Virtual Gamepad</string>
+    <string name="ingame_toggle_vpad">Show / Hide Virtual Pad</string>
+    <string name="ingame_screenshot">Screenshot</string>
+    <string name="ingame_screenshot_saved">Screenshot saved: %1$s</string>
+    <string name="ingame_screenshot_failed">Failed to save screenshot</string>
+    <string name="ingame_return_title">Return to Title</string>
+    <string name="ingame_exit">Exit to ElfHub</string>
+
+    <!-- Game exit confirmation -->
+    <string name="game_exit_title">Exit to ElfHub</string>
+    <string name="game_exit_message">Exit the current game and return to ElfHub?\nUnsaved progress will be lost.</string>
+
+    <!-- Error reports -->
+    <string name="error_report_title">Error Report</string>
+    <string name="error_report_kind_fatal">Fatal Error</string>
+    <string name="error_report_kind_signal">Crash</string>
+    <string name="error_report_kind_script">Script Error</string>
+    <string name="error_report_kind_runtime">Runtime Error</string>
+    <string name="error_report_details_label">Diagnostic Log</string>
+    <string name="error_report_lines_meta">%1$d lines · %2$s</string>
+    <string name="error_report_btn_export">Export</string>
+    <string name="error_report_btn_share">Share</string>
+    <string name="error_report_btn_close">Close</string>
+    <string name="error_report_exported_toast">Error report exported</string>
+    <string name="error_report_export_failed_toast">Export failed</string>
+    <string name="error_report_share_failed_toast">Unable to open share sheet</string>
+    <string name="error_report_view">View Error Report</string>
+    <string name="error_report_share">Share Error Report</string>
+    <string name="error_report_empty_toast">No error reports found</string>
+
+    <!-- Favorites -->
+    <string name="action_favorite">Favorite</string>
+    <string name="action_unfavorite">Remove Favorite</string>
+    <string name="favorite_added_toast">Added to Favorites</string>
+    <string name="favorite_removed_toast">Removed from Favorites</string>
+    <string name="launcher_section_favorites">My Favorites</string>
+    <string name="launcher_section_installed">Installed Games</string>
+    <string name="launcher_section_all_games">All elf Games</string>
+</resources>

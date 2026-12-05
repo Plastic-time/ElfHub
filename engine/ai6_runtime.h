@@ -1,0 +1,228 @@
+#ifndef AI6_RUNTIME_H
+#define AI6_RUNTIME_H
+
+#include "ai6_arc.h"
+#include "ai6_rmt.h"
+#include "ai6_area.h"
+#include "ai6_ax.h"
+#include "ai6_mov.h"
+#include "ai6_vm.h"
+#include "ai6_encoding.h"
+#include "ai6_font.h"
+#include "ai6_audio.h"
+#include "ai6_save.h"
+#include "ai6_3dmap.h"
+#include <stdint.h>
+
+#define AI6_SCREEN_W 800
+#define AI6_SCREEN_H 600
+#define AI6_MAX_LAYERS 12
+#define AI6_MAX_BACKLOG 64
+#define AI6_ONEMES_BITS 50600
+#define AI6_ONEMES_BYTES ((AI6_ONEMES_BITS + 7) / 8)
+
+typedef enum {
+    AI6_MODE_RUNNING = 0,
+    AI6_MODE_WAIT_CLICK,
+    AI6_MODE_WAIT_TIMER,
+    AI6_MODE_TRANSITION,
+    AI6_MODE_TITLE,
+    AI6_MODE_CHOICE,
+    AI6_MODE_AREA_SELECT,
+    AI6_MODE_3DMAP,
+    AI6_MODE_SAVE_LOAD,
+    AI6_MODE_BACKLOG,
+    AI6_MODE_CONFIG,
+    AI6_MODE_CG_GALLERY,
+    AI6_MODE_NG_GALLERY,
+    AI6_MODE_BGM_MODE,
+    AI6_MODE_MOVIE_VIEW,
+    AI6_MODE_SCENE_MODE,
+    AI6_MODE_DRESSER,
+    AI6_MODE_CREDITS,
+    AI6_MODE_CONFIRM_EXIT,
+    AI6_MODE_QUIT
+} Ai6ModalMode;
+
+typedef struct {
+    char speaker[64];
+    char text[512];
+    char voice[64];
+} Ai6BacklogItem;
+
+typedef struct {
+    char label[256];
+    int32_t value;
+    int module;
+    size_t ip;
+} Ai6ChoiceItem;
+
+typedef struct {
+    int left, top, right, bottom;
+} Ai6Rect;
+
+typedef struct {
+    char game_dir[512];
+    char save_dir[512];
+    char startup_script[64];
+    int screen_w;
+    int screen_h;
+    Ai6Encoding encoding;
+    int headless;
+    int speed_mult; /* 1..4x */
+
+    /* Archives */
+    Ai6Archive mes_arc;
+    Ai6Archive data_arc;
+    Ai6Archive layer_arc;
+    Ai6Archive music_arc;
+    Ai6Archive effect_arc;
+    Ai6Archive voice_arc;
+    Ai6ZipOverlay zip_overlay; /* xermaoarchive.bin */
+    int has_zip_overlay;
+
+    /* Subsystems */
+    Ai6Vm *vm;
+    Ai6Font *font;
+    Ai6Audio *audio;
+    Ai6MoviePlayer movie;
+    Ai6AxPlayer ax;
+    Ai63dMap map3d;
+
+    /* 2D Layers & Screen Compositor (800x600 BGRA) */
+    Ai6Image layers[AI6_MAX_LAYERS];
+    Ai6Image screen;      /* final presented 800x600 BGRA */
+    Ai6Image trans_from;  /* transition source snapshot */
+    Ai6Image trans_to;    /* transition destination snapshot */
+    uint8_t *trans_mask;  /* 800x600 grayscale wipe mask from data.arc XX.bin */
+    int      trans_mode;  /* 0=crossfade, 1=black fade, 2=white fade, 3=mask wipe */
+    float    trans_prog;  /* 0..1 */
+    float    trans_dur;   /* seconds */
+    float    fade_alpha;  /* 0=clear, 1=black/white overlay */
+    int      fade_visible;/* SC 21 sub 4 overlay state */
+    uint8_t  fade_r, fade_g, fade_b;
+    int      shake_x, shake_y;
+    int      shake_frames;
+
+    /* Areas */
+    Ai6Area areas[4];
+    Ai6Area title_area[2];
+    Ai6Area map_area;
+
+    /* Message window & text */
+    int msg_visible;
+    int msg_hide_ui;
+    int msg_box_alpha; /* 0..255 */
+    int msg_speed;     /* 0..100 */
+    int auto_mode;
+    int skip_mode;
+    int skip_unread;
+    char cur_speaker[64];
+    char cur_text[2048];
+    size_t cur_text_len;
+    float text_reveal_chars;
+    float auto_timer;
+    char cur_voice[64];
+    char last_bg_rmt[128];
+    char last_bgm[64];
+
+    /* Read-message bitset */
+    uint8_t onemes[AI6_ONEMES_BYTES];
+    uint32_t last_ckpt_id;
+
+    /* Backlog (circular) */
+    Ai6BacklogItem backlog[AI6_MAX_BACKLOG];
+    int backlog_count;
+    int backlog_head;
+    int backlog_scroll;
+
+    /* Modal state */
+    Ai6ModalMode mode;
+    Ai6ModalMode prev_mode; /* for overlays like Save/Load/Backlog/Config */
+    float wait_timer_sec;
+
+    /* Title */
+    int title_page;      /* 0=main, 1=extra */
+    int title_hover;
+    int title_has_extra;
+    int title_arg0;
+    Ai6Image title_btn1; /* title_p1.rmt */
+    Ai6Image title_btn2; /* title_p2.rmt */
+
+    /* Choices */
+    Ai6ChoiceItem choices[16];
+    int choice_count;
+    int choice_hover;
+
+    /* Area select */
+    int area_slot;
+    int area_hover;
+
+    /* Save / Load / Galleries */
+    int sl_is_save;
+    int sl_page;
+    int sl_from_title;
+    int gallery_page;
+    int gallery_view_group;
+    int gallery_view_var;
+    Ai6Image gallery_img;
+    int ng_view_idx;
+    int ng_view_layer;
+    int bgm_playing_idx;
+    int dresser_char;
+    int dresser_outfit;
+    float credits_scroll;
+    int credits_img_idx;
+
+    /* Input state */
+    int mouse_x, mouse_y;
+    int mouse_down;
+    int mouse_clicked;
+    int mouse_rclicked;
+    int wheel_delta;
+    int key_enter, key_cancel, key_ctrl;
+    int key_up, key_down, key_left, key_right;
+    uint32_t tick_ms;
+
+    /* Diagnostics / Stats */
+    char status_msg[256];
+    int frame_dirty;
+} Ai6Runtime;
+
+Ai6Runtime *ai6_runtime_create(const char *game_dir, const char *save_dir,
+                               const char *font_path, Ai6Encoding enc, int headless);
+void        ai6_runtime_destroy(Ai6Runtime *rt);
+
+/* Advance simulation & render 800x600 screen. Returns 0 while running, 1 on quit, -1 on error. */
+int         ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms);
+
+/* Input feed (logical 800x600 coordinates) */
+void        ai6_runtime_mouse_move(Ai6Runtime *rt, int x, int y);
+void        ai6_runtime_mouse_button(Ai6Runtime *rt, int button, int down, int x, int y);
+void        ai6_runtime_mouse_wheel(Ai6Runtime *rt, int delta_y);
+void        ai6_runtime_key(Ai6Runtime *rt, int sdl_keycode, int down);
+
+/* High-level actions exposed to Android in-game menu / virtual buttons */
+void        ai6_runtime_toggle_skip(Ai6Runtime *rt);
+void        ai6_runtime_toggle_auto(Ai6Runtime *rt);
+void        ai6_runtime_open_backlog(Ai6Runtime *rt);
+void        ai6_runtime_open_save(Ai6Runtime *rt, int is_save);
+void        ai6_runtime_open_config(Ai6Runtime *rt);
+void        ai6_runtime_quick_save(Ai6Runtime *rt);
+void        ai6_runtime_quick_load(Ai6Runtime *rt);
+void        ai6_runtime_set_speed(Ai6Runtime *rt, int mult);
+void        ai6_runtime_return_title(Ai6Runtime *rt);
+int         ai6_runtime_save_bmp(const Ai6Runtime *rt, const char *path);
+
+/* Internal UI mode renderers/handlers (in ai6_ui_modes.c) */
+void        ai6_ui_draw_rect(Ai6Image *dst, int x, int y, int w, int h,
+                             uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void        ai6_ui_draw_border(Ai6Image *dst, int x, int y, int w, int h,
+                               uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void        ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec);
+int         ai6_runtime_load_slot(Ai6Runtime *rt, int slot);
+int         ai6_runtime_save_slot(Ai6Runtime *rt, int slot);
+int         ai6_runtime_load_script(Ai6Runtime *rt, const char *name);
+int         ai6_runtime_load_rmt_to_layer(Ai6Runtime *rt, int layer, const char *name);
+
+#endif /* AI6_RUNTIME_H */

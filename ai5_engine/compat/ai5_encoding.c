@@ -1,0 +1,573 @@
+/* Self-contained CP932 (Shift-JIS) + CP936 (GBK) + UTF-8 codec for AI5WIN on Android.
+ * Replaces iconv and nulib's Shift-JIS-only utfsjis.c with zero external dependencies.
+ */
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "nulib.h"
+#include "nulib/string.h"
+#include "nulib/utfsjis.h"
+
+#include "ai5_encoding.h"
+#include "ai5_codepages.h"
+
+static atomic_int g_user_enc = AI5_ENC_AUTO;
+static atomic_int g_auto_enc = AI5_ENC_CP932;
+
+void ai5_encoding_set(enum ai5_encoding enc)
+{
+	if (enc < AI5_ENC_AUTO || enc > AI5_ENC_UTF8)
+		enc = AI5_ENC_AUTO;
+	atomic_store(&g_user_enc, (int)enc);
+}
+
+enum ai5_encoding ai5_encoding_get(void)
+{
+	return (enum ai5_encoding)atomic_load(&g_user_enc);
+}
+
+enum ai5_encoding ai5_encoding_effective(void)
+{
+	int enc = atomic_load(&g_user_enc);
+	if (enc == AI5_ENC_AUTO)
+		return (enum ai5_encoding)atomic_load(&g_auto_enc);
+	return (enum ai5_encoding)enc;
+}
+
+enum ai5_encoding ai5_encoding_parse(const char *str)
+{
+	if (!str || !*str)
+		return AI5_ENC_AUTO;
+	if (!strcasecmp(str, "auto"))
+		return AI5_ENC_AUTO;
+	if (!strcasecmp(str, "cp936") || !strcasecmp(str, "gbk") || !strcasecmp(str, "gb2312") || !strcasecmp(str, "gb18030"))
+		return AI5_ENC_CP936;
+	if (!strcasecmp(str, "cp932") || !strcasecmp(str, "sjis") || !strcasecmp(str, "shift-jis") || !strcasecmp(str, "shift_jis"))
+		return AI5_ENC_CP932;
+	if (!strcasecmp(str, "utf8") || !strcasecmp(str, "utf-8"))
+		return AI5_ENC_UTF8;
+	return AI5_ENC_AUTO;
+}
+
+const char *ai5_encoding_name(enum ai5_encoding enc)
+{
+	switch (enc) {
+	case AI5_ENC_AUTO:  return "auto";
+	case AI5_ENC_CP936: return "cp936";
+	case AI5_ENC_CP932: return "cp932";
+	case AI5_ENC_UTF8:  return "utf8";
+	default:            return "unknown";
+	}
+}
+
+void ai5_encoding_reset_auto(void)
+{
+	atomic_store(&g_auto_enc, AI5_ENC_CP932);
+}
+
+static inline bool is_sjis_lead(uint8_t b)
+{
+	return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC);
+}
+
+static inline bool is_gbk_lead(uint8_t b)
+{
+	return b >= 0x81 && b <= 0xFE;
+}
+
+bool ai5_encoding_is_2byte(uint8_t b)
+{
+	enum ai5_encoding enc = ai5_encoding_effective();
+	if (enc == AI5_ENC_CP936)
+		return is_gbk_lead(b);
+	if (enc == AI5_ENC_UTF8)
+		return b >= 0x80;
+	return ((b & 0xe0) == 0x80) || ((b & 0xe0) == 0xe0);
+}
+
+void ai5_encoding_probe_buffer(const uint8_t *data, size_t len)
+{
+	if (!data || len < 4)
+		return;
+	if (atomic_load(&g_user_enc) != AI5_ENC_AUTO)
+		return;
+
+	int sjis_score = 0;
+	int gbk_score = 0;
+	int utf8_score = 0;
+
+	/* Scan high-byte text runs (at least 4 consecutive high bytes) to avoid
+	 * being misled by bytecode opcodes and 32-bit addresses.
+	 */
+	size_t i = 0;
+	while (i < len) {
+		if (data[i] < 0x80) {
+			i++;
+			continue;
+		}
+		size_t start = i;
+		while (i < len && data[i] >= 0x40 && data[i] != 0x7F && data[i] != 0xFF)
+			i++;
+		size_t run_len = i - start;
+		if (run_len < 4)
+			continue;
+
+		/* Score UTF-8 validity over the run */
+		size_t u = start;
+		bool u_valid = true;
+		int u_cjk = 0;
+		while (u < i) {
+			uint8_t b0 = data[u];
+			if (b0 < 0x80) {
+				u++;
+			} else if ((b0 & 0xE0) == 0xC0 && u + 1 < i && (data[u+1] & 0xC0) == 0x80) {
+				u += 2;
+			} else if ((b0 & 0xF0) == 0xE0 && u + 2 < i
+					&& (data[u+1] & 0xC0) == 0x80 && (data[u+2] & 0xC0) == 0x80) {
+				if (b0 >= 0xE3 && b0 <= 0xE9)
+					u_cjk++;
+				u += 3;
+			} else {
+				u_valid = false;
+				break;
+			}
+		}
+		if (u_valid && u_cjk >= 2)
+			utf8_score += u_cjk * 3;
+
+		/* Score Shift-JIS vs GBK pairs over the run */
+		for (size_t p = start; p + 1 < i; ) {
+			uint8_t b0 = data[p];
+			uint8_t b1 = data[p + 1];
+			if (b0 < 0x80) {
+				p++;
+				continue;
+			}
+			/* Strong Shift-JIS kana & punctuation */
+			if (b0 == 0x82 && b1 >= 0x9F && b1 <= 0xF1) {
+				sjis_score += 3;
+				p += 2;
+				continue;
+			}
+			if (b0 == 0x83 && b1 >= 0x40 && b1 <= 0x96 && b1 != 0x7F) {
+				sjis_score += 3;
+				p += 2;
+				continue;
+			}
+			if (b0 == 0x81 && b1 >= 0x40 && b1 <= 0x9F && b1 != 0x7F) {
+				sjis_score += 1;
+				p += 2;
+				continue;
+			}
+			/* Strong GBK (GB2312 Level-1 Hanzi 0xB0..0xD7 + 0xA1..0xFE, and A1/A3 punct) */
+			if (b0 >= 0xB0 && b0 <= 0xD7 && b1 >= 0xA1 && b1 <= 0xFE) {
+				if (k_cp936_double[b0 - 0x81][b1 - 0x40] != 0) {
+					gbk_score += 3;
+					p += 2;
+					continue;
+				}
+			}
+			if ((b0 == 0xA1 || b0 == 0xA3) && b1 >= 0xA1 && b1 <= 0xFE) {
+				if (k_cp936_double[b0 - 0x81][b1 - 0x40] != 0) {
+					gbk_score += 2;
+					p += 2;
+					continue;
+				}
+			}
+			p += 2;
+		}
+	}
+
+	if (gbk_score >= 12 && gbk_score > sjis_score * 2) {
+		atomic_store(&g_auto_enc, AI5_ENC_CP936);
+	} else if (utf8_score >= 12 && utf8_score > sjis_score * 2 && utf8_score > gbk_score * 2) {
+		atomic_store(&g_auto_enc, AI5_ENC_UTF8);
+	} else if (sjis_score >= 6) {
+		atomic_store(&g_auto_enc, AI5_ENC_CP932);
+	}
+}
+
+static uint16_t lookup_cp932(uint8_t b0, uint8_t b1)
+{
+	int row = -1;
+	if (b0 >= 0x81 && b0 <= 0x9F)
+		row = b0 - 0x81;
+	else if (b0 >= 0xE0 && b0 <= 0xFC)
+		row = 31 + (b0 - 0xE0);
+	if (row < 0 || b1 < 0x40 || b1 > 0xFC)
+		return 0;
+	return k_cp932_double[row][b1 - 0x40];
+}
+
+static uint16_t lookup_cp936(uint8_t b0, uint8_t b1)
+{
+	if (b0 < 0x81 || b0 > 0xFE || b1 < 0x40 || b1 > 0xFE)
+		return 0;
+	return k_cp936_double[b0 - 0x81][b1 - 0x40];
+}
+
+static char *decode_char_cp932(const uint8_t *src, int *dst)
+{
+	uint8_t b0 = src[0];
+	if (b0 <= 0x7F) {
+		*dst = b0;
+		return (char *)(src + 1);
+	}
+	if (b0 >= 0xA0 && b0 <= 0xDF) {
+		uint16_t cp = k_cp932_single[b0];
+		*dst = cp ? cp : (0xFF60 + (b0 - 0xA0));
+		return (char *)(src + 1);
+	}
+	uint8_t b1 = src[1];
+	if (b1 < 0x40 || b1 == 0x7F || b1 > 0xFC) {
+		*dst = '?';
+		return (char *)(src + 1);
+	}
+	uint16_t cp = lookup_cp932(b0, b1);
+	*dst = cp ? cp : '?';
+	return (char *)(src + 2);
+}
+
+static char *decode_char_cp936(const uint8_t *src, int *dst)
+{
+	uint8_t b0 = src[0];
+	if (b0 <= 0x7F) {
+		*dst = b0;
+		return (char *)(src + 1);
+	}
+	uint8_t b1 = src[1];
+	if (b0 >= 0x81 && b0 <= 0xFE && b1 >= 0x40 && b1 <= 0xFE) {
+		uint16_t cp = lookup_cp936(b0, b1);
+		if (cp) {
+			*dst = cp;
+			return (char *)(src + 2);
+		}
+	}
+	/* Fallback to CP932 if an untranslated JP glyph remains in a CN script */
+	if (b0 >= 0xA1 && b0 <= 0xDF) {
+		*dst = k_cp932_single[b0];
+		return (char *)(src + 1);
+	}
+	if (b1 >= 0x40 && b1 <= 0xFC) {
+		uint16_t jp = lookup_cp932(b0, b1);
+		if (jp) {
+			*dst = jp;
+			return (char *)(src + 2);
+		}
+	}
+	*dst = 0xFFFD;
+	return (char *)(src + 1);
+}
+
+static char *decode_char_utf8(const uint8_t *src, int *dst)
+{
+	uint8_t b0 = src[0];
+	if (b0 <= 0x7F) {
+		*dst = b0;
+		return (char *)(src + 1);
+	}
+	if ((b0 & 0xE0) == 0xC0 && (src[1] & 0xC0) == 0x80) {
+		*dst = ((b0 & 0x1F) << 6) | (src[1] & 0x3F);
+		return (char *)(src + 2);
+	}
+	if ((b0 & 0xF0) == 0xE0 && (src[1] & 0xC0) == 0x80 && (src[2] & 0xC0) == 0x80) {
+		*dst = ((b0 & 0x0F) << 12) | ((src[1] & 0x3F) << 6) | (src[2] & 0x3F);
+		return (char *)(src + 3);
+	}
+	if ((b0 & 0xF8) == 0xF0 && (src[1] & 0xC0) == 0x80 && (src[2] & 0xC0) == 0x80 && (src[3] & 0xC0) == 0x80) {
+		*dst = ((b0 & 0x07) << 18) | ((src[1] & 0x3F) << 12) | ((src[2] & 0x3F) << 6) | (src[3] & 0x3F);
+		return (char *)(src + 4);
+	}
+	/* Fallback to CP932 if raw legacy bytes are encountered */
+	return decode_char_cp932(src, dst);
+}
+
+char *ai5_char2unicode_enc(const char *_src, int *dst, enum ai5_encoding enc)
+{
+	const uint8_t *src = (const uint8_t *)_src;
+	if (!src || !*src) {
+		*dst = 0;
+		return (char *)src;
+	}
+	if (enc == AI5_ENC_AUTO)
+		enc = ai5_encoding_effective();
+	switch (enc) {
+	case AI5_ENC_CP936: return decode_char_cp936(src, dst);
+	case AI5_ENC_UTF8:  return decode_char_utf8(src, dst);
+	case AI5_ENC_CP932:
+	default:            return decode_char_cp932(src, dst);
+	}
+}
+
+char *sjis_char2unicode(const char *src, int *dst)
+{
+	return ai5_char2unicode_enc(src, dst, ai5_encoding_effective());
+}
+
+bool sjis_char_is_valid(const char *src)
+{
+	uint8_t b1 = (uint8_t)src[0];
+	if (b1 < 0x7F)
+		return true;
+	enum ai5_encoding enc = ai5_encoding_effective();
+	if (enc == AI5_ENC_CP936) {
+		uint8_t b2 = (uint8_t)src[1];
+		return lookup_cp936(b1, b2) != 0 || lookup_cp932(b1, b2) != 0;
+	}
+	if (enc == AI5_ENC_UTF8) {
+		if ((b1 & 0xE0) == 0xC0)
+			return (src[1] & 0xC0) == 0x80;
+		if ((b1 & 0xF0) == 0xE0)
+			return (src[1] & 0xC0) == 0x80 && (src[2] & 0xC0) == 0x80;
+		if ((b1 & 0xF8) == 0xF0)
+			return (src[1] & 0xC0) == 0x80 && (src[2] & 0xC0) == 0x80 && (src[3] & 0xC0) == 0x80;
+		return false;
+	}
+	uint8_t b2 = (uint8_t)src[1];
+	if (b2 < 0x40 || b2 > 0xFC)
+		return false;
+	if (lookup_cp932(b1, b2) == 0)
+		return b1 == 0x81 && b2 == 0x45;
+	return true;
+}
+
+int sjis_index(const char *_src, int index)
+{
+	const uint8_t *src = (const uint8_t *)_src;
+	int i, c;
+	for (i = 0, c = 0; c < index && src[i]; i++, c++) {
+		if (SJIS_2BYTE(src[i])) {
+			i++;
+			if (!src[i])
+				return -1;
+		}
+	}
+	return src[i] ? i : -1;
+}
+
+static string to_utf8_internal(const char *_src, size_t len, enum ai5_encoding enc)
+{
+	const uint8_t *src = (const uint8_t *)_src;
+	const uint8_t *end = src + len;
+	string dst = string_new_len(NULL, len * 4 + 1);
+	uint8_t *dstp = (uint8_t *)dst;
+
+	while (src < end && *src) {
+		int c = 0;
+		const uint8_t *next = (const uint8_t *)ai5_char2unicode_enc((const char *)src, &c, enc);
+		if (next > end) {
+			/* Truncated multi-byte sequence at buffer end */
+			c = '?';
+			src = end;
+		} else {
+			src = next;
+		}
+
+		if (c <= 0x7F) {
+			*dstp++ = (uint8_t)c;
+		} else if (c <= 0x7FF) {
+			*dstp++ = (uint8_t)(0xC0 | (c >> 6));
+			*dstp++ = (uint8_t)(0x80 | (c & 0x3F));
+		} else if (c <= 0xFFFF) {
+			*dstp++ = (uint8_t)(0xE0 | (c >> 12));
+			*dstp++ = (uint8_t)(0x80 | ((c >> 6) & 0x3F));
+			*dstp++ = (uint8_t)(0x80 | (c & 0x3F));
+		} else {
+			*dstp++ = (uint8_t)(0xF0 | (c >> 18));
+			*dstp++ = (uint8_t)(0x80 | ((c >> 12) & 0x3F));
+			*dstp++ = (uint8_t)(0x80 | ((c >> 6) & 0x3F));
+			*dstp++ = (uint8_t)(0x80 | (c & 0x3F));
+		}
+	}
+	*dstp = '\0';
+	_string_set_length(dst, (size_t)(dstp - (uint8_t *)dst));
+	return dst;
+}
+
+char *ai5_cstring_to_utf8_enc(const char *src, size_t len, enum ai5_encoding enc)
+{
+	return to_utf8_internal(src, len ? len : strlen(src), enc);
+}
+
+string sjis_cstring_to_utf8(const char *src, size_t len)
+{
+	return to_utf8_internal(src, len ? len : strlen(src), ai5_encoding_effective());
+}
+
+string sjis_to_utf8(string src)
+{
+	return to_utf8_internal(src, string_length(src), ai5_encoding_effective());
+}
+
+unsigned unicode_to_sjis(unsigned u)
+{
+	enum ai5_encoding enc = ai5_encoding_effective();
+	if (enc == AI5_ENC_CP936) {
+		for (int b1 = 0x81; b1 <= 0xFE; b1++) {
+			for (int b2 = 0x40; b2 <= 0xFE; b2++) {
+				if (u == k_cp936_double[b1 - 0x81][b2 - 0x40])
+					return ((unsigned)b1 << 8) | (unsigned)b2;
+			}
+		}
+	}
+	for (int row = 0; row < 60; row++) {
+		int b1 = (row < 31) ? (0x81 + row) : (0xE0 + (row - 31));
+		for (int col = 0; col < 189; col++) {
+			if (u == k_cp932_double[row][col])
+				return ((unsigned)b1 << 8) | (unsigned)(0x40 + col);
+		}
+	}
+	return 0;
+}
+
+unsigned utf8_char_to_sjis(char *dst, const char *_src, const char **out)
+{
+	const uint8_t *src = (const uint8_t *)_src;
+
+	if (*src <= 0x7F) {
+		*out = (const char *)(src + 1);
+		*dst = (char)*src;
+		return 1;
+	}
+
+	int u;
+	if (*src <= 0xDF) {
+		u = ((src[0] & 0x1F) << 6) | (src[1] & 0x3F);
+		*out = (const char *)(src + 2);
+	} else if (*src <= 0xEF) {
+		u = ((src[0] & 0x0F) << 12) | ((src[1] & 0x3F) << 6) | (src[2] & 0x3F);
+		*out = (const char *)(src + 3);
+	} else {
+		do src++; while ((*src & 0xC0) == 0x80);
+		*out = (const char *)src;
+		*dst = '?';
+		return 1;
+	}
+
+	if (ai5_encoding_effective() != AI5_ENC_CP936 && u > 0xFF60 && u <= 0xFF9F) {
+		*dst = (char)(u - 0xFF60 + 0xA0);
+		return 1;
+	}
+
+	unsigned c = unicode_to_sjis((unsigned)u);
+	if (c) {
+		dst[0] = (char)(c >> 8);
+		dst[1] = (char)(c & 0xFF);
+		return 2;
+	}
+	*dst = '?';
+	return 1;
+}
+
+unsigned utf8_sjis_char_length(const char *src, const char **out)
+{
+	char tmp[2];
+	return utf8_char_to_sjis(tmp, src, out);
+}
+
+size_t utf8_sjis_length(const char *src)
+{
+	size_t len = 0;
+	while (*src) {
+		len += utf8_sjis_char_length(src, &src);
+	}
+	return len;
+}
+
+static string utf8_to_sjis_internal(const char *src, size_t len)
+{
+	const char *_src = src;
+	string dst = string_new_len(NULL, len + 1);
+	char *dstp = dst;
+	while (*src && (size_t)(src - _src) < len) {
+		dstp += utf8_char_to_sjis(dstp, src, &src);
+	}
+	*dstp = '\0';
+	_string_set_length(dst, (size_t)(dstp - dst));
+	return dst;
+}
+
+string utf8_cstring_to_sjis(const char *src, size_t len)
+{
+	return utf8_to_sjis_internal(src, len ? len : strlen(src));
+}
+
+string utf8_to_sjis(string src)
+{
+	return utf8_to_sjis_internal(src, string_length(src));
+}
+
+bool sjis_has_hankaku(const char *_src)
+{
+	const uint8_t *src = (const uint8_t *)_src;
+	while (*src) {
+		if (SJIS_2BYTE(*src)) {
+			src++;
+			if (!*src) break;
+		} else {
+			return true;
+		}
+		src++;
+	}
+	return false;
+}
+
+bool sjis_has_zenkaku(const char *_src)
+{
+	const uint8_t *src = (const uint8_t *)_src;
+	while (*src) {
+		if (SJIS_2BYTE(*src)) {
+			return true;
+		}
+		src++;
+	}
+	return false;
+}
+
+int sjis_count_char(const char *_src)
+{
+	const uint8_t *src = (const uint8_t *)_src;
+	int c = 0;
+	while (*src) {
+		if (SJIS_2BYTE(*src)) {
+			src++;
+			if (!*src) break;
+		}
+		c++;
+		src++;
+	}
+	return c;
+}
+
+void sjis_toupper(char *_src)
+{
+	uint8_t *src = (uint8_t *)_src;
+	while (*src) {
+		if (SJIS_2BYTE(*src)) {
+			src++;
+			if (!*src) break;
+		} else {
+			if (*src >= 'a' && *src <= 'z') {
+				*src &= 0xDF;
+			}
+		}
+		src++;
+	}
+}
+
+char *sjis_toupper2(const char *_src, size_t len)
+{
+	char *dst = malloc(len + 1);
+	if (!dst)
+		return NULL;
+	memcpy(dst, _src, len);
+	dst[len] = '\0';
+	sjis_toupper(dst);
+	return dst;
+}

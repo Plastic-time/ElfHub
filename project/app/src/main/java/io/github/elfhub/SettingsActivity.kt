@@ -1,0 +1,753 @@
+package io.github.elfhub
+
+import android.app.AlertDialog
+import android.app.Dialog
+import android.content.Context
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.MenuItem
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.RadioGroup
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
+
+class SettingsActivity : ThemedActivity() {
+
+    private companion object {
+        const val RECENT_SHARED_REPORT_PROTECT_MS = 3_600_000L
+    }
+
+    private data class CacheScanResult(
+        val targets: List<File>,
+        val totalBytes: Long
+    )
+
+    private data class PalettePreview(
+        val primary: Int,
+        val onPrimary: Int,
+        val tonalBg: Int,
+        val canvasBg: Int
+    )
+
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SettingsIO").apply { isDaemon = true }
+    }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var clearingCache: Boolean = false
+    @Volatile private var migratingStorage: Boolean = false
+    private val migrationCheckInProgress = AtomicBoolean(false)
+    private val trackedDialogs = mutableListOf<Dialog>()
+
+    private fun <T : Dialog> trackDialog(dlg: T, applyCustomTheme: Boolean = true): T {
+        if (applyCustomTheme) {
+            if (CustomPalette.activeTokens(this) != null) {
+                CustomPalette.applyToDialog(dlg)
+            } else if (dlg is AlertDialog) {
+                UiKit.tintAlertDialog(dlg, UiKit.primaryColor(this))
+            }
+        }
+        trackedDialogs.removeAll { !it.isShowing }
+        trackedDialogs.add(dlg)
+        return dlg
+    }
+
+    private fun dismissTrackedDialogs() {
+        for (dlg in trackedDialogs.toList()) {
+            if (dlg.isShowing) {
+                try { dlg.dismiss() } catch (_: Throwable) {}
+            }
+        }
+        trackedDialogs.clear()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_settings)
+        actionBar?.setDisplayHomeAsUpEnabled(true)
+
+        findViewById<View>(R.id.settings_appearance_card).clipToOutline = true
+        findViewById<View>(R.id.settings_controls_card).clipToOutline = true
+        findViewById<View>(R.id.settings_storage_card).clipToOutline = true
+        findViewById<View>(R.id.settings_about_card).clipToOutline = true
+
+        val accent = UiKit.primaryColor(this)
+        findViewById<ImageView>(R.id.icon_settings_theme)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_theme, accent))
+        findViewById<ImageView>(R.id.icon_settings_palette)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_palette, accent))
+        findViewById<ImageView>(R.id.icon_settings_language)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_language, accent))
+        findViewById<ImageView>(R.id.icon_settings_game_sort)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_sort, accent))
+        findViewById<ImageView>(R.id.icon_settings_default_encoding)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_language, accent))
+        findViewById<ImageView>(R.id.icon_settings_floating_menu)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_tune, accent))
+        findViewById<ImageView>(R.id.icon_settings_gamepad)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_gamepad, accent))
+        findViewById<ImageView>(R.id.icon_settings_storage)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_folder_open, accent))
+        findViewById<ImageView>(R.id.icon_settings_clear_cache)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_clear_cache, accent))
+
+        UiKit.tintSwitch(findViewById(R.id.switch_floating_menu), accent)
+
+        val btnErrorLogs = findViewById<Button>(R.id.btn_settings_error_logs)
+        val btnLicenses = findViewById<Button>(R.id.btn_settings_licenses)
+        UiKit.styleActionRow(btnErrorLogs, R.drawable.ic_error_report, accent)
+        UiKit.styleActionRow(btnLicenses, R.drawable.ic_licenses, accent)
+
+        findViewById<TextView>(R.id.text_settings_version)?.text =
+            "ElfHub · ${BuildConfig.VERSION_NAME}"
+
+        findViewById<View>(R.id.row_settings_theme).setOnClickListener { showThemeDialog() }
+        findViewById<View>(R.id.row_settings_palette).setOnClickListener { clickedView ->
+            showCustomPaletteDialog(clickedView)
+        }
+        findViewById<View>(R.id.row_settings_language).setOnClickListener { showLanguageDialog() }
+        findViewById<View>(R.id.row_settings_game_sort).setOnClickListener { showGameSortDialog() }
+        findViewById<View>(R.id.row_settings_default_encoding).setOnClickListener { showDefaultEncodingDialog() }
+        findViewById<View>(R.id.row_settings_floating_menu).setOnClickListener {
+            AppSettings.setFloatingMenuEnabled(this, !AppSettings.isFloatingMenuEnabled(this))
+            refreshSettingsUi()
+        }
+        findViewById<View>(R.id.row_settings_gamepad).setOnClickListener {
+            startActivity(Intent(this, GamepadSettingsActivity::class.java))
+        }
+        findViewById<View>(R.id.row_settings_storage).setOnClickListener { showStorageLocationDialog() }
+        findViewById<View>(R.id.row_settings_clear_cache).setOnClickListener { onClearCacheClicked() }
+        btnErrorLogs.setOnClickListener { ErrorReportKit.showLatestOrEmpty(this) }
+        btnLicenses.setOnClickListener { startActivity(Intent(this, LicensesMenuActivity::class.java)) }
+
+        refreshSettingsUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshSettingsUi()
+        maybeMigrateToPublicStorage()
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, grantResults)
+        if (code == STORAGE_PERMISSION_REQUEST) {
+            refreshStorageLabel()
+            maybeMigrateToPublicStorage(markSeenIfNoMigration = true)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == STORAGE_PERMISSION_REQUEST) {
+            refreshStorageLabel()
+            maybeMigrateToPublicStorage(markSeenIfNoMigration = true)
+        }
+    }
+
+    override fun onDestroy() {
+        dismissTrackedDialogs()
+        ioExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    override fun onOptionsItemSelected(item: MenuItem): Boolean {
+        if (item.itemId == android.R.id.home) {
+            finish()
+            return true
+        }
+        return super.onOptionsItemSelected(item)
+    }
+
+    private fun refreshStorageLabel() {
+        val label = when {
+            !AppSettings.prefersPublicStorage(this) -> R.string.storage_location_private
+            !AppStorage.hasPermission(this) -> R.string.storage_location_pending
+            else -> R.string.storage_location_public
+        }
+        findViewById<TextView>(R.id.value_settings_storage)?.setText(label)
+        findViewById<TextView>(R.id.subtitle_settings_storage)?.text = AppStorage.activeDisplayPath(this)
+    }
+
+    private fun showStorageLocationDialog() {
+        val options = createStorageOptions(AppSettings.prefersPublicStorage(this))
+        options.findViewById<RadioGroup>(R.id.storage_options).apply {
+            background = null
+            setPadding(0, 0, 0, 0)
+        }
+        options.findViewById<TextView>(R.id.storage_option_public).setText(R.string.storage_option_shared_directory)
+        options.findViewById<TextView>(R.id.storage_option_private).setText(R.string.storage_option_app_directory)
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.storage_location)
+                .setView(UiKit.dialogContent(this, options))
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.ok) { _, _ ->
+                    val selected = options.findViewById<RadioGroup>(R.id.storage_options).checkedRadioButtonId
+                    val usePublic = selected == R.id.storage_option_public
+                    AppSettings.setPublicStorage(this, usePublic)
+                    refreshStorageLabel()
+                    if (usePublic) {
+                        if (!requestSharedStorageAccess()) {
+                            maybeMigrateToPublicStorage(markSeenIfNoMigration = true)
+                        }
+                    } else {
+                        ErrorReportKit.markExistingCrashesSeen(this)
+                    }
+                }
+                .show()
+        )
+    }
+
+    private fun maybeMigrateToPublicStorage(markSeenIfNoMigration: Boolean = false) {
+        if (migratingStorage || InstallManager.isInstalling()) return
+        if (!AppSettings.prefersPublicStorage(this) || !AppStorage.hasPermission(this)) return
+        if (!migrationCheckInProgress.compareAndSet(false, true)) return
+        val appCtx = applicationContext
+        try {
+            ioExecutor.execute {
+                val shouldMigrate = try {
+                    if (AppStorage.publicRoot(appCtx) == null) false
+                    else {
+                        AppStorage.ensurePublicDirectories(appCtx)
+                        val hasData = AppStorage.hasPrivateDataToMigrate(appCtx)
+                        if (!hasData && markSeenIfNoMigration) ErrorReportKit.markExistingCrashesSeen(appCtx)
+                        hasData
+                    }
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!shouldMigrate) {
+                    migrationCheckInProgress.set(false)
+                    return@execute
+                }
+                mainHandler.post {
+                    if (isFinishing || isDestroyed || migratingStorage || InstallManager.isInstalling()) {
+                        migrationCheckInProgress.set(false)
+                        return@post
+                    }
+                    migratingStorage = true
+                    val progress = InstallManager.showIndefiniteDialog(
+                        this,
+                        getString(R.string.storage_location),
+                        GamepadBridge.tr(
+                            this,
+                            "正在将游戏与存档迁移至公共目录 ElfHub…",
+                            "ゲームとセーブデータを共有フォルダ ElfHub へ移行中…",
+                            "Migrating games and saves to ElfHub shared folder..."
+                        ),
+                        UiKit.primaryColor(this)
+                    )
+                    try {
+                        ioExecutor.execute {
+                            val moved = try {
+                                AppStorage.migratePrivateToPublic(appCtx)
+                            } finally {
+                                migratingStorage = false
+                                migrationCheckInProgress.set(false)
+                            }
+                            ErrorReportKit.markExistingCrashesSeen(appCtx)
+                            mainHandler.post {
+                                try { progress.dismiss() } catch (_: Throwable) {}
+                                if (!isFinishing && !isDestroyed) {
+                                    refreshStorageLabel()
+                                    if (moved > 0) {
+                                        Toast.makeText(
+                                            this,
+                                            GamepadBridge.tr(
+                                                this,
+                                                "已迁移至公共目录：${AppStorage.sharedStorageDirectory().absolutePath}",
+                                                "共有フォルダへ移行しました：${AppStorage.sharedStorageDirectory().absolutePath}",
+                                                "Migrated to shared folder: ${AppStorage.sharedStorageDirectory().absolutePath}"
+                                            ),
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: RejectedExecutionException) {
+                        migratingStorage = false
+                        migrationCheckInProgress.set(false)
+                        try { progress.dismiss() } catch (_: Throwable) {}
+                    }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            migrationCheckInProgress.set(false)
+        }
+    }
+
+    private fun refreshSettingsUi() {
+        val mode = AppSettings.getThemeMode(this)
+        findViewById<TextView>(R.id.value_settings_theme).text = when (mode) {
+            AppSettings.THEME_LIGHT -> getString(R.string.theme_light)
+            AppSettings.THEME_DARK -> getString(R.string.theme_dark)
+            else -> getString(R.string.theme_auto)
+        }
+        val activePalette = AppSettings.getColorPalette(this)
+        findViewById<TextView>(R.id.value_settings_palette)?.let { badge ->
+            badge.text = colorPaletteLabel(activePalette)
+            UiKit.styleChip(badge, UiKit.Tone.PRIMARY)
+        }
+        rebuildPaletteStrip(activePalette)
+
+        findViewById<TextView>(R.id.value_settings_game_sort).text =
+            gameSortSummaryLabel(AppSettings.getGameSortMode(this))
+
+        val lang = AppSettings.getLanguageMode(this)
+        findViewById<TextView>(R.id.value_settings_language).text = when (lang) {
+            AppSettings.LANG_ZH -> getString(R.string.lang_zh)
+            AppSettings.LANG_JA -> getString(R.string.lang_ja)
+            AppSettings.LANG_EN -> getString(R.string.lang_en)
+            else -> getString(R.string.lang_auto)
+        }
+
+        val enc = AppSettings.getDefaultEncoding(this)
+        findViewById<TextView>(R.id.value_settings_default_encoding).text = when (enc) {
+            AppSettings.ENCODING_CP932 -> "Shift-JIS"
+            AppSettings.ENCODING_CP936 -> "GBK"
+            AppSettings.ENCODING_UTF8 -> "UTF-8"
+            else -> getString(R.string.encoding_auto)
+        }
+
+        findViewById<Switch>(R.id.switch_floating_menu).isChecked =
+            AppSettings.isFloatingMenuEnabled(this)
+
+        val gp = GamepadBridge.loadProfile(this, null)
+        val connectedPads = GamepadBridge.queryConnectedControllers(this).size
+        findViewById<TextView>(R.id.value_settings_gamepad)?.text = when {
+            gp.physical.enabled && connectedPads > 0 ->
+                GamepadBridge.tr(this, "已连 $connectedPads 手柄", "${connectedPads}台接続", "$connectedPads Connected")
+            gp.virtual.enabled && gp.physical.enabled ->
+                GamepadBridge.tr(this, "全开启", "すべてON", "All ON")
+            gp.virtual.enabled ->
+                GamepadBridge.tr(this, "虚拟开", "仮想ON", "Virtual ON")
+            gp.physical.enabled ->
+                GamepadBridge.tr(this, "实体开", "物理ON", "Physical ON")
+            else ->
+                GamepadBridge.tr(this, "已关闭", "OFF", "OFF")
+        }
+
+        refreshStorageLabel()
+        refreshCacheSizeAsync()
+    }
+
+    private fun showDefaultEncodingDialog() {
+        val labels = arrayOf(
+            getString(R.string.encoding_auto),
+            getString(R.string.encoding_sjis),
+            getString(R.string.encoding_gbk),
+            getString(R.string.encoding_utf8)
+        )
+        val values = arrayOf(
+            AppSettings.ENCODING_AUTO,
+            AppSettings.ENCODING_CP932,
+            AppSettings.ENCODING_CP936,
+            AppSettings.ENCODING_UTF8
+        )
+        val cur = values.indexOf(AppSettings.getDefaultEncoding(this)).coerceAtLeast(0)
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.settings_default_encoding)
+                .setSingleChoiceItems(labels, cur) { dlg, which ->
+                    AppSettings.setDefaultEncoding(this, values[which])
+                    dlg.dismiss()
+                    refreshSettingsUi()
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
+    }
+
+    private fun refreshCacheSizeAsync() {
+        val appCtx = applicationContext
+        ioExecutor.execute {
+            val scan = scanCacheTargets(appCtx)
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    findViewById<TextView>(R.id.value_settings_clear_cache)?.text = formatCacheSize(scan.totalBytes)
+                }
+            }
+        }
+    }
+
+    private fun onClearCacheClicked() {
+        if (clearingCache) return
+        if (InstallManager.isInstalling()) {
+            Toast.makeText(this, R.string.settings_clear_cache_busy_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val appCtx = applicationContext
+        ioExecutor.execute {
+            val scan = scanCacheTargets(appCtx)
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                findViewById<TextView>(R.id.value_settings_clear_cache)?.text = formatCacheSize(scan.totalBytes)
+                if (scan.totalBytes <= 0L) {
+                    Toast.makeText(this, R.string.settings_clear_cache_empty_toast, Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+                val sizeLabel = formatCacheSize(scan.totalBytes)
+                trackDialog(
+                    AlertDialog.Builder(this)
+                        .setTitle(R.string.settings_clear_cache)
+                        .setMessage(getString(R.string.settings_clear_cache_confirm_msg, sizeLabel))
+                        .setPositiveButton(R.string.ok) { _, _ -> performClearCache(scan.totalBytes) }
+                        .setNegativeButton(R.string.cancel, null)
+                        .show()
+                )
+            }
+        }
+    }
+
+    private fun performClearCache(expectedBytes: Long) {
+        if (clearingCache || InstallManager.isInstalling()) return
+        clearingCache = true
+        val appCtx = applicationContext
+        ioExecutor.execute {
+            val (beforeTotal, afterTotal) = try {
+                val before = scanCacheTargets(appCtx)
+                for (target in before.targets) {
+                    runCatching { if (target.isDirectory) target.deleteRecursively() else target.delete() }
+                }
+                val after = scanCacheTargets(appCtx)
+                before.totalBytes to after.totalBytes
+            } finally {
+                clearingCache = false
+            }
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    findViewById<TextView>(R.id.value_settings_clear_cache)?.text = formatCacheSize(afterTotal)
+                    val freed = (beforeTotal - afterTotal).coerceAtLeast(0L)
+                    val freedLabel = formatCacheSize(if (freed > 0L) freed else expectedBytes)
+                    Toast.makeText(this, getString(R.string.settings_clear_cache_done_toast, freedLabel), Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun formatCacheSize(bytes: Long): String =
+        if (bytes <= 0L) "0 B" else ElfRuntimeUtils.formatSize(bytes).ifEmpty { "0 B" }
+
+    private fun collectCacheRootChildren(cacheRoot: File?, nowMs: Long, out: MutableSet<File>) {
+        val children = cacheRoot?.listFiles() ?: return
+        for (child in children) {
+            if (child.isDirectory && child.name == "shared_reports") {
+                for (rep in child.listFiles().orEmpty()) {
+                    val modified = rep.lastModified()
+                    if (modified <= 0L || nowMs - modified >= RECENT_SHARED_REPORT_PROTECT_MS) {
+                        out.add(rep)
+                    }
+                }
+            } else {
+                out.add(child)
+            }
+        }
+    }
+
+    private fun scanCacheTargets(context: Context): CacheScanResult {
+        val nowMs = System.currentTimeMillis()
+        val targets = LinkedHashSet<File>()
+        collectCacheRootChildren(context.cacheDir, nowMs, targets)
+        context.externalCacheDirs?.filterNotNull()?.forEach { dir ->
+            collectCacheRootChildren(dir, nowMs, targets)
+        }
+        for (root in AppStorage.gameRoots(context)) {
+            root.listFiles()?.forEach { f ->
+                val n = f.name
+                if (n.startsWith(".import_") || n.endsWith(".tmp")) {
+                    targets.add(f)
+                }
+            }
+        }
+        return CacheScanResult(targets.toList(), targets.sumOf { computeFileTreeBytes(it) })
+    }
+
+    private fun computeFileTreeBytes(file: File): Long {
+        if (!file.exists()) return 0L
+        if (file.isFile) return file.length().coerceAtLeast(0L)
+        return file.listFiles()?.sumOf { computeFileTreeBytes(it) } ?: 0L
+    }
+
+    private fun gameSortSummaryLabel(mode: GameSortMode): String = getString(when (mode) {
+        GameSortMode.CATALOG -> R.string.game_sort_catalog_short
+        GameSortMode.NAME -> R.string.game_sort_name_short
+        GameSortMode.RELEASE_DATE -> R.string.game_sort_release_date_short
+    })
+
+    private fun gameSortLabel(mode: GameSortMode): String = getString(when (mode) {
+        GameSortMode.CATALOG -> R.string.game_sort_catalog
+        GameSortMode.NAME -> R.string.game_sort_name
+        GameSortMode.RELEASE_DATE -> R.string.game_sort_release_date
+    })
+
+    private fun showGameSortDialog() {
+        val modes = GameSortMode.values()
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.settings_game_sort)
+                .setSingleChoiceItems(
+                    modes.map { gameSortLabel(it) }.toTypedArray(),
+                    modes.indexOf(AppSettings.getGameSortMode(this))
+                ) { dlg, which ->
+                    AppSettings.setGameSortMode(this, modes[which])
+                    dlg.dismiss()
+                    refreshSettingsUi()
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
+    }
+
+    private fun colorPaletteLabel(palette: String): String = when (palette) {
+        AppSettings.PALETTE_MONET -> getString(R.string.palette_monet)
+        AppSettings.PALETTE_SAKURA -> getString(R.string.palette_sakura)
+        AppSettings.PALETTE_OCEAN -> getString(R.string.palette_ocean)
+        AppSettings.PALETTE_FOREST -> getString(R.string.palette_forest)
+        AppSettings.PALETTE_AMBER -> getString(R.string.palette_amber)
+        AppSettings.PALETTE_VIOLET -> getString(R.string.palette_violet)
+        AppSettings.PALETTE_CUSTOM -> "${getString(R.string.palette_custom)} ${CustomPalette.formatHex(AppSettings.getCustomPaletteColor(this))}"
+        else -> getString(R.string.palette_indigo)
+    }
+
+    private fun colorPaletteShortLabel(palette: String): String = getString(when (palette) {
+        AppSettings.PALETTE_MONET -> R.string.palette_monet_short
+        AppSettings.PALETTE_SAKURA -> R.string.palette_sakura_short
+        AppSettings.PALETTE_OCEAN -> R.string.palette_ocean_short
+        AppSettings.PALETTE_FOREST -> R.string.palette_forest_short
+        AppSettings.PALETTE_AMBER -> R.string.palette_amber_short
+        AppSettings.PALETTE_VIOLET -> R.string.palette_violet_short
+        AppSettings.PALETTE_CUSTOM -> R.string.palette_custom_short
+        else -> R.string.palette_indigo_short
+    })
+
+    private fun palettePreviewColors(palette: String): PalettePreview = when (palette) {
+        AppSettings.PALETTE_MONET -> PalettePreview(
+            getColor(R.color.monet_primary), getColor(R.color.monet_on_primary),
+            getColor(R.color.monet_tone_primary_bg), getColor(R.color.monet_bg)
+        )
+        AppSettings.PALETTE_SAKURA -> PalettePreview(
+            getColor(R.color.sakura_primary), getColor(R.color.sakura_on_primary),
+            getColor(R.color.sakura_tone_primary_bg), getColor(R.color.sakura_bg)
+        )
+        AppSettings.PALETTE_OCEAN -> PalettePreview(
+            getColor(R.color.ocean_primary), getColor(R.color.ocean_on_primary),
+            getColor(R.color.ocean_tone_primary_bg), getColor(R.color.ocean_bg)
+        )
+        AppSettings.PALETTE_FOREST -> PalettePreview(
+            getColor(R.color.forest_primary), getColor(R.color.forest_on_primary),
+            getColor(R.color.forest_tone_primary_bg), getColor(R.color.forest_bg)
+        )
+        AppSettings.PALETTE_AMBER -> PalettePreview(
+            getColor(R.color.amber_primary), getColor(R.color.amber_on_primary),
+            getColor(R.color.amber_tone_primary_bg), getColor(R.color.amber_bg)
+        )
+        AppSettings.PALETTE_VIOLET -> PalettePreview(
+            getColor(R.color.violet_primary), getColor(R.color.violet_on_primary),
+            getColor(R.color.violet_tone_primary_bg), getColor(R.color.violet_bg)
+        )
+        AppSettings.PALETTE_CUSTOM -> {
+            val tokens = CustomPalette.derive(AppSettings.getCustomPaletteColor(this), UiKit.isNight(this))
+            PalettePreview(tokens.primary, tokens.onPrimary, tokens.tonePrimaryBg, tokens.bg)
+        }
+        else -> PalettePreview(
+            getColor(R.color.ui_primary), getColor(R.color.ui_on_primary),
+            getColor(R.color.tone_primary_bg), getColor(R.color.ui_bg)
+        )
+    }
+
+    private fun rebuildPaletteStrip(activePalette: String) {
+        val strip = findViewById<LinearLayout>(R.id.settings_palette_strip) ?: return
+        strip.removeAllViews()
+        val swatchSize = UiKit.dpInt(this, 48)
+        val itemWidth = UiKit.dpInt(this, 62)
+        val itemGap = UiKit.dpInt(this, 4)
+        val rippleColor = ColorStateList.valueOf(getColor(R.color.ui_ripple))
+        val itemCorner = UiKit.dp(this, 14f)
+        val accent = UiKit.primaryColor(this)
+        val secondaryText = getColor(R.color.ui_text_secondary)
+
+        val palettes = AppSettings.availableColorPalettes()
+        palettes.forEachIndexed { idx, palette ->
+            val selected = palette == activePalette
+            val colors = palettePreviewColors(palette)
+            val fullName = colorPaletteLabel(palette)
+            val shortName = colorPaletteShortLabel(palette)
+
+            val tile = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                isClickable = true
+                isFocusable = true
+                isSelected = selected
+                tag = palette
+                contentDescription = fullName
+                setPadding(UiKit.dpInt(this@SettingsActivity, 4), UiKit.dpInt(this@SettingsActivity, 6), UiKit.dpInt(this@SettingsActivity, 4), UiKit.dpInt(this@SettingsActivity, 6))
+                val mask = GradientDrawable().apply {
+                    cornerRadius = itemCorner
+                    setColor(Color.WHITE)
+                }
+                background = RippleDrawable(rippleColor, null, mask)
+                setOnClickListener { clickedView ->
+                    if (palette == AppSettings.PALETTE_CUSTOM) {
+                        showCustomPaletteDialog(clickedView)
+                    } else if (palette != AppSettings.getColorPalette(this@SettingsActivity)) {
+                        recreateWithThemeTransition(clickedView, circularReveal = true) {
+                            AppSettings.setColorPalette(this@SettingsActivity, palette)
+                        }
+                    }
+                }
+            }
+
+            val disc = ImageView(this).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setImageDrawable(
+                    UiKit.paletteSwatchDrawable(
+                        context = this@SettingsActivity,
+                        primary = colors.primary,
+                        onPrimary = colors.onPrimary,
+                        tonalBg = colors.tonalBg,
+                        canvasBg = colors.canvasBg,
+                        selected = selected
+                    )
+                )
+            }
+            tile.addView(disc, LinearLayout.LayoutParams(swatchSize, swatchSize))
+
+            val label = TextView(this).apply {
+                text = shortName
+                textSize = 11.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(if (selected) accent else secondaryText)
+            }
+            tile.addView(
+                label,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = UiKit.dpInt(this@SettingsActivity, 5) }
+            )
+
+            strip.addView(
+                tile,
+                LinearLayout.LayoutParams(itemWidth, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx < palettes.lastIndex) marginEnd = itemGap
+                }
+            )
+        }
+    }
+
+    private fun showCustomPaletteDialog(anchorView: View? = null) {
+        val initialSeed = if (AppSettings.getColorPalette(this) == AppSettings.PALETTE_CUSTOM) {
+            AppSettings.getCustomPaletteColor(this)
+        } else {
+            UiKit.primaryColor(this)
+        }
+        trackDialog(
+            CustomPaletteDialog.show(this, initialSeed) { pickedColor ->
+                val currentPalette = AppSettings.getColorPalette(this)
+                val currentSeed = AppSettings.getCustomPaletteColor(this)
+                if (currentPalette != AppSettings.PALETTE_CUSTOM || pickedColor != currentSeed) {
+                    val anchor = anchorView ?: findViewById(R.id.row_settings_palette)
+                    recreateWithThemeTransition(anchor, circularReveal = true) {
+                        AppSettings.setCustomPaletteColor(this, pickedColor)
+                        AppSettings.setColorPalette(this, AppSettings.PALETTE_CUSTOM)
+                    }
+                }
+            },
+            applyCustomTheme = false
+        )
+    }
+
+    private fun recreateWithThemeTransition(
+        anchorView: View?,
+        circularReveal: Boolean,
+        beforeRecreate: (() -> Unit)? = null,
+    ) {
+        ThemeTransition.recreateAnimated(
+            activity = this,
+            anchorView = anchorView,
+            circularReveal = circularReveal,
+            beforeRecreate = beforeRecreate,
+        )
+    }
+
+    private fun showThemeDialog() {
+        val modes = intArrayOf(AppSettings.THEME_AUTO, AppSettings.THEME_LIGHT, AppSettings.THEME_DARK)
+        val labels = arrayOf(getString(R.string.theme_auto), getString(R.string.theme_light), getString(R.string.theme_dark))
+        val currentMode = AppSettings.getThemeMode(this)
+        val checkedIdx = modes.indexOf(currentMode).coerceAtLeast(0)
+
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.settings_theme)
+                .setSingleChoiceItems(labels, checkedIdx) { dlg, which ->
+                    val nextMode = modes.getOrElse(which) { AppSettings.THEME_AUTO }
+                    dlg.dismiss()
+                    if (nextMode != currentMode) {
+                        val prevEffectiveBits = AppSettings.effectiveNightBits(currentMode)
+                        val nextEffectiveBits = AppSettings.effectiveNightBits(nextMode)
+                        if (prevEffectiveBits != nextEffectiveBits ||
+                            nextEffectiveBits == Configuration.UI_MODE_NIGHT_UNDEFINED
+                        ) {
+                            recreateWithThemeTransition(findViewById(R.id.row_settings_theme), circularReveal = true) {
+                                AppSettings.setThemeMode(this, nextMode)
+                            }
+                        } else {
+                            AppSettings.setThemeMode(this, nextMode)
+                            syncAppliedThemeMode(nextMode)
+                            refreshSettingsUi()
+                        }
+                    }
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
+    }
+
+    private fun showLanguageDialog() {
+        val codes = arrayOf(AppSettings.LANG_AUTO, AppSettings.LANG_ZH, AppSettings.LANG_JA, AppSettings.LANG_EN)
+        val labels = arrayOf(getString(R.string.lang_auto), getString(R.string.lang_zh), getString(R.string.lang_ja), getString(R.string.lang_en))
+        val currentLang = AppSettings.getLanguageMode(this)
+        val checkedIdx = codes.indexOf(currentLang).coerceAtLeast(0)
+
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.settings_language)
+                .setSingleChoiceItems(labels, checkedIdx) { dlg, which ->
+                    val nextLang = codes.getOrElse(which) { AppSettings.LANG_AUTO }
+                    dlg.dismiss()
+                    if (nextLang != currentLang) {
+                        recreateWithThemeTransition(anchorView = null, circularReveal = false) {
+                            AppSettings.setLanguageMode(this, nextLang)
+                        }
+                    }
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
+    }
+}

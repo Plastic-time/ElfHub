@@ -1,0 +1,794 @@
+package io.github.elfhub
+
+import android.Manifest
+import android.app.Activity
+import android.app.UiModeManager
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.content.res.Resources
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import java.io.File
+import java.util.Locale
+
+enum class GameSortMode(val key: String) {
+    CATALOG("catalog"),
+    NAME("name"),
+    RELEASE_DATE("release_date");
+
+    companion object {
+        fun fromKey(raw: String?): GameSortMode =
+            values().firstOrNull { it.key == raw } ?: CATALOG
+    }
+}
+
+object AppSettings {
+    private const val PREFS_NAME = "elfhub_settings"
+    private const val KEY_THEME_MODE = "theme_mode"
+    private const val KEY_COLOR_PALETTE = "color_palette"
+    private const val KEY_CUSTOM_PALETTE_COLOR = "custom_palette_color"
+    private const val KEY_LANGUAGE = "app_language"
+    private const val KEY_GAME_SORT = "game_sort"
+    private const val KEY_FAVORITE_GAME_IDS = "favorite_game_ids"
+    private const val KEY_ONBOARDING_COMPLETE = "onboarding_complete"
+    private const val KEY_PUBLIC_STORAGE = "public_storage"
+    private const val KEY_DEFAULT_ENCODING = "default_encoding"
+    private const val KEY_GAME_ENCODING_PREFIX = "game_encoding_"
+    private const val KEY_GAME_ENGINE_PREFIX = "game_engine_"
+    private const val KEY_FLOATING_MENU = "floating_menu_enabled"
+    private const val KEY_SPEED_MULT_PREFIX = "game_speed_mult_"
+    private const val KEY_RUNNING_GAME_ID = "running_game_id"
+    private const val LANG_FILE_NAME = ".app_lang"
+    private const val THEME_FILE_NAME = ".app_theme"
+    private const val PALETTE_FILE_NAME = ".app_palette"
+    private const val CUSTOM_PALETTE_COLOR_FILE_NAME = ".app_palette_color"
+    private const val RUNNING_GAME_FILE_NAME = ".running_game_id"
+    private const val GAME_PREFS_DIR_NAME = ".game_prefs"
+
+    const val THEME_AUTO = 0
+    const val THEME_LIGHT = 1
+    const val THEME_DARK = 2
+
+    const val PALETTE_MONET = "monet"
+    const val PALETTE_INDIGO = "indigo"
+    const val PALETTE_SAKURA = "sakura"
+    const val PALETTE_OCEAN = "ocean"
+    const val PALETTE_FOREST = "forest"
+    const val PALETTE_AMBER = "amber"
+    const val PALETTE_VIOLET = "violet"
+    const val PALETTE_CUSTOM = "custom"
+    const val DEFAULT_CUSTOM_PALETTE_COLOR = 0xFFC2385B.toInt()
+
+    const val LANG_AUTO = ""
+    const val LANG_ZH = "zh"
+    const val LANG_JA = "ja"
+    const val LANG_EN = "en"
+
+    const val ENCODING_AUTO = "auto"
+    const val ENCODING_CP932 = "cp932"
+    const val ENCODING_CP936 = "cp936"
+    const val ENCODING_UTF8 = "utf8"
+
+    const val ENGINE_AUTO = "auto"
+    const val ENGINE_AI6WIN = "ai6win"
+    const val ENGINE_AI5WIN = "ai5win"
+
+    const val DEFAULT_SPEED_MULT = 1
+    const val MIN_SPEED_MULT = 1
+    const val MAX_SPEED_MULT = 4
+
+    private val initialSystemLocale: Locale = try {
+        Resources.getSystem()?.configuration?.locales?.takeIf { !it.isEmpty }?.get(0)
+            ?: Locale.getDefault()
+    } catch (_: Throwable) {
+        Locale.getDefault()
+    }
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    @Volatile private var cachedThemeMode: Int? = null
+    @Volatile private var cachedColorPalette: String? = null
+    @Volatile private var cachedCustomPaletteColor: Int? = null
+    @Volatile private var cachedLanguageMode: String? = null
+
+    // --- Theme (Day / Night / Auto) ---
+
+    fun getThemeMode(context: Context): Int {
+        cachedThemeMode?.let { return it }
+        val resolved = try {
+            val f = File(context.filesDir, THEME_FILE_NAME)
+            if (f.isFile) {
+                f.readText(Charsets.UTF_8).trim().toIntOrNull()?.coerceIn(THEME_AUTO, THEME_DARK)
+            } else null
+        } catch (_: Throwable) {
+            null
+        } ?: prefs(context).getInt(KEY_THEME_MODE, THEME_AUTO).coerceIn(THEME_AUTO, THEME_DARK)
+        cachedThemeMode = resolved
+        return resolved
+    }
+
+    fun setThemeMode(context: Context, mode: Int) {
+        val valid = mode.coerceIn(THEME_AUTO, THEME_DARK)
+        cachedThemeMode = valid
+        prefs(context).edit().putInt(KEY_THEME_MODE, valid).apply()
+        try {
+            File(context.filesDir, THEME_FILE_NAME).writeText(valid.toString(), Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
+        applyPlatformNightMode(context, valid)
+    }
+
+    fun applyPlatformNightMode(context: Context, mode: Int = getThemeMode(context)) {
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                val mgr = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+                val nightMode = when (mode) {
+                    THEME_LIGHT -> UiModeManager.MODE_NIGHT_NO
+                    THEME_DARK -> UiModeManager.MODE_NIGHT_YES
+                    else -> UiModeManager.MODE_NIGHT_AUTO
+                }
+                mgr?.setApplicationNightMode(nightMode)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun systemNightBits(): Int =
+        Resources.getSystem().configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+
+    fun effectiveNightBits(mode: Int): Int = when (mode) {
+        THEME_LIGHT -> Configuration.UI_MODE_NIGHT_NO
+        THEME_DARK -> Configuration.UI_MODE_NIGHT_YES
+        else -> systemNightBits()
+    }
+
+    fun effectiveNightBits(context: Context): Int = effectiveNightBits(getThemeMode(context))
+
+    // --- Color Palette (Material You Monet + 6 curated palettes + custom) ---
+
+    fun isMonetSupported(): Boolean = Build.VERSION.SDK_INT >= 31
+
+    fun defaultColorPalette(): String = if (isMonetSupported()) PALETTE_MONET else PALETTE_INDIGO
+
+    fun availableColorPalettes(): List<String> = buildList {
+        if (isMonetSupported()) add(PALETTE_MONET)
+        add(PALETTE_INDIGO)
+        add(PALETTE_SAKURA)
+        add(PALETTE_OCEAN)
+        add(PALETTE_FOREST)
+        add(PALETTE_AMBER)
+        add(PALETTE_VIOLET)
+        add(PALETTE_CUSTOM)
+    }
+
+    private fun normalizeColorPalette(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        PALETTE_MONET -> if (isMonetSupported()) PALETTE_MONET else PALETTE_INDIGO
+        PALETTE_INDIGO -> PALETTE_INDIGO
+        PALETTE_SAKURA -> PALETTE_SAKURA
+        PALETTE_OCEAN -> PALETTE_OCEAN
+        PALETTE_FOREST -> PALETTE_FOREST
+        PALETTE_AMBER -> PALETTE_AMBER
+        PALETTE_VIOLET -> PALETTE_VIOLET
+        PALETTE_CUSTOM -> PALETTE_CUSTOM
+        else -> defaultColorPalette()
+    }
+
+    fun getCustomPaletteColor(context: Context): Int {
+        cachedCustomPaletteColor?.let { return it }
+        val resolved = try {
+            val f = File(context.filesDir, CUSTOM_PALETTE_COLOR_FILE_NAME)
+            val fromFile = if (f.isFile) CustomPalette.parseHex(f.readText(Charsets.UTF_8)) else null
+            fromFile ?: CustomPalette.sanitizeSeed(
+                prefs(context).getInt(KEY_CUSTOM_PALETTE_COLOR, DEFAULT_CUSTOM_PALETTE_COLOR)
+            )
+        } catch (_: Throwable) {
+            CustomPalette.sanitizeSeed(
+                prefs(context).getInt(KEY_CUSTOM_PALETTE_COLOR, DEFAULT_CUSTOM_PALETTE_COLOR)
+            )
+        }
+        cachedCustomPaletteColor = resolved
+        return resolved
+    }
+
+    fun setCustomPaletteColor(context: Context, color: Int) {
+        val valid = CustomPalette.sanitizeSeed(color)
+        cachedCustomPaletteColor = valid
+        prefs(context).edit().putInt(KEY_CUSTOM_PALETTE_COLOR, valid).apply()
+        try {
+            File(context.filesDir, CUSTOM_PALETTE_COLOR_FILE_NAME)
+                .writeText(CustomPalette.formatHex(valid), Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun getColorPalette(context: Context): String {
+        cachedColorPalette?.let { return it }
+        val resolved = try {
+            val f = File(context.filesDir, PALETTE_FILE_NAME)
+            if (f.isFile) {
+                normalizeColorPalette(f.readText(Charsets.UTF_8))
+            } else null
+        } catch (_: Throwable) {
+            null
+        } ?: normalizeColorPalette(prefs(context).getString(KEY_COLOR_PALETTE, null))
+        cachedColorPalette = resolved
+        return resolved
+    }
+
+    fun setColorPalette(context: Context, palette: String) {
+        val valid = normalizeColorPalette(palette)
+        cachedColorPalette = valid
+        prefs(context).edit().putString(KEY_COLOR_PALETTE, valid).apply()
+        try {
+            File(context.filesDir, PALETTE_FILE_NAME).writeText(valid, Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun resolveThemeRes(context: Context, palette: String = getColorPalette(context)): Int =
+        when (normalizeColorPalette(palette)) {
+            PALETTE_MONET -> R.style.Theme_Launcher_Palette_Monet
+            PALETTE_SAKURA -> R.style.Theme_Launcher_Palette_Sakura
+            PALETTE_OCEAN -> R.style.Theme_Launcher_Palette_Ocean
+            PALETTE_FOREST -> R.style.Theme_Launcher_Palette_Forest
+            PALETTE_AMBER -> R.style.Theme_Launcher_Palette_Amber
+            PALETTE_VIOLET -> R.style.Theme_Launcher_Palette_Violet
+            else -> R.style.Theme_Launcher
+        }
+
+    // --- Language ---
+
+    private fun normalizeLang(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        LANG_ZH -> LANG_ZH
+        LANG_JA -> LANG_JA
+        LANG_EN -> LANG_EN
+        else -> LANG_AUTO
+    }
+
+    fun getLanguageMode(context: Context): String {
+        cachedLanguageMode?.let { return it }
+        val resolved = try {
+            val f = File(context.filesDir, LANG_FILE_NAME)
+            if (f.isFile) normalizeLang(f.readText(Charsets.UTF_8)) else null
+        } catch (_: Throwable) {
+            null
+        } ?: normalizeLang(prefs(context).getString(KEY_LANGUAGE, LANG_AUTO))
+        cachedLanguageMode = resolved
+        return resolved
+    }
+
+    fun setLanguageMode(context: Context, lang: String) {
+        val valid = normalizeLang(lang)
+        cachedLanguageMode = valid
+        prefs(context).edit().putString(KEY_LANGUAGE, valid).apply()
+        try {
+            File(context.filesDir, LANG_FILE_NAME).writeText(valid, Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
+        Locale.setDefault(resolveLocaleForMode(valid))
+    }
+
+    fun systemLocale(): Locale =
+        Resources.getSystem().configuration.locales.takeIf { !it.isEmpty }?.get(0)
+            ?: initialSystemLocale
+
+    private fun resolveLocaleForMode(mode: String): Locale = when (mode) {
+        LANG_ZH -> Locale.SIMPLIFIED_CHINESE
+        LANG_JA -> Locale.JAPANESE
+        LANG_EN -> Locale.ENGLISH
+        else -> systemLocale()
+    }
+
+    fun resolveLocale(context: Context): Locale =
+        resolveLocaleForMode(getLanguageMode(context))
+
+    fun effectiveLocale(context: Context): Locale = resolveLocale(context)
+
+    fun wrapThemeContext(base: Context): Context {
+        val mode = getThemeMode(base)
+        val desiredNightBits = when (mode) {
+            THEME_LIGHT -> Configuration.UI_MODE_NIGHT_NO
+            THEME_DARK -> Configuration.UI_MODE_NIGHT_YES
+            else -> systemNightBits()
+        }
+        val desiredLocale = resolveLocale(base)
+        Locale.setDefault(desiredLocale)
+
+        val currentCfg = base.resources.configuration
+        val currentBits = currentCfg.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val currentLocale = currentCfg.locales.takeIf { !it.isEmpty }?.get(0) ?: Locale.getDefault()
+
+        val nightMatches = desiredNightBits == Configuration.UI_MODE_NIGHT_UNDEFINED || currentBits == desiredNightBits
+        val localeMatches = currentLocale.language == desiredLocale.language &&
+            (desiredLocale.country.isEmpty() || currentLocale.country == desiredLocale.country)
+        val forceExplicitNightContext = mode != THEME_AUTO && desiredNightBits != Configuration.UI_MODE_NIGHT_UNDEFINED
+
+        if (nightMatches && localeMatches && !forceExplicitNightContext) return base
+
+        val overrideCfg = Configuration(currentCfg)
+        if (!nightMatches || forceExplicitNightContext) {
+            overrideCfg.uiMode = (overrideCfg.uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or desiredNightBits
+        }
+        if (!localeMatches) {
+            overrideCfg.setLocale(desiredLocale)
+            overrideCfg.setLayoutDirection(desiredLocale)
+        }
+        return base.createConfigurationContext(overrideCfg)
+    }
+
+    // --- Sorting, Favorites, Onboarding, Storage ---
+
+    fun getGameSortMode(context: Context): GameSortMode =
+        GameSortMode.fromKey(prefs(context).getString(KEY_GAME_SORT, null))
+
+    fun setGameSortMode(context: Context, mode: GameSortMode) {
+        prefs(context).edit().putString(KEY_GAME_SORT, mode.key).apply()
+    }
+
+    fun getFavoriteGameIds(context: Context): Set<String> {
+        val raw = try {
+            prefs(context).getStringSet(KEY_FAVORITE_GAME_IDS, null)
+        } catch (_: ClassCastException) {
+            null
+        } ?: return emptySet()
+        return raw.asSequence()
+            .filter { it.isNotBlank() }
+            .toSet()
+    }
+
+    fun isGameFavorite(context: Context, gameId: String): Boolean {
+        if (gameId.isBlank()) return false
+        return gameId in getFavoriteGameIds(context)
+    }
+
+    fun toggleFavoriteGame(context: Context, gameId: String): Boolean {
+        if (gameId.isBlank()) return false
+        val next = HashSet(getFavoriteGameIds(context))
+        val nowFavorite = if (next.contains(gameId)) {
+            next.remove(gameId)
+            false
+        } else {
+            next.add(gameId)
+            true
+        }
+        prefs(context).edit().putStringSet(KEY_FAVORITE_GAME_IDS, next).apply()
+        return nowFavorite
+    }
+
+    fun isOnboardingComplete(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONBOARDING_COMPLETE, false)
+
+    fun completeOnboarding(context: Context) {
+        prefs(context).edit()
+            .putBoolean(KEY_ONBOARDING_COMPLETE, true)
+            .apply()
+    }
+
+    fun prefersPublicStorage(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PUBLIC_STORAGE, true)
+
+    fun setPublicStorage(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PUBLIC_STORAGE, enabled).apply()
+    }
+
+    // --- Cross-process atomic file-backed settings ---
+
+    private fun safePrefFileName(key: String): String {
+        val safe = key.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        if (safe == key && safe.isNotEmpty() && safe != "." && safe != "..") return safe
+        val crc = java.util.zip.CRC32()
+        crc.update(key.toByteArray(Charsets.UTF_8))
+        val suffix = String.format(Locale.ROOT, "%08x", crc.value)
+        return "${safe.take(64)}_u$suffix"
+    }
+
+    private fun writeFileAtomically(target: File, value: String) {
+        val dir = target.parentFile ?: return
+        dir.mkdirs()
+        val tmp = File(dir, ".${target.name}.${android.os.Process.myPid()}.${System.nanoTime()}.tmp")
+        try {
+            tmp.writeText(value, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(value, Charsets.UTF_8)
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    private fun writeGamePrefFile(context: Context, key: String, value: String) {
+        try {
+            val dir = File(context.applicationContext.filesDir, GAME_PREFS_DIR_NAME)
+            writeFileAtomically(File(dir, safePrefFileName(key)), value)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun readGamePrefFile(context: Context, key: String): String? {
+        return try {
+            val dir = File(context.applicationContext.filesDir, GAME_PREFS_DIR_NAME)
+            val f = File(dir, safePrefFileName(key))
+            if (f.isFile) f.readText(Charsets.UTF_8).trim() else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    // --- Text Encoding (auto / cp936 / cp932 / utf8) ---
+
+    fun normalizeEncoding(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        ENCODING_CP936, "gbk", "936" -> ENCODING_CP936
+        ENCODING_CP932, "sjis", "shift_jis", "932" -> ENCODING_CP932
+        ENCODING_UTF8, "utf-8", "65001" -> ENCODING_UTF8
+        else -> ENCODING_AUTO
+    }
+
+    fun getDefaultEncoding(context: Context): String =
+        normalizeEncoding(prefs(context).getString(KEY_DEFAULT_ENCODING, ENCODING_AUTO))
+
+    fun setDefaultEncoding(context: Context, encoding: String) {
+        prefs(context).edit().putString(KEY_DEFAULT_ENCODING, normalizeEncoding(encoding)).apply()
+    }
+
+    fun getGameEncodingOverride(context: Context, gameId: String): String {
+        val key = KEY_GAME_ENCODING_PREFIX + gameId
+        val fromFile = readGamePrefFile(context, key)
+        if (fromFile != null) return normalizeEncoding(fromFile)
+        val fromPrefs = prefs(context).getString(key, null)
+        return if (fromPrefs != null) normalizeEncoding(fromPrefs) else getDefaultEncoding(context)
+    }
+
+    fun setGameEncodingOverride(context: Context, gameId: String, encoding: String) {
+        val valid = normalizeEncoding(encoding)
+        val key = KEY_GAME_ENCODING_PREFIX + gameId
+        writeGamePrefFile(context, key, valid)
+        prefs(context).edit().putString(key, valid).apply()
+    }
+
+    // --- Per-Game Engine Override (auto / ai6win / ai5win) ---
+
+    fun normalizeEngineOverride(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        ENGINE_AI6WIN -> ENGINE_AI6WIN
+        ENGINE_AI5WIN -> ENGINE_AI5WIN
+        else -> ENGINE_AUTO
+    }
+
+    fun getGameEngineOverride(context: Context, gameId: String): String {
+        val key = KEY_GAME_ENGINE_PREFIX + gameId
+        val fromFile = readGamePrefFile(context, key)
+        if (fromFile != null) return normalizeEngineOverride(fromFile)
+        return normalizeEngineOverride(prefs(context).getString(key, ENGINE_AUTO))
+    }
+
+    fun setGameEngineOverride(context: Context, gameId: String, engineMode: String) {
+        val valid = normalizeEngineOverride(engineMode)
+        val key = KEY_GAME_ENGINE_PREFIX + gameId
+        writeGamePrefFile(context, key, valid)
+        prefs(context).edit().putString(key, valid).apply()
+    }
+
+    // --- In-Game Floating Menu & Speed ---
+
+    fun isFloatingMenuEnabled(context: Context): Boolean {
+        val raw = readGamePrefFile(context, KEY_FLOATING_MENU)
+        if (raw == "true") return true
+        if (raw == "false") return false
+        return prefs(context).getBoolean(KEY_FLOATING_MENU, true)
+    }
+
+    fun setFloatingMenuEnabled(context: Context, enabled: Boolean) {
+        writeGamePrefFile(context, KEY_FLOATING_MENU, enabled.toString())
+        prefs(context).edit().putBoolean(KEY_FLOATING_MENU, enabled).apply()
+    }
+
+    fun clampSpeedMult(mult: Int): Int = mult.coerceIn(MIN_SPEED_MULT, MAX_SPEED_MULT)
+
+    fun getGameSpeedMult(context: Context, gameId: String?): Int {
+        val key = KEY_SPEED_MULT_PREFIX + (gameId?.ifBlank { "default" } ?: "default")
+        val raw = readGamePrefFile(context, key)?.toIntOrNull()
+            ?: prefs(context).getInt(key, DEFAULT_SPEED_MULT)
+        return clampSpeedMult(raw)
+    }
+
+    fun setGameSpeedMult(context: Context, gameId: String?, mult: Int) {
+        val key = KEY_SPEED_MULT_PREFIX + (gameId?.ifBlank { "default" } ?: "default")
+        val clamped = clampSpeedMult(mult)
+        writeGamePrefFile(context, key, clamped.toString())
+        prefs(context).edit().putInt(key, clamped).apply()
+    }
+
+    fun setRunningGameIdSync(context: Context, gameId: String?) {
+        val clean = gameId?.trim().orEmpty()
+        val ed = prefs(context).edit()
+        if (clean.isEmpty()) ed.remove(KEY_RUNNING_GAME_ID) else ed.putString(KEY_RUNNING_GAME_ID, clean)
+        ed.commit()
+        writeRunningGameFile(context, clean)
+    }
+
+    fun clearRunningGameIdSync(context: Context) {
+        setRunningGameIdSync(context, null)
+    }
+
+    private fun writeRunningGameFile(context: Context, value: String) {
+        try {
+            val f = File(context.applicationContext.filesDir, RUNNING_GAME_FILE_NAME)
+            writeFileAtomically(f, value)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun getRunningGameId(context: Context): String? {
+        if (!ElfRuntimeUtils.isGameProcessRunning(context)) return null
+        try {
+            val f = File(context.applicationContext.filesDir, RUNNING_GAME_FILE_NAME)
+            if (f.isFile) {
+                return f.readText(Charsets.UTF_8).trim().takeIf { it.isNotBlank() }
+            }
+        } catch (_: Throwable) {
+        }
+        return prefs(context).getString(KEY_RUNNING_GAME_ID, null)?.takeIf { it.isNotBlank() }
+    }
+}
+
+open class ThemedActivity : Activity() {
+    private var appliedThemeMode: Int = AppSettings.THEME_AUTO
+    private var appliedNightBits: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
+    private var appliedColorPalette: String = AppSettings.PALETTE_INDIGO
+    private var appliedCustomPaletteColor: Int = AppSettings.DEFAULT_CUSTOM_PALETTE_COLOR
+    private var appliedLanguageMode: String = AppSettings.LANG_AUTO
+    private var appliedEffectiveLang: String = ""
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppSettings.wrapThemeContext(newBase))
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        ErrorReportKit.installUncaughtExceptionHandler(this)
+        appliedThemeMode = AppSettings.getThemeMode(this)
+        appliedNightBits = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        appliedColorPalette = AppSettings.getColorPalette(this)
+        appliedCustomPaletteColor = AppSettings.getCustomPaletteColor(this)
+        appliedLanguageMode = AppSettings.getLanguageMode(this)
+        appliedEffectiveLang = AppSettings.resolveLocale(this).toLanguageTag()
+        setTheme(AppSettings.resolveThemeRes(this, appliedColorPalette))
+        super.onCreate(savedInstanceState)
+        try {
+            val info = packageManager.getActivityInfo(componentName, 0)
+            if (info.labelRes != 0) {
+                title = getString(info.labelRes)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        CustomPalette.applyToActivity(this)
+        ThemeTransition.attachIfPending(this)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (isFinishing || isDestroyed || ThemeTransition.hasPendingFor(this)) return
+        val currentMode = AppSettings.getThemeMode(this)
+        val expectedBits = AppSettings.effectiveNightBits(currentMode)
+        val actualBits = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val newNightBits = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val needsRecreate = if (currentMode == AppSettings.THEME_AUTO) {
+            newNightBits != Configuration.UI_MODE_NIGHT_UNDEFINED &&
+                (newNightBits != appliedNightBits || actualBits != newNightBits)
+        } else {
+            expectedBits != Configuration.UI_MODE_NIGHT_UNDEFINED && actualBits != expectedBits
+        }
+        if (needsRecreate) {
+            ThemeTransition.recreateAnimated(this, anchorView = null, circularReveal = false)
+        }
+    }
+
+    protected fun syncAppliedThemeMode(mode: Int) {
+        appliedThemeMode = mode
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        ErrorReportKit.handleActivityResult(this, requestCode, resultCode, data)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val currentMode = AppSettings.getThemeMode(this)
+        val expectedBits = AppSettings.effectiveNightBits(currentMode)
+        val actualBits = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val currentPalette = AppSettings.getColorPalette(this)
+        val currentCustomColor = AppSettings.getCustomPaletteColor(this)
+        val currentLangMode = AppSettings.getLanguageMode(this)
+        val currentEffectiveLang = AppSettings.resolveLocale(this).toLanguageTag()
+
+        if (currentMode != appliedThemeMode ||
+            (expectedBits != Configuration.UI_MODE_NIGHT_UNDEFINED &&
+                (expectedBits != appliedNightBits || actualBits != expectedBits)) ||
+            currentPalette != appliedColorPalette ||
+            (currentPalette == AppSettings.PALETTE_CUSTOM && currentCustomColor != appliedCustomPaletteColor) ||
+            currentLangMode != appliedLanguageMode ||
+            currentEffectiveLang != appliedEffectiveLang
+        ) {
+            ThemeTransition.recreateAnimated(this, anchorView = null, circularReveal = false)
+        }
+    }
+
+    override fun onPause() {
+        ErrorReportKit.cancelPendingCrashCheck()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        ThemeTransition.cleanup(this)
+        ErrorReportKit.cancelPendingCrashCheck()
+        ErrorReportKit.dismissActiveDialogIfOwnedBy(this)
+        super.onDestroy()
+    }
+}
+
+object AppStorage {
+    private val MIGRATE_SUBDIRS = listOf("games", "saves", "fonts", "screenshots")
+
+    fun hasPermission(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= 30) {
+            Environment.isExternalStorageManager()
+        } else {
+            context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun sharedStorageDirectory(): File = File(Environment.getExternalStorageDirectory(), "ElfHub")
+
+    fun sharedStoragePath(): String = sharedStorageDirectory().absolutePath
+
+    fun privateRootPath(context: Context): String =
+        (context.getExternalFilesDir(null) ?: context.filesDir).absolutePath
+
+    fun privateGamesPath(context: Context): String =
+        File(context.getExternalFilesDir(null) ?: context.filesDir, "games").absolutePath
+
+    fun privateSavesPath(context: Context): String =
+        File(context.getExternalFilesDir(null) ?: context.filesDir, "saves").absolutePath
+
+    fun activeDisplayPath(context: Context): String =
+        publicRoot(context)?.absolutePath ?: privateRootPath(context)
+
+    fun publicRoot(context: Context): File? {
+        if (!AppSettings.prefersPublicStorage(context) || !hasPermission(context)) return null
+        if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) return null
+        val dir = sharedStorageDirectory()
+        return if ((dir.isDirectory || dir.mkdirs()) && dir.canWrite()) dir else null
+    }
+
+    fun ensurePublicDirectories(context: Context): File? {
+        val root = publicRoot(context) ?: return null
+        for (sub in MIGRATE_SUBDIRS) {
+            File(root, sub).mkdirs()
+        }
+        return root
+    }
+
+    fun privateRoot(context: Context): File {
+        val base = context.getExternalFilesDir(null) ?: context.filesDir
+        base.mkdirs()
+        return base
+    }
+
+    fun rootDir(context: Context): File = publicRoot(context) ?: privateRoot(context)
+
+    fun gameRoots(context: Context): List<File> {
+        val roots = LinkedHashSet<File>()
+        publicRoot(context)?.let { roots.add(File(it, "games")) }
+        roots.add(File(privateRoot(context), "games"))
+        return roots.toList()
+    }
+
+    fun saveRoots(context: Context): List<File> {
+        val roots = LinkedHashSet<File>()
+        publicRoot(context)?.let { roots.add(File(it, "saves")) }
+        roots.add(File(privateRoot(context), "saves"))
+        return roots.toList()
+    }
+
+    fun gamesDir(context: Context): File = File(rootDir(context), "games").apply { mkdirs() }
+    fun savesRootDir(context: Context): File = File(rootDir(context), "saves").apply { mkdirs() }
+    fun gameSaveDir(context: Context, gameId: String): File = File(savesRootDir(context), gameId).apply { mkdirs() }
+    fun screenshotsDir(context: Context): File = File(rootDir(context), "screenshots").apply { mkdirs() }
+    fun cacheDir(context: Context): File = File(context.cacheDir, "elfhub_tmp").apply { mkdirs() }
+    fun iconCacheDir(context: Context): File = File(context.cacheDir, "game_icons").apply { mkdirs() }
+    fun fontsDir(context: Context): File = File(rootDir(context), "fonts").apply { mkdirs() }
+
+    private fun isMigratableEntry(f: File): Boolean {
+        val n = f.name
+        if (n.startsWith(".staging_") || n.startsWith(".import_") || n.startsWith(".migrating_") || n.endsWith(".tmp")) {
+            return false
+        }
+        return if (f.isDirectory) f.listFiles()?.isNotEmpty() == true else f.isFile
+    }
+
+    fun hasPrivateDataToMigrate(context: Context): Boolean {
+        val pub = publicRoot(context) ?: return false
+        val priv = privateRoot(context)
+        if (pub.canonicalPath == priv.canonicalPath) return false
+        for (sub in MIGRATE_SUBDIRS) {
+            val src = File(priv, sub)
+            if (!src.isDirectory) continue
+            val entries = src.listFiles()?.filter { isMigratableEntry(it) }.orEmpty()
+            if (entries.isNotEmpty()) return true
+        }
+        return false
+    }
+
+    fun migratePrivateToPublic(context: Context): Int {
+        val pub = ensurePublicDirectories(context) ?: return 0
+        val priv = privateRoot(context)
+        if (pub.canonicalPath == priv.canonicalPath) return 0
+        var movedCount = 0
+        for (sub in MIGRATE_SUBDIRS) {
+            val srcSub = File(priv, sub)
+            if (!srcSub.isDirectory) continue
+            val dstSub = File(pub, sub).apply { mkdirs() }
+            val children = srcSub.listFiles()?.filter { isMigratableEntry(it) }.orEmpty()
+            for (child in children) {
+                val target = File(dstSub, child.name)
+                if (moveEntrySafely(child, target)) {
+                    movedCount++
+                }
+            }
+        }
+        return movedCount
+    }
+
+    private fun moveEntrySafely(src: File, dst: File): Boolean {
+        if (!src.exists()) return false
+        if (src.isDirectory) {
+            if (!dst.exists() && src.renameTo(dst)) return true
+            dst.mkdirs()
+            var allOk = true
+            src.listFiles()?.forEach { child ->
+                if (!moveEntrySafely(child, File(dst, child.name))) {
+                    allOk = false
+                }
+            }
+            if (allOk && src.listFiles().isNullOrEmpty()) {
+                src.delete()
+            }
+            return allOk
+        }
+        if (dst.exists()) {
+            if (dst.isFile && dst.length() == src.length()) {
+                src.delete()
+                return true
+            }
+            return false
+        }
+        dst.parentFile?.mkdirs()
+        if (src.renameTo(dst)) return true
+        val tmp = File(dst.parentFile, ".migrating_${dst.name}_${System.nanoTime()}.tmp")
+        return try {
+            src.copyTo(tmp, overwrite = true)
+            if (tmp.length() == src.length() && (tmp.renameTo(dst) || run { tmp.copyTo(dst, overwrite = true); true })) {
+                tmp.delete()
+                src.delete()
+                true
+            } else {
+                tmp.delete()
+                false
+            }
+        } catch (_: Throwable) {
+            tmp.delete()
+            false
+        }
+    }
+}

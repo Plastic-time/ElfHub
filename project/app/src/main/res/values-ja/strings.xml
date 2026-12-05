@@ -1,0 +1,259 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ElfHub</string>
+    <string name="select_game_title">ElfHub</string>
+    <string name="app_subtitle">elf AI5WIN / AI6WIN Android ネイティブランチャー</string>
+
+    <!-- Top bar & actions -->
+    <string name="action_search">検索</string>
+    <string name="action_settings">設定</string>
+    <string name="action_import_other_game">ゲームを導入</string>
+    <string name="action_local_install">ローカル導入</string>
+    <string name="action_save_manager">セーブ管理</string>
+    <string name="action_delete_base_game">ゲーム本体を削除</string>
+    <string name="delete_base_game_message">%1$s のゲーム本体を削除しますか？セーブは保持されます。</string>
+    <string name="action_uninstall_mod">パッチを解除</string>
+    <string name="action_error_logs">エラーログ</string>
+    <string name="action_licenses">オープンソースライセンス</string>
+
+    <!-- Engine filters -->
+    <string name="filter_engine_all">すべて</string>
+    <string name="filter_installed_only">導入済</string>
+
+    <!-- Game status & hub -->
+    <string name="play_game">ゲーム開始</string>
+    <string name="install_first">ゲームを導入</string>
+    <string name="hub_btn_start_game">ゲーム開始</string>
+    <string name="hub_btn_resume_game">ゲーム再開</string>
+    <string name="hub_btn_install_first">ゲームを導入</string>
+    <string name="status_installed">導入済</string>
+    <string name="status_not_installed">未導入</string>
+    <string name="game_status_installed">導入済</string>
+    <string name="game_status_not_installed">未導入</string>
+    <string name="game_status_installing">導入中…</string>
+    <string name="game_status_running">実行中</string>
+    <string name="game_status_error">データ異常</string>
+    <string name="game_translation_cn">中国語パッチ</string>
+    <string name="game_translation_raw">オリジナル</string>
+
+    <!-- Search -->
+    <string name="search_games_hint">ゲーム名またはフォルダで検索</string>
+    <string name="search_close">検索をクリアまたは閉じる</string>
+    <string name="search_empty">一致するゲームが見つかりません</string>
+
+    <!-- Hub detail rows -->
+    <string name="hub_boot_entry">文字コード</string>
+    <string name="hub_engine_btn">エンジン</string>
+    <string name="engine_dialog_title">実行エンジン</string>
+    <string name="engine_auto">自動 (%1$s)</string>
+    <string name="engine_ai6win">AI6WIN (ネイティブ)</string>
+    <string name="engine_ai5win">AI5WIN (ai5-sdl2)</string>
+
+    <!-- Install progress & notifications -->
+    <string name="install_dialog_title">インポート中…</string>
+    <string name="active_install_banner_text">バックグラウンド導入中 · タップして表示</string>
+    <string name="install_btn_background">バックグラウンド</string>
+    <string name="install_background_toast">バックグラウンドで実行中</string>
+    <string name="notif_channel_progress_name">導入進捗</string>
+    <string name="notif_channel_result_name">導入完了通知</string>
+    <string name="notif_title_local_game">ゲームを導入中</string>
+    <string name="notif_action_pause">一時停止</string>
+    <string name="notif_done_title">導入完了</string>
+    <string name="notif_done_msg">%1$s が完了しました</string>
+    <string name="notif_failed_title">導入失敗</string>
+    <string name="import_extract_progress">%1$d MB 展開済 · %2$d ファイル</string>
+    <string name="install_cancelled_toast">キャンセルしました</string>
+    <string name="install_done_toast">インポート完了</string>
+
+    <!-- Common buttons -->
+    <string name="cancel">キャンセル</string>
+    <string name="ok">OK</string>
+    <string name="confirm">確認</string>
+    <string name="error">エラー</string>
+
+    <!-- Mod / Patch manager -->
+    <string name="mod_mgr_activity_title">パッチ / MOD 管理</string>
+    <string name="mod_mgr_btn_install_latest">パッチアーカイブを導入</string>
+    <string name="mod_mgr_applying">パッチを適用中…</string>
+    <string name="mod_mgr_restore_backup">パッチを解除</string>
+    <string name="mod_mgr_empty">パッチ未導入</string>
+    <string name="mod_mgr_status_none">パッチ未導入</string>
+    <string name="mod_mgr_status_installed">パッチ導入済</string>
+    <string name="mod_mgr_status_cn_installed">中国語パッチ検出済</string>
+    <string name="mod_mgr_status_files">パッチ導入済 · %1$d ファイル</string>
+    <string name="mod_mgr_applied_toast">パッチを導入しました</string>
+    <string name="mod_mgr_restored_toast">パッチを解除して元に戻しました</string>
+    <string name="mod_mgr_restore_confirm">パッチを解除して元に戻しますか？セーブは保持されます。</string>
+    <string name="mod_mgr_no_backup_toast">復元可能なバックアップがありません</string>
+    <string name="mod_mgr_win_only_error">このアーカイブには Windows 専用実行ファイルのみが含まれているため Android では読み込めません。</string>
+    <string name="mod_mgr_tag_backup">バックアップ</string>
+
+    <!-- Save manager -->
+    <string name="save_manager_import">インポート</string>
+    <string name="save_manager_export">ZIP バックアップ</string>
+    <string name="save_manager_clear">全削除</string>
+    <string name="save_manager_switch_dir">保存先</string>
+    <string name="mod_mgr_game_dir">ゲームフォルダ</string>
+    <string name="save_manager_empty">セーブディレクトリは空です</string>
+    <string name="save_manager_dir_summary">%1$d ファイル · %2$s</string>
+    <string name="save_clear_confirm_msg">全 %1$d 個のセーブファイルを削除しますか？元に戻せません。</string>
+    <string name="save_cleared_toast">セーブを全削除しました</string>
+    <string name="save_import_done_toast">%1$d 個のファイルをインポートしました</string>
+    <string name="save_export_done_toast">%1$d 個のファイルを出力しました</string>
+    <string name="save_import_failed_toast">インポート失敗</string>
+    <string name="save_export_failed_toast">エクスポート失敗</string>
+    <string name="save_delete">削除</string>
+    <string name="save_tag_log">ログ</string>
+
+    <!-- Settings sections & items -->
+    <string name="settings_section_appearance">外観と表示</string>
+    <string name="settings_section_storage">ストレージ</string>
+    <string name="settings_section_controls">エンジンと操作</string>
+    <string name="settings_section_about">このアプリについて</string>
+    <string name="settings_language">言語</string>
+    <string name="settings_theme">テーマ</string>
+    <string name="settings_color_palette">テーマ配色</string>
+    <string name="settings_game_sort">ゲーム並び順</string>
+    <string name="settings_default_encoding">既定の文字コード</string>
+    <string name="settings_floating_menu">ゲーム内フローティングメニュー</string>
+    <string name="settings_gamepad">仮想・物理パッド設定</string>
+    <string name="storage_location">保存先</string>
+    <string name="settings_clear_cache">キャッシュを削除</string>
+    <string name="settings_clear_cache_confirm_msg">一時キャッシュをすべて削除しますか？%1$s の空き容量が確保されます。</string>
+    <string name="settings_clear_cache_done_toast">キャッシュを削除しました（%1$s 解放）</string>
+    <string name="settings_clear_cache_empty_toast">キャッシュは空です</string>
+    <string name="settings_clear_cache_busy_toast">進行中のインポートを完了またはキャンセルしてください</string>
+
+    <!-- Theme / Language / Palette / Sort options -->
+    <string name="theme_auto">自動</string>
+    <string name="theme_light">ライト</string>
+    <string name="theme_dark">ダーク</string>
+    <string name="lang_auto">システム</string>
+    <string name="lang_zh" translatable="false">简体中文</string>
+    <string name="lang_ja" translatable="false">日本語</string>
+    <string name="lang_en" translatable="false">English</string>
+
+    <string name="palette_monet">モネ動的配色</string>
+    <string name="palette_monet_short">モネ</string>
+    <string name="palette_indigo">クラシック藍</string>
+    <string name="palette_indigo_short">藍</string>
+    <string name="palette_sakura">桜ピンク</string>
+    <string name="palette_sakura_short">桜</string>
+    <string name="palette_ocean">オーシャン</string>
+    <string name="palette_ocean_short">海</string>
+    <string name="palette_forest">フォレスト</string>
+    <string name="palette_forest_short">森</string>
+    <string name="palette_amber">アンバー</string>
+    <string name="palette_amber_short">琥珀</string>
+    <string name="palette_violet">バイオレット</string>
+    <string name="palette_violet_short">紫</string>
+    <string name="palette_custom">カスタム</string>
+    <string name="palette_custom_short">カスタム</string>
+    <string name="custom_palette_title">カスタムパレット</string>
+    <string name="custom_palette_hex_label">カラーコード</string>
+    <string name="custom_palette_preview_primary">メイン</string>
+    <string name="custom_palette_preview_container">コンテナ</string>
+    <string name="custom_palette_preview_surface">背景</string>
+    <string name="custom_palette_apply">適用</string>
+
+    <string name="game_sort_catalog">既定（導入済を優先）</string>
+    <string name="game_sort_name">名前（昇順）</string>
+    <string name="game_sort_release_date">発売年（新しい順）</string>
+    <string name="game_sort_catalog_short">既定</string>
+    <string name="game_sort_name_short">名前</string>
+    <string name="game_sort_release_date_short">発売年</string>
+
+    <!-- Onboarding & Storage -->
+    <string name="onboarding_step">初期設定 · %1$d / %2$d</string>
+    <string name="onboarding_welcome">ElfHub へようこそ</string>
+    <string name="onboarding_intro">elf AI5WIN / AI6WIN ゲーム向け Android ネイティブランチャー。ローカルのアーカイブやディスクイメージ、フォルダを導入してプレイできます。</string>
+    <string name="onboarding_back">戻る</string>
+    <string name="onboarding_next">次へ</string>
+    <string name="onboarding_finish">ElfHub をはじめる</string>
+    <string name="onboarding_storage_intro">ゲームとセーブの保存先を選んでください。後から設定で変更できます。</string>
+    <string name="public_storage_option">共有ストレージを使用\n<small>すべてのファイルアクセス権限が必要</small></string>
+    <string name="public_storage_benefits">• アプリをアンインストールしても ElfHub フォルダー内のデータは残る\n• バックアップ、PC からの転送、カスタムフォント追加が簡単</string>
+    <string name="private_storage_option">アプリ専用ストレージを使用\n<small>追加のストレージ権限は不要</small></string>
+    <string name="private_storage_drawbacks">• ElfHub をアンインストールすると、ここにあるゲームとセーブデータが削除される\n• パソコンでのバックアップや移行がしにくい</string>
+    <string name="storage_option_shared_directory">共有ストレージのフォルダー</string>
+    <string name="storage_option_app_directory">アプリ専用フォルダー</string>
+    <string name="storage_location_public">共有</string>
+    <string name="storage_location_private">アプリ専用</string>
+    <string name="storage_location_pending">許可待ち</string>
+    <string name="storage_path_directory">パス: %1$s</string>
+    <string name="storage_path_games_and_saves">ゲーム: %1$s\nセーブ: %2$s</string>
+    <string name="public_storage_settings_unavailable">ファイルアクセス権限設定を開けません。</string>
+
+    <!-- Import & Encoding -->
+    <string name="import_no_space">空き容量が不足しています</string>
+    <string name="import_dialog_title">ローカル導入</string>
+    <string name="import_option_archive">アーカイブまたはディスクイメージから導入（ZIP / RAR / 7z / ISO / MDF / BIN）</string>
+    <string name="import_option_folder">フォルダから導入</string>
+    <string name="import_scanning_folder">フォルダをスキャン中…</string>
+    <string name="import_copy_progress">%1$d / %2$d MB コピー済\n%3$s</string>
+    <string name="import_copy_progress_unknown">%1$d MB コピー済\n%2$s</string>
+    <string name="directory_no_game">有効な elf AI5WIN / AI6WIN ゲームファイルが見つかりません</string>
+    <string name="import_wrong_game">選択されたデータはこのゲームと一致しません</string>
+    <string name="picker_unavailable">ファイル選択アプリを開けません</string>
+    <string name="import_extracting">展開中…</string>
+    <string name="import_success">インポート完了</string>
+    <string name="import_failed">インポート失敗：%1$s</string>
+    <string name="import_encrypted_hint">パスワード付きアーカイブです。先に端末で解凍してから「フォルダから導入」を選択してください。</string>
+
+    <string name="encoding_dialog_title">文字コード</string>
+    <string name="encoding_auto">自動</string>
+    <string name="encoding_sjis">日本語 (Shift-JIS / CP932)</string>
+    <string name="encoding_gbk">中国語 (GBK / CP936)</string>
+    <string name="encoding_utf8">UTF-8</string>
+    <string name="encoding_cn_patch">自動（中国語パッチ検出済）</string>
+
+    <!-- In-game menu -->
+    <string name="ingame_menu_title">メニュー</string>
+    <string name="ingame_skip">早送り / スキップ</string>
+    <string name="ingame_auto">オート再生</string>
+    <string name="ingame_backlog">バックログ</string>
+    <string name="ingame_quick_save">クイックセーブ</string>
+    <string name="ingame_quick_load">クイックロード</string>
+    <string name="ingame_save_menu">セーブ画面</string>
+    <string name="ingame_load_menu">ロード画面</string>
+    <string name="ingame_config">コンフィグ</string>
+    <string name="ingame_speed">ゲーム速度</string>
+    <string name="ingame_gamepad">仮想パッド設定</string>
+    <string name="ingame_toggle_vpad">仮想パッド表示切替</string>
+    <string name="ingame_screenshot">スクリーンショット</string>
+    <string name="ingame_screenshot_saved">スクリーンショットを保存しました：%1$s</string>
+    <string name="ingame_screenshot_failed">スクリーンショットの保存に失敗しました</string>
+    <string name="ingame_return_title">タイトルに戻る</string>
+    <string name="ingame_exit">ElfHub に戻る</string>
+
+    <!-- Game exit confirmation -->
+    <string name="game_exit_title">ElfHub に戻る</string>
+    <string name="game_exit_message">ゲームを終了して ElfHub に戻りますか？\n※未保存のデータは失われます</string>
+
+    <!-- Error reports -->
+    <string name="error_report_title">エラーレポート</string>
+    <string name="error_report_kind_fatal">致命的エラー</string>
+    <string name="error_report_kind_signal">異常終了</string>
+    <string name="error_report_kind_script">スクリプトエラー</string>
+    <string name="error_report_kind_runtime">実行時エラー</string>
+    <string name="error_report_details_label">診断ログ</string>
+    <string name="error_report_lines_meta">%1$d 行 · %2$s</string>
+    <string name="error_report_btn_export">保存</string>
+    <string name="error_report_btn_share">共有</string>
+    <string name="error_report_btn_close">閉じる</string>
+    <string name="error_report_exported_toast">エラーレポートを保存しました</string>
+    <string name="error_report_export_failed_toast">保存に失敗しました</string>
+    <string name="error_report_share_failed_toast">共有画面を開けませんでした</string>
+    <string name="error_report_view">エラーレポートを表示</string>
+    <string name="error_report_share">エラーレポートを共有</string>
+    <string name="error_report_empty_toast">エラーログはありません</string>
+
+    <!-- Favorites -->
+    <string name="action_favorite">お気に入り</string>
+    <string name="action_unfavorite">お気に入り解除</string>
+    <string name="favorite_added_toast">お気に入りに追加しました</string>
+    <string name="favorite_removed_toast">お気に入りから削除しました</string>
+    <string name="launcher_section_favorites">お気に入り</string>
+    <string name="launcher_section_installed">導入済ゲーム</string>
+    <string name="launcher_section_all_games">すべての elf 作品</string>
+</resources>

@@ -1,0 +1,163 @@
+package io.github.elfhub
+
+import android.app.Activity
+import android.app.ActivityManager
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.os.Process
+import android.widget.Toast
+import java.io.File
+import java.util.Locale
+
+/**
+ * Helper extensions and process/import utilities decoupled from GameCatalog.kt
+ * so that swapping in the full 44-game GameCatalog.kt never breaks UI code.
+ */
+fun ElfCatalogEntry.localizedTitle(context: Context): String {
+    val lang = AppSettings.resolveLocale(context).language
+    return when {
+        lang.startsWith("zh") -> titleZh.ifBlank { titleJa.ifBlank { titleEn } }
+        lang.startsWith("ja") -> titleJa.ifBlank { titleEn.ifBlank { titleZh } }
+        else -> titleEn.ifBlank { titleJa.ifBlank { titleZh } }
+    }
+}
+
+fun ElfCatalogEntry.effectiveIconFrameColor(): Int =
+    UiKit.blend(accentColor, 0xFF0E1320.toInt(), 0.58f)
+
+fun ElfCatalogEntry.effectiveMonogram(): String {
+    val src = titleZh.ifBlank { titleJa.ifBlank { titleEn } }.trim()
+    if (src.isEmpty()) return engine.displayName.take(3)
+    val clean = src.replace(Regex("[～〜・\\s]"), "")
+    return if (clean.length <= 2) clean else clean.take(2)
+}
+
+fun ElfCatalogEntry.resolveCoverResId(context: Context): Int {
+    if (coverResName.isNotBlank()) {
+        val byRes = context.resources.getIdentifier(coverResName, "drawable", context.packageName)
+        if (byRes != 0) return byRes
+    }
+    val safeId = id.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_]"), "_")
+    val byId = context.resources.getIdentifier("cover_$safeId", "drawable", context.packageName)
+    if (byId != 0) return byId
+    return 0
+}
+
+object ElfRuntimeUtils {
+    fun formatSize(bytes: Long): String {
+        if (bytes < 0L) return ""
+        val kb = 1024.0
+        val mb = kb * 1024.0
+        val gb = mb * 1024.0
+        return when {
+            bytes >= gb -> String.format(Locale.US, "%.2f GB", bytes / gb)
+            bytes >= mb -> String.format(Locale.US, "%.1f MB", bytes / mb)
+            bytes >= kb -> String.format(Locale.US, "%.1f KB", bytes / kb)
+            else -> "$bytes B"
+        }
+    }
+
+    fun isBuiltInGameId(id: String): Boolean = GameCatalog.findById(id) != null
+
+    fun entryFor(context: Context, id: String): ElfCatalogEntry {
+        GameCatalog.findById(id)?.let { return it }
+        val cleanName = id.removePrefix("custom_").removePrefix("imported_")
+            .replace('_', ' ')
+            .ifBlank { context.getString(R.string.app_name) }
+        return ElfCatalogEntry(
+            id = id,
+            titleJa = cleanName,
+            titleZh = cleanName,
+            titleEn = cleanName,
+            year = 0,
+            engine = ElfEngine.AI6WIN,
+            accentColor = 0xFF546E7A.toInt()
+        )
+    }
+
+    fun isGameProcessRunning(context: Context): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        val targetProc = "${context.packageName}:game"
+        return try {
+            am.runningAppProcesses?.any { it.processName == targetProc } == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun killGameProcess(context: Context) {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+        val targetProc = "${context.packageName}:game"
+        try {
+            am.runningAppProcesses?.filter { it.processName == targetProc }?.forEach { proc ->
+                Process.killProcess(proc.pid)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun resolveFontPath(context: Context): String {
+        val userFontDir = AppStorage.fontsDir(context)
+        val userFont = userFontDir.listFiles()?.firstOrNull { f ->
+            if (!f.isFile || f.length() < 4096L) return@firstOrNull false
+            val low = f.name.lowercase(Locale.ROOT)
+            low.endsWith(".ttf") || low.endsWith(".otf") || low.endsWith(".ttc")
+        }
+        if (userFont != null) return userFont.absolutePath
+
+        val systemCandidates = arrayOf(
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSerifCJK-Regular.ttc",
+            "/system/fonts/DroidSansFallback.ttf",
+            "/system/fonts/Roboto-Regular.ttf"
+        )
+        for (path in systemCandidates) {
+            if (File(path).isFile) return path
+        }
+        return ""
+    }
+
+    fun showLocalGameImportDialog(
+        activity: Activity,
+        titleRes: Int,
+        archiveReqCode: Int,
+        dirReqCode: Int,
+        accentColor: Int
+    ): AlertDialog {
+        val options = arrayOf(
+            activity.getString(R.string.import_option_archive),
+            activity.getString(R.string.import_option_folder)
+        )
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle(titleRes)
+            .setItems(options) { _, which ->
+                val intent = when (which) {
+                    0 -> Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    else -> Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                        addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        )
+                    }
+                }
+                val reqCode = if (which == 0) archiveReqCode else dirReqCode
+                try {
+                    @Suppress("DEPRECATION")
+                    activity.startActivityForResult(intent, reqCode)
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(activity, R.string.picker_unavailable, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+        UiKit.tintAlertDialog(dlg, accentColor)
+        return dlg
+    }
+}

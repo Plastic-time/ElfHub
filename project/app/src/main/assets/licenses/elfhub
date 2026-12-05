@@ -1,0 +1,8 @@
+ElfHub — Native Android Launcher for elf AI5WIN & AI6WIN Games
+
+This application is an open-source runtime frontend and local file manager
+built on top of native AI6WIN and AI5WIN (ai5-sdl2) engines, SDL2, FreeType,
+libarchive, and an AliceHub-inspired Android UI.
+
+ElfHub does not include or distribute any commercial game assets. Users must
+supply their own legally obtained game files.

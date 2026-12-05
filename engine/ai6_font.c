@@ -1,0 +1,189 @@
+#include "ai6_font.h"
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+#define GLYPH_CACHE_SLOTS 2048
+
+typedef struct {
+    uint32_t key; /* (size << 21) | (cp & 0x1FFFFF) */
+    int valid;
+    int bw, bh;
+    int left, top;
+    int advance;
+    uint8_t *alpha;
+} CachedGlyph;
+
+struct Ai6Font {
+    FT_Library lib;
+    FT_Face face;
+    int cur_size;
+    CachedGlyph cache[GLYPH_CACHE_SLOTS];
+};
+
+static const char *k_fallback_fonts[] = {
+    /* Android system CJK fonts */
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/NotoSerifCJK-Regular.ttc",
+    "/system/fonts/DroidSansFallback.ttf",
+    "/system/fonts/Roboto-Regular.ttf",
+    /* Linux system CJK fonts */
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    NULL
+};
+
+Ai6Font *ai6_font_create(const char *font_path) {
+    Ai6Font *f = (Ai6Font *)calloc(1, sizeof(Ai6Font));
+    if (!f) return NULL;
+    if (FT_Init_FreeType(&f->lib) != 0) { free(f); return NULL; }
+
+    int loaded = 0;
+    if (font_path && font_path[0]) {
+        if (FT_New_Face(f->lib, font_path, 0, &f->face) == 0) loaded = 1;
+    }
+    for (int i = 0; !loaded && k_fallback_fonts[i]; i++) {
+        if (FT_New_Face(f->lib, k_fallback_fonts[i], 0, &f->face) == 0) {
+            loaded = 1;
+            break;
+        }
+    }
+    if (!loaded) {
+        FT_Done_FreeType(f->lib);
+        free(f);
+        return NULL;
+    }
+    FT_Select_Charmap(f->face, FT_ENCODING_UNICODE);
+    f->cur_size = 22;
+    FT_Set_Pixel_Sizes(f->face, 0, (FT_UInt)f->cur_size);
+    return f;
+}
+
+void ai6_font_destroy(Ai6Font *f) {
+    if (!f) return;
+    for (int i = 0; i < GLYPH_CACHE_SLOTS; i++) free(f->cache[i].alpha);
+    if (f->face) FT_Done_Face(f->face);
+    if (f->lib) FT_Done_FreeType(f->lib);
+    free(f);
+}
+
+int ai6_font_set_size(Ai6Font *f, int px_size) {
+    if (!f) return -1;
+    if (px_size < 10) px_size = 10;
+    if (px_size > 96) px_size = 96;
+    if (f->cur_size != px_size) {
+        f->cur_size = px_size;
+        FT_Set_Pixel_Sizes(f->face, 0, (FT_UInt)px_size);
+    }
+    return 0;
+}
+
+static const CachedGlyph *get_glyph(Ai6Font *f, uint32_t cp) {
+    uint32_t key = ((uint32_t)f->cur_size << 21) | (cp & 0x1FFFFFu);
+    unsigned idx = (key * 2654435761u) & (GLYPH_CACHE_SLOTS - 1u);
+    CachedGlyph *g = &f->cache[idx];
+    if (g->valid && g->key == key) return g;
+
+    free(g->alpha);
+    memset(g, 0, sizeof(*g));
+    g->key = key;
+    g->valid = 1;
+
+    FT_UInt gi = FT_Get_Char_Index(f->face, cp);
+    if (gi == 0 && cp == 0x3000) {
+        g->advance = f->cur_size;
+        return g;
+    }
+    if (FT_Load_Glyph(f->face, gi, FT_LOAD_RENDER) != 0) {
+        g->advance = (cp < 0x80) ? (f->cur_size / 2) : f->cur_size;
+        return g;
+    }
+    FT_GlyphSlot slot = f->face->glyph;
+    g->bw = (int)slot->bitmap.width;
+    g->bh = (int)slot->bitmap.rows;
+    g->left = slot->bitmap_left;
+    g->top = slot->bitmap_top;
+    g->advance = (int)(slot->advance.x >> 6);
+    if (g->advance <= 0) g->advance = (cp < 0x80) ? (f->cur_size / 2) : f->cur_size;
+    if (g->bw > 0 && g->bh > 0) {
+        g->alpha = (uint8_t *)malloc((size_t)g->bw * (size_t)g->bh);
+        if (g->alpha) {
+            for (int r = 0; r < g->bh; r++) {
+                memcpy(g->alpha + (size_t)r * (size_t)g->bw,
+                       slot->bitmap.buffer + (size_t)r * (size_t)slot->bitmap.pitch,
+                       (size_t)g->bw);
+            }
+        }
+    }
+    return g;
+}
+
+static void blend_glyph(Ai6Image *dst, const CachedGlyph *g, int gx, int gy,
+                        uint8_t r, uint8_t gcol, uint8_t b, uint8_t alpha_scale) {
+    if (!g || !g->alpha || !dst || !dst->bgra) return;
+    for (int row = 0; row < g->bh; row++) {
+        int dy = gy + row;
+        if (dy < 0 || dy >= dst->h) continue;
+        for (int col = 0; col < g->bw; col++) {
+            int dx = gx + col;
+            if (dx < 0 || dx >= dst->w) continue;
+            unsigned a = ((unsigned)g->alpha[row * g->bw + col] * alpha_scale + 127u) / 255u;
+            if (a == 0) continue;
+            uint8_t *dp = dst->bgra + ((size_t)dy * (size_t)dst->w + (size_t)dx) * 4u;
+            unsigned inv = 255u - a;
+            dp[0] = (uint8_t)((b * a + dp[0] * inv + 127u) / 255u);
+            dp[1] = (uint8_t)((gcol * a + dp[1] * inv + 127u) / 255u);
+            dp[2] = (uint8_t)((r * a + dp[2] * inv + 127u) / 255u);
+            dp[3] = 255;
+        }
+    }
+}
+
+int ai6_font_measure_cp(Ai6Font *font, uint32_t cp) {
+    if (!font) return 12;
+    const CachedGlyph *g = get_glyph(font, cp);
+    return g ? g->advance : font->cur_size;
+}
+
+int ai6_font_draw_cp(Ai6Font *font, Ai6Image *dst, int x, int y, uint32_t cp,
+                     uint8_t r, uint8_t g, uint8_t b, int shadow) {
+    if (!font || !dst) return 0;
+    const CachedGlyph *gl = get_glyph(font, cp);
+    if (!gl) return 0;
+    int baseline = y + (font->cur_size * 84) / 100;
+    int gx = x + gl->left;
+    int gy = baseline - gl->top;
+    if (shadow) {
+        blend_glyph(dst, gl, gx + 1, gy + 1, 0, 0, 0, 210);
+        blend_glyph(dst, gl, gx + 2, gy + 2, 0, 0, 0, 140);
+    }
+    blend_glyph(dst, gl, gx, gy, r, g, b, 255);
+    return gl->advance;
+}
+
+void ai6_font_draw_text(Ai6Font *font, Ai6Image *dst, int x, int y, int max_w, int line_h,
+                        const char *text, Ai6Encoding enc,
+                        uint8_t r, uint8_t g, uint8_t b, int shadow) {
+    if (!font || !dst || !text) return;
+    if (line_h <= 0) line_h = font->cur_size + 4;
+    size_t len = strlen(text), pos = 0;
+    int cx = x, cy = y;
+    while (pos < len) {
+        uint32_t cp = ai6_decode_next(text, len, &pos, enc);
+        if (cp == 0) break;
+        if (cp == '\n') { cx = x; cy += line_h; continue; }
+        if (cp == '\r') continue;
+        int adv = ai6_font_measure_cp(font, cp);
+        if (max_w > 0 && cx > x && cx + adv > x + max_w) {
+            cx = x;
+            cy += line_h;
+        }
+        ai6_font_draw_cp(font, dst, cx, cy, cp, r, g, b, shadow);
+        cx += adv;
+    }
+}

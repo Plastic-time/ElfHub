@@ -1,0 +1,53 @@
+#ifndef AI6_ARC_H
+#define AI6_ARC_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct {
+    char name[261];
+    uint32_t packed;
+    uint32_t size;
+    uint32_t offset;
+} Ai6ArcEntry;
+
+typedef struct {
+    FILE *fp;
+    char dir[512];
+    char stem[128];
+    uint32_t count;
+    Ai6ArcEntry *entries;
+} Ai6Archive;
+
+/* Optional ZIP overlay (e.g. xermaoarchive.bin for Chinese translation RMTs). */
+typedef struct {
+    char name[261];
+    uint16_t method;
+    uint32_t comp_size;
+    uint32_t uncomp_size;
+    uint32_t local_header_off;
+} Ai6ZipEntry;
+
+typedef struct {
+    FILE *fp;
+    uint32_t count;
+    Ai6ZipEntry *entries;
+} Ai6ZipOverlay;
+
+int  ai6_arc_open(Ai6Archive *arc, const char *path);
+void ai6_arc_close(Ai6Archive *arc);
+int  ai6_arc_find(const Ai6Archive *arc, const char *name);
+int  ai6_arc_read_index(Ai6Archive *arc, uint32_t index, uint8_t **out_data, size_t *out_size);
+/* Reads by name with loose-file override + optional ZIP overlay + archive fallback. */
+int  ai6_arc_read_name(Ai6Archive *arc, Ai6ZipOverlay *zip_overlay, const char *name,
+                       uint8_t **out_data, size_t *out_size);
+
+int  ai6_zip_open(Ai6ZipOverlay *zip, const char *path);
+void ai6_zip_close(Ai6ZipOverlay *zip);
+int  ai6_zip_read_name(Ai6ZipOverlay *zip, const char *name, uint8_t **out_data, size_t *out_size);
+
+/* Case-insensitive path lookup inside a directory. Returns 0 and writes full_path on match. */
+int  ai6_find_file_ci(const char *dir, const char *name, char *out_path, size_t out_cap);
+
+#endif /* AI6_ARC_H */

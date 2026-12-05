@@ -1,0 +1,765 @@
+package io.github.elfhub
+
+import android.app.AlertDialog
+import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Menu
+import android.view.MenuItem
+import android.view.View
+import android.widget.Button
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicInteger
+
+class GameHubActivity : ThemedActivity(), GameAccentHost {
+    companion object {
+        const val EXTRA_GAME_ID = "GAME_ID"
+        private const val STATE_HUB_GAME_ID = "STATE_HUB_GAME_ID"
+        private const val REQ_IMPORT_ARCHIVE = 2001
+        private const val REQ_IMPORT_FOLDER = 2002
+    }
+
+    private var gameId: String = ""
+    private lateinit var entry: ElfCatalogEntry
+    private var currentGame: InstalledGame? = null
+    private var progressDialog: Dialog? = null
+    private val trackedDialogs = mutableListOf<Dialog>()
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "GameHubScan").apply { isDaemon = true }
+    }
+    private val refreshGeneration = AtomicInteger(0)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingLaunchRunnable: Runnable? = null
+    private var skipNextResumeRefresh = false
+    private var lastInstallingHere = false
+    private var lastStyledChromeKey: String? = null
+    private var deletingGame = false
+
+    private val installListener: (InstallState) -> Unit = { st ->
+        renderInstallState(st)
+    }
+
+    override fun activeGameAccentColor(): Int? =
+        if (::entry.isInitialized) entry.accentColor else null
+
+    private fun <T : Dialog> trackDialog(dlg: T): T {
+        if (dlg is AlertDialog && ::entry.isInitialized) {
+            UiKit.tintAlertDialog(dlg, entry.accentColor)
+        }
+        trackedDialogs.removeAll { !it.isShowing }
+        trackedDialogs.add(dlg)
+        return dlg
+    }
+
+    private fun dismissTrackedDialogs() {
+        for (dlg in trackedDialogs.toList()) {
+            if (dlg.isShowing) {
+                try { dlg.dismiss() } catch (_: Throwable) {}
+            }
+        }
+        trackedDialogs.clear()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_game_hub)
+        actionBar?.setDisplayHomeAsUpEnabled(true)
+
+        findViewById<View>(R.id.hub_install_card).clipToOutline = true
+        findViewById<View>(R.id.hub_tools_card).clipToOutline = true
+
+        gameId = savedInstanceState?.getString(STATE_HUB_GAME_ID)?.takeIf { it.isNotBlank() }
+            ?: intent.getStringExtra(EXTRA_GAME_ID)?.takeIf { it.isNotBlank() }
+            ?: GameCatalog.entries.firstOrNull()?.id.orEmpty()
+
+        findViewById<View>(R.id.btn_hub_switch_encoding).setOnClickListener { showEncodingPicker() }
+        findViewById<View>(R.id.btn_hub_switch_engine).setOnClickListener { showEnginePicker() }
+        findViewById<View>(R.id.btn_hub_play).setOnClickListener { onPrimaryPlayClicked() }
+        findViewById<View>(R.id.btn_hub_local_install).setOnClickListener { launchLocalImportPicker() }
+        findViewById<View>(R.id.btn_hub_mod_manager).setOnClickListener { openModManager() }
+        findViewById<View>(R.id.btn_hub_folder_info).setOnClickListener { showFolderInfoDialog() }
+        findViewById<View>(R.id.btn_hub_save_manager).setOnClickListener { openSaveManager() }
+        findViewById<View>(R.id.btn_hub_gamepad_settings).setOnClickListener { openGamepadSettings() }
+
+        handleRestoreDialogIntent(intent)
+        refreshState()
+        skipNextResumeRefresh = true
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_HUB_GAME_ID, gameId)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        val incomingId = intent?.getStringExtra(EXTRA_GAME_ID)?.takeIf { it.isNotBlank() }
+        if (incomingId != null && incomingId != gameId) {
+            gameId = incomingId
+            currentGame = null
+            lastStyledChromeKey = null
+        }
+        handleRestoreDialogIntent(intent)
+        refreshState()
+        skipNextResumeRefresh = true
+        renderInstallState(InstallManager.state)
+    }
+
+    private fun handleRestoreDialogIntent(srcIntent: Intent?) {
+        if (srcIntent?.getBooleanExtra(InstallForegroundService.EXTRA_RESTORE_INSTALL_DIALOG, false) == true) {
+            srcIntent.removeExtra(InstallForegroundService.EXTRA_RESTORE_INSTALL_DIALOG)
+            if (InstallManager.isInstallingForGame(gameId)) {
+                InstallManager.restoreDialog()
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == InstallForegroundService.REQ_POST_NOTIFICATIONS) {
+            InstallForegroundService.flushLatestNotification(this)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        InstallManager.addListener(installListener)
+        if (skipNextResumeRefresh) {
+            skipNextResumeRefresh = false
+        } else {
+            refreshState()
+        }
+        renderInstallState(InstallManager.state)
+        ErrorReportKit.checkAndShowPendingCrash(this)
+    }
+
+    override fun onPause() {
+        InstallManager.removeListener(installListener)
+        dismissProgressDialog()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        refreshGeneration.incrementAndGet()
+        pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingLaunchRunnable = null
+        dismissProgressDialog()
+        dismissTrackedDialogs()
+        ioExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        menuInflater.inflate(R.menu.game_hub_menu, menu)
+        return true
+    }
+
+    override fun onPrepareOptionsMenu(menu: Menu): Boolean {
+        val favItem = menu.findItem(R.id.menu_favorite)
+        if (favItem != null && ::entry.isInitialized) {
+            favItem.isVisible = true
+            val isFavorite = AppSettings.isGameFavorite(this, entry.id)
+            favItem.setIcon(if (isFavorite) R.drawable.ic_star_filled else R.drawable.ic_star_outline)
+            val label = getString(if (isFavorite) R.string.action_unfavorite else R.string.action_favorite)
+            favItem.title = label
+            if (Build.VERSION.SDK_INT >= 26) {
+                favItem.contentDescription = label
+            }
+        }
+        val installed = currentGame?.isInstalled == true
+        val deleteMenu = menu.findItem(R.id.menu_delete)
+        deleteMenu?.isVisible = installed
+        deleteMenu?.subMenu?.clearHeader()
+        menu.findItem(R.id.uninstall_game)?.isVisible = installed
+        menu.findItem(R.id.uninstall_mod)?.isVisible = installed
+        return super.onPrepareOptionsMenu(menu)
+    }
+
+    override fun onOptionsItemSelected(item: MenuItem): Boolean {
+        return when (item.itemId) {
+            android.R.id.home -> {
+                if (isTaskRoot) startActivity(Intent(this, LauncherActivity::class.java))
+                finish()
+                true
+            }
+            R.id.menu_favorite -> {
+                if (::entry.isInitialized) {
+                    val nowFavorite = AppSettings.toggleFavoriteGame(this, entry.id)
+                    invalidateOptionsMenu()
+                    Toast.makeText(
+                        this,
+                        if (nowFavorite) R.string.favorite_added_toast else R.string.favorite_removed_toast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                true
+            }
+            R.id.uninstall_game -> {
+                confirmDeleteGame()
+                true
+            }
+            R.id.uninstall_mod -> {
+                openModManager()
+                true
+            }
+            else -> super.onOptionsItemSelected(item)
+        }
+    }
+
+    private fun refreshState() {
+        val targetId = gameId
+        val cached = currentGame?.takeIf { it.entry.id == targetId }
+        val knownEntry = ElfRuntimeUtils.entryFor(this, targetId)
+        entry = cached?.entry ?: knownEntry
+
+        if (cached != null) {
+            bindGameState(cached)
+        } else {
+            bindPreviewState(knownEntry)
+        }
+
+        val gen = refreshGeneration.incrementAndGet()
+        val appCtx = applicationContext
+        try {
+            ioExecutor.execute {
+                val resolved = runCatching {
+                    val lctx = AppSettings.wrapThemeContext(appCtx)
+                    GameList.findInstalledById(lctx, targetId)
+                        ?: InstalledGame(ElfRuntimeUtils.entryFor(lctx, targetId), null, null, false)
+                }.getOrNull() ?: return@execute
+                mainHandler.post {
+                    if (isFinishing || isDestroyed || refreshGeneration.get() != gen || gameId != targetId) {
+                        return@post
+                    }
+                    currentGame = resolved
+                    entry = resolved.entry
+                    bindGameState(resolved)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    private fun bindStaticChrome(item: ElfCatalogEntry, gameRoot: File?, installed: Boolean) {
+        val localized = item.localizedTitle(this)
+        title = localized
+        findViewById<TextView>(R.id.hub_title).text = localized
+
+        val subParts = mutableListOf<String>()
+        if (item.titleJa.isNotBlank() && item.titleJa != localized) subParts.add(item.titleJa)
+        if (item.year > 0) subParts.add(item.year.toString())
+        val subTv = findViewById<TextView>(R.id.hub_subtitle)
+        if (subParts.isNotEmpty()) {
+            subTv.text = subParts.joinToString(" · ")
+            subTv.visibility = View.VISIBLE
+        } else {
+            subTv.visibility = View.GONE
+        }
+
+        UiKit.bindGameIcon(
+            frame = findViewById(R.id.hub_icon_frame),
+            iconView = findViewById(R.id.hub_icon),
+            entry = item,
+            gameRoot = gameRoot,
+            installed = installed,
+            radiusDp = 20f
+        )
+
+        val folderBtn = findViewById<Button>(R.id.btn_hub_folder_info)
+        folderBtn.visibility = if (installed) View.VISIBLE else View.GONE
+
+        val chromeKey = "${item.id}:${UiKit.isNight(this)}:$installed"
+        if (lastStyledChromeKey != chromeKey) {
+            lastStyledChromeKey = chromeKey
+            findViewById<View>(R.id.hub_hero_card).background = UiKit.accentCard(
+                this, item.accentColor, R.dimen.ui_radius_card, clickable = false
+            )
+            val rowAccent = UiKit.accentOnSurface(this, item.accentColor)
+            UiKit.styleActionRow(findViewById(R.id.btn_hub_local_install), R.drawable.ic_folder_open, rowAccent)
+            UiKit.styleActionRow(findViewById(R.id.btn_hub_mod_manager), R.drawable.ic_extension, rowAccent)
+            UiKit.styleActionRow(folderBtn, R.drawable.ic_folder_open, rowAccent)
+            UiKit.styleActionRow(findViewById(R.id.btn_hub_save_manager), R.drawable.ic_save, rowAccent)
+            UiKit.styleActionRow(findViewById(R.id.btn_hub_gamepad_settings), R.drawable.ic_gamepad, rowAccent)
+        }
+    }
+
+    private fun bindPreviewState(item: ElfCatalogEntry) {
+        bindStaticChrome(item, gameRoot = null, installed = false)
+        val statusView = findViewById<TextView>(R.id.hub_status)
+        if (InstallManager.isInstallingForGame(item.id)) {
+            statusView.text = getString(R.string.game_status_installing)
+            UiKit.styleChip(statusView, UiKit.Tone.INFO, dot = true)
+            statusView.visibility = View.VISIBLE
+        } else {
+            statusView.visibility = View.INVISIBLE
+        }
+        val engineView = findViewById<TextView>(R.id.hub_engine_badge)
+        engineView.text = item.engine.displayName
+        UiKit.styleChip(engineView, if (item.engine == ElfEngine.AI6WIN) UiKit.Tone.PRIMARY else UiKit.Tone.INFO)
+
+        findViewById<View>(R.id.hub_translation_badge).visibility = View.GONE
+        findViewById<View>(R.id.hub_encoding_row).visibility = View.GONE
+        findViewById<View>(R.id.hub_engine_row).visibility = View.GONE
+
+        val playBtn = findViewById<Button>(R.id.btn_hub_play)
+        playBtn.setTextColor(Color.WHITE)
+        playBtn.text = ""
+        playBtn.background = UiKit.accentButtonBackground(this, item.accentColor, 18f)
+    }
+
+    private fun bindGameState(g: InstalledGame) {
+        val item = g.entry
+        invalidateOptionsMenu()
+        bindStaticChrome(item, g.gameRoot, g.isInstalled)
+
+        val isInstallingHere = InstallManager.isInstallingForGame(item.id)
+        lastInstallingHere = isInstallingHere
+        val isRunning = g.isInstalled && AppSettings.getRunningGameId(this) == item.id
+
+        val statusView = findViewById<TextView>(R.id.hub_status)
+        val (statusText, statusTone) = when {
+            isInstallingHere -> getString(R.string.game_status_installing) to UiKit.Tone.INFO
+            isRunning -> getString(R.string.game_status_running) to UiKit.Tone.SUCCESS
+            g.isInstalled -> getString(R.string.game_status_installed) to UiKit.Tone.SUCCESS
+            else -> getString(R.string.game_status_not_installed) to UiKit.Tone.NEUTRAL
+        }
+        statusView.text = statusText
+        UiKit.styleChip(statusView, statusTone, dot = true)
+        statusView.visibility = View.VISIBLE
+
+        val effEngine = g.effectiveEngine(this)
+        val engineView = findViewById<TextView>(R.id.hub_engine_badge)
+        engineView.text = effEngine.displayName
+        UiKit.styleChip(engineView, if (effEngine == ElfEngine.AI6WIN) UiKit.Tone.PRIMARY else UiKit.Tone.INFO)
+
+        val transView = findViewById<TextView>(R.id.hub_translation_badge)
+        if (g.hasChinesePatch) {
+            transView.text = getString(R.string.game_translation_cn)
+            UiKit.styleChip(transView, UiKit.Tone.WARNING, dot = false)
+            transView.visibility = View.VISIBLE
+        } else {
+            transView.visibility = View.GONE
+        }
+
+        val encodingRow = findViewById<View>(R.id.hub_encoding_row)
+        val encodingValue = findViewById<TextView>(R.id.hub_encoding_value)
+        val engineRow = findViewById<View>(R.id.hub_engine_row)
+        val engineValue = findViewById<TextView>(R.id.hub_engine_value)
+
+        if (g.isInstalled) {
+            encodingRow.visibility = View.VISIBLE
+            val prefEnc = AppSettings.getGameEncodingOverride(this, item.id)
+            encodingValue.text = when {
+                prefEnc == AppSettings.ENCODING_CP936 -> getString(R.string.encoding_gbk)
+                prefEnc == AppSettings.ENCODING_CP932 -> getString(R.string.encoding_sjis)
+                prefEnc == AppSettings.ENCODING_UTF8 -> getString(R.string.encoding_utf8)
+                g.hasChinesePatch -> getString(R.string.encoding_cn_patch)
+                else -> getString(R.string.encoding_auto)
+            }
+            UiKit.styleTonalAccentButton(findViewById(R.id.btn_hub_switch_encoding), item.accentColor)
+
+            engineRow.visibility = View.VISIBLE
+            val engOverride = AppSettings.getGameEngineOverride(this, item.id)
+            engineValue.text = when (engOverride) {
+                AppSettings.ENGINE_AI6WIN -> getString(R.string.engine_ai6win)
+                AppSettings.ENGINE_AI5WIN -> getString(R.string.engine_ai5win)
+                else -> getString(R.string.engine_auto, (g.detectedEngine ?: item.engine).displayName)
+            }
+            UiKit.styleTonalAccentButton(findViewById(R.id.btn_hub_switch_engine), item.accentColor)
+        } else {
+            encodingRow.visibility = View.GONE
+            engineRow.visibility = View.GONE
+        }
+
+        val playBtn = findViewById<Button>(R.id.btn_hub_play)
+        playBtn.setTextColor(Color.WHITE)
+        if (g.isInstalled) {
+            playBtn.text = UiKit.iconLabel(
+                this, R.drawable.ic_play_arrow, Color.WHITE,
+                getString(if (isRunning) R.string.hub_btn_resume_game else R.string.hub_btn_start_game)
+            )
+            playBtn.background = UiKit.accentButtonBackground(this, item.accentColor, 18f)
+        } else {
+            playBtn.text = UiKit.iconLabel(
+                this, R.drawable.ic_folder_open, Color.WHITE,
+                getString(R.string.hub_btn_install_first)
+            )
+            playBtn.background = UiKit.accentButtonBackground(this, UiKit.withAlpha(item.accentColor, 220), 18f)
+        }
+    }
+
+    private fun onPrimaryPlayClicked() {
+        val g = currentGame ?: return
+        if (g.isInstalled) {
+            launchGame(g)
+            return
+        }
+        if (InstallManager.isInstallingForGame(gameId)) {
+            InstallManager.restoreDialog()
+            return
+        }
+        launchLocalImportPicker()
+    }
+
+    private fun isThisGameRunning(): Boolean =
+        ElfRuntimeUtils.isGameProcessRunning(this) && AppSettings.getRunningGameId(this) == gameId
+
+    private fun blockIfThisGameRunning(actionZh: String, actionJa: String, actionEn: String): Boolean {
+        if (!isThisGameRunning()) return false
+        val name = entry.localizedTitle(this)
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(GamepadBridge.tr(this, "游戏正在运行", "ゲーム実行中", "Game Is Running"))
+                .setMessage(
+                    GamepadBridge.tr(
+                        this,
+                        "《$name》正在后台运行，请先退出游戏后再$actionZh。",
+                        "「$name」が実行中です。${actionJa}前にゲームを終了してください。",
+                        "\"$name\" is currently running. Please exit the game before $actionEn."
+                    )
+                )
+                .setPositiveButton(R.string.ok, null)
+                .show()
+        )
+        return true
+    }
+
+    private fun launchGame(g: InstalledGame) {
+        val root = g.gameRoot ?: return
+        val runningId = AppSettings.getRunningGameId(this)
+        if (ElfRuntimeUtils.isGameProcessRunning(this) && runningId != null && runningId != g.entry.id) {
+            showOtherGameRunningDialog(runningId, g, root)
+            return
+        }
+        startGameActivityNow(g, root)
+    }
+
+    private fun startGameActivityNow(g: InstalledGame, root: File) {
+        val saveDir = AppStorage.gameSaveDir(this, g.entry.id)
+        val effEngine = g.effectiveEngine(this)
+        val effEncoding = g.effectiveEncoding(this)
+        val title = g.entry.localizedTitle(this)
+        AppSettings.setRunningGameIdSync(this, g.entry.id)
+        startActivity(Intent(this, ElfGameActivity::class.java).apply {
+            putExtra(ElfGameActivity.EXTRA_GAME_ID, g.entry.id)
+            putExtra(ElfGameActivity.EXTRA_GAME_DIR, root.absolutePath)
+            putExtra(ElfGameActivity.EXTRA_SAVE_DIR, saveDir.absolutePath)
+            putExtra(ElfGameActivity.EXTRA_ENGINE, effEngine.id)
+            putExtra(ElfGameActivity.EXTRA_ENCODING, effEncoding)
+            putExtra(ElfGameActivity.EXTRA_AI5_GAME_ID, GameCatalog.detectAi5GameId(root) ?: g.entry.ai5GameId.orEmpty())
+            putExtra(ElfGameActivity.EXTRA_GAME_TITLE, title)
+        })
+    }
+
+    private fun showOtherGameRunningDialog(runningGameId: String, targetGame: InstalledGame, targetRoot: File) {
+        val runningTitle = ElfRuntimeUtils.entryFor(this, runningGameId).localizedTitle(this)
+        val targetTitle = targetGame.entry.localizedTitle(this)
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(GamepadBridge.tr(this, "已有游戏正在运行", "他のゲームが実行中です", "Another Game Is Running"))
+                .setMessage(
+                    GamepadBridge.tr(
+                        this,
+                        "《$runningTitle》仍在后台运行，请先切换回去保存退出，或强制关闭后再启动《$targetTitle》。",
+                        "「$runningTitle」がバックグラウンドで実行中です。戻ってセーブ・終了するか、強制終了してから「$targetTitle」を起動してください。",
+                        "\"$runningTitle\" is still running in the background. Switch back to save and exit, or force close it before launching \"$targetTitle\"."
+                    )
+                )
+                .setPositiveButton(
+                    GamepadBridge.tr(this, "切换回当前游戏", "実行中のゲームに戻る", "Switch to Running Game")
+                ) { _, _ ->
+                    startActivity(Intent(this, ElfGameActivity::class.java).apply {
+                        putExtra(ElfGameActivity.EXTRA_GAME_ID, runningGameId)
+                        addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    })
+                }
+                .setNeutralButton(
+                    GamepadBridge.tr(this, "强制关闭并启动", "強制終了して起動", "Force Close & Launch")
+                ) { _, _ ->
+                    forceCloseAndLaunchGame(targetGame, targetRoot)
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
+    }
+
+    private fun forceCloseAndLaunchGame(targetGame: InstalledGame, targetRoot: File) {
+        pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingLaunchRunnable = null
+        ElfRuntimeUtils.killGameProcess(this)
+        AppSettings.clearRunningGameIdSync(this)
+
+        var attempts = 0
+        val poll = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed) {
+                    pendingLaunchRunnable = null
+                    return
+                }
+                if (!ElfRuntimeUtils.isGameProcessRunning(this@GameHubActivity) || attempts >= 18) {
+                    pendingLaunchRunnable = null
+                    startGameActivityNow(targetGame, targetRoot)
+                } else {
+                    attempts++
+                    mainHandler.postDelayed(this, 80L)
+                }
+            }
+        }
+        pendingLaunchRunnable = poll
+        mainHandler.postDelayed(poll, 120L)
+    }
+
+    private fun renderInstallState(st: InstallState) {
+        when (st) {
+            is InstallState.Idle -> dismissProgressDialog()
+            is InstallState.Installing -> {
+                if (!st.backgrounded && (st.targetGameId == null || st.targetGameId == gameId)) {
+                    progressDialog = InstallManager.bindProgressDialog(this, progressDialog, st, entry.accentColor)
+                } else {
+                    dismissProgressDialog()
+                }
+                val installingHere = InstallManager.isInstallingForGame(gameId)
+                if (installingHere != lastInstallingHere) refreshState()
+            }
+            is InstallState.Succeeded -> {
+                dismissProgressDialog()
+                InstallManager.consumeTerminalState()
+                refreshState()
+                Toast.makeText(this, st.message, Toast.LENGTH_LONG).show()
+            }
+            is InstallState.Cancelled -> {
+                dismissProgressDialog()
+                InstallManager.consumeTerminalState()
+                refreshState()
+                Toast.makeText(this, R.string.install_cancelled_toast, Toast.LENGTH_SHORT).show()
+            }
+            is InstallState.Failed -> {
+                dismissProgressDialog()
+                InstallManager.consumeTerminalState()
+                refreshState()
+                if (st.passwordProtected) {
+                    trackDialog(
+                        AlertDialog.Builder(this)
+                            .setTitle(R.string.action_local_install)
+                            .setMessage(st.errorMessage)
+                            .setPositiveButton(R.string.ok, null)
+                            .show()
+                    )
+                } else {
+                    Toast.makeText(this, getString(R.string.import_failed, st.errorMessage), Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun dismissProgressDialog() {
+        progressDialog?.let { if (it.isShowing) try { it.dismiss() } catch (_: Throwable) {} }
+        progressDialog = null
+    }
+
+    private fun showFolderInfoDialog() {
+        val g = currentGame ?: return
+        val root = g.gameRoot ?: return
+        val fileCount = root.listFiles()?.size ?: 0
+        val msg = "${root.absolutePath}\n\n" +
+            GamepadBridge.tr(
+                this,
+                "引擎：${g.effectiveEngine(this).displayName} · 目录项数：$fileCount",
+                "エンジン：${g.effectiveEngine(this).displayName} · 項目数：$fileCount",
+                "Engine: ${g.effectiveEngine(this).displayName} · Entries: $fileCount"
+            )
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.mod_mgr_game_dir)
+                .setMessage(msg)
+                .setPositiveButton(R.string.ok, null)
+                .setNeutralButton(GamepadBridge.tr(this, "复制路径", "パスをコピー", "Copy Path")) { _, _ ->
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Game Directory", root.absolutePath))
+                    Toast.makeText(
+                        this,
+                        GamepadBridge.tr(this, "已复制路径", "パスをコピーしました", "Path copied"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                .show()
+        )
+    }
+
+    private fun openModManager() {
+        val g = currentGame ?: return
+        if (!g.isInstalled) {
+            Toast.makeText(this, R.string.install_first, Toast.LENGTH_SHORT).show()
+            return
+        }
+        startActivity(Intent(this, ModManagerActivity::class.java).apply {
+            putExtra(EXTRA_GAME_ID, g.entry.id)
+        })
+    }
+
+    private fun openSaveManager() {
+        startActivity(Intent(this, SaveManagerActivity::class.java).apply {
+            putExtra(EXTRA_GAME_ID, gameId)
+        })
+    }
+
+    private fun openGamepadSettings() {
+        startActivity(Intent(this, GamepadSettingsActivity::class.java).apply {
+            putExtra(GamepadSettingsActivity.EXTRA_GAME_ID, gameId)
+            putExtra(GamepadSettingsActivity.EXTRA_PROFILE_KEY, gameId)
+            putExtra(GamepadSettingsActivity.EXTRA_GAME_TITLE, entry.localizedTitle(this@GameHubActivity))
+        })
+    }
+
+    private fun showEncodingPicker() {
+        val g = currentGame ?: return
+        val options = arrayOf(
+            getString(R.string.encoding_auto),
+            getString(R.string.encoding_sjis),
+            getString(R.string.encoding_gbk),
+            getString(R.string.encoding_utf8)
+        )
+        val values = arrayOf(
+            AppSettings.ENCODING_AUTO,
+            AppSettings.ENCODING_CP932,
+            AppSettings.ENCODING_CP936,
+            AppSettings.ENCODING_UTF8
+        )
+        val current = values.indexOf(AppSettings.getGameEncodingOverride(this, g.entry.id)).coerceAtLeast(0)
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.encoding_dialog_title)
+                .setSingleChoiceItems(options, current) { dialog, which ->
+                    AppSettings.setGameEncodingOverride(this, g.entry.id, values[which])
+                    dialog.dismiss()
+                    refreshState()
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
+    }
+
+    private fun showEnginePicker() {
+        val g = currentGame ?: return
+        val detectedName = (g.detectedEngine ?: g.entry.engine).displayName
+        val options = arrayOf(
+            getString(R.string.engine_auto, detectedName),
+            getString(R.string.engine_ai6win),
+            getString(R.string.engine_ai5win)
+        )
+        val values = arrayOf(
+            AppSettings.ENGINE_AUTO,
+            AppSettings.ENGINE_AI6WIN,
+            AppSettings.ENGINE_AI5WIN
+        )
+        val current = values.indexOf(AppSettings.getGameEngineOverride(this, g.entry.id)).coerceAtLeast(0)
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.engine_dialog_title)
+                .setSingleChoiceItems(options, current) { dialog, which ->
+                    AppSettings.setGameEngineOverride(this, g.entry.id, values[which])
+                    dialog.dismiss()
+                    refreshState()
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
+    }
+
+    private fun confirmDeleteGame() {
+        val g = currentGame ?: return
+        if (!g.isInstalled || deletingGame) return
+        if (blockIfThisGameRunning("删除游戏", "ゲームを削除する", "deleting this game")) return
+        trackDialog(
+            AlertDialog.Builder(this)
+                .setTitle(R.string.action_delete_base_game)
+                .setMessage(getString(R.string.delete_base_game_message, g.entry.localizedTitle(this)))
+                .setPositiveButton(R.string.confirm) { _, _ ->
+                    if (deletingGame) return@setPositiveButton
+                    if (blockIfThisGameRunning("删除游戏", "ゲームを削除する", "deleting this game")) return@setPositiveButton
+                    deletingGame = true
+                    val busyDialog = trackDialog(
+                        InstallManager.showIndefiniteDialog(
+                            this,
+                            getString(R.string.action_delete_base_game),
+                            GamepadBridge.tr(this, "正在删除游戏文件…", "ゲームファイルを削除中…", "Deleting game files..."),
+                            entry.accentColor
+                        )
+                    )
+                    val appCtx = applicationContext
+                    try {
+                        ioExecutor.execute {
+                            runCatching { GameList.deleteGame(appCtx, g) }
+                            mainHandler.post {
+                                deletingGame = false
+                                try { if (busyDialog.isShowing) busyDialog.dismiss() } catch (_: Throwable) {}
+                                if (!isFinishing && !isDestroyed) {
+                                    if (gameId == g.entry.id) {
+                                        currentGame = InstalledGame(g.entry, null, null, false)
+                                    }
+                                    refreshState()
+                                }
+                            }
+                        }
+                    } catch (_: RejectedExecutionException) {
+                        deletingGame = false
+                        try { if (busyDialog.isShowing) busyDialog.dismiss() } catch (_: Throwable) {}
+                    }
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        )
+    }
+
+    private fun launchLocalImportPicker() {
+        if (currentGame?.isInstalled == true &&
+            blockIfThisGameRunning("重新导入游戏", "ゲームを再インポートする", "re-importing this game")
+        ) return
+        if (InstallManager.isInstalling()) {
+            Toast.makeText(this, R.string.settings_clear_cache_busy_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        trackDialog(
+            ElfRuntimeUtils.showLocalGameImportDialog(
+                activity = this,
+                titleRes = R.string.action_local_install,
+                archiveReqCode = REQ_IMPORT_ARCHIVE,
+                dirReqCode = REQ_IMPORT_FOLDER,
+                accentColor = entry.accentColor
+            )
+        )
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            if ((requestCode == REQ_IMPORT_ARCHIVE || requestCode == REQ_IMPORT_FOLDER) &&
+                currentGame?.isInstalled == true &&
+                blockIfThisGameRunning("重新导入游戏", "ゲームを再インポートする", "re-importing this game")
+            ) return
+            when (requestCode) {
+                REQ_IMPORT_ARCHIVE -> {
+                    InstallForegroundService.requestNotificationPermissionIfNeeded(this)
+                    InstallManager.startLocalArchiveImport(this, uri, targetGameId = gameId)
+                }
+                REQ_IMPORT_FOLDER -> {
+                    InstallForegroundService.requestNotificationPermissionIfNeeded(this)
+                    InstallManager.startLocalFolderImport(this, uri, targetGameId = gameId)
+                }
+            }
+        }
+    }
+}
