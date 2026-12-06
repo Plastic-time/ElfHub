@@ -4,6 +4,7 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -25,6 +26,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.Button
@@ -79,15 +81,30 @@ class ElfGameActivity : SDLActivity() {
     private var surfaceLayoutListener: View.OnLayoutChangeListener? = null
     private var backHandledInCurrentGesture = false
     private var lastBackDispatchMs = 0L
+    private var lastForegroundTransitionMs = 0L
     private var skipLatched = false
     private var autoLatched = false
     @Volatile private var exitRequested = false
+
+    private val fullscreenFollowUpRunnable = Runnable {
+        if (!isFinishing && !isDestroyed && hasWindowFocus() && !hasActiveOverlayDialog()) {
+            applyImmersiveFullscreen(scheduleFollowUps = false)
+        }
+    }
+
+    private val insetsRehideRunnable = Runnable {
+        if (!isFinishing && !isDestroyed && hasWindowFocus() && !hasActiveOverlayDialog()) {
+            applyImmersiveFullscreen(scheduleFollowUps = false)
+        }
+    }
 
     private val fallbackFinishRunnable = Runnable {
         if (!isFinishing && !isDestroyed) {
             finish()
         }
     }
+
+    override fun shouldStartFullscreen(): Boolean = true
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppSettings.wrapThemeContext(newBase))
@@ -191,7 +208,9 @@ class ElfGameActivity : SDLActivity() {
         }
         GamepadBridge.invalidateCanvasSizeCache()
         GamepadBridge.surfaceProvider = { mSurface }
-        applyImmersiveFullscreen()
+        lastForegroundTransitionMs = SystemClock.uptimeMillis()
+        applyImmersiveFullscreen(scheduleFollowUps = true)
+        installWindowInsetsWatcher()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         AppSettings.setRunningGameIdSync(this, gameId)
 
@@ -251,25 +270,42 @@ class ElfGameActivity : SDLActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        lastForegroundTransitionMs = SystemClock.uptimeMillis()
+        applyImmersiveFullscreen(scheduleFollowUps = true)
+    }
+
     override fun onResume() {
         super.onResume()
+        lastForegroundTransitionMs = SystemClock.uptimeMillis()
+        applyImmersiveFullscreen(scheduleFollowUps = true)
         floatingOverlay?.syncVisibility()
         floatingOverlay?.refreshSpeedBadge()
         reloadGamepadProfile()
     }
 
     override fun onPause() {
+        cancelFullscreenFollowUps()
         releaseAllRuntimeInputs()
         super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        lastForegroundTransitionMs = SystemClock.uptimeMillis()
+        applyImmersiveFullscreen(scheduleFollowUps = true)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             if (!isFinishing && !isDestroyed) {
-                applyImmersiveFullscreen()
+                lastForegroundTransitionMs = SystemClock.uptimeMillis()
+                applyImmersiveFullscreen(scheduleFollowUps = true)
             }
         } else {
+            cancelFullscreenFollowUps()
             releaseAllRuntimeInputs()
         }
     }
@@ -289,6 +325,10 @@ class ElfGameActivity : SDLActivity() {
     }
 
     override fun onDestroy() {
+        cancelFullscreenFollowUps()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { window?.decorView?.setOnApplyWindowInsetsListener(null) }
+        }
         runCatching { window?.decorView?.removeCallbacks(fallbackFinishRunnable) }
         unregisterModernBackCallback()
         unregisterControllerDisconnectListener()
@@ -347,29 +387,90 @@ class ElfGameActivity : SDLActivity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
-    private fun applyImmersiveFullscreen() {
+    private fun hasActiveOverlayDialog(): Boolean =
+        exitConfirmDialog?.isShowing == true ||
+            gamepadConfigDialog?.isShowing == true ||
+            floatingOverlay?.isMenuShowing() == true
+
+    private fun cancelFullscreenFollowUps() {
+        mainHandler.removeCallbacks(fullscreenFollowUpRunnable)
+        mainHandler.removeCallbacks(insetsRehideRunnable)
+    }
+
+    private fun scheduleInsetsRehide(delayMs: Long) {
+        mainHandler.removeCallbacks(insetsRehideRunnable)
+        mainHandler.postDelayed(insetsRehideRunnable, delayMs)
+    }
+
+    private fun installWindowInsetsWatcher() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val decor = window?.decorView ?: return
+        decor.setOnApplyWindowInsetsListener { v, insets ->
+            val result = v.onApplyWindowInsets(insets)
+            val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+            val barsVisible = insets.isVisible(WindowInsets.Type.statusBars()) ||
+                insets.isVisible(WindowInsets.Type.navigationBars())
+            if (barsVisible && !imeVisible && !isFinishing && !isDestroyed && hasWindowFocus() && !hasActiveOverlayDialog()) {
+                val sinceTransition = SystemClock.uptimeMillis() - lastForegroundTransitionMs
+                val delayMs = if (sinceTransition in 0L..1800L) 80L else 2000L
+                scheduleInsetsRehide(delayMs)
+            }
+            result
+        }
+    }
+
+    internal fun reapplyImmersiveFullscreen(scheduleFollowUps: Boolean = true) {
+        if (isFinishing || isDestroyed) return
+        lastForegroundTransitionMs = SystemClock.uptimeMillis()
+        applyImmersiveFullscreen(scheduleFollowUps)
+    }
+
+    private fun applyImmersiveFullscreen(scheduleFollowUps: Boolean = false) {
+        if (isFinishing || isDestroyed) return
         val win = window ?: return
-        if (Build.VERSION.SDK_INT >= 28) {
-            val lp = win.attributes
-            if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
-                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                win.attributes = lp
+        SDLActivity.applyWindowFullscreenStyle(win, true)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            @Suppress("DEPRECATION")
+            val insets = win.decorView.rootWindowInsets
+            @Suppress("DEPRECATION")
+            val hasStaleInsets = insets != null && (
+                insets.systemWindowInsetTop > 0 ||
+                    insets.systemWindowInsetBottom > 0 ||
+                    insets.systemWindowInsetLeft > 0 ||
+                    insets.systemWindowInsetRight > 0
+                )
+            if (hasStaleInsets) {
+                @Suppress("DEPRECATION")
+                val flags = View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                @Suppress("DEPRECATION")
+                run {
+                    // Reset cached mSystemUiVisibility so Android 8-10 actually dispatches re-hide.
+                    win.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    win.decorView.systemUiVisibility = flags
+                }
             }
         }
-        @Suppress("DEPRECATION")
-        val flags = View.SYSTEM_UI_FLAG_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-        @Suppress("DEPRECATION")
-        run {
-            win.decorView.systemUiVisibility = flags
-            win.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
-            win.clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN)
+        findViewById<View>(android.R.id.content)?.let { content ->
+            if (content.paddingLeft != 0 || content.paddingTop != 0 || content.paddingRight != 0 || content.paddingBottom != 0) {
+                content.setPadding(0, 0, 0, 0)
+            }
         }
-        mFullscreenModeActive = true
+        mLayout?.let { layout ->
+            if (layout.paddingLeft != 0 || layout.paddingTop != 0 || layout.paddingRight != 0 || layout.paddingBottom != 0) {
+                layout.setPadding(0, 0, 0, 0)
+            }
+        }
+        if (scheduleFollowUps) {
+            mainHandler.removeCallbacks(fullscreenFollowUpRunnable)
+            mainHandler.post(fullscreenFollowUpRunnable)
+            mainHandler.postDelayed(fullscreenFollowUpRunnable, 150L)
+            mainHandler.postDelayed(fullscreenFollowUpRunnable, 450L)
+        }
     }
 
     private fun registerModernBackCallback() {
@@ -561,7 +662,7 @@ class ElfGameActivity : SDLActivity() {
         dialog.setOnDismissListener {
             if (exitConfirmDialog === dialog) exitConfirmDialog = null
             if (!exitRequested && !isFinishing && !isDestroyed) {
-                applyImmersiveFullscreen()
+                reapplyImmersiveFullscreen(scheduleFollowUps = true)
             }
         }
         dialog.setOnKeyListener { _, keyCode, event ->
@@ -595,8 +696,7 @@ class ElfGameActivity : SDLActivity() {
             return
         }
         dialog.window?.let { dlgWin ->
-            @Suppress("DEPRECATION")
-            dlgWin.decorView.systemUiVisibility = window.decorView.systemUiVisibility
+            SDLActivity.applyWindowFullscreenStyle(dlgWin, true)
             dlgWin.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         }
         card.animate()
@@ -609,7 +709,9 @@ class ElfGameActivity : SDLActivity() {
     }
 
     private fun attachOverlays() {
-        val root = window.decorView as? FrameLayout ?: return
+        val root = findViewById<FrameLayout>(android.R.id.content)
+            ?: (window.decorView as? FrameLayout)
+            ?: return
 
         val gp = VirtualGamepadView(this).apply {
             passthroughTargetProvider = { mSurface }
@@ -769,6 +871,10 @@ class ElfGameActivity : SDLActivity() {
             .setNegativeButton(R.string.cancel, null)
             .create()
         try {
+            dlg.setOnDismissListener {
+                if (gamepadConfigDialog === dlg) gamepadConfigDialog = null
+                reapplyImmersiveFullscreen(scheduleFollowUps = true)
+            }
             dlg.show()
             UiKit.tintAlertDialog(dlg, accent)
             gamepadConfigDialog = dlg

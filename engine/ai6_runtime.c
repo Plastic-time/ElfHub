@@ -413,6 +413,7 @@ Ai6Runtime *ai6_runtime_create(const char *game_dir, const char *save_dir,
     rt->choice_hover = -1;
     rt->area_hover = -1;
     rt->gallery_view_group = -1;
+    rt->cg_thumbs_page = -1;
     rt->ng_view_idx = -1;
     rt->bgm_playing_idx = -1;
 
@@ -554,6 +555,9 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
     ai6_image_free(&rt->title_btn1);
     ai6_image_free(&rt->title_btn2);
     ai6_image_free(&rt->gallery_img);
+    ai6_image_free(&rt->cg_parts);
+    ai6_image_free(&rt->cg_thumbs);
+    ai6_area_free(&rt->cg_area);
     free(rt->trans_mask);
     for (int i = 0; i < 4; i++) ai6_area_free(&rt->areas[i]);
     ai6_area_free(&rt->title_area[0]);
@@ -999,6 +1003,24 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         rt->gallery_page = 0;
         rt->gallery_view_group = -1;
         rt->gallery_view_var = 0;
+        rt->gallery_scroll_y = 0.0f;
+        rt->cg_thumbs_page = -1;
+        ai6_image_free(&rt->gallery_img);
+        ai6_image_free(&rt->cg_parts);
+        ai6_image_free(&rt->cg_thumbs);
+        if (rt->cg_area.count == 0) {
+            load_area_file(rt, &rt->cg_area, "cgmode.area");
+        }
+        {
+            uint8_t *raw = NULL; size_t sz = 0;
+            if (ai6_arc_read_name(&rt->layer_arc, rt_zip(rt), "cgmode_p.rmt", &raw, &sz) == 0) {
+                ai6_rmt_decode(raw, sz, &rt->cg_parts);
+                free(raw);
+            }
+            if (rt->cg_parts.bgra) {
+                ai6_runtime_load_rmt_to_layer(rt, 0, "omake.rmt");
+            }
+        }
         rt->mode = AI6_MODE_CG_GALLERY;
         break;
     case 31: /* CBGMMode */

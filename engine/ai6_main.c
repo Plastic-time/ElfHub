@@ -282,7 +282,7 @@ int main(int argc, char **argv) {
 
     Uint32 win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
 #ifdef __ANDROID__
-    win_flags |= SDL_WINDOW_FULLSCREEN;
+    win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 #endif
     SDL_Window *win = SDL_CreateWindow("ElfHub AI6WIN", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        AI6_SCREEN_W, AI6_SCREEN_H, win_flags);
@@ -377,7 +377,18 @@ int main(int argc, char **argv) {
             case SDL_APP_DIDENTERFOREGROUND:
                 atomic_store(&g_app_paused, 0);
                 if (rt->audio) ai6_audio_pause_all(rt->audio, 0);
+                SDL_RenderSetViewport(ren, NULL);
+                SDL_RenderSetClipRect(ren, NULL);
                 last_ticks = SDL_GetTicks();
+                break;
+            case SDL_WINDOWEVENT:
+                if (ev.window.event == SDL_WINDOWEVENT_RESIZED ||
+                    ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                    ev.window.event == SDL_WINDOWEVENT_RESTORED ||
+                    ev.window.event == SDL_WINDOWEVENT_EXPOSED) {
+                    SDL_RenderSetViewport(ren, NULL);
+                    SDL_RenderSetClipRect(ren, NULL);
+                }
                 break;
             case SDL_RENDER_DEVICE_RESET:
             case SDL_RENDER_TARGETS_RESET:
@@ -477,6 +488,10 @@ int main(int argc, char **argv) {
         if (ai6_runtime_tick(rt, dt) != 0) break;
 
         if (tex && !atomic_load(&g_app_paused) && rt->screen.bgra) {
+            if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) != 0 || out_w <= 0 || out_h <= 0) {
+                SDL_GetWindowSize(win, &out_w, &out_h);
+            }
+            compute_viewport(out_w, out_h, rt->screen_w, rt->screen_h, &vp);
             SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4);
             SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
             SDL_RenderClear(ren);

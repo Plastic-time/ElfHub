@@ -65,6 +65,10 @@ class ElfFloatingOverlay(
         val accent = gameAccent()
         return try {
             val dlg = builder.create()
+            dlg.setOnDismissListener {
+                trackedDialogs.remove(dlg)
+                activity.reapplyImmersiveFullscreen(scheduleFollowUps = true)
+            }
             dlg.show()
             UiKit.tintAlertDialog(dlg, accent)
             trackedDialogs.removeAll { !it.isShowing }
@@ -87,6 +91,20 @@ class ElfFloatingOverlay(
         val btn = buildFloatingButton()
         floatingBtn = btn
         container.addView(btn)
+
+        container.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            val target = floatingBtn ?: return@addOnLayoutChangeListener
+            val lp = target.layoutParams as? FrameLayout.LayoutParams ?: return@addOnLayoutChangeListener
+            val maxLeft = (v.width - target.width).coerceAtLeast(0)
+            val maxTop = (v.height - target.height).coerceAtLeast(0)
+            val clampedLeft = lp.leftMargin.coerceIn(0, maxLeft)
+            val clampedTop = lp.topMargin.coerceIn(0, maxTop)
+            if (clampedLeft != lp.leftMargin || clampedTop != lp.topMargin) {
+                lp.leftMargin = clampedLeft
+                lp.topMargin = clampedTop
+                target.layoutParams = lp
+            }
+        }
 
         parent.addView(
             container,

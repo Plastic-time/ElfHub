@@ -181,6 +181,11 @@ typedef struct {
     int gallery_view_group;
     int gallery_view_var;
     Ai6Image gallery_img;
+    float gallery_scroll_y;
+    Ai6Area cg_area;
+    Ai6Image cg_parts;
+    Ai6Image cg_thumbs;
+    int cg_thumbs_page;
     int ng_view_idx;
     int ng_view_layer;
     int bgm_playing_idx;

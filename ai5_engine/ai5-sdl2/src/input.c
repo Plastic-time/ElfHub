@@ -355,6 +355,8 @@ void handle_events(void)
 		}
 		if (e.type == SDL_APP_DIDENTERFOREGROUND) {
 			mixer_pause(false);
+			if (gfx.renderer)
+				SDL_RenderSetLogicalSize(gfx.renderer, gfx_view.w, gfx_view.h);
 			gfx_screen_dirty();
 			continue;
 		}
