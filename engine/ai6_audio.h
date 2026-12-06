@@ -4,7 +4,7 @@
 #include "ai6_arc.h"
 #include <stdint.h>
 
-#define AI6_SE_CHANNELS 4
+#define AI6_SE_CHANNELS 8
 
 typedef struct Ai6Audio Ai6Audio;
 
@@ -31,5 +31,6 @@ void ai6_audio_voice_stop(Ai6Audio *a);
 int  ai6_audio_voice_playing(Ai6Audio *a);
 
 void ai6_audio_pause_all(Ai6Audio *a, int paused);
+void ai6_audio_reap_stopped(Ai6Audio *a);
 
 #endif /* AI6_AUDIO_H */

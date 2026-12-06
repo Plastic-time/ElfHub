@@ -38,6 +38,7 @@ class LauncherActivity : ThemedActivity() {
         private const val STATE_SEARCH_QUERY = "STATE_SEARCH_QUERY"
         private const val STATE_ENGINE_FILTER = "STATE_ENGINE_FILTER"
         private const val STATE_ONBOARDING_LAUNCHED = "STATE_ONBOARDING_LAUNCHED"
+        private const val STATE_AVAILABLE_RELEASE = "STATE_AVAILABLE_RELEASE"
 
         private const val FILTER_ALL = 0
         private const val FILTER_INSTALLED = 1
@@ -50,6 +51,7 @@ class LauncherActivity : ThemedActivity() {
     private lateinit var searchInput: EditText
     private lateinit var searchEmpty: TextView
     private lateinit var activeInstallBanner: TextView
+    private lateinit var updateBanner: TextView
     private lateinit var fabImport: ImageButton
     private lateinit var chipAll: TextView
     private lateinit var chipInstalled: TextView
@@ -63,6 +65,8 @@ class LauncherActivity : ThemedActivity() {
     private lateinit var adapter: GameCardAdapter
     private var progressDialog: Dialog? = null
     private var onboardingLaunched = false
+    private var availableRelease: String? = null
+    private var backgroundUpdateCheckStarted = false
     private var storagePermissionPrompted = false
     @Volatile private var migratingStorage = false
     private val migrationCheckInProgress = AtomicBoolean(false)
@@ -86,6 +90,8 @@ class LauncherActivity : ThemedActivity() {
         title = getString(R.string.select_game_title)
 
         onboardingLaunched = savedInstanceState?.getBoolean(STATE_ONBOARDING_LAUNCHED) == true
+        availableRelease = savedInstanceState?.getString(STATE_AVAILABLE_RELEASE)
+            ?: AppUpdater.getAvailableRelease()?.tag
         activeFilter = savedInstanceState?.getInt(STATE_ENGINE_FILTER, FILTER_ALL) ?: FILTER_ALL
 
         listView = findViewById(R.id.list)
@@ -93,6 +99,7 @@ class LauncherActivity : ThemedActivity() {
         searchInput = findViewById(R.id.search_input)
         searchEmpty = findViewById(R.id.search_empty_view)
         activeInstallBanner = findViewById(R.id.active_install_banner)
+        updateBanner = findViewById(R.id.update_banner)
         fabImport = findViewById(R.id.fab_import_game)
         chipAll = findViewById(R.id.chip_filter_all)
         chipInstalled = findViewById(R.id.chip_filter_installed)
@@ -124,6 +131,7 @@ class LauncherActivity : ThemedActivity() {
         }
 
         activeInstallBanner.setOnClickListener { onActiveInstallBannerClick() }
+        updateBanner.setOnClickListener { onUpdateBannerClick() }
 
         findViewById<ImageButton>(R.id.btn_search_clear).setOnClickListener {
             if (searchInput.text.isNotEmpty()) {
@@ -158,6 +166,46 @@ class LauncherActivity : ThemedActivity() {
             onboardingLaunched = true
             @Suppress("DEPRECATION")
             startActivityForResult(Intent(this, OnboardingActivity::class.java), REQ_ONBOARDING)
+        } else if (savedInstanceState == null) {
+            maybeStartBackgroundUpdateCheck()
+        }
+        renderUpdateBanner()
+    }
+
+    private fun maybeStartBackgroundUpdateCheck() {
+        if (backgroundUpdateCheckStarted) return
+        if (!AppSettings.isOnboardingComplete(this)) return
+        if (!AppSettings.isUpdateCheckEnabled(this)) return
+        backgroundUpdateCheckStarted = true
+        AppUpdater.checkInBackground(this) { release ->
+            availableRelease = release.tag
+            renderUpdateBanner()
+        }
+    }
+
+    private fun onUpdateBannerClick() {
+        val tag = availableRelease ?: return
+        val cached = AppUpdater.getAvailableRelease()?.takeIf { it.tag.equals(tag, ignoreCase = true) }
+        if (cached != null) {
+            AppUpdater.showUpdateDialog(this, cached)
+        } else {
+            AppUpdater.checkManually(this) { release ->
+                availableRelease = release.tag
+                renderUpdateBanner()
+            }
+        }
+    }
+
+    private fun renderUpdateBanner() {
+        if (!AppSettings.isUpdateCheckEnabled(this)) {
+            availableRelease = null
+        } else if (availableRelease == null) {
+            availableRelease = AppUpdater.getAvailableRelease()?.tag
+        }
+        val tag = availableRelease
+        updateBanner.visibility = if (tag == null) View.GONE else View.VISIBLE
+        if (tag != null) {
+            updateBanner.text = getString(R.string.update_available_message, tag)
         }
     }
 
@@ -171,6 +219,7 @@ class LauncherActivity : ThemedActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_ONBOARDING_LAUNCHED, onboardingLaunched)
+        outState.putString(STATE_AVAILABLE_RELEASE, availableRelease)
         outState.putInt(STATE_ENGINE_FILTER, activeFilter)
         outState.putBoolean(STATE_SEARCH_VISIBLE, ::searchBar.isInitialized && searchBar.visibility == View.VISIBLE)
         outState.putString(STATE_SEARCH_QUERY, if (::searchInput.isInitialized) searchInput.text?.toString().orEmpty() else "")
@@ -187,8 +236,11 @@ class LauncherActivity : ThemedActivity() {
         }
         reloadGames()
         renderInstallState(InstallManager.state)
+        maybeStartBackgroundUpdateCheck()
+        renderUpdateBanner()
         checkPublicStorageState()
         ErrorReportKit.checkAndShowPendingCrash(this)
+        AppUpdater.resumePendingInstall(this)
     }
 
     private fun checkPublicStorageState() {

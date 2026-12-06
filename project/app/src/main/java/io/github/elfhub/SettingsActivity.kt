@@ -128,6 +128,10 @@ class SettingsActivity : ThemedActivity() {
             .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_gamepad, accent))
         findViewById<ImageView>(R.id.icon_settings_online)
             .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_cloud_download, accent))
+        findViewById<ImageView>(R.id.icon_settings_updates)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_download, accent))
+        findViewById<ImageView>(R.id.icon_settings_check_update_now)
+            .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_refresh, accent))
         findViewById<ImageView>(R.id.icon_settings_download_concurrency)
             .setImageDrawable(UiKit.tonalIcon(this, R.drawable.ic_download_concurrency, accent))
         findViewById<ImageView>(R.id.icon_settings_storage)
@@ -137,6 +141,7 @@ class SettingsActivity : ThemedActivity() {
 
         UiKit.tintSwitch(findViewById(R.id.switch_floating_menu), accent)
         UiKit.tintSwitch(findViewById(R.id.switch_online_install), accent)
+        UiKit.tintSwitch(findViewById(R.id.switch_updates), accent)
 
         val btnQqGroup = findViewById<Button>(R.id.btn_settings_qq_group)
         val btnErrorLogs = findViewById<Button>(R.id.btn_settings_error_logs)
@@ -163,6 +168,20 @@ class SettingsActivity : ThemedActivity() {
             startActivity(Intent(this, GamepadSettingsActivity::class.java))
         }
         findViewById<View>(R.id.row_settings_online_install).setOnClickListener { onOnlineInstallClicked() }
+        findViewById<View>(R.id.row_settings_updates).setOnClickListener {
+            AppSettings.setUpdateCheckEnabled(this, !AppSettings.isUpdateCheckEnabled(this))
+            refreshSettingsUi()
+        }
+        findViewById<View>(R.id.row_settings_check_update_now).setOnClickListener {
+            val cached = AppUpdater.getAvailableRelease()
+            if (cached != null) {
+                AppUpdater.showUpdateDialog(this, cached)
+            } else {
+                AppUpdater.checkManually(this) {
+                    refreshUpdateNowLabel()
+                }
+            }
+        }
         findViewById<View>(R.id.row_settings_download_concurrency).setOnClickListener { showDownloadConcurrencyDialog() }
         findViewById<View>(R.id.row_settings_storage).setOnClickListener { showStorageLocationDialog() }
         findViewById<View>(R.id.row_settings_clear_cache).setOnClickListener { onClearCacheClicked() }
@@ -177,6 +196,7 @@ class SettingsActivity : ThemedActivity() {
         super.onResume()
         refreshSettingsUi()
         maybeMigrateToPublicStorage()
+        AppUpdater.resumePendingInstall(this)
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -367,6 +387,9 @@ class SettingsActivity : ThemedActivity() {
             AppSettings.isFloatingMenuEnabled(this)
         findViewById<Switch>(R.id.switch_online_install).isChecked =
             AppSettings.isOnlineInstallEnabled(this)
+        findViewById<Switch>(R.id.switch_updates).isChecked =
+            AppSettings.isUpdateCheckEnabled(this)
+        refreshUpdateNowLabel()
         findViewById<TextView>(R.id.value_settings_download_concurrency).text =
             downloadConcurrencyLabel(AppSettings.getDownloadConcurrency(this))
 
@@ -416,6 +439,18 @@ class SettingsActivity : ThemedActivity() {
         )
     }
 
+    private fun refreshUpdateNowLabel() {
+        val tv = findViewById<TextView>(R.id.value_settings_check_update_now) ?: return
+        val cached = AppUpdater.getAvailableRelease()
+        if (cached != null) {
+            tv.text = "${BuildConfig.VERSION_NAME} → ${cached.tag}"
+            tv.setTextColor(UiKit.primaryColor(this))
+        } else {
+            tv.text = BuildConfig.VERSION_NAME
+            tv.setTextColor(getColor(R.color.ui_text_secondary))
+        }
+    }
+
     private fun refreshCacheSizeAsync() {
         val appCtx = applicationContext
         ioExecutor.execute {
@@ -430,7 +465,7 @@ class SettingsActivity : ThemedActivity() {
 
     private fun onClearCacheClicked() {
         if (clearingCache) return
-        if (InstallManager.isInstalling()) {
+        if (InstallManager.isInstalling() || AppUpdater.isDownloadActive()) {
             Toast.makeText(this, R.string.settings_clear_cache_busy_toast, Toast.LENGTH_SHORT).show()
             return
         }
@@ -507,7 +542,7 @@ class SettingsActivity : ThemedActivity() {
     }
 
     private fun performClearCache(includeResumable: Boolean, expectedBytes: Long, includeRoutine: Boolean = true) {
-        if (clearingCache || InstallManager.isInstalling()) return
+        if (clearingCache || InstallManager.isInstalling() || AppUpdater.isDownloadActive()) return
         clearingCache = true
         val appCtx = applicationContext
         ioExecutor.execute {
@@ -548,6 +583,10 @@ class SettingsActivity : ThemedActivity() {
                         out.add(rep)
                     }
                 }
+            } else if (child.isDirectory && child.name == UpdateApkProvider.UPDATES_DIR_NAME &&
+                (AppUpdater.isDownloadActive() || AppUpdater.hasPendingInstall())
+            ) {
+                continue
             } else {
                 out.add(child)
             }

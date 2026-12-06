@@ -97,7 +97,12 @@ int ai6_vm_push_int(Ai6Vm *v, int32_t n) { return ai6_vm_push(v, ai6_val_int(n))
 int ai6_vm_push_str(Ai6Vm *v, const char *s) { return ai6_vm_push(v, ai6_val_str(s)); }
 
 int ai6_vm_pop(Ai6Vm *v, Ai6Value *out) {
-    if (v->sp == 0) return vm_fail(v, "stack underflow");
+    if (v->sp == 0) {
+        /* Match AI6WIN.exe (0x472f60): empty-stack pop returns default 0 instead of crashing
+         * (e.g., original Biniku area4.mes @0x5897 has a missing RHS constant before EQ/AND). */
+        *out = ai6_val_int(0);
+        return 0;
+    }
     *out = v->stack[--v->sp];
     v->stack[v->sp].str = NULL;
     v->stack[v->sp].number = 0;
@@ -281,8 +286,13 @@ static void return_frame(Ai6Vm *v) {
 int ai6_vm_list_clear(Ai6Vm *v, int32_t group_id) {
     unsigned i = 0;
     while (i < v->list_count && v->lists[i].id != group_id) i++;
-    if (i == AI6_VM_MAX_LISTS) return vm_fail(v, "list group limit");
-    if (i == v->list_count) v->list_count++;
+    if (i == AI6_VM_MAX_LISTS) {
+        /* Evict oldest list group instead of failing long sessions with >64 distinct choice IDs */
+        memmove(&v->lists[0], &v->lists[1], (AI6_VM_MAX_LISTS - 1u) * sizeof(Ai6ListGroup));
+        i = AI6_VM_MAX_LISTS - 1u;
+    } else if (i == v->list_count) {
+        v->list_count++;
+    }
     v->lists[i].id = group_id;
     v->lists[i].count = 0;
     v->current_list = (int)i;
@@ -334,8 +344,8 @@ static int exec_binary(Ai6Vm *v, unsigned op) {
     case 0x35: r = (int32_t)((uint32_t)x - (uint32_t)y); break;
     case 0x36: r = (int32_t)((uint32_t)x * (uint32_t)y); break;
     case 0x37: case 0x38:
-        if (y == 0) return vm_fail(v, "div by zero");
-        if (x == INT32_MIN && y == -1) r = (op == 0x37) ? INT32_MIN : 0;
+        if (y == 0) r = 0;
+        else if (x == INT32_MIN && y == -1) r = (op == 0x37) ? INT32_MIN : 0;
         else r = (op == 0x37) ? (x / y) : (x % y);
         break;
     case 0x3a: r = (x && y) ? 1 : 0; break;
@@ -375,8 +385,14 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
 
         switch (op) {
         case 0x00:
+            /* Match AI6WIN.exe (0x47291d): op 0x00 ends the current script (returning to caller
+             * if called via SC 22 sub 1/2, or ending the top-level script cleanly without leaking
+             * any preceding PUSH -1 onto the VM stack). */
             if (v->script_depth) return_script(v);
-            else v->status = AI6_VM_YIELD;
+            else {
+                clear_stack(v);
+                v->status = AI6_VM_DONE;
+            }
             break;
         case 0x01:
             return_frame(v);
@@ -433,7 +449,7 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             if (ai6_vm_pop_int(v, &idx) != 0) break;
             unsigned base_depth = v->script_depth ? v->scripts[v->script_depth - 1].depth : 0;
             if (v->depth == base_depth || idx < 0 || (unsigned)idx >= v->frames[v->depth - 1].argc) {
-                vm_fail(v, "arg index OOB");
+                ai6_vm_push_int(v, 0);
                 break;
             }
             ai6_vm_push(v, ai6_val_dup(&v->frames[v->depth - 1].args[idx]));
@@ -541,7 +557,7 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             if (ai6_vm_pop_int(v, &idx) != 0) break;
             if (idx < 0 || idx >= AI6_VM_MAX_FUNCS || !v->functions[idx].valid) { vm_fail(v, "unknown lib func"); break; }
             Ai6LibFunc *fn = &v->functions[idx];
-            if (v->depth >= AI6_VM_MAX_FRAMES || v->sp < fn->argc) { vm_fail(v, "call frame error"); break; }
+            if (v->depth >= AI6_VM_MAX_FRAMES) { vm_fail(v, "call frame overflow"); break; }
             Ai6CallFrame *f = &v->frames[v->depth++];
             f->module = v->module;
             f->ip = v->ip;

@@ -294,7 +294,7 @@ static void chan_set(Ai6Audio *a, AudioChannel *ch, int16_t *pcm, size_t frames,
         return;
     }
     lock_audio(a);
-    free(ch->pcm);
+    int16_t *old = ch->pcm;
     ch->pcm = pcm;
     ch->frames = frames;
     ch->pos = 0;
@@ -303,13 +303,51 @@ static void chan_set(Ai6Audio *a, AudioChannel *ch, int16_t *pcm, size_t frames,
     ch->fade_vol = 1.0f;
     ch->fade_step = 0.0f;
     unlock_audio(a);
+    /* Free outside audio mutex so real-time callback thread is never blocked on munmap/free */
+    free(old);
 }
 
 static void chan_stop(Ai6Audio *a, AudioChannel *ch) {
+    int16_t *old = NULL;
     lock_audio(a);
     atomic_store(&ch->playing, 0);
     ch->fade_step = 0.0f;
+    old = ch->pcm;
+    ch->pcm = NULL;
+    ch->frames = 0;
+    ch->pos = 0;
+    ch->loop = 0;
     unlock_audio(a);
+    free(old);
+}
+
+void ai6_audio_reap_stopped(Ai6Audio *a) {
+    if (!a) return;
+    int16_t *to_free[AI6_SE_CHANNELS + 2];
+    int n = 0;
+    lock_audio(a);
+    if (!atomic_load(&a->bgm.playing) && a->bgm.pcm) {
+        to_free[n++] = a->bgm.pcm;
+        a->bgm.pcm = NULL;
+        a->bgm.frames = 0;
+        a->bgm.pos = 0;
+    }
+    for (int i = 0; i < AI6_SE_CHANNELS; i++) {
+        if (!atomic_load(&a->se[i].playing) && a->se[i].pcm) {
+            to_free[n++] = a->se[i].pcm;
+            a->se[i].pcm = NULL;
+            a->se[i].frames = 0;
+            a->se[i].pos = 0;
+        }
+    }
+    if (!atomic_load(&a->voice.playing) && a->voice.pcm) {
+        to_free[n++] = a->voice.pcm;
+        a->voice.pcm = NULL;
+        a->voice.frames = 0;
+        a->voice.pos = 0;
+    }
+    unlock_audio(a);
+    for (int i = 0; i < n; i++) free(to_free[i]);
 }
 
 static void chan_fade(Ai6Audio *a, AudioChannel *ch, int frames_60hz) {
@@ -413,6 +451,8 @@ static int play_from_arc(Ai6Audio *a, Ai6Archive *arc, AudioChannel *ch, const c
         chan_set(a, ch, NULL, 0, 0);
         return 0;
     }
+    /* Release old channel PCM before loading/decoding large WAV/OGG to prevent 2-3x RAM spikes */
+    chan_stop(a, ch);
     uint8_t *raw = NULL;
     size_t sz = 0;
     if (read_audio_with_fallback(arc, a->zip_overlay, name, &raw, &sz) != 0) return -1;

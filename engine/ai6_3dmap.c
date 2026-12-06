@@ -395,14 +395,16 @@ static void raster_tri(Ai6Image *dst, float *zbuf, const ClipVert *p0, const Cli
     if (area < 0.0f) { v1 = p2; v2 = p1; area = -area; }
     float inv_area = 1.0f / area;
 
-    int minx = (int)floorf(fminf(v0->x, fminf(v1->x, v2->x)));
-    int maxx = (int)ceilf(fmaxf(v0->x, fmaxf(v1->x, v2->x)));
-    int miny = (int)floorf(fminf(v0->y, fminf(v1->y, v2->y)));
-    int maxy = (int)ceilf(fmaxf(v0->y, fmaxf(v1->y, v2->y)));
-    if (minx < 0) minx = 0;
-    if (miny < 0) miny = 0;
-    if (maxx >= W) maxx = W - 1;
-    if (maxy >= H) maxy = H - 1;
+    float fminx = fminf(v0->x, fminf(v1->x, v2->x));
+    float fmaxx = fmaxf(v0->x, fmaxf(v1->x, v2->x));
+    float fminy = fminf(v0->y, fminf(v1->y, v2->y));
+    float fmaxy = fmaxf(v0->y, fmaxf(v1->y, v2->y));
+    if (!isfinite(fminx) || !isfinite(fmaxx) || !isfinite(fminy) || !isfinite(fmaxy)) return;
+    if (fmaxx < 0.0f || fmaxy < 0.0f || fminx >= (float)W || fminy >= (float)H) return;
+    int minx = (fminx <= 0.0f) ? 0 : (int)floorf(fminx);
+    int maxx = (fmaxx >= (float)(W - 1)) ? (W - 1) : (int)ceilf(fmaxx);
+    int miny = (fminy <= 0.0f) ? 0 : (int)floorf(fminy);
+    int maxy = (fmaxy >= (float)(H - 1)) ? (H - 1) : (int)ceilf(fmaxy);
     if (minx > maxx || miny > maxy) return;
 
     float dx12 = v2->x - v1->x, dy12 = v2->y - v1->y;
@@ -449,13 +451,13 @@ static void raster_tri(Ai6Image *dst, float *zbuf, const ClipVert *p0, const Cli
                 if (ty < 0) ty = 0; else if (ty >= th) ty = th - 1;
                 const uint8_t *sp = tpx + ((size_t)ty * (size_t)tw + (size_t)tx) * 4u;
                 if (sp[3] < 64) continue; /* alpha-test cutout (railing/foliage) */
-                cb = (uint8_t)fminf(255.0f, sp[0] * mb * sh);
-                cg = (uint8_t)fminf(255.0f, sp[1] * mg * sh);
-                cr = (uint8_t)fminf(255.0f, sp[2] * mr * sh);
+                cb = (uint8_t)fmaxf(0.0f, fminf(255.0f, sp[0] * mb * sh));
+                cg = (uint8_t)fmaxf(0.0f, fminf(255.0f, sp[1] * mg * sh));
+                cr = (uint8_t)fmaxf(0.0f, fminf(255.0f, sp[2] * mr * sh));
             } else {
-                cb = (uint8_t)fminf(255.0f, 200.0f * mb * sh);
-                cg = (uint8_t)fminf(255.0f, 200.0f * mg * sh);
-                cr = (uint8_t)fminf(255.0f, 200.0f * mr * sh);
+                cb = (uint8_t)fmaxf(0.0f, fminf(255.0f, 200.0f * mb * sh));
+                cg = (uint8_t)fmaxf(0.0f, fminf(255.0f, 200.0f * mg * sh));
+                cr = (uint8_t)fmaxf(0.0f, fminf(255.0f, 200.0f * mr * sh));
             }
 
             zbuf[idx] = inv_z;

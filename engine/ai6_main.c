@@ -70,12 +70,17 @@ typedef struct {
 
 #ifndef _WIN32
 static pthread_mutex_t g_cmd_mtx = PTHREAD_MUTEX_INITIALIZER;
-static int  cmd_lock(void)   { pthread_mutex_lock(&g_cmd_mtx); return 1; }
-static void cmd_unlock(void) { pthread_mutex_unlock(&g_cmd_mtx); }
+static pthread_mutex_t g_render_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int  cmd_lock(void)      { pthread_mutex_lock(&g_cmd_mtx); return 1; }
+static void cmd_unlock(void)    { pthread_mutex_unlock(&g_cmd_mtx); }
+static void render_lock(void)   { pthread_mutex_lock(&g_render_mtx); }
+static void render_unlock(void) { pthread_mutex_unlock(&g_render_mtx); }
 #else
 static SDL_mutex *g_cmd_mtx = NULL;
-static int  cmd_lock(void)   { if (!g_cmd_mtx) return 0; SDL_LockMutex(g_cmd_mtx); return 1; }
-static void cmd_unlock(void) { if (g_cmd_mtx) SDL_UnlockMutex(g_cmd_mtx); }
+static int  cmd_lock(void)      { if (!g_cmd_mtx) return 0; SDL_LockMutex(g_cmd_mtx); return 1; }
+static void cmd_unlock(void)    { if (g_cmd_mtx) SDL_UnlockMutex(g_cmd_mtx); }
+static void render_lock(void)   {}
+static void render_unlock(void) {}
 #endif
 
 static EngineCmd   g_cmds[64];
@@ -127,6 +132,9 @@ static int SDLCALL app_event_watch(void *userdata, SDL_Event *ev) {
     case SDL_APP_WILLENTERBACKGROUND:
     case SDL_APP_DIDENTERBACKGROUND:
         atomic_store(&g_app_paused, 1);
+        /* Wait for any in-flight SDL_RenderPresent on the SDL thread before Android destroys the EGL surface */
+        render_lock();
+        render_unlock();
         break;
     case SDL_APP_DIDENTERFOREGROUND:
         atomic_store(&g_app_paused, 0);
@@ -487,17 +495,26 @@ int main(int argc, char **argv) {
 
         if (ai6_runtime_tick(rt, dt) != 0) break;
 
+        render_lock();
         if (tex && !atomic_load(&g_app_paused) && rt->screen.bgra) {
             if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) != 0 || out_w <= 0 || out_h <= 0) {
                 SDL_GetWindowSize(win, &out_w, &out_h);
             }
             compute_viewport(out_w, out_h, rt->screen_w, rt->screen_h, &vp);
-            SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4);
-            SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-            SDL_RenderClear(ren);
-            SDL_RenderCopy(ren, tex, NULL, &vp);
-            SDL_RenderPresent(ren);
+            if (SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4) != 0) {
+                SDL_DestroyTexture(tex);
+                tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+                                        rt->screen_w, rt->screen_h);
+                if (tex) SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4);
+            }
+            if (tex) {
+                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+                SDL_RenderClear(ren);
+                SDL_RenderCopy(ren, tex, NULL, &vp);
+                SDL_RenderPresent(ren);
+            }
         }
+        render_unlock();
 
         Uint32 frame_ms = SDL_GetTicks() - now;
         if (frame_ms < 16) SDL_Delay(16 - frame_ms);

@@ -37,6 +37,7 @@ object AppSettings {
     private const val KEY_ONBOARDING_COMPLETE = "onboarding_complete"
     private const val KEY_PUBLIC_STORAGE = "public_storage"
     private const val KEY_ONLINE_INSTALL = "online_install_enabled"
+    private const val KEY_UPDATE_CHECK_ENABLED = "update_check_enabled"
     private const val KEY_DOWNLOAD_CONCURRENCY = "download_concurrency"
     private const val KEY_BASE_SIZE_PREFIX = "base_size_"
     private const val KEY_ONLINE_CATALOG_JSON = "online_catalog_json"
@@ -394,6 +395,13 @@ object AppSettings {
 
     fun setOnlineInstallEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_ONLINE_INSTALL, enabled).apply()
+    }
+
+    fun isUpdateCheckEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_UPDATE_CHECK_ENABLED, true)
+
+    fun setUpdateCheckEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_UPDATE_CHECK_ENABLED, enabled).apply()
     }
 
     fun normalizeDownloadConcurrency(raw: Int): Int =

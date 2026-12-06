@@ -1108,19 +1108,19 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         }
         break;
     }
-    case 2: { /* Screen shake / scroll offset */
+    case 2: { /* Screen shake / scroll offset (AI6WIN.exe 0x444860: a==0 pops 2, a==1 pops 3, else pops 1) */
         int a = pop_i(v);
-        int b = pop_i(v);
-        /* Some calls push 3 args (see floor01y: [-15, 0, 1, 2, 31]), pop extra if >0 */
-        if (a == 1 || a == 2) {
+        if (a == 0) {
+            int b = pop_i(v);
+            rt->shake_x = b;
+            rt->shake_y = 0;
+            rt->shake_frames = b ? 8 : 0;
+        } else if (a == 1) {
+            int b = pop_i(v);
             int c = pop_i(v);
             rt->shake_x = c;
             rt->shake_y = b;
-            rt->shake_frames = 12;
-        } else {
-            rt->shake_x = b;
-            rt->shake_y = a;
-            rt->shake_frames = (a || b) ? 8 : 0;
+            rt->shake_frames = (b || c) ? 12 : 0;
         }
         break;
     }
@@ -1510,7 +1510,7 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         break;
     }
     case 15: { /* CFuncMusic (BGM) */
-        if (sub == 0) { (void)pop_i(v); }
+        if (sub == 0 || sub == 6) { (void)pop_i(v); }
         else if (sub == 1 || sub == 5) {
             char fn[128]; pop_s(v, fn, sizeof(fn));
             int ch = pop_i(v); (void)ch;
@@ -1522,7 +1522,7 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         break;
     }
     case 16: { /* CFuncEffectEx (SE) */
-        if (sub == 0) { (void)pop_i(v); }
+        if (sub == 0 || sub == 6) { (void)pop_i(v); }
         else if (sub == 1 || sub == 5) {
             char fn[128]; pop_s(v, fn, sizeof(fn));
             int ch = pop_i(v);
@@ -1533,13 +1533,14 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         break;
     }
     case 17: { /* CFuncVoice */
-        if (sub == 0) { (void)pop_i(v); }
+        if (sub == 0 || sub == 6) { (void)pop_i(v); }
         else if (sub == 1 || sub == 5) {
             char fn[128]; pop_s(v, fn, sizeof(fn));
             (void)pop_i(v);
             snprintf(rt->cur_voice, sizeof(rt->cur_voice), "%.63s", fn);
             ai6_audio_voice_play(rt->audio, fn);
         } else if (sub == 2) { (void)pop_i(v); ai6_audio_voice_stop(rt->audio); }
+        else if (sub == 3 || sub == 4) { (void)pop_i(v); (void)pop_i(v); ai6_audio_voice_stop(rt->audio); }
         else if (sub == 7) { (void)pop_i(v); ai6_vm_push_int(v, ai6_audio_voice_playing(rt->audio)); }
         break;
     }
@@ -1714,7 +1715,7 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             break;
         }
         case 1: ai6_movie_stop(&rt->movie); break;
-        case 2: ai6_movie_stop(&rt->movie); break;
+        case 2: ai6_vm_push_int(v, rt->movie.active ? 1 : 0); break; /* AI6WIN.exe 0x44c350: pops 0, pushes 1 */
         case 3: { /* Play movie: 5 args (top: name_or_entry, a1, a2, a3, a4) */
             Ai6Value v0;
             char fn[128] = "";
@@ -1985,7 +1986,12 @@ int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
             Ai6Image mf = { 0, 0, rt->movie.width, rt->movie.height, rt->movie.bgra };
             ai6_image_blit(&rt->layers[0], 0, 0, &mf, 0, 0, mf.w, mf.h, 0, 255);
             rt->frame_dirty = 1;
+        } else if (mrc == 2) {
+            ai6_movie_stop(&rt->movie);
         }
+    }
+    if (rt->audio && (rt->tick_ms / 500u) != ((rt->tick_ms - dt_ms) / 500u)) {
+        ai6_audio_reap_stopped(rt->audio);
     }
     if (rt->ax.data) {
         rt->ax.accum_ms += dt_ms;
