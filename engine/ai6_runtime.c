@@ -1935,8 +1935,8 @@ static void handle_3dmap_cmd(Ai6Runtime *rt) {
         rt->frame_dirty = 1;
         break;
     }
-    case 2: { /* Render current 3D view into layer 0/1 */
-        render_3dmap_to_layers(rt);
+    case 2: { /* Unload / release 3D map (called before cmd 0 Load3DM and in DEFLIB 26 cleanup) */
+        ai6_3dmap_unload(&rt->map3d);
         break;
     }
     case 3: { /* SetPos(tx, tz, dir) — popped top->bottom: tx, tz, dir */
@@ -2018,7 +2018,10 @@ static void handle_3dmap_cmd(Ai6Runtime *rt) {
     case 14: { (void)pop_i(v); break; }
     case 15: break;
     case 16: { int vis = pop_i(v); rt->map3d.show_minimap = vis; break; }
-    case 17: { ai6_3dmap_unload(&rt->map3d); break; }
+    case 17: { /* Re-enable / render current 3D map into layer 0/1 (called when exiting 2D rooms) */
+        render_3dmap_to_layers(rt);
+        break;
+    }
     case 18: break;
     case 19: { (void)pop_i(v); break; }
     case 20: { (void)pop_i(v); break; }
@@ -2518,9 +2521,9 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             }
             break;
         }
-        case 3: case 4: case 8: { /* Blit (AI6WIN pop order): dx, dy, w, h, dst_layer, sx, sy, src_layer, key_or_alpha */
-            int dx = pop_i(v), dy = pop_i(v), sw = pop_i(v), sh = pop_i(v);
-            int dst = pop_i(v), sx = pop_i(v), sy = pop_i(v), src = pop_i(v), key = pop_i(v);
+        case 3: case 4: case 8: { /* Blit: push dst, src, dy, dx, key_or_alpha, sh, sw, sy, sx */
+            int sx = pop_i(v), sy = pop_i(v), sw = pop_i(v), sh = pop_i(v);
+            int key = pop_i(v), dx = pop_i(v), dy = pop_i(v), src = pop_i(v), dst = pop_i(v);
             if (dst == -1) dst = 1;
             if (src == -1) src = 1;
             if (src >= 0 && src < AI6_MAX_LAYERS && dst >= 0 && dst < AI6_MAX_LAYERS &&
@@ -2532,14 +2535,13 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             }
             break;
         }
-        case 5: { /* Blit (AI6WIN pop order, 8 args): dx, dy, w, h, dst_layer, sx, sy, src_layer */
-            int dx = pop_i(v), dy = pop_i(v), sw = pop_i(v), sh = pop_i(v);
-            int dst = pop_i(v), sx = pop_i(v), sy = pop_i(v), src = pop_i(v);
-            if (dst == -1) dst = 1;
+        case 5: { /* Blit layer -> layer 1 (8 args: push src, dy, dx, key, sh, sw, sy, sx) */
+            int sx = pop_i(v), sy = pop_i(v), sw = pop_i(v), sh = pop_i(v);
+            int key = pop_i(v), dx = pop_i(v), dy = pop_i(v), src = pop_i(v);
             if (src == -1) src = 1;
-            if (src >= 0 && src < AI6_MAX_LAYERS && dst >= 0 && dst < AI6_MAX_LAYERS &&
-                rt->layers[src].bgra && rt->layers[dst].bgra) {
-                ai6_image_blit(&rt->layers[dst], dx, dy, &rt->layers[src], sx, sy, sw, sh, 1, 255);
+            if (src >= 0 && src < AI6_MAX_LAYERS && rt->layers[src].bgra && rt->layers[1].bgra) {
+                uint8_t op = (key > 0 && key <= 255) ? (uint8_t)key : 255;
+                ai6_image_blit(&rt->layers[1], dx, dy, &rt->layers[src], sx, sy, sw, sh, 1, op);
                 rt->frame_dirty = 1;
             }
             break;
@@ -2942,8 +2944,14 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             float dur = (steps > 0) ? (float)steps / 60.0f : 0.25f;
             if (dur > 1.5f) dur = 1.5f;
             if (sub == 3) {
-                ai6_image_blit(&rt->layers[1], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+                if (rt->map3d.loaded) {
+                    ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
+                } else if (rt->layers[2].bgra) {
+                    ai6_image_blit(&rt->layers[1], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+                }
             }
+            rt->fade_visible = 0;
+            rt->fade_alpha = 0.0f;
             start_transition(rt, 0, dur);
         }
         break;

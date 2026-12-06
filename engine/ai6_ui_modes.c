@@ -564,13 +564,16 @@ static void update_draw_3dmap(Ai6Runtime *rt, float dt_sec) {
     ai6_3dmap_step_anim(&rt->map3d, dt_sec);
     int W = rt->screen.w, H = rt->screen.h;
 
-    /* Subtle on-screen touch zone hints */
-    int hh = 48, hw = 176;
+    /* Subtle on-screen touch zone hints centered in the bottom-back zone (200..600, 450..599)
+     * so tapping directly on "点击下方后退" reliably triggers Backward instead of Left-turn! */
+    int hh = 44, hw = 280;
     if (hw > W - 32) hw = W - 32;
-    int hx = 16, hy = H - hh - 16;
-    ai6_ui_draw_rect(&rt->screen, hx, hy, hw, hh, 12, 14, 22, 165);
-    draw_str_utf8(rt, hx + 8, hy + 8,  hw - 16, 14, "点击中央前进 / 两侧转向", 220, 225, 238);
-    draw_str_utf8(rt, hx + 8, hy + 28, hw - 16, 14, "点击下方后退 / 右键菜单", 180, 190, 210);
+    int hx = (W - hw) / 2, hy = H - hh - 10;
+    if (rt->map3d.loaded) {
+        ai6_ui_draw_rect(&rt->screen, hx, hy, hw, hh, 12, 14, 22, 155);
+        draw_str_utf8(rt, hx + 14, hy + 6,  hw - 28, 13, "点击中央前进 · 两侧转向", 220, 225, 238);
+        draw_str_utf8(rt, hx + 14, hy + 24, hw - 28, 13, "点击下方后退 · 双指菜单", 180, 190, 210);
+    }
 
     int action = -1;
     if (rt->key_up) action = 0;
@@ -592,6 +595,15 @@ static void update_draw_3dmap(Ai6Runtime *rt, float dt_sec) {
             else if (rt->mouse_y >= (H * 3) / 4) action = 1;
             else action = 0;
         }
+    }
+
+    if (!rt->map3d.loaded) {
+        /* Defensive escape if a corrupted legacy save entered 3D mode with no map loaded */
+        if (action == 1 || rt->mouse_rclicked || rt->key_cancel) {
+            ai6_vm_push_int(rt->vm, -1);
+            rt->mode = AI6_MODE_RUNNING;
+        }
+        return;
     }
 
     if (action >= 0) {
