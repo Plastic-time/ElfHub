@@ -139,13 +139,17 @@ void ai5_encoding_probe_buffer(const uint8_t *data, size_t len)
 	 */
 	size_t i = 0;
 	while (i < len) {
-		if (data[i] < 0x80) {
+		if (data[i] < 0x80 || data[i] == 0xFF) {
 			i++;
 			continue;
 		}
 		size_t start = i;
 		while (i < len && data[i] >= 0x40 && data[i] != 0x7F && data[i] != 0xFF)
 			i++;
+		if (i == start) {
+			i++;
+			continue;
+		}
 		size_t run_len = i - start;
 		if (run_len < 4)
 			continue;

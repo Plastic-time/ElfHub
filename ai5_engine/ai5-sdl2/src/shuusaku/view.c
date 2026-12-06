@@ -391,7 +391,8 @@ static void _load_image(const char *name, unsigned i)
 	}
 
 	gfx_draw_cg(i, cg);
-	memcpy(memory.palette + 10 * 4, cg->palette + 10 * 4, 236 * 4);
+	if (cg->palette)
+		memcpy(memory.palette + 10 * 4, cg->palette + 10 * 4, 236 * 4);
 	cg_free(cg);
 }
 

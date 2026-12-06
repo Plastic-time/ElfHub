@@ -72,10 +72,16 @@ struct config {
 	struct { bool bg_type; } graphics;
 
 	// [MES]
-	struct { bool mes_type; } mes;
+	struct {
+		bool mes_type;
+		bool mes_type_set;
+	} mes;
 
 	// [DATA]
-	struct { bool data_type; } data;
+	struct {
+		bool data_type;
+		bool data_type_set;
+	} data;
 
 	// [MONITOR]
 	struct { int screen; } monitor;

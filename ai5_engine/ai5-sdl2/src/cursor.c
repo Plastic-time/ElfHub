@@ -360,21 +360,30 @@ bool read_resource_data(struct buffer *b, struct resource *node)
 	return true;
 }
 
-bool read_resource_table(struct buffer *b, struct resource *node, uint32_t res_base)
+void _free_resources(struct resource *res);
+
+bool read_resource_table(struct buffer *b, struct resource *node, uint32_t res_base, int depth)
 {
+	if (depth > 8)
+		return false;
 	uint16_t nr_named, nr_id;
 	struct res_dir_entry *entry = NULL;
 	if (!read_res_dir_table(b, &entry, &nr_named, &nr_id))
 		goto error;
 
 	node->nr_children = nr_named + nr_id;
+	if (node->nr_children > 4096)
+		goto error;
 	node->children = xcalloc(node->nr_children, sizeof(struct resource));
 
 	for (unsigned i = 0; i < node->nr_children; i++) {
 		node->children[i].id = entry[i].id;
-		buffer_seek(b, res_base + (entry[i].off & 0x7fffffff));
+		size_t target = (size_t)res_base + (entry[i].off & 0x7fffffff);
+		if (target >= b->size)
+			goto error;
+		buffer_seek(b, target);
 		if (entry[i].off & 0x80000000) {
-			if (!read_resource_table(b, &node->children[i], res_base))
+			if (!read_resource_table(b, &node->children[i], res_base, depth + 1))
 				goto error;
 		} else {
 			if (!read_resource_data(b, &node->children[i]))
@@ -386,14 +395,20 @@ bool read_resource_table(struct buffer *b, struct resource *node, uint32_t res_b
 	return true;
 error:
 	free(entry);
-	free(node->children);
+	if (node->children) {
+		for (unsigned i = 0; i < node->nr_children; i++)
+			_free_resources(&node->children[i]);
+		free(node->children);
+		node->children = NULL;
+		node->nr_children = 0;
+	}
 	return false;
 }
 
 struct resource *read_resources(struct buffer *b)
 {
 	struct resource *root = xcalloc(1, sizeof(struct resource));
-	if (read_resource_table(b, root, b->index))
+	if (read_resource_table(b, root, b->index, 0))
 		return root;
 
 	free(root);
@@ -432,12 +447,15 @@ void read_bitmap_info(struct buffer *b, struct bitmap_info *bm_info)
 bool read_cursor_data(struct buffer *b, struct cursor_data *cur, uint8_t **xor_bitmap,
 		uint8_t **and_bitmap)
 {
-	if (buffer_remaining(b) < sizeof(struct cursor_data))
+	if (buffer_remaining(b) < 4 + sizeof(struct bitmap_info))
 		return false;
 	cur->hotspot_x = buffer_read_u16(b);
 	cur->hotspot_y = buffer_read_u16(b);
 	read_bitmap_info(b, &cur->bm_info);
-	// only simple monochrome bitmaps are supported
+	if (cur->bm_info.width == 0 || cur->bm_info.width > 256
+			|| cur->bm_info.height < 2 || cur->bm_info.height > 512)
+		return false;
+	// only simple monochrome / 8bpp bitmaps are supported
 	if (cur->bm_info.planes != 1)
 		return false;
 	if (cur->bm_info.bpp != 1 && cur->bm_info.bpp != 8)
@@ -447,19 +465,25 @@ bool read_cursor_data(struct buffer *b, struct cursor_data *cur, uint8_t **xor_b
 	if (cur->bm_info.colors_used != 0 && cur->bm_info.colors_used != 2
 			&& cur->bm_info.colors_used != 256)
 		return false;
-	unsigned nr_colors = max(2, cur->bm_info.colors_used);
+	unsigned nr_colors = max(2u, cur->bm_info.colors_used);
+	if (nr_colors > 256 || buffer_remaining(b) < 4u * nr_colors)
+		return false;
 	for (unsigned i = 0; i < nr_colors; i++) {
 		cur->colors.colors[i].b = buffer_read_u8(b);
 		cur->colors.colors[i].g = buffer_read_u8(b);
 		cur->colors.colors[i].r = buffer_read_u8(b);
 		cur->colors.colors[i].u = buffer_read_u8(b);
 	}
+	unsigned h = cur->bm_info.height / 2;
+	unsigned mask_stride = (((cur->bm_info.width + 7) / 8) + 3) & ~3u;
+	size_t mask_size = (size_t)h * mask_stride;
+	size_t xor_size = (cur->bm_info.bpp == 8)
+		? (size_t)cur->bm_info.width * h
+		: (size_t)mask_size;
+	if (buffer_remaining(b) < xor_size + mask_size)
+		return false;
 	*xor_bitmap = (uint8_t*)buffer_strdata(b);
-	if (cur->bm_info.bpp == 8) {
-		buffer_skip(b, cur->bm_info.width * (cur->bm_info.height / 2));
-	} else {
-		buffer_skip(b, cur->bm_info.size_image / 2);
-	}
+	buffer_skip(b, xor_size);
 	*and_bitmap = (uint8_t*)buffer_strdata(b);
 	return true;
 }
@@ -568,14 +592,18 @@ static SDL_Cursor *load_monochrome_cursor(struct cursor_data *cur, uint8_t *xor_
 {
 	int stride = cur->bm_info.width / 8 + (cur->bm_info.width % 8 ? 1 : 0);
 	stride = (stride + 3) & ~3;
+	int h = cur->bm_info.height / 2;
+	int row_bytes = (cur->bm_info.width + 7) / 8;
+	if (h <= 0 || stride <= 0 || row_bytes <= 0)
+		return NULL;
 
-	// convert masks to format expected by SDL
-	uint8_t *data = xcalloc(cur->bm_info.height / 2, cur->bm_info.width / 8);
-	uint8_t *mask = xcalloc(cur->bm_info.height / 2, cur->bm_info.width / 8);
-	for (int row = 0; row < cur->bm_info.height / 2; row++) {
-		int dst_byte = (cur->bm_info.height / 2 - (row + 1)) * stride;
+	// convert masks to format expected by SDL (SDL expects tightly packed ceil(w/8) bytes/row)
+	uint8_t *data = xcalloc(h, stride);
+	uint8_t *mask = xcalloc(h, stride);
+	for (int row = 0; row < h; row++) {
+		int dst_byte = (h - (row + 1)) * row_bytes;
 		int src_byte = row * stride;
-		for (int col = 0; col < cur->bm_info.width / 8; col++) {
+		for (int col = 0; col < row_bytes; col++) {
 			for (int bit = 7; bit >= 0; bit--) {
 				uint8_t xor = (xor_bitmap[src_byte] >> bit) & 1;
 				uint8_t and = (and_bitmap[src_byte] >> bit) & 1;
@@ -597,7 +625,7 @@ static SDL_Cursor *load_monochrome_cursor(struct cursor_data *cur, uint8_t *xor_
 	}
 
 	SDL_Cursor *c = SDL_CreateCursor(data, mask,
-			cur->bm_info.width, cur->bm_info.height / 2,
+			cur->bm_info.width, h,
 			cur->hotspot_x, cur->hotspot_y);
 	free(data);
 	free(mask);
@@ -644,6 +672,9 @@ bool read_icon_data(struct buffer *b, struct icon_data *icon, uint8_t **image, u
 	if (buffer_remaining(b) < sizeof(struct bitmap_info))
 		return false;
 	read_bitmap_info(b, &icon->bm_info);
+	if (icon->bm_info.width == 0 || icon->bm_info.width > 256
+			|| icon->bm_info.height < 2 || icon->bm_info.height > 512)
+		return false;
 	if (icon->bm_info.planes != 1)
 		return false;
 	if (icon->bm_info.bpp != 8 && icon->bm_info.bpp != 4)
@@ -651,19 +682,24 @@ bool read_icon_data(struct buffer *b, struct icon_data *icon, uint8_t **image, u
 	if (icon->bm_info.compression != 0)
 		return false;
 
-	int nr_colors = icon->bm_info.colors_used;
+	unsigned nr_colors = icon->bm_info.colors_used;
 	if (!nr_colors) {
 		if (icon->bm_info.bpp == 4)
 			nr_colors = 16;
 		else
 			nr_colors = 256;
 	}
-	if (buffer_remaining(b) < 4 * nr_colors)
+	if (nr_colors > 256 || buffer_remaining(b) < 4u * nr_colors)
 		return false;
 
-	int image_size = icon->bm_info.width * (icon->bm_info.height / 2);
+	unsigned h = icon->bm_info.height / 2;
+	size_t image_size = (size_t)icon->bm_info.width * h;
 	if (icon->bm_info.bpp == 4)
 		image_size /= 2;
+	size_t mask_stride = (((icon->bm_info.width + 7) / 8) + 3) & ~3u;
+	size_t mask_size = (size_t)h * mask_stride;
+	if (buffer_remaining(b) < 4u * nr_colors + image_size + mask_size)
+		return false;
 
 	for (unsigned i = 0; i < nr_colors; i++) {
 		icon->colors.colors[i].b = buffer_read_u8(b);
@@ -877,10 +913,16 @@ void cursor_init(const char *exe_path)
 {
 	system_cursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
 
+#ifdef __ANDROID__
+	/* Android SDL2 uses touch/virtual cursor overlay; skip Win32 PE resource extraction
+	 * to avoid parsing packed/localized Win95 executables needlessly. */
+	(void)exe_path;
+	return;
+#else
 	if (!exe_path || !exe_path[0])
 		return;
 
-	struct buffer buf;
+	struct buffer buf = {0};
 	struct vma *vma = NULL;
 	struct res_dir_entry *entry = NULL;
 
@@ -890,6 +932,7 @@ void cursor_init(const char *exe_path)
 		WARNING("Failed to read executable");
 		return;
 	}
+	size_t orig_size = buf.size;
 
 	// expect DOS header
 	if (!buffer_expect_string(&buf, "MZ", 2))
@@ -899,7 +942,10 @@ void cursor_init(const char *exe_path)
 
 	// seek to PE header
 	buffer_skip(&buf, offsetof(struct dos_header, lfanew));
-	buffer_seek(&buf, buffer_read_u32(&buf));
+	uint32_t pe_off = buffer_read_u32(&buf);
+	if (pe_off >= buf.size)
+		goto error;
+	buffer_seek(&buf, pe_off);
 	if (!buffer_expect_string(&buf, "PE\0\0", 4))
 		goto error;
 
@@ -913,29 +959,33 @@ void cursor_init(const char *exe_path)
 	// calculate size of expanded process image
 	size_t vma_size = 0;
 	for (int i = 0; i < nr_vmas; i++) {
-		vma_size = max(vma_size, vma[i].virt_addr + vma[i].size);
+		uint64_t end = (uint64_t)vma[i].virt_addr + (uint64_t)vma[i].size;
+		if (end > 64u * 1024u * 1024u)
+			goto error;
+		if (end > vma_size)
+			vma_size = (size_t)end;
 	}
-	if (vma_size < buf.size)
+	if (vma_size == 0 || vma_size > 64u * 1024u * 1024u)
 		goto error;
 
-	// load sections into memory at correct offsets
-	// TODO: use an abstraction for virtual memory lookups that doesn't involve
-	//       copying memory
-	buf.buf = realloc(buf.buf, vma_size);
-	buf.size = vma_size;
-	for (int i = nr_vmas - 1; i >= 0; i--) {
-		if (!vma[i].initialized)
+	// load sections into a clean zeroed image buffer (avoids overlapping memmove corruption)
+	uint8_t *image = calloc(1, vma_size);
+	if (!image)
+		goto error;
+	for (int i = 0; i < nr_vmas; i++) {
+		if (!vma[i].initialized || vma[i].size == 0)
 			continue;
-		if (vma[i].virt_addr + vma[i].size > buf.size)
-			goto error;
-		if (vma[i].raw_addr + vma[i].size > buf.size)
-			goto error;
-		if (vma[i].virt_addr != vma[i].raw_addr) {
-			memmove(buf.buf + vma[i].virt_addr, buf.buf + vma[i].raw_addr, vma[i].size);
-		}
+		if ((uint64_t)vma[i].virt_addr + vma[i].size > vma_size)
+			continue;
+		if ((uint64_t)vma[i].raw_addr + vma[i].size > orig_size)
+			continue;
+		memcpy(image + vma[i].virt_addr, buf.buf + vma[i].raw_addr, vma[i].size);
 	}
+	free(buf.buf);
+	buf.buf = image;
+	buf.size = vma_size;
 
-	if (res_virt_addr + res_virt_size > buf.size)
+	if ((uint64_t)res_virt_addr + res_virt_size > buf.size)
 		goto error;
 
 	buffer_seek(&buf, res_virt_addr);
@@ -944,9 +994,7 @@ void cursor_init(const char *exe_path)
 		goto error;
 
 	read_cursors(&buf, root);
-#ifndef __ANDROID__
 	atexit(cursor_fini);
-#endif
 
 	cursor_timer_id = SDL_AddTimer(cursor_frame_time[0], anim_cb, NULL);
 
@@ -960,6 +1008,7 @@ error:
 	free(buf.buf);
 	free(vma);
 	free(entry);
+#endif
 }
 
 #if 0

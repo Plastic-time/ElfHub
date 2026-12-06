@@ -30,6 +30,7 @@ void anim_set_game(enum ai5_game_id game)
 	case GAME_ISAKU:
 	case GAME_DOUKYUUSEI:
 	case GAME_AI_SHIMAI:
+	case GAME_REFRAIN_BLUE:
 	case GAME_ALLSTARS:
 	case GAME_BEYOND:
 		anim_draw_call_size = 17;

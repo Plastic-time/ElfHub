@@ -87,6 +87,7 @@ set(AI5_SDL2_SOURCES
     "${AI5_SRC_DIR}/src/map.c"
     "${AI5_SRC_DIR}/src/menu.c"
     "${AI5_SRC_DIR}/src/popup_menu.c"
+    "${AI5_SRC_DIR}/src/refrain_blue.c"
     "${AI5_SRC_DIR}/src/savedata.c"
     "${AI5_SRC_DIR}/src/shangrlia.c"
     "${AI5_SRC_DIR}/src/shuusaku/menu.c"

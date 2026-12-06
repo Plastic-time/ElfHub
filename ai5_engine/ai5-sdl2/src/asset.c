@@ -14,6 +14,10 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <ctype.h>
+#include <string.h>
+#include <strings.h>
+
 #include "nulib.h"
 #include "nulib/file.h"
 #include "nulib/queue.h"
@@ -40,9 +44,58 @@ bool asset_effect_is_bgm = true;
 static void cg_cache_init(void);
 static void cg_cache_fini(void);
 
+static char *resolve_archive_path(const char *raw_name)
+{
+	if (!raw_name)
+		return NULL;
+	while (*raw_name && isspace((unsigned char)*raw_name))
+		raw_name++;
+	size_t len = strlen(raw_name);
+	while (len > 0 && isspace((unsigned char)raw_name[len - 1]))
+		len--;
+	if (len >= 2 && ((raw_name[0] == '"' && raw_name[len - 1] == '"')
+			|| (raw_name[0] == '\'' && raw_name[len - 1] == '\''))) {
+		raw_name++;
+		len -= 2;
+	}
+	if (!len)
+		return NULL;
+
+	char *norm = xmalloc(len + 1);
+	for (size_t i = 0; i < len; i++)
+		norm[i] = (raw_name[i] == '\\') ? '/' : raw_name[i];
+	norm[len] = '\0';
+
+	const char *p = norm;
+	while (p[0] == '.' && p[1] == '/')
+		p += 2;
+
+	// 1. Try normalized relative path directly
+	char *path = path_get_icase(p);
+
+	// 2. If Windows drive prefix (e.g. "C:/elf/SYUUSAKU/MES.DAT"), strip drive and leading '/'
+	if (!path && isalpha((unsigned char)p[0]) && p[1] == ':') {
+		const char *after_drv = p + 2;
+		while (*after_drv == '/')
+			after_drv++;
+		if (*after_drv)
+			path = path_get_icase(after_drv);
+	}
+
+	// 3. Fallback to basename in current game directory (handles Windows absolute/CD paths)
+	if (!path) {
+		const char *slash = strrchr(p, '/');
+		if (slash && slash[1])
+			path = path_get_icase(slash + 1);
+	}
+
+	free(norm);
+	return path;
+}
+
 static struct archive *open_arc(const char *name, unsigned flags)
 {
-	char *path = path_get_icase(name);
+	char *path = resolve_archive_path(name);
 	if (!path)
 		return NULL;
 	struct archive *arc = archive_open(path, flags);
@@ -62,17 +115,33 @@ void asset_init(void)
 
 #define ARC_OPEN(asset_t, conf_t, flags, warn) \
 	if (config.file.conf_t.arc) { \
-		if (!config.file.conf_t.name) { \
+		if (!config.file.conf_t.name || !config.file.conf_t.name[0]) { \
 			WARNING("Archive configured without name for %s", #conf_t); \
 		} else if (!(arc[asset_t] = open_arc(config.file.conf_t.name, flags))) { \
 			warn("Failed to open archive \"%s\"", config.file.conf_t.name); \
 		} \
 	}
 	ARC_OPEN(ASSET_BG,       bg,       typ_flags,  WARNING);
-	ARC_OPEN(ASSET_MES,      mes,      mes_flags,  ERROR);
+	ARC_OPEN(ASSET_MES,      mes,      mes_flags,  WARNING);
+	if (config.file.mes.arc && !arc[ASSET_MES]) {
+		static const char *const mes_fallbacks[] = {
+			"MES_CHS.ARC", "MES_CN.ARC", "MES.ARC", "MES.DAT", "SCRIPT.ARC"
+		};
+		for (unsigned i = 0; i < ARRAY_SIZE(mes_fallbacks); i++) {
+			if (config.file.mes.name && !strcasecmp(config.file.mes.name, mes_fallbacks[i]))
+				continue;
+			arc[ASSET_MES] = open_arc(mes_fallbacks[i], mes_flags);
+			if (arc[ASSET_MES]) {
+				NOTICE("Fell back to MES archive \"%s\"", mes_fallbacks[i]);
+				break;
+			}
+		}
+	}
 	ARC_OPEN(ASSET_BGM,      bgm,      typ_flags,  WARNING);
 	ARC_OPEN(ASSET_VOICE,    voice,    typ_flags,  WARNING);
 	ARC_OPEN(ASSET_VOICE2,   voice2,   typ_flags,  WARNING);
+	ARC_OPEN(ASSET_VOICE3,   voice3,   typ_flags,  WARNING);
+	ARC_OPEN(ASSET_VOICE4,   voice4,   typ_flags,  WARNING);
 	ARC_OPEN(ASSET_VOICESUB, voicesub, typ_flags,  WARNING);
 	ARC_OPEN(ASSET_EFFECT,   effect,   typ_flags,  WARNING);
 	ARC_OPEN(ASSET_DATA,     data,     data_flags, WARNING);
@@ -106,7 +175,7 @@ void asset_fini(void)
 static bool set_archive(const char *name, unsigned flags, enum asset_type t,
 		struct config_arcfile *cfg)
 {
-	if (cfg->arc && !strcasecmp(cfg->name, name))
+	if (cfg->arc && cfg->name && !strcasecmp(cfg->name, name))
 		return true;
 
 	struct archive *ar = open_arc(name, flags);
@@ -187,11 +256,25 @@ struct archive_data *asset_fs_load(const char *_name)
 	return file;
 }
 
+bool asset_mes_exists(const char *name)
+{
+	if (!name || !name[0])
+		return false;
+	if (arc[ASSET_MES] && archive_get_index(arc[ASSET_MES], name) >= 0)
+		return true;
+	char *path = resolve_archive_path(name);
+	if (path) {
+		free(path);
+		return true;
+	}
+	return false;
+}
+
 struct archive_data *asset_mes_load(const char *name)
 {
-	if (!arc[ASSET_MES])
-		return asset_fs_load(name);
-	struct archive_data *file = archive_get(arc[ASSET_MES], name);
+	struct archive_data *file = arc[ASSET_MES] ? archive_get(arc[ASSET_MES], name) : NULL;
+	if (!file)
+		file = asset_fs_load(name);
 	if (!file)
 		return NULL;
 	free(asset_mes_name);
@@ -247,16 +330,19 @@ static void cg_cache_fini(void)
 
 struct archive_data *asset_load(enum asset_type t, const char *name)
 {
-	if (!arc[t])
-		return asset_fs_load(name);
-	return archive_get(arc[t], name);
+	if (arc[t]) {
+		struct archive_data *file = archive_get(arc[t], name);
+		if (file)
+			return file;
+	}
+	return asset_fs_load(name);
 }
 
 struct archive_data *_asset_cg_load(const char *name)
 {
-	if (!arc[ASSET_BG])
-		return asset_fs_load(name);
-	struct archive_data *file = archive_get(arc[ASSET_BG], name);
+	struct archive_data *file = arc[ASSET_BG] ? archive_get(arc[ASSET_BG], name) : NULL;
+	if (!file)
+		file = asset_fs_load(name);
 	if (!file)
 		return NULL;
 	free(asset_cg_name);
@@ -339,13 +425,40 @@ struct cg *asset_cg_load(const char *name)
 	return cg;
 }
 
+static struct archive_data *archive_get_audio(struct archive *ar, const char *name)
+{
+	if (!ar || !name)
+		return NULL;
+	struct archive_data *file = archive_get(ar, name);
+	if (file)
+		return file;
+	const char *ext = file_extension(name);
+	if (!ext)
+		return NULL;
+	const char *alt = NULL;
+	if (!strcasecmp(ext, "wav"))
+		alt = "ogg";
+	else if (!strcasecmp(ext, "ogg"))
+		alt = "wav";
+	if (!alt)
+		return NULL;
+	char *alt_name = xstrdup(name);
+	char *alt_ext = (char*)file_extension(alt_name);
+	if (alt_ext && strlen(alt_ext) == 3) {
+		memcpy(alt_ext, alt, 3);
+		file = archive_get(ar, alt_name);
+	}
+	free(alt_name);
+	return file;
+}
+
 struct archive_data *asset_bgm_load(const char *name)
 {
 	if (!arc[ASSET_BGM])
 		return asset_fs_load(name);
-	struct archive_data *file = archive_get(arc[ASSET_BGM], name);
+	struct archive_data *file = archive_get_audio(arc[ASSET_BGM], name);
 	if (!file)
-		return NULL;
+		return asset_fs_load(name);
 	free(asset_bgm_name);
 	asset_bgm_name = xstrdup(name);
 	return file;
@@ -357,9 +470,9 @@ struct archive_data *asset_effect_load(const char *name)
 		return asset_bgm_load(name);
 	if (!arc[ASSET_EFFECT])
 		return asset_fs_load(name);
-	struct archive_data *file = archive_get(arc[ASSET_EFFECT], name);
+	struct archive_data *file = archive_get_audio(arc[ASSET_EFFECT], name);
 	if (!file)
-		return NULL;
+		return asset_fs_load(name);
 	free(asset_effect_name);
 	asset_effect_name = xstrdup(name);
 	return file;
@@ -368,13 +481,13 @@ struct archive_data *asset_effect_load(const char *name)
 struct archive_data *asset_voice_load(const char *name)
 {
 	struct archive_data *file;
-	if (arc[ASSET_VOICE] && (file = archive_get(arc[ASSET_VOICE], name)))
+	if (arc[ASSET_VOICE] && (file = archive_get_audio(arc[ASSET_VOICE], name)))
 		goto found;
-	if (arc[ASSET_VOICE2] && (file = archive_get(arc[ASSET_VOICE2], name)))
+	if (arc[ASSET_VOICE2] && (file = archive_get_audio(arc[ASSET_VOICE2], name)))
 		goto found;
-	if (arc[ASSET_VOICE3] && (file = archive_get(arc[ASSET_VOICE3], name)))
+	if (arc[ASSET_VOICE3] && (file = archive_get_audio(arc[ASSET_VOICE3], name)))
 		goto found;
-	if (arc[ASSET_VOICE4] && (file = archive_get(arc[ASSET_VOICE4], name)))
+	if (arc[ASSET_VOICE4] && (file = archive_get_audio(arc[ASSET_VOICE4], name)))
 		goto found;
 	return asset_fs_load(name);
 found:
@@ -387,9 +500,9 @@ struct archive_data *asset_voicesub_load(const char *name)
 {
 	if (!arc[ASSET_VOICESUB])
 		return asset_fs_load(name);
-	struct archive_data *file = archive_get(arc[ASSET_VOICESUB], name);
+	struct archive_data *file = archive_get_audio(arc[ASSET_VOICESUB], name);
 	if (!file)
-		return NULL;
+		return asset_fs_load(name);
 	free(asset_voice_name);
 	asset_voice_name = xstrdup(name);
 	return file;
@@ -397,9 +510,9 @@ struct archive_data *asset_voicesub_load(const char *name)
 
 struct archive_data *asset_data_load(const char *name)
 {
-	if (!arc[ASSET_DATA])
-		return asset_fs_load(name);
-	struct archive_data *file = archive_get(arc[ASSET_DATA], name);
+	struct archive_data *file = arc[ASSET_DATA] ? archive_get(arc[ASSET_DATA], name) : NULL;
+	if (!file)
+		file = asset_fs_load(name);
 	if (!file)
 		return NULL;
 	free(asset_data_name);

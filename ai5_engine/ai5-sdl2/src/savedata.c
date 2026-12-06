@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/stat.h>
+#include <time.h>
 
 #include "nulib.h"
 #include "nulib/file.h"
@@ -49,6 +51,17 @@ static void create_save(const char *save_path)
 	close_save(f);
 }
 
+static char *find_game_dir_save(const char *save_name)
+{
+	char *p = path_get_icase(save_name);
+	if (p)
+		return p;
+	char *sub = path_join("save", save_name);
+	p = path_get_icase(sub);
+	free(sub);
+	return p;
+}
+
 static FILE *open_save(const char *save_name, const char *mode)
 {
 	char *path = NULL;
@@ -58,8 +71,8 @@ static FILE *open_save(const char *save_name, const char *mode)
 		char *joined = path_join(config.save_dir, save_name);
 		path = path_get_icase(joined);
 		if (!path) {
-			/* Seed from game directory if initial save file exists there */
-			char *game_save = path_get_icase(save_name);
+			/* Seed from game directory (or save/ subdir) if initial save file exists there */
+			char *game_save = find_game_dir_save(save_name);
 			if (game_save) {
 				if (!file_copy(game_save, joined))
 					create_save(joined);
@@ -72,7 +85,7 @@ static FILE *open_save(const char *save_name, const char *mode)
 			free(joined);
 		}
 	} else {
-		path = path_get_icase(save_name);
+		path = find_game_dir_save(save_name);
 		if (!path) {
 			create_save(save_name);
 			path = strdup(save_name);
@@ -82,6 +95,41 @@ static FILE *open_save(const char *save_name, const char *mode)
 	FILE *f = file_open_utf8(path, mode);
 	free(path);
 	return f;
+}
+
+bool savedata_get_mtime(const char *save_name, struct tm *out_tm)
+{
+	char *path = NULL;
+	if (config.save_dir && config.save_dir[0]) {
+		char *joined = path_join(config.save_dir, save_name);
+		path = path_get_icase(joined);
+		free(joined);
+	}
+	if (!path)
+		path = find_game_dir_save(save_name);
+	if (!path)
+		return false;
+
+	struct stat st;
+	bool ok = false;
+	if (stat(path, &st) == 0 && st.st_size > 0) {
+		/* Treat a save slot whose mes_name is empty as unused ("NO FILE") */
+		FILE *f = file_open_utf8(path, "rb");
+		if (f) {
+			uint8_t first = 0;
+			if (fread(&first, 1, 1, f) == 1 && first != 0) {
+				struct tm *lt = localtime(&st.st_mtime);
+				if (lt) {
+					if (out_tm)
+						*out_tm = *lt;
+					ok = true;
+				}
+			}
+			fclose(f);
+		}
+	}
+	free(path);
+	return ok;
 }
 
 void savedata_read(const char *save_name, uint8_t *buf, uint32_t off, size_t size)

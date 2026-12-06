@@ -17,6 +17,11 @@
 #ifndef AI5_SAVEDATA_H
 #define AI5_SAVEDATA_H
 
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <time.h>
+
 /*
  * Read bytes from a save file into a buffer.
  * `off` is both a read offset into the file, and a write offset into the buffer.
@@ -42,5 +47,6 @@ void savedata_save_var4_slice(const char *save_name, unsigned from, unsigned to)
 void savedata_copy(const char *src_save, const char *dst_save);
 void savedata_set_mes_name(const char *save_name, const char *mes_name);
 void savedata_load_variables(const char *save_name, const char *vars);
+bool savedata_get_mtime(const char *save_name, struct tm *out_tm);
 
 #endif // AI5_SAVEDATA_H

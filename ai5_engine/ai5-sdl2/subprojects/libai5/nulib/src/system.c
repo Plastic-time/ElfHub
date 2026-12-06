@@ -65,23 +65,36 @@ char *_xstrdup(const char *in, const char *func)
 	return out;
 }
 
+#ifdef __ANDROID__
+static void ai5_write_crash_log(const char *msg)
+{
+	const char *log_path = getenv("ELFHUB_CRASH_LOG_PATH");
+	if (!log_path || !log_path[0] || !msg || !msg[0])
+		return;
+	FILE *fp = fopen(log_path, "a");
+	if (!fp)
+		return;
+	fprintf(fp, "[AI5WIN Fatal] %s\n", msg);
+	fflush(fp);
+	fclose(fp);
+}
+#endif
+
 _Noreturn void sys_verror(const char *fmt, va_list ap)
 {
-	if (sys_error_handler) {
-		va_list cp;
-		va_copy(cp, ap);
-		char msg[4096];
-		(void)vsnprintf(msg, 4096, fmt, cp);
-		va_end(cp);
-		sys_error_handler(msg);
-	}
-#ifdef __ANDROID__
+	char msg[4096];
 	{
 		va_list cp;
 		va_copy(cp, ap);
-		__android_log_vprint(ANDROID_LOG_ERROR, "ElfHub-AI5", fmt, cp);
+		(void)vsnprintf(msg, sizeof(msg), fmt, cp);
 		va_end(cp);
 	}
+	if (sys_error_handler) {
+		sys_error_handler(msg);
+	}
+#ifdef __ANDROID__
+	__android_log_print(ANDROID_LOG_ERROR, "ElfHub-AI5", "%s", msg);
+	ai5_write_crash_log(msg);
 #endif
 	vfprintf(stderr, fmt, ap);
 	sys_exit(1);

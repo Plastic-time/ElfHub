@@ -36,6 +36,7 @@ struct ai5_game ai5_games[] = {
 	{ "kisaku-anim",    GAME_KISAKU_ANIM,    "鬼作 アニメーション追加完全版" },
 	{ "koihime",        GAME_KOIHIME,        "恋姫" },
 	{ "nonomura",       GAME_NONOMURA,       "野々村病院の人々" },
+	{ "refrain_blue",   GAME_REFRAIN_BLUE,   "リフレインブルー" },
 	{ "shangrlia",      GAME_SHANGRLIA,      "SHANGRLIA" },
 	{ "shangrlia2",     GAME_SHANGRLIA2,     "SHANGRLIA2" },
 	{ "shuusaku",       GAME_SHUUSAKU,       "臭作" },

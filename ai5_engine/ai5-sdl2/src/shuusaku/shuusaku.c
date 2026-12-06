@@ -1643,7 +1643,8 @@ void _load_image(const char *name, unsigned i)
 	}
 
 	gfx_draw_cg(i, cg);
-	gfx_palette_set(cg->palette, 0, 236);
+	if (cg->palette)
+		gfx_palette_set(cg->palette, 0, 236);
 	cg_free(cg);
 }
 

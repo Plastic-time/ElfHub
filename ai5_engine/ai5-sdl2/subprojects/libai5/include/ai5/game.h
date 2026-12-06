@@ -33,6 +33,7 @@ enum ai5_game_id {
 	GAME_AI_SHIMAI,      // 2000-05-26 release (windows 98/2k version)
 	GAME_ALLSTARS,       // 2000-03-30 release
 	GAME_KOIHIME,        // 1999-12-24 release
+	GAME_REFRAIN_BLUE,   // 1999-11-26 release
 	GAME_DOUKYUUSEI,     // 1999-08-27 release (windows edition)
 	GAME_ISAKU,          // 1999-02-26 release (renewal version)
 	GAME_KAKYUUSEI,      // 1998-06-26 release

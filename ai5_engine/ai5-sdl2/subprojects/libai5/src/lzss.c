@@ -110,8 +110,18 @@ uint8_t *lzss_compress(uint8_t *input, size_t input_size, size_t *output_size)
 /*
  * "Bitwise" LZSS (data is not byte-aligned).
  */
+static inline size_t bitbuffer_bits_remaining(const struct bitbuffer *b)
+{
+	size_t rem_bytes = (b->index < b->buf_size) ? (b->buf_size - b->index) : 0;
+	size_t rem_bits = rem_bytes * 8;
+	for (unsigned m = b->mask; m != 0; m >>= 1)
+		rem_bits++;
+	return rem_bits;
+}
+
 uint8_t *lzss_bw_decompress(uint8_t *input, size_t input_size, size_t *output_size)
 {
+	const size_t max_output = 64u * 1024u * 1024u;
 	uint8_t frame[FRAME_SIZE] = {0};
 	unsigned frame_pos = 1;
 
@@ -121,17 +131,23 @@ uint8_t *lzss_bw_decompress(uint8_t *input, size_t input_size, size_t *output_si
 	struct buffer out;
 	buffer_init(&out, NULL, 0);
 
-	while (true) {
+	while (bitbuffer_bits_remaining(&b) >= 1 && out.index < max_output) {
 		if (bitbuffer_read_bit(&b)) {
+			if (bitbuffer_bits_remaining(&b) < 8)
+				break;
 			uint8_t c = bitbuffer_read_number(&b, 8);
 			frame[frame_pos++ & FRAME_MASK] = c;
 			buffer_write_u8(&out, c);
 		} else {
+			if (bitbuffer_bits_remaining(&b) < 12)
+				break;
 			unsigned off = bitbuffer_read_number(&b, 12);
 			if (!off)
 				break;
+			if (bitbuffer_bits_remaining(&b) < 4)
+				break;
 			unsigned len = bitbuffer_read_number(&b, 4) + 2;
-			for (int i = 0; i < len; i++) {
+			for (unsigned i = 0; i < len && out.index < max_output; i++) {
 				uint8_t c = frame[off++ & FRAME_MASK];
 				frame[frame_pos++ & FRAME_MASK] = c;
 				buffer_write_u8(&out, c);

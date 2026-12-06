@@ -213,8 +213,8 @@ object InstallManager {
             } catch (_: InstallCancelledException) {
                 InstallForegroundService.finishSessionCancelled(appCtx)
                 publish(InstallState.Cancelled(gameId, paused = false))
-            } catch (e: Exception) {
-                val errMsg = e.message ?: "unknown"
+            } catch (e: Throwable) {
+                val errMsg = e.message ?: e.javaClass.simpleName
                 val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
                 InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Failed(gameId, errMsg))
@@ -402,8 +402,8 @@ object InstallManager {
                 val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
                 InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Failed(targetGameId, errMsg))
-            } catch (e: Exception) {
-                val errMsg = e.message ?: "unknown"
+            } catch (e: Throwable) {
+                val errMsg = e.message ?: e.javaClass.simpleName
                 val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
                 InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Failed(targetGameId, errMsg))
@@ -448,19 +448,26 @@ object InstallManager {
     private fun looksLikeElfGameFileSet(fileNames: Collection<String>): Boolean {
         val low = fileNames.map { it.lowercase(Locale.ROOT) }.toSet()
         if ("ai6win.exe" in low || "ai6win_cn.exe" in low || "ai6win_chs.exe" in low ||
-            "ai5win.exe" in low || "ai5eng.exe" in low ||
+            "ai5win.exe" in low || "ai5eng.exe" in low || "syuusaku.exe" in low || "shuusaku.exe" in low ||
             "ai6win.ini" in low || "ai6win_cn.ini" in low || "ai6win_chs.ini" in low ||
-            "ai5win.ini" in low || "ai5eng.ini" in low || "syuusaku.ini" in low || "aiwin.ini" in low ||
+            "ai5win.ini" in low || "ai5eng.ini" in low || "syuusaku.ini" in low ||
+            "shuusaku.ini" in low || "aiwin.ini" in low ||
             "xermaoarchive.bin" in low ||
             "mes.arc" in low || "data.arc" in low || "layer.arc" in low ||
-            "bg.arc" in low || "bgm.arc" in low || "pic.arc" in low || "start.mes" in low
+            "bg.arc" in low || "bgm.arc" in low || "pic.arc" in low ||
+            "event.arc" in low || "every.arc" in low ||
+            "voicemen.arc" in low || "voicegirls.arc" in low ||
+            "mes.dat" in low || "pic.dat" in low || "seq.dat" in low ||
+            "bgm.awd" in low || "voice.awd" in low || "sysse.awd" in low ||
+            "start.mes" in low || "main.mes" in low
         ) {
             return true
         }
         if ("music.arc" in low && "effect.arc" in low) return true
         return low.any {
             it.startsWith("ai6win") || it.startsWith("ai5win") || it.startsWith("ai5eng") ||
-                it.endsWith(".gpx") || it.endsWith(".gp8") || it.endsWith(".gcc")
+                it.endsWith(".gpx") || it.endsWith(".gp8") || it.endsWith(".gcc") ||
+                it.endsWith(".awd") || it.endsWith(".awf")
         }
     }
 
@@ -838,8 +845,8 @@ object InstallManager {
                 val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
                 InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Failed(targetGameId, errMsg))
-            } catch (e: Exception) {
-                val errMsg = e.message ?: "unknown"
+            } catch (e: Throwable) {
+                val errMsg = e.message ?: e.javaClass.simpleName
                 val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
                 InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Failed(targetGameId, errMsg))

@@ -30,6 +30,40 @@ static int menu_index = 0;
 // table mapping menu numbers (defmenu argument) to address indices
 static unsigned menu_no_to_index_table[MEMORY_MENU_ENTRY_MAX] = {0};
 
+// 1-level backup used by Refrain Blue Util[51]/Util[52]
+static bool saved_menu_valid = false;
+static int saved_menu_index = 0;
+static unsigned saved_menu_no_to_index_table[MEMORY_MENU_ENTRY_MAX] = {0};
+static uint32_t saved_menu_entry_addresses[MEMORY_MENU_ENTRY_MAX] = {0};
+static uint32_t saved_menu_entry_numbers[MEMORY_MENU_ENTRY_MAX] = {0};
+
+void menu_save_state(void)
+{
+	saved_menu_valid = true;
+	saved_menu_index = menu_index;
+	memcpy(saved_menu_no_to_index_table, menu_no_to_index_table,
+			sizeof(menu_no_to_index_table));
+	memcpy(saved_menu_entry_addresses, memory.menu_entry_addresses,
+			sizeof(memory.menu_entry_addresses));
+	memcpy(saved_menu_entry_numbers, memory.menu_entry_numbers,
+			sizeof(memory.menu_entry_numbers));
+	menu_initialized = false;
+}
+
+void menu_restore_state(void)
+{
+	if (!saved_menu_valid)
+		return;
+	menu_index = saved_menu_index;
+	memcpy(menu_no_to_index_table, saved_menu_no_to_index_table,
+			sizeof(menu_no_to_index_table));
+	memcpy(memory.menu_entry_addresses, saved_menu_entry_addresses,
+			sizeof(memory.menu_entry_addresses));
+	memcpy(memory.menu_entry_numbers, saved_menu_entry_numbers,
+			sizeof(memory.menu_entry_numbers));
+	menu_initialized = true;
+}
+
 static unsigned count_entries(void)
 {
 	for (unsigned i = 0; i < MEMORY_MENU_ENTRY_MAX; i++) {

@@ -47,6 +47,7 @@ bool asset_set_voice3_archive(const char *name);
 bool asset_set_voice4_archive(const char *name);
 
 struct archive_data *asset_load(enum asset_type t, const char *name);
+bool asset_mes_exists(const char *name);
 struct archive_data *asset_mes_load(const char *name);
 struct archive_data *_asset_cg_load(const char *name);
 struct cg *asset_cg_decode(struct archive_data *file);

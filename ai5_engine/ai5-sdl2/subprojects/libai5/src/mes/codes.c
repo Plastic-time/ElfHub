@@ -1092,6 +1092,7 @@ static struct mes_code_tables *get_code_tables(enum ai5_game_id id)
 	case GAME_YUNO:
 		return &elf_classics_tables;
 	case GAME_AI_SHIMAI:
+	case GAME_REFRAIN_BLUE:
 		return &ai_shimai_tables;
 	case GAME_ALLSTARS:
 		return &allstars_tables;

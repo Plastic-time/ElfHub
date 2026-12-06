@@ -115,14 +115,18 @@ static void composite_base_scene(Ai6Runtime *rt) {
         return;
     }
 
-    /* Standard 2D layer composition: layer[0] -> screen with optional shake & fade */
+    /* Standard 2D layer composition: layer[0] + standing character portrait -> screen with optional shake & fade */
     if (rt->layers[0].bgra) {
         if (rt->shake_x == 0 && rt->shake_y == 0) {
             ai6_image_blit(&rt->screen, 0, 0, &rt->layers[0], 0, 0, W, H, 0, 255);
+            ai6_runtime_composite_char(rt, &rt->screen, 0, 0);
         } else {
             ai6_image_fill(&rt->screen, 0, 0, 0, 255);
             ai6_image_blit(&rt->screen, rt->shake_x, rt->shake_y, &rt->layers[0], 0, 0, W, H, 0, 255);
+            ai6_runtime_composite_char(rt, &rt->screen, rt->shake_x, rt->shake_y);
         }
+    } else {
+        ai6_runtime_composite_char(rt, &rt->screen, rt->shake_x, rt->shake_y);
     }
     if (rt->fade_alpha > 0.005f) {
         uint8_t fa = (uint8_t)(rt->fade_alpha * 255.0f);

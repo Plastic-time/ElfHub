@@ -1161,7 +1161,11 @@ object GameCatalog {
         "同級生２" to "doukyuusei2",
         "Be-Yond" to "beyond",
         "下級生" to "kakyuusei",
-        "臭作" to "shuusaku"
+        "臭作" to "shuusaku",
+        "Refrain Blue" to "refrain_blue",
+        "リフレインブルー" to "refrain_blue",
+        "蓝色乐章" to "refrain_blue",
+        "藍色樂章" to "refrain_blue"
     )
 
     private val AI6_EXACT_FILENAMES = setOf(
@@ -1189,7 +1193,21 @@ object GameCatalog {
         "ai5win_cn.ini",
         "ai5win_chs.ini",
         "syuusaku.ini",
+        "shuusaku.ini",
+        "syuusaku.exe",
+        "shuusaku.exe",
         "aiwin.ini",
+        "mes.dat",
+        "pic.dat",
+        "seq.dat",
+        "movie.dat",
+        "bgm.awd",
+        "se.awd",
+        "sysse.awd",
+        "voice.awd",
+        "bgm.awf",
+        "se.awf",
+        "voice.awf",
         "bg.arc",
         "bgm.arc",
         "priv.arc",
@@ -1197,7 +1215,13 @@ object GameCatalog {
         "every.arc",
         "pic.arc",
         "seq.arc",
-        "sysse.arc"
+        "sysse.arc",
+        "voicemen.arc",
+        "voicegirls.arc",
+        "voiceother.arc",
+        "voice1.arc",
+        "voice2.arc",
+        "voice3.arc"
     )
 
     private val CHINESE_EXACT_FILENAMES = setOf(
@@ -1218,6 +1242,7 @@ object GameCatalog {
         "mes_cn.arc",
         "mes_chs.arc",
         "data_cn.arc",
+        "data_chs.arc",
         "layer_cn.arc",
         "patch_cn.arc",
         "chs.arc",
@@ -1318,7 +1343,7 @@ object GameCatalog {
 
         if (files.any {
                 val lower = it.name.lowercase(Locale.ROOT)
-                lower == "start.mes" || lower.endsWith(".gpx") || lower.endsWith(".gp8") || lower.endsWith(".gcc")
+                lower == "start.mes" || lower == "main.mes" || lower.endsWith(".gpx") || lower.endsWith(".gp8") || lower.endsWith(".gcc")
             }
         ) {
             return ElfEngine.AI5WIN
@@ -1361,7 +1386,17 @@ object GameCatalog {
         val namesLower = files.map { it.name.lowercase(Locale.ROOT) }.toSet()
 
         if ("ai5eng.ini" in namesLower) return "yuno-eng"
-        if ("syuusaku.ini" in namesLower) return "shuusaku"
+        if ("syuusaku.ini" in namesLower || "shuusaku.ini" in namesLower ||
+            "syuusaku.exe" in namesLower || "shuusaku.exe" in namesLower
+        ) {
+            return "shuusaku"
+        }
+        if ("event.arc" in namesLower && "every.arc" in namesLower) return "kakyuusei"
+        if ("voicemen.arc" in namesLower || "voicegirls.arc" in namesLower ||
+            ("voice1.arc" in namesLower && "voice2.arc" in namesLower && "voice3.arc" in namesLower)
+        ) {
+            return "refrain_blue"
+        }
 
         val matched = matchDirectory(gameDir) ?: return null
         if (matched.engine != ElfEngine.AI5WIN) return null
@@ -1534,10 +1569,19 @@ object GameCatalog {
 
         // Exact structural fingerprints (unique per-game configs / unique base VSDs).
         val fileNamesLower = topFiles.map { it.name.lowercase(Locale.ROOT) }.toSet()
-        if ("syuusaku.ini" in fileNamesLower) return byId["shuusaku"]
+        if ("syuusaku.ini" in fileNamesLower || "shuusaku.ini" in fileNamesLower ||
+            "syuusaku.exe" in fileNamesLower || "shuusaku.exe" in fileNamesLower
+        ) {
+            return byId["shuusaku"]
+        }
         if ("ai5eng.ini" in fileNamesLower) return byId["yuno"]
-        if ("event.arc" in fileNamesLower && "every.arc" in fileNamesLower && "ai5win.ini" in fileNamesLower) {
+        if ("event.arc" in fileNamesLower && "every.arc" in fileNamesLower) {
             return byId["kakyuusei"]
+        }
+        if ("voicemen.arc" in fileNamesLower || "voicegirls.arc" in fileNamesLower ||
+            ("voice1.arc" in fileNamesLower && "voice2.arc" in fileNamesLower && "voice3.arc" in fileNamesLower)
+        ) {
+            return byId["refrain_blue"]
         }
         if (!gaidenIndicated && (
                 ("ev98a_l.vsd" in fileNamesLower && "ev98a_r.vsd" in fileNamesLower) ||
@@ -1879,7 +1923,8 @@ object GameCatalog {
                 lower in AI5_EXACT_FILENAMES ||
                 lower == "mes.arc" ||
                 lower == "data.arc" ||
-                lower == "start.mes"
+                lower == "start.mes" ||
+                lower == "main.mes"
         }
     }
 

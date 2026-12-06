@@ -96,6 +96,17 @@ typedef struct {
     Ai6Image screen;      /* final presented 800x600 BGRA */
     Ai6Image trans_from;  /* transition source snapshot */
     Ai6Image trans_to;    /* transition destination snapshot */
+
+    /* Character standing portrait overlay (CScriptAnime: SYSCALL 31, sub 13) */
+    Ai6Image char_base;       /* Base portrait .rmt loaded by acmd 8 (e.g. rituko.rmt) */
+    Ai6Image char_anim;       /* Expression/blink sheet .rmt loaded by acmd 5 (e.g. ritukoan.rmt) */
+    Ai6Image char_composed;   /* Composed RGBA portrait (base + bank0 expr + bank1 blink) */
+    int      char_visible;    /* 1 when standing portrait is visible over background */
+    int      char_dirty;      /* 1 when char_composed needs rebuild */
+    int      char_expr_valid; /* 1 when bank0 facial expression patch is active */
+    Ai6AxDesc char_expr_desc;
+    int      char_blink_valid;/* 1 when bank1 eye-blink patch is active */
+    Ai6AxDesc char_blink_desc;
     uint8_t *trans_mask;  /* 800x600 grayscale wipe mask from data.arc XX.bin */
     int      trans_mode;  /* 0=crossfade, 1=black fade, 2=white fade, 3=mask wipe */
     float    trans_prog;  /* 0..1 */
@@ -228,5 +239,6 @@ int         ai6_runtime_load_slot(Ai6Runtime *rt, int slot);
 int         ai6_runtime_save_slot(Ai6Runtime *rt, int slot);
 int         ai6_runtime_load_script(Ai6Runtime *rt, const char *name);
 int         ai6_runtime_load_rmt_to_layer(Ai6Runtime *rt, int layer, const char *name);
+void        ai6_runtime_composite_char(Ai6Runtime *rt, Ai6Image *dst, int off_x, int off_y);
 
 #endif /* AI6_RUNTIME_H */

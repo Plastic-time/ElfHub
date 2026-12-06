@@ -84,7 +84,7 @@ void vm_init(void)
 
 #define LOGGING (vm_flag_is_on(FLAG_LOG) && vm_flag_is_on(FLAG_LOG_ENABLE))
 
-static uint8_t vm_read_byte(void)
+uint8_t vm_read_byte(void)
 {
 	uint8_t c = vm.ip.code[vm.ip.ptr++];
 	if (LOGGING)
@@ -92,7 +92,7 @@ static uint8_t vm_read_byte(void)
 	return c;
 }
 
-static uint8_t vm_peek_byte(void)
+uint8_t vm_peek_byte(void)
 {
 	return vm.ip.code[vm.ip.ptr];
 }
@@ -1046,10 +1046,20 @@ static void _vm_stmt_sys(void)
 	struct param_list params = {0};
 	game->vm.read_params(&params);
 
-	if (unlikely(no >= GAME_MAX_SYS))
+	if (unlikely(no >= GAME_MAX_SYS)) {
+		if (game->id == GAME_REFRAIN_BLUE) {
+			WARNING("Invalid System call number: %u", no);
+			return;
+		}
 		VM_ERROR("Invalid System call number: %u", no);
-	if (unlikely(!game->sys[no]))
+	}
+	if (unlikely(!game->sys[no])) {
+		if (game->id == GAME_REFRAIN_BLUE) {
+			WARNING("System.function[%u] not implemented", no);
+			return;
+		}
 		VM_ERROR("System.function[%u] not implemented", no);
+	}
 
 	game->sys[no](&params);
 }
@@ -1205,10 +1215,20 @@ void vm_stmt_util(void)
 	if (unlikely(params.nr_params < 1))
 		VM_ERROR("Util without parameters");
 	uint32_t no = vm_expr_param(&params, 0);
-	if (unlikely(no >= GAME_MAX_UTIL))
+	if (unlikely(no >= GAME_MAX_UTIL)) {
+		if (game->id == GAME_REFRAIN_BLUE) {
+			WARNING("Invalid Util number: %u", no);
+			return;
+		}
 		VM_ERROR("Invalid Util number: %u", no);
-	if (unlikely(!game->util[no]))
+	}
+	if (unlikely(!game->util[no])) {
+		if (game->id == GAME_REFRAIN_BLUE) {
+			WARNING("Util.function[%u] not implemented", no);
+			return;
+		}
 		VM_ERROR("Util.function[%u] not implemented", no);
+	}
 	game->util[no](&params);
 }
 

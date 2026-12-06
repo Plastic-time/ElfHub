@@ -20,5 +20,7 @@
 void menu_define(unsigned menu_no, bool empty);
 void menu_exec(void);
 void menu_get_no(unsigned index);
+void menu_save_state(void);
+void menu_restore_state(void);
 
 #endif // AI5_MENU_H

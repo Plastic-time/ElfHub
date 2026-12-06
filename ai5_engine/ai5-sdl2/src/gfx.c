@@ -44,6 +44,15 @@ void gfx_error_message(const char *message)
 {
 #ifdef __ANDROID__
 	sys_warning("Fatal Error - AI5-SDL2: %s\n", message);
+	const char *log_path = getenv("ELFHUB_CRASH_LOG_PATH");
+	if (log_path && log_path[0] && message && message[0]) {
+		FILE *fp = fopen(log_path, "a");
+		if (fp) {
+			fprintf(fp, "[AI5WIN VM Error] %s\n", message);
+			fflush(fp);
+			fclose(fp);
+		}
+	}
 #else
 	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Fatal Error - AI5-SDL2", message, gfx.window);
 #endif
@@ -457,7 +466,8 @@ void gfx_update(void)
 		SDL_CALL(SDL_BlitScaled, gfx.display, &src, gfx.scaled_display, &dst);
 		SDL_CALL(SDL_UpdateTexture, gfx.texture, NULL, gfx.scaled_display->pixels,
 				gfx.scaled_display->pitch);
-	} else {
+	} else if (dst_r.w > 0 && dst_r.h > 0 && dst_r.x >= 0 && dst_r.y >= 0
+			&& dst_r.x + dst_r.w <= gfx.display->w && dst_r.y + dst_r.h <= gfx.display->h) {
 		uint8_t *p = gfx.display->pixels + dst_r.y * gfx.display->pitch
 			+ dst_r.x * gfx.display->format->BytesPerPixel;
 		SDL_CALL(SDL_UpdateTexture, gfx.texture, &dst_r, p, gfx.display->pitch);

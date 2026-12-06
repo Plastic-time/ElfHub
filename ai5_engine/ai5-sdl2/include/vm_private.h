@@ -36,6 +36,8 @@ struct param_list {
 	unsigned nr_params;
 };
 
+uint8_t vm_read_byte(void);
+uint8_t vm_peek_byte(void);
 void vm_read_params(struct param_list *params);
 void vm_read_params_aiw(struct param_list *params);
 char *vm_string_param(struct param_list *params, int i);

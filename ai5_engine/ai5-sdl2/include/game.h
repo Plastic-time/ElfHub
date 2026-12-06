@@ -140,6 +140,7 @@ extern struct game game_doukyuusei;
 extern struct game game_doukyuusei2;
 extern struct game game_isaku;
 extern struct game game_kakyuusei;
+extern struct game game_refrain_blue;
 extern struct game game_shangrlia;
 extern struct game game_shuusaku;
 extern struct game game_yuno;
