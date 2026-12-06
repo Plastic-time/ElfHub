@@ -129,7 +129,7 @@ static unsigned vm_anim_param(struct param_list *params, unsigned i)
 	unsigned b = vm_expr_param(params, i+1);
 	if (a >= ANIM_MAX_STREAMS / 10 || b >= 10) {
 		WARNING("Invalid animation stream index: %u:%u", a, b);
-		return 0;
+		return ANIM_MAX_STREAMS;
 	}
 	return a * 10 + b;
 }
@@ -147,19 +147,52 @@ static void doukyuusei_anim_halt_group(unsigned no)
 
 static void doukyuusei_anim(struct param_list *params)
 {
+	unsigned s;
 	switch (vm_expr_param(params, 0)) {
-	case 0: anim_init_stream(vm_anim_param(params, 1), vm_anim_param(params, 1)); break;
-	case 1: anim_start(vm_anim_param(params, 1)); break;
-	case 2: anim_stop(vm_anim_param(params, 1)); break;
-	case 3: anim_halt(vm_anim_param(params, 1)); break;
-	case 4: anim_wait(vm_anim_param(params, 1)); break;
+	case 0:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_init_stream(s, s);
+		break;
+	case 1:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_start(s);
+		break;
+	case 2:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_stop(s);
+		break;
+	case 3:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_halt(s);
+		break;
+	case 4:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_wait(s);
+		break;
 	case 5: anim_stop_all(); break;
 	case 6: anim_halt_all(); break;
 	case 7: anim_reset_all(); break;
-	case 8: anim_exec_copy_call(vm_anim_param(params, 1)); break;
+	case 8:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_exec_copy_call(s);
+		break;
 	case 9: doukyuusei_anim_halt_group(vm_expr_param(params, 1)); break;
-	case 10: anim_wait(vm_anim_param(params, 1)); break; // TODO: activate skips wait
-	case 13: anim_wait(vm_anim_param(params, 1)); break;
+	case 10:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_wait(s); // TODO: activate skips wait
+		break;
+	case 13:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_wait(s);
+		break;
 	case 11: anim_pause_all_sync(); break;
 	case 12: anim_unpause_all(); break;
 	default: WARNING("System.Anim.function[%u] not implemented",
@@ -181,8 +214,10 @@ static void doukyuusei_savedata_save_extra_var32(const char *save_name)
 
 static void doukyuusei_savedata_load_special_flags(void)
 {
+	const char *save_name = _sys_save_name(0);
 	uint8_t save[VAR4_OFF + VAR4_SIZE] = {0};
-	savedata_read(_sys_save_name(0), save, VAR4_OFF, VAR4_SIZE);
+	if (!savedata_exists(save_name) || !savedata_read(save_name, save, VAR4_OFF, VAR4_SIZE))
+		return;
 
 	for (int i = VAR4_OFF + 2001; i < VAR4_OFF + 3500; i++) {
 		if ((save[i] && !memory_raw[i]) || save[i] > 5)
@@ -196,7 +231,14 @@ static void doukyuusei_savedata_save_special_flags(void)
 {
 	uint8_t save[VAR4_OFF + VAR4_SIZE] = {0};
 	const char *save_name = _sys_save_name(0);
-	savedata_read(save_name, save, VAR4_OFF, VAR4_SIZE);
+	bool existed = savedata_exists(save_name);
+	if (!savedata_read(save_name, save, VAR4_OFF, VAR4_SIZE)) {
+		if (existed) {
+			WARNING("Failed to read existing save \"%s\"; aborting special flags write",
+					save_name);
+			return;
+		}
+	}
 
 	for (int i = VAR4_OFF + 2001; i < VAR4_OFF + 3500; i++) {
 		if (memory_raw[i])
@@ -588,7 +630,8 @@ static void util_get_ctrl(struct param_list *params)
 
 static void util_resume_load_with_special_flags(struct param_list *params)
 {
-	savedata_resume_load(sys_save_name(params));
+	if (!savedata_resume_load(sys_save_name(params)))
+		return;
 	doukyuusei_savedata_load_special_flags();
 }
 
@@ -869,7 +912,13 @@ static void util_save_var4(struct param_list *params)
 {
 	const char *save_name = _sys_save_name(0);
 	uint8_t save[VAR4_OFF + VAR4_SIZE] = {0};
-	savedata_read(save_name, save, VAR4_OFF, VAR4_SIZE);
+	bool existed = savedata_exists(save_name);
+	if (!savedata_read(save_name, save, VAR4_OFF, VAR4_SIZE)) {
+		if (existed) {
+			WARNING("Failed to read existing save \"%s\"; aborting var4 write", save_name);
+			return;
+		}
+	}
 
 	for (int i = VAR4_OFF; i < VAR4_OFF + 1900; i++) {
 		save[i] |= memory_raw[i];
@@ -1382,10 +1431,27 @@ static void util_end_wait(struct param_list *params)
 
 static void doukyuusei_init(void)
 {
+	game_doukyuusei.after_anim_draw = NULL;
+	if (game)
+		game->after_anim_draw = NULL;
 	map_version = MAP_VERSION_NEW;
 	audio_set_volume(AUDIO_CH_BGM, -1500);
 	audio_set_volume(AUDIO_CH_SE0, -1500);
 	audio_set_volume(AUDIO_CH_VOICE0, -500);
+}
+
+static void doukyuusei_fini(void)
+{
+	game_doukyuusei.after_anim_draw = NULL;
+	if (game)
+		game->after_anim_draw = NULL;
+#ifdef HAVE_FFMPEG
+	movie_end();
+	if (movie.arc) {
+		archive_close(movie.arc);
+		movie.arc = NULL;
+	}
+#endif
 }
 
 static unsigned doukyuusei_text_width(const char *text)
@@ -1438,6 +1504,7 @@ struct game game_doukyuusei = {
 	.mem_init = doukyuusei_mem_init,
 	.mem_restore = doukyuusei_mem_restore,
 	.init = doukyuusei_init,
+	.fini = doukyuusei_fini,
 	.draw_text_zen = doukyuusei_draw_text,
 	.draw_text_han = doukyuusei_draw_text,
 	.vm = VM_AI5,

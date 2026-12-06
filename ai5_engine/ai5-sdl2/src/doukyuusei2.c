@@ -1143,6 +1143,15 @@ static void nanpa2_reset_effects(void)
 	memset(&yuki, 0, sizeof yuki);
 }
 
+static void nanpa2_fini(void)
+{
+	free(saved_memory);
+	saved_memory = NULL;
+	async_crossfade_active = false;
+	nanpa2_map_timer = 0;
+	nanpa2_reset_effects();
+}
+
 static void nanpa2_update(void)
 {
 	if (async_crossfade_active && vm_timer_tick_async(&async_crossfade_t, 15)) {
@@ -1172,6 +1181,7 @@ struct game game_doukyuusei2 = {
 	.mem_init = nanpa2_mem_init,
 	.mem_restore = nanpa2_mem_restore,
 	.init = nanpa2_init,
+	.fini = nanpa2_fini,
 	.update = nanpa2_update,
 	.after_anim_draw = NULL,
 	.unprefixed_zen = vm_stmt_txt_no_log,

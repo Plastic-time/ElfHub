@@ -10,7 +10,8 @@ object UpdateCheck {
     private const val API = "https://api.github.com/repos/TomorrowX6/ElfHub"
     private val releaseTag = Regex("[A-Za-z0-9._-]{1,64}")
     private val buildCommit = Regex("[0-9a-fA-F]{40}")
-    private val semverPrefix = Regex("""^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?""")
+    private val semverPrefix = Regex("""^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?""")
+    private val gitBuildSuffix = Regex("""^(?:[0-9a-fA-F]{4,40}|dev)$""", RegexOption.IGNORE_CASE)
     private val sha256Pattern = Regex("[0-9a-fA-F]{64}")
 
     data class ReleaseInfo(
@@ -78,12 +79,17 @@ object UpdateCheck {
     }
 
     internal fun parseSemver(raw: String?): Semver? {
-        val m = semverPrefix.find(raw?.trim().orEmpty()) ?: return null
+        val beforeBuildMeta = raw?.trim().orEmpty().substringBefore('+')
+        val m = semverPrefix.find(beforeBuildMeta) ?: return null
         val major = m.groupValues[1].toIntOrNull() ?: return null
         val minor = m.groupValues[2].toIntOrNull() ?: return null
         val patch = m.groupValues[3].toIntOrNull() ?: 0
         val preRaw = m.groupValues[4]
-        val pre = if (preRaw.isNotEmpty()) preRaw.split('.').filter { it.isNotEmpty() } else emptyList()
+        val pre = if (preRaw.isNotEmpty() && !gitBuildSuffix.matches(preRaw)) {
+            preRaw.split('.').filter { it.isNotEmpty() }
+        } else {
+            emptyList()
+        }
         return Semver(major, minor, patch, pre)
     }
 

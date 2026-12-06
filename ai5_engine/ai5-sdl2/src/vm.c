@@ -50,6 +50,8 @@ struct memory_ptr memory_ptr = {0};
 struct game *game = NULL;
 
 static uint32_t vm_mes_size = 0;
+static bool vm_mes_loaded = false;
+static bool vm_restart_pending = false;
 static uint16_t nonomura_args[4096];
 static struct vm_pointer nonomura_subs[VM_MAX_PROCEDURES];
 static char next_mes[33] = {0};
@@ -60,7 +62,7 @@ static void vm_check_ip(uint32_t n)
 	if (unlikely(!vm.ip.code))
 		VM_ERROR("VM instruction code pointer is NULL");
 	if (vm.ip.code == memory.file_data) {
-		uint32_t limit = vm_mes_size ? vm_mes_size : MEMORY_FILE_DATA_SIZE;
+		uint32_t limit = vm_mes_loaded ? vm_mes_size : MEMORY_FILE_DATA_SIZE;
 		if (unlikely(vm.ip.ptr > limit || n > limit - vm.ip.ptr))
 			VM_ERROR("VM instruction pointer out of bounds: 0x%x + %u (limit 0x%x)",
 					vm.ip.ptr, n, limit);
@@ -136,9 +138,23 @@ void vm_init(void)
 	vm.ip.code = memory.file_data;
 }
 
+void vm_request_restart(void)
+{
+	vm_restart_pending = true;
+}
+
+bool vm_restart_requested(void)
+{
+	return vm_restart_pending;
+}
+
 void vm_reset_for_restart(void)
 {
 	memset(vm.procedures, 0, sizeof(vm.procedures));
+	memset(vm.mes_call_stack, 0, sizeof(vm.mes_call_stack));
+	vm.mes_call_stack_ptr = 0;
+	vm.scope_counter = 0;
+	memset(memory.mem16, 0, sizeof(memory.mem16));
 	memset(aiw_menu_entries, 0, sizeof(aiw_menu_entries));
 	memset(aiw_menu_nr_entries, 0, sizeof(aiw_menu_nr_entries));
 	memset(nonomura_args, 0, sizeof(nonomura_args));
@@ -146,6 +162,8 @@ void vm_reset_for_restart(void)
 	memset(next_mes, 0, sizeof(next_mes));
 	load_next_mes = false;
 	vm_mes_size = 0;
+	vm_mes_loaded = false;
+	vm_restart_pending = false;
 	vm.stack_ptr = 0;
 	vm.ip.code = memory.file_data;
 	vm.ip.ptr = 0;
@@ -163,6 +181,8 @@ void vm_reset(void)
 	memset(next_mes, 0, sizeof(next_mes));
 	load_next_mes = false;
 	vm_mes_size = 0;
+	vm_mes_loaded = false;
+	vm_restart_pending = false;
 	han_line_breaks = false;
 	vm.ip.code = memory.file_data;
 }
@@ -230,7 +250,8 @@ void vm_load_file(struct archive_data *file, uint32_t offset)
 		VM_ERROR("File \"%s\" (%zu bytes) exceeds memory buffer at offset 0x%x",
 				file->name ? file->name : "<unknown>", file->size, offset);
 	dbg_invalidate(offsetof(struct memory, file_data) + offset, file->size);
-	memcpy(memory.file_data + offset, file->data, file->size);
+	if (file->size > 0)
+		memcpy(memory.file_data + offset, file->data, file->size);
 	dbg_load_file(file->name, offsetof(struct memory, file_data) + offset, file->size);
 }
 
@@ -250,6 +271,31 @@ end:
 	archive_data_release(data);
 }
 
+static bool mes_has_valid_address_table(const uint8_t *data, size_t size, size_t *table_size_out)
+{
+	if (!data || size < 8)
+		return false;
+	uint32_t count = le_get32(data, 0);
+	if (count == 0)
+		return false;
+	uint64_t table_size = 4ULL + (uint64_t)count * 4ULL;
+	if (table_size >= size)
+		return false;
+	size_t body_size = size - (size_t)table_size;
+	uint32_t prev = 0;
+	uint32_t mono_check = min(count, 8u);
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t off = le_get32(data, 4 + (size_t)i * 4);
+		if (off >= body_size)
+			return false;
+		if (i > 0 && i < mono_check && off < prev)
+			return false;
+		prev = off;
+	}
+	*table_size_out = (size_t)table_size;
+	return true;
+}
+
 void vm_load_mes(char *name)
 {
 	char *mem_name = mem_mes_name();
@@ -265,22 +311,18 @@ void vm_load_mes(char *name)
 		VM_ERROR("Failed to load MES file \"%s\"", name);
 	struct archive_data slice = *file;
 	if (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_NONOMURA) {
-		if (slice.size < 4) {
-			archive_data_release(file);
-			VM_ERROR("MES file \"%s\" truncated before address table", name);
+		size_t table_size = 0;
+		if (mes_has_valid_address_table(slice.data, slice.size, &table_size)) {
+			slice.data += table_size;
+			slice.size -= table_size;
+		} else {
+			NOTICE("MES \"%s\" has no 2003 address table header; executing from offset 0", name);
 		}
-		uint64_t table_size = 4ULL + (uint64_t)le_get32(slice.data, 0) * 4ULL;
-		if (table_size > slice.size) {
-			archive_data_release(file);
-			VM_ERROR("MES file \"%s\" invalid address table size (%llu > %zu)",
-					name, (unsigned long long)table_size, slice.size);
-		}
-		slice.data += (size_t)table_size;
-		slice.size -= (size_t)table_size;
 	}
 	ai5_encoding_probe_buffer(slice.data, slice.size);
 	vm_load_file(&slice, 0);
 	vm_mes_size = (uint32_t)slice.size;
+	vm_mes_loaded = true;
 	archive_data_release(file);
 }
 
@@ -512,6 +554,10 @@ void vm_expr_var32(void)
 
 static uint32_t vm_expr_end(void)
 {
+	if (unlikely(vm.stack_ptr == 0)) {
+		WARNING("Empty expression at 0x%x", vm.ip.ptr);
+		return 0;
+	}
 	uint32_t r = vm_stack_pop();
 	if (vm.stack_ptr > 0)
 		VM_ERROR("Stack pointer is non-zero at end of expression");
@@ -542,9 +588,30 @@ uint32_t vm_eval_aiw(void)
 			vm_stack_push(op);
 		} else if (op < 0xa0) {
 			vm_stack_push(mem_get_var32(op - 0x80));
+		} else if (op < 0xc0) {
+			uint8_t var_no = op - 0xa0;
+			int32_t i = (int32_t)vm_stack_pop();
+			uint64_t base_off = (var_no < 26) ? (uint64_t)mem_get_var32(var_no) : 0;
+			uint8_t *p = (var_no < 26) ? vm_checked_mem_off(base_off, (int64_t)i, 1) : NULL;
+			if (unlikely(!p)) {
+				WARNING("AIW PTR_GET8 out of bounds: var=%u base=0x%llx off=%d",
+						var_no, (unsigned long long)base_off, i);
+				vm_stack_push(0);
+			} else {
+				vm_stack_push(*p);
+			}
 		} else if (op < 0xe0) {
-			// TODO? (not used in Shuusaku or Kawarazaki-ke)
-			VM_ERROR("Invalid expression opcode: %02x", op);
+			uint8_t var_no = op - 0xc0;
+			int32_t i = (int32_t)vm_stack_pop();
+			uint64_t base_off = (var_no < 26) ? (uint64_t)mem_get_var32(var_no) : 0;
+			uint8_t *p = (var_no < 26) ? vm_checked_mem_off(base_off, (int64_t)i * 2, 2) : NULL;
+			if (unlikely(!p)) {
+				WARNING("AIW PTR_GET16 out of bounds: var=%u base=0x%llx off=%d",
+						var_no, (unsigned long long)base_off, i);
+				vm_stack_push(0);
+			} else {
+				vm_stack_push(le_get16(p, 0));
+			}
 		} else if (game->expr_op[op]) {
 			game->expr_op[op]();
 		} else {
@@ -1254,7 +1321,8 @@ static void _vm_stmt_sys(void)
 	if (unlikely(!game->sys[no])) {
 		if (vm_allow_missing_call()) {
 			WARNING("System.function[%u] not implemented", no);
-			mem_set_var16(18, 0);
+			if (!game_is_aiwin())
+				mem_set_var16(18, 0);
 			mem_set_var32(18, 0);
 			return;
 		}
@@ -1318,6 +1386,12 @@ static void _vm_stmt_mescall(bool save_procedures)
 	vm.ip.code = memory.file_data;
 	vm_load_mes(params.params[0].str);
 	game->vm.exec();
+
+	if (vm_restart_pending) {
+		if (vm.mes_call_stack_ptr > 0)
+			vm.mes_call_stack_ptr--;
+		return;
+	}
 
 	// restore previous VM state
 	if (unlikely(vm.mes_call_stack_ptr == 0))
@@ -1384,6 +1458,8 @@ void vm_call_procedure(unsigned no)
 	struct vm_pointer saved_ip = vm.ip;
 	vm.ip = vm.procedures[no];
 	game->vm.exec();
+	if (vm_restart_pending)
+		return;
 	vm.ip = saved_ip;
 }
 
@@ -1424,7 +1500,8 @@ void vm_stmt_util(void)
 	if (unlikely(no >= GAME_MAX_UTIL)) {
 		if (vm_allow_missing_call()) {
 			WARNING("Invalid Util number: %u", no);
-			mem_set_var16(18, 0);
+			if (!game_is_aiwin())
+				mem_set_var16(18, 0);
 			mem_set_var32(18, 0);
 			return;
 		}
@@ -1433,7 +1510,8 @@ void vm_stmt_util(void)
 	if (unlikely(!game->util[no])) {
 		if (vm_allow_missing_call()) {
 			WARNING("Util.function[%u] not implemented", no);
-			mem_set_var16(18, 0);
+			if (!game_is_aiwin())
+				mem_set_var16(18, 0);
 			mem_set_var32(18, 0);
 			return;
 		}
@@ -1501,7 +1579,7 @@ bool vm_exec_statement(void)
 	}
 #endif
 
-	if (vm.ip.code == memory.file_data && vm_mes_size > 0 && vm.ip.ptr == vm_mes_size)
+	if (vm.ip.code == memory.file_data && vm_mes_loaded && vm.ip.ptr >= vm_mes_size)
 		return false;
 
 	uint8_t op = vm_peek_byte();
@@ -1510,7 +1588,7 @@ retry:
 		if (op == game->vm.end_code)
 			return false;
 		if (op == MES_STMT_BREAKPOINT) {
-			op = dbg_handle_breakpoint((vm.ip.code + vm.ip.ptr - 1) - memory_raw);
+			op = dbg_handle_breakpoint((vm.ip.code + vm.ip.ptr) - memory_raw);
 			goto retry;
 		}
 		if (mes_char_is_hankaku(op)) {
@@ -1548,10 +1626,35 @@ void vm_peek(void)
 	gfx_update();
 }
 
+static void vm_perform_restart(void)
+{
+	unsigned saved_scope = vm.scope_counter;
+	vm_reset_for_restart();
+	vm.scope_counter = saved_scope;
+	if (game && game->fini)
+		game->fini();
+	if (game && game->mem_init)
+		game->mem_init();
+	if (game && game->init)
+		game->init();
+	if (config.start_mes)
+		vm_load_mes(config.start_mes);
+	vm.ip.code = memory.file_data;
+	vm.ip.ptr = 0;
+	if (!game_is_aiwin())
+		vm_flag_off(FLAG_RETURN);
+}
+
 void vm_exec(void)
 {
 	vm.scope_counter++;
 	while (true) {
+		if (vm_restart_pending) {
+			if (vm.scope_counter != 1)
+				break;
+			vm_perform_restart();
+			continue;
+		}
 		if (vm_flag_is_on(FLAG_RETURN)) {
 			if (vm.scope_counter != 1)
 				break;
@@ -1598,6 +1701,12 @@ void vm_stmt_mescall_aiw(void)
 	vm_load_mes(params.params[0].str);
 	game->vm.exec();
 
+	if (vm_restart_pending) {
+		if (vm.mes_call_stack_ptr > 0)
+			vm.mes_call_stack_ptr--;
+		return;
+	}
+
 	// restore previous VM state
 	if (unlikely(vm.mes_call_stack_ptr == 0))
 		VM_ERROR("MES call stack underflow");
@@ -1612,9 +1721,22 @@ void vm_stmt_mescall_aiw(void)
 
 void vm_exec_aiw(void)
 {
+	vm.scope_counter++;
 	while (true) {
+		if (vm_restart_pending) {
+			if (vm.scope_counter != 1)
+				break;
+			vm_perform_restart();
+			continue;
+		}
 		if (!vm_exec_statement())
 			break;
+		if (vm_restart_pending) {
+			if (vm.scope_counter != 1)
+				break;
+			vm_perform_restart();
+			continue;
+		}
 		if (load_next_mes) {
 			vm_load_mes(next_mes);
 			vm.ip.ptr = 0;
@@ -1623,6 +1745,7 @@ void vm_exec_aiw(void)
 		}
 		vm_peek();
 	}
+	vm.scope_counter--;
 }
 
 /*
@@ -1722,6 +1845,8 @@ void vm_stmt_nonomura_callsub(void)
 	struct vm_pointer saved_ip = vm.ip;
 	vm.ip = nonomura_subs[no];
 	game->vm.exec();
+	if (vm_restart_pending)
+		return;
 	vm.ip = saved_ip;
 }
 
@@ -1729,6 +1854,30 @@ void vm_install_nonomura_ops(struct game *g)
 {
 	if (!g)
 		return;
+	memset(g->expr_op, 0, sizeof(g->expr_op));
+	g->expr_op[0x80] = vm_expr_var16;
+	g->expr_op[0xa0] = vm_expr_ptr16_get16;
+	g->expr_op[0xc0] = vm_expr_ptr16_get8;
+	g->expr_op[0xe0] = vm_expr_plus;
+	g->expr_op[0xe1] = vm_expr_minus;
+	g->expr_op[0xe2] = vm_expr_mul;
+	g->expr_op[0xe3] = vm_expr_div;
+	g->expr_op[0xe4] = vm_expr_mod;
+	g->expr_op[0xe5] = vm_expr_rand;
+	g->expr_op[0xe6] = vm_expr_and;
+	g->expr_op[0xe7] = vm_expr_or;
+	g->expr_op[0xe8] = vm_expr_bitand;
+	g->expr_op[0xe9] = vm_expr_bitior;
+	g->expr_op[0xea] = vm_expr_bitxor;
+	g->expr_op[0xeb] = vm_expr_lt;
+	g->expr_op[0xec] = vm_expr_gt;
+	g->expr_op[0xed] = vm_expr_lte;
+	g->expr_op[0xee] = vm_expr_gte;
+	g->expr_op[0xef] = vm_expr_eq;
+	g->expr_op[0xf0] = vm_expr_neq;
+	g->expr_op[0xf1] = vm_expr_imm16;
+	g->expr_op[0xf2] = vm_expr_imm32;
+	g->expr_op[0xf3] = vm_expr_cflag;
 	g->expr_op[0xf4] = NULL;
 	g->expr_op[0xf5] = vm_expr_eflag;
 	g->expr_op[0xf6] = vm_expr_nonomura_arg_const;

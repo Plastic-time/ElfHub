@@ -206,6 +206,12 @@ static void status_window_destroy_handles(void)
 		SDL_FreeSurface(status.display);
 }
 
+void shuusaku_status_fini(void)
+{
+	status_window_destroy_handles();
+	memset(&status, 0, sizeof(status));
+}
+
 void shuusaku_status_init(void)
 {
 	status_window_destroy_handles();

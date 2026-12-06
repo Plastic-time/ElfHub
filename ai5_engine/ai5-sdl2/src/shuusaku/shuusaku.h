@@ -100,6 +100,7 @@ struct sched_cam_event *shuusaku_get_cam_event(enum sched_location loc, unsigned
 
 // schedule.c
 void schedule_window_init(void);
+void shuusaku_schedule_fini(void);
 void shuusaku_schedule_window_toggle(void);
 bool shuusaku_schedule_window_event(SDL_Event *e);
 void shuusaku_schedule_tick(void);
@@ -112,6 +113,7 @@ bool shuusaku_subwindow_valid(void);
 
 // status.c
 void shuusaku_status_init(void);
+void shuusaku_status_fini(void);
 void shuusaku_status_window_toggle(void);
 bool shuusaku_status_window_event(SDL_Event *e);
 void shuusaku_status_update(void);
@@ -128,6 +130,7 @@ void shuusaku_cam_event_zoom(unsigned cg_x, unsigned cg_y, unsigned cg_w, unsign
 
 // name.c
 void shuusaku_name_input_screen(uint8_t *myouji, uint8_t *namae);
+void shuusaku_name_fini(void);
 
 // menu.c
 unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsigned mode);

@@ -5,18 +5,21 @@ import android.app.Dialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.util.TypedValue
 import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.libsdl.app.SDLActivity
 import kotlin.math.abs
 
 /**
@@ -49,6 +52,11 @@ class ElfFloatingOverlay(
     private var skipLatched: Boolean = false
     private var autoLatched: Boolean = false
     private var virtualPadVisible: Boolean = false
+    private var cutoutLeft: Int = 0
+    private var cutoutTop: Int = 0
+    private var cutoutRight: Int = 0
+    private var cutoutBottom: Int = 0
+    private var userDraggedButton: Boolean = false
     private val trackedDialogs = mutableListOf<Dialog>()
 
     private fun dp(v: Int): Int = UiKit.dpInt(activity, v)
@@ -69,7 +77,12 @@ class ElfFloatingOverlay(
                 trackedDialogs.remove(dlg)
                 activity.reapplyImmersiveFullscreen(scheduleFollowUps = true)
             }
+            dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
             dlg.show()
+            dlg.window?.let { dlgWin ->
+                SDLActivity.applyWindowFullscreenStyle(dlgWin, true)
+                dlgWin.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            }
             UiKit.tintAlertDialog(dlg, accent)
             trackedDialogs.removeAll { !it.isShowing }
             trackedDialogs.add(dlg)
@@ -80,6 +93,50 @@ class ElfFloatingOverlay(
     }
 
     fun isMenuShowing(): Boolean = trackedDialogs.any { it.isShowing }
+
+    private fun updateCutoutInsets(insets: WindowInsets?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || insets == null) return
+        val cutout = insets.displayCutout
+        val nextL = cutout?.safeInsetLeft ?: 0
+        val nextT = cutout?.safeInsetTop ?: 0
+        val nextR = cutout?.safeInsetRight ?: 0
+        val nextB = cutout?.safeInsetBottom ?: 0
+        if (nextL != cutoutLeft || nextT != cutoutTop || nextR != cutoutRight || nextB != cutoutBottom) {
+            cutoutLeft = nextL
+            cutoutTop = nextT
+            cutoutRight = nextR
+            cutoutBottom = nextB
+            applyFloatingButtonBounds(reapplyInitialPosition = !userDraggedButton)
+        }
+    }
+
+    private fun applyFloatingButtonBounds(reapplyInitialPosition: Boolean = false) {
+        val container = rootOverlay ?: return
+        val target = floatingBtn ?: return
+        val lp = target.layoutParams as? FrameLayout.LayoutParams ?: return
+        val pad = dp(12)
+        val minLeft = cutoutLeft
+        val minTop = cutoutTop
+        val desiredLeft = if (reapplyInitialPosition) cutoutLeft + pad else lp.leftMargin
+        val desiredTop = if (reapplyInitialPosition) cutoutTop + pad else lp.topMargin
+        val clampedLeft = if (container.width > 0) {
+            val maxLeft = (container.width - target.width - cutoutRight).coerceAtLeast(minLeft)
+            desiredLeft.coerceIn(minLeft, maxLeft)
+        } else {
+            desiredLeft.coerceAtLeast(minLeft)
+        }
+        val clampedTop = if (container.height > 0) {
+            val maxTop = (container.height - target.height - cutoutBottom).coerceAtLeast(minTop)
+            desiredTop.coerceIn(minTop, maxTop)
+        } else {
+            desiredTop.coerceAtLeast(minTop)
+        }
+        if (clampedLeft != lp.leftMargin || clampedTop != lp.topMargin) {
+            lp.leftMargin = clampedLeft
+            lp.topMargin = clampedTop
+            target.layoutParams = lp
+        }
+    }
 
     fun attach(parent: FrameLayout) {
         val container = FrameLayout(activity).apply {
@@ -92,24 +149,20 @@ class ElfFloatingOverlay(
         floatingBtn = btn
         container.addView(btn)
 
-        container.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-            val target = floatingBtn ?: return@addOnLayoutChangeListener
-            val lp = target.layoutParams as? FrameLayout.LayoutParams ?: return@addOnLayoutChangeListener
-            val maxLeft = (v.width - target.width).coerceAtLeast(0)
-            val maxTop = (v.height - target.height).coerceAtLeast(0)
-            val clampedLeft = lp.leftMargin.coerceIn(0, maxLeft)
-            val clampedTop = lp.topMargin.coerceIn(0, maxTop)
-            if (clampedLeft != lp.leftMargin || clampedTop != lp.topMargin) {
-                lp.leftMargin = clampedLeft
-                lp.topMargin = clampedTop
-                target.layoutParams = lp
-            }
+        container.setOnApplyWindowInsetsListener { v, insets ->
+            updateCutoutInsets(insets)
+            v.onApplyWindowInsets(insets)
+        }
+        container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            applyFloatingButtonBounds(reapplyInitialPosition = !userDraggedButton)
         }
 
         parent.addView(
             container,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
+        updateCutoutInsets(parent.rootWindowInsets)
+        container.requestApplyInsets()
         syncVisibility()
         refreshSpeedBadge()
     }
@@ -242,12 +295,17 @@ class ElfFloatingOverlay(
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - downRawX).toInt()
                     val dy = (event.rawY - downRawY).toInt()
-                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) dragging = true
+                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                        dragging = true
+                        userDraggedButton = true
+                    }
                     if (dragging) {
                         val parentW = rootOverlay?.width ?: activity.resources.displayMetrics.widthPixels
                         val parentH = rootOverlay?.height ?: activity.resources.displayMetrics.heightPixels
-                        params.leftMargin = (startLeft + dx).coerceIn(0, (parentW - v.width).coerceAtLeast(0))
-                        params.topMargin = (startTop + dy).coerceIn(0, (parentH - v.height).coerceAtLeast(0))
+                        val maxLeft = (parentW - v.width - cutoutRight).coerceAtLeast(cutoutLeft)
+                        val maxTop = (parentH - v.height - cutoutBottom).coerceAtLeast(cutoutTop)
+                        params.leftMargin = (startLeft + dx).coerceIn(cutoutLeft, maxLeft)
+                        params.topMargin = (startTop + dy).coerceIn(cutoutTop, maxTop)
                         v.layoutParams = params
                     }
                     true

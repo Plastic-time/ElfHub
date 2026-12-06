@@ -17,6 +17,7 @@
 #endif
 
 #define MAX_SPARSE_ENTRY_SIZE ((int64_t)(8ULL * 1024ULL * 1024ULL * 1024ULL))
+#define MAX_TOTAL_APPARENT_BYTES ((int64_t)(16ULL * 1024ULL * 1024ULL * 1024ULL))
 #define COPY_LINK_BUF_SIZE 65536
 #define COPY_LINK_PROGRESS_INTERVAL (512 * 1024)
 
@@ -364,6 +365,10 @@ static int copy_link_target(
 			break;
 		}
 		if (n == 0) break;
+		if (total_written && (int64_t)n > MAX_TOTAL_APPARENT_BYTES - *total_written) {
+			error = EFBIG;
+			break;
+		}
 		if (write_all_fd(out_fd, buffer, (size_t)n, &error) != 0) break;
 		if (total_written) *total_written += (int64_t)n;
 		copied_since_check += (int64_t)n;
@@ -765,6 +770,7 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 				}
 				LOGE("%s", msg);
 				close(out_fd);
+				unlink(utf8_out_path);
 				throw_io_exception(env, msg);
 				goto cleanup;
 			}
@@ -775,9 +781,25 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 				goto cleanup;
 			}
 			if (chunk_off > cur_off) {
+				int64_t gap = (int64_t)chunk_off - cur_off;
+				if (gap > MAX_TOTAL_APPARENT_BYTES - total_written) {
+					close(out_fd);
+					unlink(utf8_out_path);
+					throw_io_exception(env, "Archive total extracted size exceeds maximum supported limit (16 GiB)");
+					goto cleanup;
+				}
+				total_written += gap;
+				last_reported = total_written;
+				(*env)->CallVoidMethod(env, callback, midOnProgress, (jlong)total_written);
+				if ((*env)->ExceptionCheck(env)) {
+					close(out_fd);
+					unlink(utf8_out_path);
+					goto cleanup;
+				}
 				if (lseek(out_fd, (off_t)chunk_off, SEEK_SET) == (off_t)-1) {
 					int seek_err = errno;
 					close(out_fd);
+					unlink(utf8_out_path);
 					throw_io_exception(env, (seek_err == ENOSPC || seek_err == EDQUOT)
 						? "ENOSPC: No space left on device"
 						: strerror(seek_err));
@@ -788,12 +810,21 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 			if (chunk && chunk_len > 0) {
 				if (chunk_len > (size_t)(INT64_MAX - cur_off)) {
 					close(out_fd);
+					unlink(utf8_out_path);
 					throw_io_exception(env, "Archive entry size exceeds 64-bit offset limit");
+					goto cleanup;
+				}
+				if (chunk_len > (size_t)MAX_TOTAL_APPARENT_BYTES ||
+					(int64_t)chunk_len > MAX_TOTAL_APPARENT_BYTES - total_written) {
+					close(out_fd);
+					unlink(utf8_out_path);
+					throw_io_exception(env, "Archive total extracted size exceeds maximum supported limit (16 GiB)");
 					goto cleanup;
 				}
 				int write_err = 0;
 				if (write_all_fd(out_fd, (const uint8_t *)chunk, chunk_len, &write_err) != 0) {
 					close(out_fd);
+					unlink(utf8_out_path);
 					char msg[512];
 					if (write_err == ENOSPC || write_err == EDQUOT) {
 						snprintf(msg, sizeof(msg), "ENOSPC: No space left on device");
@@ -811,19 +842,29 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 					(*env)->CallVoidMethod(env, callback, midOnProgress, (jlong)total_written);
 					if ((*env)->ExceptionCheck(env)) {
 						close(out_fd);
+						unlink(utf8_out_path);
 						goto cleanup;
 					}
 				}
 			}
 		}
 
-		if (entry_size > cur_off) {
-			if (entry_size > MAX_SPARSE_ENTRY_SIZE) {
+		if ((int64_t)entry_size > cur_off) {
+			if ((int64_t)entry_size > MAX_SPARSE_ENTRY_SIZE) {
 				close(out_fd);
 				unlink(utf8_out_path);
 				throw_io_exception(env, "Archive entry size exceeds maximum supported limit (8 GiB)");
 				goto cleanup;
 			}
+			int64_t tail_gap = (int64_t)entry_size - cur_off;
+			if (tail_gap > MAX_TOTAL_APPARENT_BYTES - total_written) {
+				close(out_fd);
+				unlink(utf8_out_path);
+				throw_io_exception(env, "Archive total extracted size exceeds maximum supported limit (16 GiB)");
+				goto cleanup;
+			}
+			total_written += tail_gap;
+			last_reported = total_written;
 			(*env)->CallVoidMethod(env, callback, midOnProgress, (jlong)total_written);
 			if ((*env)->ExceptionCheck(env)) {
 				close(out_fd);
@@ -852,6 +893,7 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 
 		if (close(out_fd) != 0) {
 			int close_err = errno;
+			unlink(utf8_out_path);
 			char msg[512];
 			if (close_err == ENOSPC || close_err == EDQUOT) {
 				snprintf(msg, sizeof(msg), "ENOSPC: No space left on device");

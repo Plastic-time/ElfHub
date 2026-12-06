@@ -483,7 +483,7 @@ static void detect_ini_and_encoding(Ai6Runtime *rt, Ai6Encoding req_enc, int ini
     if (init_w >= 320 && init_w <= 1920 && init_h >= 240 && init_h <= 1200) {
         cfg->width = init_w;
         cfg->height = init_h;
-        cfg->has_explicit_res = 1;
+        /* Keep has_explicit_res = 0 for CLI hints; only explicit INI dimensions lock resolution */
     }
     cfg->script_encode = 1;
     cfg->data_encode = 1;
@@ -1252,6 +1252,12 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     rt->speed_mult = 1;
     rt->msg_box_alpha = 185;
     rt->msg_speed = 80;
+    rt->bgm_vol_pct = 85;
+    rt->se_vol_pct = 90;
+    rt->voice_vol_pct = 95;
+    rt->bgm_on = 1;
+    rt->se_on = 1;
+    rt->voice_on = 1;
     rt->title_hover = -1;
     rt->choice_hover = -1;
     rt->area_hover = -1;
@@ -1501,6 +1507,7 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
     ai6_image_free(&rt->gallery_img);
     ai6_image_free(&rt->cg_parts);
     ai6_image_free(&rt->cg_thumbs);
+    ai6_image_free(&rt->ng_thumbs);
     ai6_area_free(&rt->cg_area);
     free(rt->trans_mask);
     for (int i = 0; i < 4; i++) ai6_area_free(&rt->areas[i]);
@@ -1526,9 +1533,17 @@ static void set_status_toast(Ai6Runtime *rt, const char *msg) {
     rt->frame_dirty = 1;
 }
 
+static int is_boot_script_rt(const char *s) {
+    return s && (strcasecmp(s, "main.mes") == 0 || strcasecmp(s, "start.mes") == 0);
+}
+
 static const char *resolve_save_script_name(const Ai6Runtime *rt, uint32_t *out_ckpt) {
     if (out_ckpt) *out_ckpt = 0xFFFFFFFFu;
     if (!rt || !rt->vm) return NULL;
+    if (rt->mode == AI6_MODE_TITLE || rt->sl_from_title ||
+        (is_overlay_mode(rt->mode) && rt->prev_mode == AI6_MODE_TITLE)) {
+        return NULL;
+    }
     const Ai6Vm *v = rt->vm;
 
     /* Walk out of any DEFLIB call frames (e.g. liblary.lib during choices/3D map/waits)
@@ -1538,14 +1553,11 @@ static const char *resolve_save_script_name(const Ai6Runtime *rt, uint32_t *out_
     if (scen_mod >= 0 && (unsigned)scen_mod < v->module_count) {
         const char *cand = v->modules[scen_mod].name;
         if (ai6_save_is_valid_script_name(cand)) {
-            if (out_ckpt) {
-                if (rt->last_ckpt_valid && strcasecmp(rt->last_ckpt_script, cand) == 0) {
-                    *out_ckpt = rt->last_ckpt_id;
-                } else {
-                    *out_ckpt = 0xFFFFFFFFu;
-                }
+            int has_ckpt = (rt->last_ckpt_valid && strcasecmp(rt->last_ckpt_script, cand) == 0);
+            if (!is_boot_script_rt(cand) || has_ckpt) {
+                if (out_ckpt) *out_ckpt = has_ckpt ? rt->last_ckpt_id : 0xFFFFFFFFu;
+                return cand;
             }
-            return cand;
         }
     }
     if (rt->last_ckpt_valid && ai6_save_is_valid_script_name(rt->last_ckpt_script)) {
@@ -1569,10 +1581,57 @@ int ai6_runtime_save_slot(Ai6Runtime *rt, int slot) {
             return -1;
         }
     }
-    int rc = ai6_save_write_flag_ex(rt->save_dir, slot, rt->vm, sname, ckpt,
-                                    rt->last_bg_rmt, rt->last_bgm);
+
+    Ai6SaveExtV3 ext;
+    memset(&ext, 0, sizeof(ext));
+    if (slot != 0) {
+        ext.map3d.loaded = rt->map3d.loaded ? 1 : 0;
+        snprintf(ext.map3d.map_name, sizeof(ext.map3d.map_name), "%.63s", rt->map3d.map_name);
+        ext.map3d.tile_x = rt->map3d.tile_x;
+        ext.map3d.tile_z = rt->map3d.tile_z;
+        ext.map3d.dir = rt->map3d.dir;
+        ext.map3d.light_mode = rt->map3d.light_mode;
+        ext.map3d.show_minimap = rt->map3d.show_minimap;
+        int ov_n = rt->map3d.override_count;
+        if (ov_n < 0) ov_n = 0;
+        if (ov_n > AI6_SAVE_MAX_3D_OVERRIDES) ov_n = AI6_SAVE_MAX_3D_OVERRIDES;
+        ext.map3d.override_count = (uint32_t)ov_n;
+        for (int i = 0; i < ov_n; i++) {
+            ext.map3d.overrides[i].tx = rt->map3d.overrides[i].tx;
+            ext.map3d.overrides[i].tz = rt->map3d.overrides[i].tz;
+            ext.map3d.overrides[i].val = rt->map3d.overrides[i].val;
+        }
+        for (int i = 0; i < AI6_SAVE_MAX_AREAS; i++) {
+            snprintf(ext.area_names[i], sizeof(ext.area_names[i]), "%.63s", rt->area_names[i]);
+        }
+        for (int i = 0; i < AI6_MAX_SPRITES && ext.sprite_count < AI6_SAVE_MAX_SPRITES; i++) {
+            const Ai6Sprite *sp = &rt->sprites[i];
+            if (!sp->active || !sp->name[0]) continue;
+            Ai6SavedSpriteState *ds = &ext.sprites[ext.sprite_count++];
+            ds->slot_idx = i;
+            ds->visible = sp->visible ? 1 : 0;
+            snprintf(ds->name, sizeof(ds->name), "%.127s", sp->name);
+            ds->x = sp->x; ds->y = sp->y;
+            ds->sx = sp->sx; ds->sy = sp->sy;
+            ds->sw = sp->sw; ds->sh = sp->sh;
+            ds->alpha = sp->alpha;
+        }
+    }
+
+    int rc = ai6_save_write_flag_v3(rt->save_dir, slot, rt->vm, sname, ckpt,
+                                    rt->last_bg_rmt, rt->last_bgm,
+                                    (slot != 0) ? &ext : NULL);
     if (rc == 0 && (slot > 0 || slot == AI6_SAVE_QUICKSAVE_SLOT)) {
-        ai6_save_write_thumb(rt->save_dir, slot, rt->screen.bgra ? &rt->screen : &rt->layers[0]);
+        /* Render clean game scene (without Save Menu overlay) for save thumbnail */
+        Ai6Image thumb_src;
+        memset(&thumb_src, 0, sizeof(thumb_src));
+        if (ai6_image_alloc(&thumb_src, rt->screen_w, rt->screen_h) == 0) {
+            ai6_ui_composite_scene(rt, &thumb_src, 1);
+            ai6_save_write_thumb(rt->save_dir, slot, &thumb_src);
+            ai6_image_free(&thumb_src);
+        } else {
+            ai6_save_write_thumb(rt->save_dir, slot, rt->layers[0].bgra ? &rt->layers[0] : &rt->screen);
+        }
         if (slot >= 1 && slot <= 100) {
             rt->sl_slot_exists[slot] = 1;
             rt->sl_cache_valid = 0;
@@ -1595,17 +1654,25 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     char tr_bgm[64] = "";
     Ai6SavedScriptFrame saved_stack[AI6_VM_MAX_SCRIPTS];
     unsigned saved_stack_cnt = 0;
-    if (ai6_save_read_flag_v2(rt->save_dir, slot, rt->vm, sname, sizeof(sname),
+    Ai6SaveExtV3 ext;
+    memset(&ext, 0, sizeof(ext));
+    if (ai6_save_read_flag_v3(rt->save_dir, slot, rt->vm, sname, sizeof(sname),
                               tr_bg, sizeof(tr_bg), tr_bgm, sizeof(tr_bgm),
-                              saved_stack, AI6_VM_MAX_SCRIPTS, &saved_stack_cnt, 0) != 0) return -1;
+                              saved_stack, AI6_VM_MAX_SCRIPTS, &saved_stack_cnt,
+                              &ext, 0) != 0) return -1;
     if (!ai6_save_is_valid_script_name(sname)) return -1;
+
+    uint32_t ckpt = (uint32_t)rt->vm->globals[0][48].number;
+    if (is_boot_script_rt(sname) && ckpt == 0xFFFFFFFFu) return -1;
+
+    /* Re-merge persistent FLAG000 global flags so loading older slots never loses CG/BGM/Scene unlocks */
+    ai6_save_remerge_global_into_vm(rt->save_dir, rt->vm);
 
     int mod = ai6_runtime_load_script(rt, sname);
     if (mod < 0) return -1;
-    uint32_t ckpt = (uint32_t)rt->vm->globals[0][48].number;
     ai6_vm_start(rt->vm, mod);
 
-    /* Restore SC 22 sub 1/2 caller script stack if present in AI6E v2 trailer */
+    /* Restore SC 22 sub 1/2 caller script stack if present in AI6E v2/v3 trailer */
     if (saved_stack_cnt > 0) {
         unsigned restored = 0;
         for (unsigned i = 0; i < saved_stack_cnt && restored < AI6_VM_MAX_SCRIPTS; i++) {
@@ -1633,9 +1700,13 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     }
     snprintf(rt->last_ckpt_script, sizeof(rt->last_ckpt_script), "%.127s", sname);
 
-    /* Reset stale overlays, 3D map, movie, and voice before restoring saved scene */
+    /* Reset stale overlays, 3D map, areas, movie, and voice before restoring saved scene */
     char_clear_all(rt);
     sprites_clear_all(rt);
+    for (int i = 0; i < 4; i++) {
+        ai6_area_free(&rt->areas[i]);
+        rt->area_names[i][0] = 0;
+    }
     ai6_movie_stop(&rt->movie);
     ai6_audio_se_stop(rt->audio, 2);
     ai6_audio_voice_stop(rt->audio);
@@ -1644,12 +1715,53 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     int bg_restored = 0;
     int bgm_restored = 0;
 
-    /* Restore trailer background FIRST so character overlays composite on top of the right BG */
+    /* Restore trailer background FIRST so character/sprite overlays composite on top of the right BG */
     if (tr_bg[0]) {
         if (ai6_runtime_load_rmt_to_layer(rt, 2, tr_bg) == 0) {
             ai6_image_blit(&rt->layers[1], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
             ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
             snprintf(rt->last_bg_rmt, sizeof(rt->last_bg_rmt), "%.127s", tr_bg);
+            bg_restored = 1;
+        }
+    }
+
+    /* Restore AI6E v3 extended state: .area files, SC 20 sprites, and 3D mansion map */
+    for (int i = 0; i < 4; i++) {
+        if (ext.area_names[i][0]) {
+            snprintf(rt->area_names[i], sizeof(rt->area_names[i]), "%.63s", ext.area_names[i]);
+            load_area_file(rt, &rt->areas[i], rt->area_names[i]);
+        }
+    }
+    for (uint32_t i = 0; i < ext.sprite_count && i < AI6_SAVE_MAX_SPRITES; i++) {
+        const Ai6SavedSpriteState *ss = &ext.sprites[i];
+        if (ss->slot_idx < 0 || ss->slot_idx >= AI6_MAX_SPRITES || !ss->name[0]) continue;
+        Ai6Image dec;
+        if (ai6_runtime_load_image(rt, ss->name, &dec) == 0) {
+            Ai6Sprite *ds = &rt->sprites[ss->slot_idx];
+            ai6_image_free(&ds->img);
+            ds->img = dec;
+            snprintf(ds->name, sizeof(ds->name), "%.127s", ss->name);
+            ds->x = ss->x; ds->y = ss->y;
+            ds->sx = ss->sx; ds->sy = ss->sy;
+            ds->sw = ss->sw > 0 ? ss->sw : dec.w;
+            ds->sh = ss->sh > 0 ? ss->sh : dec.h;
+            ds->alpha = ss->alpha ? ss->alpha : 255;
+            ds->active = 1;
+            ds->visible = ss->visible ? 1 : 0;
+        }
+    }
+    if (ext.map3d.loaded && ext.map3d.map_name[0]) {
+        if (ai6_3dmap_load(&rt->map3d, &rt->data_arc, &rt->layer_arc,
+                           rt_zip(rt), ext.map3d.map_name) == 0) {
+            for (uint32_t i = 0; i < ext.map3d.override_count && i < AI6_SAVE_MAX_3D_OVERRIDES; i++) {
+                ai6_3dmap_set_tile_walkable(&rt->map3d, ext.map3d.overrides[i].tx,
+                                            ext.map3d.overrides[i].tz, ext.map3d.overrides[i].val);
+            }
+            ai6_3dmap_set_light_mode(&rt->map3d, ext.map3d.light_mode, &rt->layer_arc, rt_zip(rt));
+            rt->map3d.show_minimap = ext.map3d.show_minimap;
+            ai6_3dmap_set_pos(&rt->map3d, ext.map3d.tile_x, ext.map3d.tile_z, ext.map3d.dir);
+            ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
+            ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
             bg_restored = 1;
         }
     }
@@ -1704,6 +1816,7 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     rt->cur_speaker[0] = 0;
     rt->cur_text[0] = 0;
     rt->cur_text_len = 0;
+    rt->inline_value_appended = 0;
     rt->msg_visible = 0;
     rt->msg_hide_ui = 0;
     rt->skip_mode = 0;
@@ -1788,6 +1901,22 @@ static void collect_choices_from_list(Ai6Runtime *rt, int32_t list_id) {
     }
 }
 
+static void sync_3dmap_globals(Ai6Runtime *rt) {
+    if (!rt || !rt->vm) return;
+    Ai6Vm *v = rt->vm;
+    ai6_val_free(&v->globals[0][3]);  v->globals[0][3]  = ai6_val_int(rt->map3d.dir);
+    ai6_val_free(&v->globals[0][23]); v->globals[0][23] = ai6_val_int(rt->map3d.tile_x);
+    ai6_val_free(&v->globals[0][24]); v->globals[0][24] = ai6_val_int(rt->map3d.tile_z);
+    if (v->global_count[0] < 25u) v->global_count[0] = 25u;
+}
+
+static void render_3dmap_to_layers(Ai6Runtime *rt) {
+    if (!rt || !rt->map3d.loaded) return;
+    ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
+    ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+    rt->frame_dirty = 1;
+}
+
 static void handle_3dmap_cmd(Ai6Runtime *rt) {
     Ai6Vm *v = rt->vm;
     int cmd = pop_i(v);
@@ -1807,54 +1936,85 @@ static void handle_3dmap_cmd(Ai6Runtime *rt) {
         break;
     }
     case 2: { /* Render current 3D view into layer 0/1 */
-        if (rt->map3d.loaded) {
-            ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
-            ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
-            rt->frame_dirty = 1;
-        }
+        render_3dmap_to_layers(rt);
         break;
     }
-    case 3: { /* SetPos(tx, tz, dir) — popped in reverse: tx, tz, dir */
+    case 3: { /* SetPos(tx, tz, dir) — popped top->bottom: tx, tz, dir */
         int tx = pop_i(v);
         int tz = pop_i(v);
         int dir = pop_i(v);
         ai6_3dmap_set_pos(&rt->map3d, tx, tz, dir);
-        if (rt->map3d.loaded) {
-            ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
-            rt->frame_dirty = 1;
-        }
+        sync_3dmap_globals(rt);
+        render_3dmap_to_layers(rt);
         break;
     }
     case 4: /* Step forward in cutscene */
         ai6_3dmap_action(&rt->map3d, 0);
-        rt->map3d.cam_x = rt->map3d.target_x; rt->map3d.cam_z = rt->map3d.target_z; rt->map3d.moving = 0;
-        if (rt->map3d.loaded) ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
+        rt->map3d.cam_x = rt->map3d.target_x;
+        rt->map3d.cam_y = rt->map3d.target_y;
+        rt->map3d.cam_z = rt->map3d.target_z;
+        rt->map3d.moving = 0;
+        sync_3dmap_globals(rt);
+        render_3dmap_to_layers(rt);
         break;
     case 5: /* Step backward in cutscene */
         ai6_3dmap_action(&rt->map3d, 1);
-        rt->map3d.cam_x = rt->map3d.target_x; rt->map3d.cam_z = rt->map3d.target_z; rt->map3d.moving = 0;
-        if (rt->map3d.loaded) ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
+        rt->map3d.cam_x = rt->map3d.target_x;
+        rt->map3d.cam_y = rt->map3d.target_y;
+        rt->map3d.cam_z = rt->map3d.target_z;
+        rt->map3d.moving = 0;
+        sync_3dmap_globals(rt);
+        render_3dmap_to_layers(rt);
         break;
-    case 6: /* Turn left in cutscene */
-        ai6_3dmap_action(&rt->map3d, 2);
-        rt->map3d.cam_yaw = rt->map3d.target_yaw; rt->map3d.moving = 0;
-        if (rt->map3d.loaded) ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
-        break;
-    case 7: /* Turn right in cutscene */
+    case 6: /* Turn right (+90 deg CW) in cutscene */
         ai6_3dmap_action(&rt->map3d, 3);
-        rt->map3d.cam_yaw = rt->map3d.target_yaw; rt->map3d.moving = 0;
-        if (rt->map3d.loaded) ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
+        rt->map3d.cam_yaw = rt->map3d.target_yaw;
+        rt->map3d.moving = 0;
+        sync_3dmap_globals(rt);
+        render_3dmap_to_layers(rt);
         break;
-    case 8: { int arg = pop_i(v); (void)arg; break; }
-    case 9: { int lm = pop_i(v); rt->map3d.light_mode = lm; break; }
-    case 10: { (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); break; }
-    case 11: { /* Set tile walkable / door state: [val, z, x] */
+    case 7: /* Turn left (-90 deg CCW) in cutscene */
+        ai6_3dmap_action(&rt->map3d, 2);
+        rt->map3d.cam_yaw = rt->map3d.target_yaw;
+        rt->map3d.moving = 0;
+        sync_3dmap_globals(rt);
+        render_3dmap_to_layers(rt);
+        break;
+    case 8: { /* SetDir(dir) */
+        int dir = pop_i(v);
+        ai6_3dmap_set_dir(&rt->map3d, dir);
+        sync_3dmap_globals(rt);
+        render_3dmap_to_layers(rt);
+        break;
+    }
+    case 9: { /* SetLightMode(lm) with time-of-day texture reload */
+        int lm = pop_i(v);
+        ai6_3dmap_set_light_mode(&rt->map3d, lm, &rt->layer_arc, rt_zip(rt));
+        render_3dmap_to_layers(rt);
+        break;
+    }
+    case 10: { /* Teleport(tx, tz, dir) & query current tile event ID */
+        int tx = pop_i(v);
+        int tz = pop_i(v);
+        int dir = pop_i(v);
+        ai6_3dmap_set_pos(&rt->map3d, tx, tz, dir);
+        sync_3dmap_globals(rt);
+        render_3dmap_to_layers(rt);
+        int ev = ai6_3dmap_query_tile_event(&rt->map3d);
+        ai6_vm_push_int(v, ev);
+        break;
+    }
+    case 11: { /* Set tile blocked / door state: top->bottom: x, z, blocked (1=locked, 0=unlocked) */
         int x = pop_i(v), z = pop_i(v), val = pop_i(v);
         ai6_3dmap_set_tile_walkable(&rt->map3d, x, z, val);
         break;
     }
     case 12: { (void)pop_i(v); (void)pop_i(v); ai6_vm_push_int(v, 0); break; }
-    case 13: { ai6_vm_push_int(v, rt->map3d.dir); break; }
+    case 13: { /* Query current tile event ID (-1 if none) */
+        int ev = ai6_3dmap_query_tile_event(&rt->map3d);
+        ai6_vm_push_int(v, ev);
+        break;
+    }
     case 14: { (void)pop_i(v); break; }
     case 15: break;
     case 16: { int vis = pop_i(v); rt->map3d.show_minimap = vis; break; }
@@ -1923,7 +2083,12 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         case 2: /* Show message box */
             rt->msg_visible = 1;
             break;
-        case 3: case 4: case 5: case 6: { /* Box param / wait / alpha / color */
+        case 3: { /* CMesWnd mcmd==3 pops 3 args (e.g. liblary.lib 0x1aca) */
+            int a0 = pop_i(v), a1 = pop_i(v), a2 = pop_i(v);
+            (void)a0; (void)a1; (void)a2;
+            break;
+        }
+        case 4: case 5: case 6: { /* Box param / wait / alpha / color */
             int arg = pop_i(v);
             (void)arg;
             break;
@@ -2127,13 +2292,14 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
     case 31: /* CBGMMode */
         rt->mode = AI6_MODE_BGM_MODE;
         break;
-    case 32: { /* CTitle(page_mode, extra_flag) -> pushes selected button id */
+    case 32: { /* CTitle(page_mode, extra_flag) -> pushes selected button id (or -1 on cancel when arg0!=0) */
         int arg0 = pop_i(v);
         int arg1 = pop_i(v);
         rt->title_arg0 = arg0;
         rt->title_has_extra = (arg1 != 0) ? 1 : 0;
-        /* In main.mes: arg0==0 is main title, arg0==2 is bangai/extra menu */
-        rt->title_page = (arg0 == 1) ? 1 : 0;
+        /* arg0==0: main title (title_00 + title_p1 left), arg0==1: extra (title_00 + title_p1 right),
+         * arg0==2: bangai menu (title_01 + title_p2) */
+        rt->title_page = (arg0 == 2) ? 1 : 0;
         rt->title_hover = -1;
         rt->msg_visible = 0;
         rt->mode = AI6_MODE_TITLE;
@@ -2147,8 +2313,7 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         rt->mode = AI6_MODE_SCENE_MODE;
         break;
     }
-    case 35: { /* Dialog07 (load/confirm) -> pushes 2 ints */
-        ai6_vm_push_int(v, 0);
+    case 35: { /* Dialog07 (NG unlock/confirm check) -> pushes 1 int (0=proceed) */
         ai6_vm_push_int(v, 0);
         break;
     }
@@ -2156,6 +2321,11 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         rt->gallery_page = 0;
         rt->ng_view_idx = -1;
         rt->ng_view_layer = 0;
+        ai6_image_free(&rt->gallery_img);
+        ai6_image_free(&rt->ng_thumbs);
+        if (rt->is_biniku) {
+            ai6_runtime_load_image(rt, "ng_thumbs.rmt", &rt->ng_thumbs);
+        }
         rt->mode = AI6_MODE_NG_GALLERY;
         break;
     default:
@@ -2182,11 +2352,18 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         if (rt->font && h >= 12 && h <= 64) ai6_font_set_size(rt->font, h);
         break;
     }
-    case 11: { /* CFuncValue: int -> string */
+    case 11: { /* CFuncValue: format integer inline into current message text (0 pushes) */
         int val = pop_i(v);
         char buf[32];
-        snprintf(buf, sizeof(buf), "%d", val);
-        ai6_vm_push_str(v, buf);
+        int n = snprintf(buf, sizeof(buf), "%d", val);
+        if (n > 0 && rt->cur_text_len + (size_t)n < sizeof(rt->cur_text)) {
+            memcpy(rt->cur_text + rt->cur_text_len, buf, (size_t)n);
+            rt->cur_text_len += (size_t)n;
+            rt->cur_text[rt->cur_text_len] = 0;
+            rt->inline_value_appended = 1;
+            rt->msg_visible = 1;
+            rt->frame_dirty = 1;
+        }
         break;
     }
     case 12: { /* CFuncMouse (AI6WIN.exe 0x44bcc0) */
@@ -2241,46 +2418,22 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         case 2: { int slot = pop_i(v); ai6_runtime_save_slot(rt, slot); break; }
         case 3: /* restore bytes[start..start+cnt] from FLAG%03d */
         case 4: /* restore words[start..start+cnt] from FLAG%03d */
+        case 5: /* restore gdwords[start..start+cnt] from FLAG%03d */
         case 6: { /* restore globals[1][start..start+cnt] from FLAG%03d */
             int slot = pop_i(v), start = pop_i(v), cnt = pop_i(v);
             ai6_save_read_range(rt->save_dir, slot, v, sub, start, cnt);
             break;
         }
-        case 5: { /* clear g0 range */
-            int val = pop_i(v), start = pop_i(v), cnt = pop_i(v);
-            for (int i = 0; i < cnt && start + i < AI6_VM_GLOBALS_CAP; i++) {
-                if (start + i >= 0) {
-                    ai6_val_free(&v->globals[0][start + i]);
-                    v->globals[0][start + i] = ai6_val_int(val);
-                }
-            }
-            break;
-        }
-        case 7: case 8: { /* fill gbytes */
-            int val = pop_i(v), start = pop_i(v), cnt = pop_i(v);
-            for (int i = 0; i < cnt && start + i < AI6_VM_GBYTES_CAP; i++) {
-                if (start + i >= 0) v->gbytes[start + i] = (uint8_t)val;
-            }
-            break;
-        }
-        case 9: case 10: { /* AI6WIN.exe 0x4483a0: fill/copy gwords/gdwords (3 args) */
-            int val = pop_i(v), start = pop_i(v), cnt = pop_i(v);
-            for (int i = 0; i < cnt && start + i < AI6_VM_WORDS_CAP; i++) {
-                if (start + i >= 0) {
-                    unsigned idx = (unsigned)(start + i);
-                    if (sub == 9) {
-                        v->gwords[idx] = (uint16_t)val;
-                        if (idx + 1u > v->gword_count) v->gword_count = idx + 1u;
-                    } else {
-                        v->gdwords[idx] = (uint32_t)val;
-                        if (idx + 1u > v->gdword_count) v->gdword_count = idx + 1u;
-                    }
-                }
-            }
+        case 7: /* save bytes[start..start+cnt] into FLAG%03d */
+        case 8: /* save words[start..start+cnt] into FLAG%03d */
+        case 9: /* save gdwords[start..start+cnt] into FLAG%03d */
+        case 10: { /* save globals[1][start..start+cnt] into FLAG%03d */
+            int slot = pop_i(v), start = pop_i(v), cnt = pop_i(v);
+            ai6_save_write_range(rt->save_dir, slot, v, sub, start, cnt);
             break;
         }
         case 11: { (void)pop_i(v); ai6_save_merge_global(rt->save_dir, v); break; }
-        case 12: { (void)pop_i(v); ai6_save_write_global(rt->save_dir, v); break; }
+        case 12: { (void)pop_i(v); ai6_save_merge_global(rt->save_dir, v); break; }
         case 13: { /* clear game variables (preserving g0) */
             memset(v->bytes, 0, sizeof(v->bytes));
             memset(v->words, 0, sizeof(v->words));
@@ -2300,9 +2453,10 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             char fn[128]; pop_s(v, fn, sizeof(fn));
             int ch = pop_i(v); (void)ch;
             snprintf(rt->last_bgm, sizeof(rt->last_bgm), "%.63s", fn);
-            ai6_audio_bgm_play(rt->audio, fn, sub == 1 ? 1 : 0);
+            ai6_audio_bgm_play(rt->audio, fn, 1);
         } else if (sub == 2) { (void)pop_i(v); ai6_audio_bgm_stop(rt->audio); }
-        else if (sub == 3 || sub == 4) { int fr = pop_i(v); (void)pop_i(v); ai6_audio_bgm_fade(rt->audio, fr); }
+        else if (sub == 3) { int fr = pop_i(v); (void)pop_i(v); ai6_audio_bgm_fade(rt->audio, fr); }
+        else if (sub == 4) { int fr = pop_i(v); (void)pop_i(v); ai6_audio_bgm_fade_in(rt->audio, fr); }
         else if (sub == 7) { (void)pop_i(v); ai6_vm_push_int(v, ai6_audio_bgm_playing(rt->audio)); }
         break;
     }
@@ -2313,7 +2467,8 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             int ch = pop_i(v);
             ai6_audio_se_play(rt->audio, ch, fn, sub == 5 ? 1 : 0);
         } else if (sub == 2) { int ch = pop_i(v); ai6_audio_se_stop(rt->audio, ch); }
-        else if (sub == 3 || sub == 4) { int fr = pop_i(v), ch = pop_i(v); ai6_audio_se_fade(rt->audio, ch, fr); }
+        else if (sub == 3) { int fr = pop_i(v), ch = pop_i(v); ai6_audio_se_fade(rt->audio, ch, fr); }
+        else if (sub == 4) { int fr = pop_i(v), ch = pop_i(v); ai6_audio_se_fade_in(rt->audio, ch, fr); }
         else if (sub == 7) { int ch = pop_i(v); ai6_vm_push_int(v, ai6_audio_se_playing(rt->audio, ch)); }
         break;
     }
@@ -2325,7 +2480,8 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             snprintf(rt->cur_voice, sizeof(rt->cur_voice), "%.63s", fn);
             ai6_audio_voice_play(rt->audio, fn);
         } else if (sub == 2) { (void)pop_i(v); ai6_audio_voice_stop(rt->audio); }
-        else if (sub == 3 || sub == 4) { (void)pop_i(v); (void)pop_i(v); ai6_audio_voice_stop(rt->audio); }
+        else if (sub == 3) { int fr = pop_i(v); (void)pop_i(v); ai6_audio_voice_fade(rt->audio, fr); }
+        else if (sub == 4) { int fr = pop_i(v); (void)pop_i(v); ai6_audio_voice_fade_in(rt->audio, fr); }
         else if (sub == 7) { (void)pop_i(v); ai6_vm_push_int(v, ai6_audio_voice_playing(rt->audio)); }
         break;
     }
@@ -2334,7 +2490,10 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         else if (sub == 1) {
             char fn[128]; pop_s(v, fn, sizeof(fn));
             int slot = pop_i(v);
-            if (slot >= 0 && slot < 4) load_area_file(rt, &rt->areas[slot], fn);
+            if (slot >= 0 && slot < 4) {
+                snprintf(rt->area_names[slot], sizeof(rt->area_names[slot]), "%.63s", fn);
+                load_area_file(rt, &rt->areas[slot], fn);
+            }
         }
         break;
     }
@@ -2344,11 +2503,13 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         case 1: { /* Load RMT: push layer, push name -> pop name, pop layer */
             char fn[128]; pop_s(v, fn, sizeof(fn));
             int lid = pop_i(v);
+            if (lid == -1) lid = 1;
             ai6_runtime_load_rmt_to_layer(rt, lid, fn);
             break;
         }
         case 2: { /* Alloc layer: push layer, h, w -> pop w, h, layer */
             int w = pop_i(v), h = pop_i(v), lid = pop_i(v);
+            if (lid == -1) lid = 1;
             if ((lid == 0 || lid == 1) && is_standard_canvas_size(w, h) &&
                 (w != rt->screen_w || h != rt->screen_h)) {
                 ai6_runtime_resize_screen(rt, w, h);
@@ -2357,36 +2518,42 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             }
             break;
         }
-        case 3: case 4: case 8: { /* Blit: push dst, src, dy, dx, key_or_alpha, sh, sw, sy, sx */
-            int sx = pop_i(v), sy = pop_i(v), sw = pop_i(v), sh = pop_i(v);
-            int key = pop_i(v), dx = pop_i(v), dy = pop_i(v), src = pop_i(v), dst = pop_i(v);
-            if (src >= 0 && src < AI6_MAX_LAYERS && dst >= 0 && dst < AI6_MAX_LAYERS) {
-                int use_a = (sub == 4 || sub == 8 || key >= 0);
+        case 3: case 4: case 8: { /* Blit (AI6WIN pop order): dx, dy, w, h, dst_layer, sx, sy, src_layer, key_or_alpha */
+            int dx = pop_i(v), dy = pop_i(v), sw = pop_i(v), sh = pop_i(v);
+            int dst = pop_i(v), sx = pop_i(v), sy = pop_i(v), src = pop_i(v), key = pop_i(v);
+            if (dst == -1) dst = 1;
+            if (src == -1) src = 1;
+            if (src >= 0 && src < AI6_MAX_LAYERS && dst >= 0 && dst < AI6_MAX_LAYERS &&
+                rt->layers[src].bgra && rt->layers[dst].bgra) {
+                int use_a = (sub == 4 || sub == 8 || key > 0);
                 uint8_t op = (sub == 8 && key > 0 && key <= 255) ? (uint8_t)key : 255;
                 ai6_image_blit(&rt->layers[dst], dx, dy, &rt->layers[src], sx, sy, sw, sh, use_a, op);
                 rt->frame_dirty = 1;
             }
             break;
         }
-        case 5: { /* Blit within/from layer -> layer 1 (8 args) */
-            int sx = pop_i(v), sy = pop_i(v), sw = pop_i(v), sh = pop_i(v);
-            int key = pop_i(v), dx = pop_i(v), dy = pop_i(v), src = pop_i(v);
-            if (src >= 0 && src < AI6_MAX_LAYERS && rt->layers[src].bgra) {
-                uint8_t op = (key > 0 && key <= 255) ? (uint8_t)key : 255;
-                ai6_image_blit(&rt->layers[1], dx, dy, &rt->layers[src], sx, sy, sw, sh, 1, op);
+        case 5: { /* Blit (AI6WIN pop order, 8 args): dx, dy, w, h, dst_layer, sx, sy, src_layer */
+            int dx = pop_i(v), dy = pop_i(v), sw = pop_i(v), sh = pop_i(v);
+            int dst = pop_i(v), sx = pop_i(v), sy = pop_i(v), src = pop_i(v);
+            if (dst == -1) dst = 1;
+            if (src == -1) src = 1;
+            if (src >= 0 && src < AI6_MAX_LAYERS && dst >= 0 && dst < AI6_MAX_LAYERS &&
+                rt->layers[src].bgra && rt->layers[dst].bgra) {
+                ai6_image_blit(&rt->layers[dst], dx, dy, &rt->layers[src], sx, sy, sw, sh, 1, 255);
                 rt->frame_dirty = 1;
             }
             break;
         }
-        case 6: { /* Fill rect (7 args): push layer, color, mode, h, w, y, x */
+        case 6: { /* Fill rect (AI6WIN pop order, 7 args): x, y, w, h, dst_layer, color, alpha_or_mode */
             int x = pop_i(v), y = pop_i(v), w = pop_i(v), h = pop_i(v);
-            int mode = pop_i(v), color = pop_i(v), lid = pop_i(v);
-            (void)mode;
+            int lid = pop_i(v), color = pop_i(v), alpha_mode = pop_i(v);
+            if (lid == -1) lid = 1;
             if (lid >= 0 && lid < AI6_MAX_LAYERS && rt->layers[lid].bgra) {
                 uint8_t b = (uint8_t)(color & 0xFF);
                 uint8_t g = (uint8_t)((color >> 8) & 0xFF);
                 uint8_t r = (uint8_t)((color >> 16) & 0xFF);
-                ai6_ui_draw_rect(&rt->layers[lid], x, y, w, h, r, g, b, 255);
+                uint8_t a = (alpha_mode > 1 && alpha_mode <= 255) ? (uint8_t)alpha_mode : 255;
+                ai6_ui_draw_rect(&rt->layers[lid], x, y, w, h, r, g, b, a);
                 rt->frame_dirty = 1;
             }
             break;
@@ -2411,6 +2578,7 @@ static void dispatch_syscall(Ai6Runtime *rt) {
                     if (ai6_runtime_load_image(rt, arg.str, &dec) == 0) {
                         ai6_image_free(&rt->sprites[0].img);
                         rt->sprites[0].img = dec;
+                        snprintf(rt->sprites[0].name, sizeof(rt->sprites[0].name), "%.127s", arg.str);
                         rt->sprites[0].x = dec.x;
                         rt->sprites[0].y = dec.y;
                         rt->sprites[0].sx = 0; rt->sprites[0].sy = 0;
@@ -2435,6 +2603,7 @@ static void dispatch_syscall(Ai6Runtime *rt) {
                 if (ai6_runtime_load_image(rt, fn, &dec) == 0) {
                     ai6_image_free(&rt->sprites[slot].img);
                     rt->sprites[slot].img = dec;
+                    snprintf(rt->sprites[slot].name, sizeof(rt->sprites[slot].name), "%.127s", fn);
                     rt->sprites[slot].x = dec.x;
                     rt->sprites[slot].y = dec.y;
                     rt->sprites[slot].sx = 0; rt->sprites[slot].sy = 0;
@@ -2587,7 +2756,11 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             ai6_movie_stop(&rt->movie);
             ai6_audio_se_stop(rt->audio, 2);
             break;
-        case 2: ai6_vm_push_int(v, rt->movie.active ? 1 : 0); break; /* AI6WIN.exe 0x44c350: pops 0, pushes 1 */
+        case 2: /* Wait for active movie playback to finish (0 pushes; click/ESC skips) */
+            if (rt->movie.active && !rt->skip_mode) {
+                rt->mode = AI6_MODE_MOVIE_WAIT;
+            }
+            break;
         case 3: { /* Play movie: 5 args (top: name_or_entry, a1, a2, a3, a4) */
             Ai6Value v0;
             char fn[128] = "";
@@ -2810,13 +2983,14 @@ static void handle_vm_text(Ai6Runtime *rt) {
     if (!txt || !txt[0]) return;
     size_t tlen = strlen(txt);
 
-    /* Parse optional 【...】 speaker prefix cleanly without eating following text */
+    /* Parse optional 【...】 or 〈...〉 speaker prefix cleanly without eating following text */
     Ai6Encoding tenc = ai6_detect_text_encoding(txt, tlen, rt->encoding);
     int standalone_speaker = 0;
     {
         size_t p = 0;
         uint32_t first_cp = ai6_decode_next(txt, tlen, &p, tenc);
-        if (first_cp == 0x3010u) { /* '【' */
+        if (first_cp == 0x3010u || first_cp == 0x3008u) { /* '【' or '〈' */
+            uint32_t close_cp = (first_cp == 0x3010u) ? 0x3011u : 0x3009u;
             size_t inner_start = p;
             size_t inner_end = 0;
             size_t close_end = 0;
@@ -2826,7 +3000,7 @@ static void handle_vm_text(Ai6Runtime *rt) {
                 size_t before = p;
                 uint32_t cp = ai6_decode_next(txt, tlen, &p, tenc);
                 if (cp == 0) break;
-                if (cp == 0x3011u) { /* '】' */
+                if (cp == close_cp) { /* '】' or '〉' */
                     inner_end = before;
                     close_end = p;
                     found_close = 1;
@@ -2840,7 +3014,7 @@ static void handle_vm_text(Ai6Runtime *rt) {
                 memcpy(rt->cur_speaker, txt + inner_start, slen);
                 rt->cur_speaker[slen] = 0;
 
-                /* Check if anything non-whitespace follows '】' */
+                /* Check if anything non-whitespace follows closing bracket */
                 size_t rest = close_end;
                 int has_trailing = 0;
                 while (rest < tlen) {
@@ -2859,10 +3033,11 @@ static void handle_vm_text(Ai6Runtime *rt) {
     }
 
     /* Append to current message buffer (never eating speaker or dialogue text) */
-    if (rt->cur_text_len > 0 && rt->cur_text_len + 2 < sizeof(rt->cur_text)) {
+    if (rt->cur_text_len > 0 && !rt->inline_value_appended && rt->cur_text_len + 2 < sizeof(rt->cur_text)) {
         rt->cur_text[rt->cur_text_len++] = '\n';
         rt->cur_text[rt->cur_text_len] = 0;
     }
+    rt->inline_value_appended = 0;
     size_t avail = sizeof(rt->cur_text) - 1 - rt->cur_text_len;
     size_t cp_len = tlen < avail ? tlen : avail;
     memcpy(rt->cur_text + rt->cur_text_len, txt, cp_len);
@@ -3024,6 +3199,20 @@ int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
             rt->mode = AI6_MODE_RUNNING;
             step_vm(rt);
         }
+    } else if (rt->mode == AI6_MODE_MOVIE_WAIT) {
+        if (!rt->movie.active || rt->mouse_clicked || rt->mouse_rclicked ||
+            rt->key_enter || rt->key_cancel || rt->skip_mode) {
+            if (rt->movie.active) {
+                ai6_movie_stop(&rt->movie);
+                ai6_audio_se_stop(rt->audio, 2);
+            }
+            rt->mouse_clicked = 0;
+            rt->mouse_rclicked = 0;
+            rt->key_enter = 0;
+            rt->key_cancel = 0;
+            rt->mode = AI6_MODE_RUNNING;
+            step_vm(rt);
+        }
     } else if (rt->mode == AI6_MODE_TRANSITION) {
         rt->trans_prog += dt_sec / (rt->trans_dur > 0.01f ? rt->trans_dur : 0.01f);
         if (rt->trans_prog >= 1.0f || rt->mouse_clicked || rt->key_enter || rt->skip_mode) {
@@ -3152,6 +3341,7 @@ void ai6_runtime_return_title(Ai6Runtime *rt) {
     rt->cur_speaker[0] = 0;
     rt->cur_text[0] = 0;
     rt->cur_text_len = 0;
+    rt->inline_value_appended = 0;
     rt->msg_visible = 0;
     rt->skip_mode = 0;
     rt->auto_mode = 0;

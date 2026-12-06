@@ -26,6 +26,7 @@ enum anim_type anim_type = ANIM_S4;
 
 void anim_set_game(enum ai5_game_id game)
 {
+	anim_a_src = 1;
 	switch (game) {
 	case GAME_ISAKU:
 	case GAME_DOUKYUUSEI:
@@ -33,6 +34,9 @@ void anim_set_game(enum ai5_game_id game)
 	case GAME_REFRAIN_BLUE:
 	case GAME_ALLSTARS:
 	case GAME_BEYOND:
+	case GAME_KISAKU_ANIM:
+	case GAME_KOIHIME:
+	case GAME_YUKINOJOU:
 		anim_draw_call_size = 17;
 		anim_type = ANIM_A;
 		break;
@@ -359,7 +363,7 @@ static bool anim_parse_s4_instruction(struct buffer *in, struct anim *anim,
 static bool anim_parse_a_instruction(struct buffer *in, struct anim *anim,
 		struct anim_instruction *out)
 {
-	uint8_t op = buffer_read_u16(in);
+	uint16_t op = buffer_read_u16(in);
 	switch (op) {
 	case ANIM_OP_NOOP:
 	case ANIM_OP_CHECK_STOP:
@@ -622,7 +626,7 @@ static void print_draw_args(struct port *out, struct anim_draw_call *call)
 				call->compose.dim.w, call->compose.dim.h);
 		break;
 	case ANIM_DRAW_OP_FILL:
-		port_printf(out, " %u(%u, %u) @ (%u, %u);\n", call->fill.dst,
+		port_printf(out, " %u(%u, %u) @ (%u, %u);\n", call->fill.dst.i,
 				call->fill.dst.x, call->fill.dst.y, call->fill.dim.w,
 				call->fill.dim.h);
 		break;
@@ -781,7 +785,7 @@ bool anim_print(struct port *out, struct anim *anim)
 	for (int i = 0; i < ANIM_MAX_STREAMS; i++) {
 		if (vector_empty(anim->streams[i]))
 			continue;
-		port_printf(out, "STREAM:\n", i);
+		port_puts(out, "STREAM:\n");
 		int indent = 0;
 		struct anim_instruction *p;
 		vector_foreach_p(p, anim->streams[i]) {

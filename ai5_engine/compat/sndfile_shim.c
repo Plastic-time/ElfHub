@@ -162,6 +162,8 @@ static int open_ogg(SNDFILE *sf)
 		if (loop_start >= 0) {
 			if (loop_end < 0 && loop_len > 0)
 				loop_end = loop_start + loop_len;
+			else if (loop_end < 0 && sf->info.frames > loop_start)
+				loop_end = sf->info.frames;
 			if (loop_end > loop_start) {
 				sf->has_instrument = 1;
 				sf->instrument.loop_count = 1;
@@ -292,8 +294,10 @@ static int decode_ms_adpcm_block(struct wav_state *w, const uint8_t *src, size_t
 			pred = clamp_s16(pred);
 			s2[c] = s1[c];
 			s1[c] = pred;
-			delta[c] = (delta[c] * k_ms_adpcm_adapt[raw]) / 256;
-			if (delta[c] < 16) delta[c] = 16;
+			int64_t next_delta = ((int64_t)delta[c] * (int64_t)k_ms_adpcm_adapt[raw]) / 256;
+			if (next_delta < 16) next_delta = 16;
+			else if (next_delta > 0x7fff) next_delta = 0x7fff;
+			delta[c] = (int32_t)next_delta;
 
 			out[out_f * ch + c] = (float)pred / 32768.0f;
 			cur_ch++;

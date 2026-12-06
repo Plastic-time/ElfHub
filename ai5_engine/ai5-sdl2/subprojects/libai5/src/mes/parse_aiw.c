@@ -589,11 +589,11 @@ bool aiw_mes_parse_statements(uint8_t *data, size_t data_size, mes_statement_lis
 		// address table
 		if (data_size < 4)
 			return false;
-		uint32_t table_size = 4 + le_get32(data, 0) * 4;
+		uint64_t table_size = 4ULL + (uint64_t)le_get32(data, 0) * 4ULL;
 		if (data_size < table_size)
 			return false;
-		data += table_size;
-		data_size -= table_size;
+		data += (size_t)table_size;
+		data_size -= (size_t)table_size;
 	}
 
 	struct buffer mes;

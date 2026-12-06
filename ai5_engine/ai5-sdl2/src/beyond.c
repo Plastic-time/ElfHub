@@ -21,6 +21,7 @@
 
 #include "ai5.h"
 #include "anim.h"
+#include "asset.h"
 #include "audio.h"
 #include "backlog.h"
 #include "cursor.h"
@@ -140,34 +141,64 @@ static unsigned vm_anim_param(struct param_list *params, unsigned i)
 	unsigned b = vm_expr_param(params, i+1);
 	if (a >= ANIM_MAX_STREAMS / 10 || b >= 10) {
 		WARNING("Invalid animation stream index: %u:%u", a, b);
-		return 0;
+		return ANIM_MAX_STREAMS;
 	}
 	unsigned stream = a * 10 + b;
 	if (stream >= ANIM_MAX_STREAMS) {
 		WARNING("Invalid animation stream index: %u:%u", a, b);
-		return 0;
+		return ANIM_MAX_STREAMS;
 	}
 	return stream;
 }
 
 static void beyond_anim(struct param_list *params)
 {
+	unsigned s;
 	switch (vm_expr_param(params, 0)) {
-	case 0: anim_init_stream(vm_anim_param(params, 1), vm_anim_param(params, 1)); break;
-	case 1: anim_start(vm_anim_param(params, 1)); break;
-	case 2: anim_stop(vm_anim_param(params, 1)); break;
-	case 3: anim_halt(vm_anim_param(params, 1)); break;
-	case 4: anim_wait(vm_anim_param(params, 1)); break;
+	case 0:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_init_stream(s, s);
+		break;
+	case 1:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_start(s);
+		break;
+	case 2:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_stop(s);
+		break;
+	case 3:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_halt(s);
+		break;
+	case 4:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_wait(s);
+		break;
 	case 5: anim_stop_all(); break;
 	case 6: anim_halt_all(); break;
 	case 7: anim_reset_all(); break;
 	case 8: anim_unpause_all(); break;
-	case 9: anim_init_stream_from(vm_anim_param(params, 1), vm_anim_param(params, 1),
-				mem_get_var32(2)); break;
-	case 10: anim_init_stream_from(vm_anim_param(params, 1), vm_anim_param(params, 1),
-				 vm_expr_param(params, 3)); break;
+	case 9:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_init_stream_from(s, s, mem_get_var32(2));
+		break;
+	case 10:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_init_stream_from(s, s, vm_expr_param(params, 3));
+		break;
 	//case 11:
-	case 12: mem_set_var16(18, !anim_stream_running(vm_anim_param(params, 1))); break;
+	case 12:
+		s = vm_anim_param(params, 1);
+		mem_set_var16(18, s < ANIM_MAX_STREAMS ? !anim_stream_running(s) : 1);
+		break;
 	case 13: mem_set_var16(18, anim_running()); break;
 	default: WARNING("System.Anim.function[%u] not implemented",
 				 vm_expr_param(params, 0));
@@ -176,17 +207,34 @@ static void beyond_anim(struct param_list *params)
 
 static void beyond_resume_load(const char *save_name)
 {
-	uint8_t buf[VAR4_OFF + VAR4_SIZE] = {0};
-	uint8_t *var4 = buf + VAR4_OFF;
-	uint8_t *mem_var4 = memory_raw + VAR4_OFF;
-	savedata_read(save_name, memory_raw, 0, MEM16_SIZE);
-	memory_raw[MES_NAME_SIZE - 1] = '\0';
-	savedata_read("FLAG00", buf, VAR4_OFF, VAR4_SIZE);
+	if (!savedata_exists(save_name)) {
+		WARNING("Resume load failed: save file \"%s\" does not exist",
+				save_name ? save_name : "");
+		return;
+	}
+	uint8_t slot_buf[MEM16_SIZE] = {0};
+	if (!savedata_read(save_name, slot_buf, 0, MEM16_SIZE)) {
+		WARNING("Resume load failed to read \"%s\"", save_name);
+		return;
+	}
+	slot_buf[MES_NAME_SIZE - 1] = '\0';
+	if (slot_buf[0] == '\0' || !asset_mes_exists((const char *)slot_buf)) {
+		WARNING("Save file \"%s\" has invalid MES name \"%s\"; ignoring resume load",
+				save_name, (const char *)slot_buf);
+		return;
+	}
 
-	memcpy(mem_var4 +  200, var4 +  200, 800);
-	memcpy(mem_var4 + 1200, var4 + 1200, 800);
-	memcpy(mem_var4 + 2030, var4 + 2030, 12);
-	memcpy(mem_var4 + 2100, var4 + 2100, 1900);
+	memcpy(memory_raw, slot_buf, MEM16_SIZE);
+
+	uint8_t *mem_var4 = memory_raw + VAR4_OFF;
+	uint8_t flag_buf[VAR4_OFF + VAR4_SIZE] = {0};
+	if (savedata_exists("FLAG00") && savedata_read("FLAG00", flag_buf, VAR4_OFF, VAR4_SIZE)) {
+		uint8_t *var4 = flag_buf + VAR4_OFF;
+		memcpy(mem_var4 +  200, var4 +  200, 800);
+		memcpy(mem_var4 + 1200, var4 + 1200, 800);
+		memcpy(mem_var4 + 2030, var4 + 2030, 12);
+		memcpy(mem_var4 + 2100, var4 + 2100, 1900);
+	}
 	mem_var4[2015] = 1;
 
 	beyond_mem_restore();
@@ -550,23 +598,29 @@ static void beyond_set_volume(struct param_list *params)
 		WARNING("Invalid volume: %d", vol);
 		vol = clamp(0, 4, vol);
 	}
+	int db = (vol - 4) * 1000;
 	switch (which) {
 	case 0:
-		which = AUDIO_CH_BGM;
 		config.volume.music = vol;
+		audio_set_volume(AUDIO_CH_BGM, db);
 		break;
 	case 1:
-		which = AUDIO_CH_VOICE(0);
 		config.volume.voice = vol;
+		audio_set_volume(AUDIO_CH_VOICE(0), db);
 		break;
 	default:
-		which = AUDIO_CH_SE(0);
 		config.volume.effect = vol;
+		for (unsigned ch = 0; audio_se_channel_valid(ch); ch++)
+			audio_set_volume(AUDIO_CH_SE(ch), db);
 		break;
 	}
-
-	audio_set_volume(which, (vol - 4) * 1000);
 	// TODO: save to .ini
+}
+
+static void beyond_fini(void)
+{
+	beyond_have_prepared_voice = false;
+	memset(beyond_prepared_voice, 0, sizeof(beyond_prepared_voice));
 }
 
 static void beyond_get_ini_values(struct param_list *params)
@@ -603,6 +657,7 @@ struct game game_beyond = {
 	.mem16_size = MEM16_SIZE,
 	.mem_init = beyond_mem_init,
 	.mem_restore = beyond_mem_restore,
+	.fini = beyond_fini,
 	.vm = VM_AI5,
 	.expr_op = { DEFAULT_EXPR_OP },
 	.stmt_op = { DEFAULT_STMT_OP },

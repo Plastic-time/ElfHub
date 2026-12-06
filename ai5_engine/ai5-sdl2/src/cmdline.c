@@ -69,7 +69,11 @@ static char *cmdline_gets(const char *prompt)
 	char *line = xmalloc(1024);
 	printf("%s", prompt);
 	fflush(stdout);
-	return fgets(line, 1024, stdin);
+	if (!fgets(line, 1024, stdin)) {
+		free(line);
+		return NULL;
+	}
+	return line;
 }
 #endif
 
@@ -81,14 +85,14 @@ static char **cmdline_parse(char *line, unsigned *nr_words)
 	static char *words[32];
 
 	*nr_words = 0;
-	while (*line) {
+	while (*line && *nr_words < ARRAY_SIZE(words)) {
 		// skip whitespace
-		while (*line && isspace(*line)) line++;
+		while (*line && isspace((unsigned char)*line)) line++;
 		if (!*line) break;
 		// save word ptr
 		words[(*nr_words)++] = line;
 		// skip word
-		while (*line && !isspace(*line)) line++;
+		while (*line && !isspace((unsigned char)*line)) line++;
 		if (!*line) break;
 		*line = '\0';
 		line++;
@@ -153,7 +157,7 @@ int cmdline_repl(cmdline_t cmdline, const char *prompt)
 	while (1) {
 		char *line = cmdline_gets(prompt);
 		if (!line)
-			continue;
+			return 0;
 		int r = execute_line(cmdline, line);
 		free(line);
 		if (r)

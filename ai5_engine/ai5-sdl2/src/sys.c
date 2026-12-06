@@ -155,7 +155,17 @@ void sys_display_number(struct param_list *params)
 	const char *str = sys_number_to_string(vm_expr_param(params, 0));
 
 	if (flags & 0x400) {
-		mem_set_var32(18, strlen(str));
+		bool halfwidth = flags & 0x100;
+		unsigned width = 0;
+		const char *p = str;
+		while (*p) {
+			unsigned step = ai5_encoding_char_len(p);
+			if (!step)
+				break;
+			p += step;
+			width += halfwidth ? 1 : 2;
+		}
+		mem_set_var32(18, width);
 		return;
 	}
 
@@ -470,6 +480,8 @@ void sys_farcall(struct param_list *params)
 	vm.ip.ptr = 0;
 	vm.ip.code = memory_raw + addr;
 	vm_exec();
+	if (vm_restart_requested())
+		return;
 	vm.ip = saved_ip;
 }
 
@@ -490,6 +502,7 @@ void _sys_get_cursor_segment(unsigned x, unsigned y, uint32_t off)
 {
 	if (x >= gfx_view.w || y >= gfx_view.h) {
 		WARNING("Invalid argument to System.get_cursor_segment: (%u,%u)", x, y);
+		mem_set_var16(18, 0xffff);
 		return;
 	}
 
@@ -518,7 +531,7 @@ void _sys_get_cursor_segment(unsigned x, unsigned y, uint32_t off)
 		a += 10;
 	}
 	WARNING("Read past end of buffer in System.check_cursor_pos");
-	mem_set_var16(18, 0);
+	mem_set_var16(18, 0xffff);
 
 }
 

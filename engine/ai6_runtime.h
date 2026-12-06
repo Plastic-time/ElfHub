@@ -31,6 +31,7 @@ typedef enum {
     AI6_MODE_WAIT_CLICK,
     AI6_MODE_WAIT_TIMER,
     AI6_MODE_TRANSITION,
+    AI6_MODE_MOVIE_WAIT,
     AI6_MODE_TITLE,
     AI6_MODE_CHOICE,
     AI6_MODE_AREA_SELECT,
@@ -69,6 +70,7 @@ typedef struct {
 typedef struct {
     int active;
     int visible;
+    char name[128];
     int x, y;
     int sx, sy, sw, sh;
     uint8_t alpha;
@@ -155,6 +157,7 @@ typedef struct {
 
     /* Areas */
     Ai6Area areas[4];
+    char    area_names[4][64];
     Ai6Area title_area[2];
     Ai6Area map_area;
 
@@ -163,9 +166,16 @@ typedef struct {
     int msg_hide_ui;
     int msg_box_alpha; /* 0..255 */
     int msg_speed;     /* 0..100 */
+    int bgm_vol_pct;   /* 0..100 */
+    int se_vol_pct;    /* 0..100 */
+    int voice_vol_pct; /* 0..100 */
+    int bgm_on;
+    int se_on;
+    int voice_on;
     int auto_mode;
     int skip_mode;
     int skip_unread;
+    int inline_value_appended;
     char cur_speaker[64];
     char cur_text[2048];
     size_t cur_text_len;
@@ -225,6 +235,7 @@ typedef struct {
     Ai6Image cg_parts;
     Ai6Image cg_thumbs;
     int cg_thumbs_page;
+    Ai6Image ng_thumbs;
     int ng_view_idx;
     int ng_view_layer;
     int bgm_playing_idx;
@@ -285,6 +296,7 @@ void        ai6_ui_draw_rect(Ai6Image *dst, int x, int y, int w, int h,
                              uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 void        ai6_ui_draw_border(Ai6Image *dst, int x, int y, int w, int h,
                                uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+void        ai6_ui_composite_scene(Ai6Runtime *rt, Ai6Image *dst, int for_thumbnail);
 void        ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec);
 int         ai6_runtime_load_slot(Ai6Runtime *rt, int slot);
 int         ai6_runtime_save_slot(Ai6Runtime *rt, int slot);

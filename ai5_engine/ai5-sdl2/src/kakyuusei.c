@@ -60,7 +60,11 @@ static enum { WAITING_NONE, WAITING_ACTIVATE, WAITING_CANCEL } mahoko_spin_wait 
 static void kakyuusei_mem_restore(void)
 {
 	mahoko_spin_active = false;
+	mahoko_spin_y = 0;
 	mahoko_spin_speed = 1;
+	mahoko_spin_timer = 0;
+	mahoko_spin_msgbox_visible = true;
+	mahoko_spin_wait = WAITING_NONE;
 	anim_frame_t = 16;
 
 	mem_set_sysvar16_ptr(SYSVAR16_OFF);
@@ -223,9 +227,14 @@ static void kakyuusei_after_anim_draw(struct anim_draw_call *call)
 
 static void kakyuusei_resume_load(const char *save_name)
 {
-	savedata_resume_load(save_name);
+	if (!savedata_resume_load(save_name))
+		return;
 	// load player name
-	savedata_read("FLAG08", memory_raw, HEAP_OFF + 2880, 32);
+	if (savedata_exists("FLAG08")) {
+		uint8_t name_buf[MEM16_SIZE] = {0};
+		if (savedata_read("FLAG08", name_buf, HEAP_OFF + 2880, 32))
+			memcpy(memory_raw + HEAP_OFF + 2880, name_buf + HEAP_OFF + 2880, 32);
+	}
 }
 
 static void kakyuusei_save(const char *save_name)
@@ -233,7 +242,13 @@ static void kakyuusei_save(const char *save_name)
 	uint8_t save[MEM16_SIZE] = {0};
 	uint8_t *var4 = save + VAR4_OFF;
 	uint8_t *mem_var4 = memory_raw + VAR4_OFF;
-	savedata_read(save_name, save, 0, MEM16_SIZE);
+	bool existed = savedata_exists(save_name);
+	if (!savedata_read(save_name, save, 0, MEM16_SIZE)) {
+		if (existed) {
+			WARNING("Failed to read existing save \"%s\"; aborting write", save_name);
+			return;
+		}
+	}
 	for (int i = 0; i < VAR4_SIZE; i++) {
 		if (mem_var4[i])
 			var4[i] = mem_var4[i];
@@ -272,10 +287,11 @@ static void kakyuusei_audio(struct param_list *params)
 
 static void kakyuusei_voice(struct param_list *params)
 {
-	if (!vm_flag_is_on(FLAG_VOICE_ENABLE))
-		return;
 	switch (vm_expr_param(params, 0)) {
-	case 0: audio_voice_play(vm_string_param(params, 1), 0); break;
+	case 0:
+		if (vm_flag_is_on(FLAG_VOICE_ENABLE))
+			audio_voice_play(vm_string_param(params, 1), 0);
+		break;
 	case 1: audio_voice_stop(0); break;
 	case 2: mem_set_var16(18, audio_is_playing(AUDIO_CH_VOICE0)); break;
 	default: WARNING("System.Voice.function[%u] not implemented",
@@ -1037,24 +1053,51 @@ static SDL_Surface *get_bg_surface(void)
 	return dst;
 }
 
+static SDL_Surface *ending_bg = NULL;
+static SDL_Surface *ending_credits = NULL;
+static SDL_Surface *ending_frame = NULL;
+static SDL_Texture *ending_frame_tex = NULL;
+
+static void kakyuusei_ending_cleanup(void)
+{
+	if (ending_frame_tex) {
+		if (gfx.renderer && !gfx_is_backgrounded())
+			SDL_DestroyTexture(ending_frame_tex);
+		ending_frame_tex = NULL;
+	}
+	if (ending_frame) {
+		SDL_FreeSurface(ending_frame);
+		ending_frame = NULL;
+	}
+	if (ending_credits) {
+		SDL_FreeSurface(ending_credits);
+		ending_credits = NULL;
+	}
+	if (ending_bg) {
+		SDL_FreeSurface(ending_bg);
+		ending_bg = NULL;
+	}
+}
+
 /*
  * Ending credits roll animation. The credits text fades in/out at the bottom/top of screen.
  */
 static void kakyuusei_ending(struct param_list *params)
 {
-	SDL_Surface *bg = get_bg_surface();
-	SDL_Surface *credits = get_credits_surface();
-	SDL_Surface *frame = SDL_CreateRGBSurfaceWithFormat(0, 640, 400,
-			32, SDL_PIXELFORMAT_RGBA32);
-	SDL_Texture *frame_tex = gfx.renderer ? SDL_CreateTexture(gfx.renderer,
-			SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, 640, 400) : NULL;
+	kakyuusei_ending_cleanup();
 
-	if (!bg || !credits || !frame || !frame_tex) {
+	ending_bg = get_bg_surface();
+	ending_credits = get_credits_surface();
+	ending_frame = SDL_CreateRGBSurfaceWithFormat(0, 640, 400,
+			32, SDL_PIXELFORMAT_RGBA32);
+	if (gfx.renderer && !gfx_is_backgrounded()) {
+		ending_frame_tex = SDL_CreateTexture(gfx.renderer,
+				SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, 640, 400);
+	}
+
+	if (!ending_bg || !ending_credits || !ending_frame) {
 		WARNING("kakyuusei_ending: failed to allocate rendering resources");
-		if (frame_tex) SDL_DestroyTexture(frame_tex);
-		if (frame) SDL_FreeSurface(frame);
-		if (credits) SDL_FreeSurface(credits);
-		if (bg) SDL_FreeSurface(bg);
+		kakyuusei_ending_cleanup();
 		gfx_copy_masked(320 * 3, 279, 320, 400, 1, 0, 0, 0, 0);
 		return;
 	}
@@ -1063,6 +1106,7 @@ static void kakyuusei_ending(struct param_list *params)
 
 	int src_top_y = 0;
 	int dst_top_y = 399;
+	bool was_backgrounded = gfx_is_backgrounded();
 	vm_timer_t timer = vm_timer_create();
 	while (src_top_y < 2872) {
 		if (input_down(INPUT_CANCEL) || input_down(INPUT_CTRL)) {
@@ -1070,19 +1114,19 @@ static void kakyuusei_ending(struct param_list *params)
 			break;
 		}
 
-		if (SDL_MUSTLOCK(bg)) SDL_CALL(SDL_LockSurface, bg);
-		if (SDL_MUSTLOCK(credits)) SDL_CALL(SDL_LockSurface, credits);
-		if (SDL_MUSTLOCK(frame)) SDL_CALL(SDL_LockSurface, frame);
+		if (SDL_MUSTLOCK(ending_bg)) SDL_CALL(SDL_LockSurface, ending_bg);
+		if (SDL_MUSTLOCK(ending_credits)) SDL_CALL(SDL_LockSurface, ending_credits);
+		if (SDL_MUSTLOCK(ending_frame)) SDL_CALL(SDL_LockSurface, ending_frame);
 
 		for (int row = 0; row < 400; row++) {
-			memcpy((uint8_t*)frame->pixels + (size_t)row * frame->pitch,
-					(const uint8_t*)bg->pixels + (size_t)row * bg->pitch,
+			memcpy((uint8_t*)ending_frame->pixels + (size_t)row * ending_frame->pitch,
+					(const uint8_t*)ending_bg->pixels + (size_t)row * ending_bg->pitch,
 					640 * 4);
 		}
 
 		for (int dst_y = max(0, dst_top_y); dst_y < 400; dst_y++) {
 			int src_y = src_top_y + (dst_y - dst_top_y);
-			if (src_y < 0 || src_y >= credits->h)
+			if (src_y < 0 || src_y >= ending_credits->h)
 				continue;
 			unsigned alpha;
 			if (dst_y < 64)
@@ -1095,8 +1139,8 @@ static void kakyuusei_ending(struct param_list *params)
 				alpha = 255;
 			unsigned inv = 255 - alpha;
 
-			const uint8_t *sp = (const uint8_t*)credits->pixels + (size_t)src_y * credits->pitch;
-			uint8_t *dp = (uint8_t*)frame->pixels + (size_t)dst_y * frame->pitch;
+			const uint8_t *sp = (const uint8_t*)ending_credits->pixels + (size_t)src_y * ending_credits->pitch;
+			uint8_t *dp = (uint8_t*)ending_frame->pixels + (size_t)dst_y * ending_frame->pitch;
 			for (int col = 0; col < 320; col++, sp += 4, dp += 4) {
 				if (sp[3] == 0)
 					continue;
@@ -1114,14 +1158,41 @@ static void kakyuusei_ending(struct param_list *params)
 			}
 		}
 
-		if (SDL_MUSTLOCK(frame)) SDL_UnlockSurface(frame);
-		if (SDL_MUSTLOCK(credits)) SDL_UnlockSurface(credits);
-		if (SDL_MUSTLOCK(bg)) SDL_UnlockSurface(bg);
+		if (SDL_MUSTLOCK(ending_frame)) SDL_UnlockSurface(ending_frame);
+		if (SDL_MUSTLOCK(ending_credits)) SDL_UnlockSurface(ending_credits);
+		if (SDL_MUSTLOCK(ending_bg)) SDL_UnlockSurface(ending_bg);
 
-		if (SDL_UpdateTexture(frame_tex, NULL, frame->pixels, frame->pitch) == 0 &&
-				SDL_RenderClear(gfx.renderer) == 0 &&
-				SDL_RenderCopy(gfx.renderer, frame_tex, NULL, NULL) == 0) {
-			SDL_RenderPresent(gfx.renderer);
+		if (gfx_is_backgrounded()) {
+			was_backgrounded = true;
+		} else if (gfx.renderer) {
+			if (was_backgrounded && ending_frame_tex) {
+				SDL_DestroyTexture(ending_frame_tex);
+				ending_frame_tex = NULL;
+			}
+			was_backgrounded = false;
+			if (!ending_frame_tex) {
+				ending_frame_tex = SDL_CreateTexture(gfx.renderer,
+						SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, 640, 400);
+			}
+			if (ending_frame_tex) {
+				bool ok = (SDL_UpdateTexture(ending_frame_tex, NULL,
+						ending_frame->pixels, ending_frame->pitch) == 0 &&
+						SDL_RenderClear(gfx.renderer) == 0 &&
+						SDL_RenderCopy(gfx.renderer, ending_frame_tex, NULL, NULL) == 0);
+				if (!ok) {
+					SDL_DestroyTexture(ending_frame_tex);
+					ending_frame_tex = SDL_CreateTexture(gfx.renderer,
+							SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, 640, 400);
+					if (ending_frame_tex) {
+						ok = (SDL_UpdateTexture(ending_frame_tex, NULL,
+								ending_frame->pixels, ending_frame->pitch) == 0 &&
+								SDL_RenderClear(gfx.renderer) == 0 &&
+								SDL_RenderCopy(gfx.renderer, ending_frame_tex, NULL, NULL) == 0);
+					}
+				}
+				if (ok)
+					SDL_RenderPresent(gfx.renderer);
+			}
 		}
 		vm_peek();
 		vm_timer_tick(&timer, 60);
@@ -1133,11 +1204,7 @@ static void kakyuusei_ending(struct param_list *params)
 	}
 
 	gfx_display_unfreeze();
-
-	SDL_DestroyTexture(frame_tex);
-	SDL_FreeSurface(frame);
-	SDL_FreeSurface(bg);
-	SDL_FreeSurface(credits);
+	kakyuusei_ending_cleanup();
 
 	// copy final frame to screen surface
 	gfx_copy_masked(320 * 3, 279, 320, 400, 1, 0, 0, 0, 0);
@@ -1182,7 +1249,28 @@ static void kakyuusei_init(void)
 	map_version = MAP_VERSION_OLD;
 	text_shadow = TEXT_SHADOW_A;
 	mahoko_spin_active = false;
+	mahoko_spin_y = 0;
 	mahoko_spin_speed = 1;
+	mahoko_spin_timer = 0;
+	mahoko_spin_msgbox_visible = true;
+	mahoko_spin_wait = WAITING_NONE;
+	memset(extra_palette_256, 0, sizeof(extra_palette_256));
+	memset(extra_palette_16, 0, sizeof(extra_palette_16));
+	ticks = 0;
+	move_speed = 2;
+	kakyuusei_clock = 0;
+	anim_frame_t = 16;
+}
+
+static void kakyuusei_fini(void)
+{
+	kakyuusei_ending_cleanup();
+	mahoko_spin_active = false;
+	mahoko_spin_y = 0;
+	mahoko_spin_speed = 1;
+	mahoko_spin_timer = 0;
+	mahoko_spin_msgbox_visible = true;
+	mahoko_spin_wait = WAITING_NONE;
 	anim_frame_t = 16;
 }
 
@@ -1213,6 +1301,7 @@ struct game game_kakyuusei = {
 	.mem_init = kakyuusei_mem_init,
 	.mem_restore = kakyuusei_mem_restore,
 	.init = kakyuusei_init,
+	.fini = kakyuusei_fini,
 	.update = kakyuusei_update,
 	.after_anim_draw = kakyuusei_after_anim_draw,
 	.unprefixed_zen = vm_stmt_txt_no_log,

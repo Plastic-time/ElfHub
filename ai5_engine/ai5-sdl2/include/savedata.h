@@ -35,7 +35,8 @@ bool savedata_read(const char *save_name, uint8_t *buf, uint32_t off, size_t siz
  */
 void savedata_write(const char *save_name, const uint8_t *buf, uint32_t off, size_t size);
 
-void savedata_resume_load(const char *save_name);
+bool savedata_exists(const char *save_name);
+bool savedata_resume_load(const char *save_name);
 void savedata_resume_save(const char *save_name);
 void savedata_load(const char *save_name, unsigned start);
 void savedata_save(const char *save_name, unsigned start);

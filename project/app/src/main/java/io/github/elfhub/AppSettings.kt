@@ -14,6 +14,8 @@ import android.os.Bundle
 import android.os.Environment
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class GameSortMode(val key: String) {
     CATALOG("catalog"),
@@ -103,16 +105,30 @@ object AppSettings {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     @Volatile private var cachedThemeMode: Int? = null
+    @Volatile private var cachedThemeStamp: Long = Long.MIN_VALUE
     @Volatile private var cachedColorPalette: String? = null
+    @Volatile private var cachedPaletteStamp: Long = Long.MIN_VALUE
     @Volatile private var cachedCustomPaletteColor: Int? = null
+    @Volatile private var cachedCustomColorStamp: Long = Long.MIN_VALUE
     @Volatile private var cachedLanguageMode: String? = null
+    @Volatile private var cachedLangStamp: Long = Long.MIN_VALUE
+
+    private fun appFilesDir(context: Context): File =
+        (context.applicationContext ?: context).filesDir
+
+    private fun fileStamp(f: File): Long {
+        if (!f.isFile) return -1L
+        return (f.lastModified() * 31L) xor f.length()
+    }
 
     // --- Theme (Day / Night / Auto) ---
 
     fun getThemeMode(context: Context): Int {
-        cachedThemeMode?.let { return it }
+        val f = File(appFilesDir(context), THEME_FILE_NAME)
+        val stamp = fileStamp(f)
+        val cached = cachedThemeMode
+        if (cached != null && stamp == cachedThemeStamp) return cached
         val resolved = try {
-            val f = File(context.filesDir, THEME_FILE_NAME)
             if (f.isFile) {
                 f.readText(Charsets.UTF_8).trim().toIntOrNull()?.coerceIn(THEME_AUTO, THEME_DARK)
             } else null
@@ -120,6 +136,7 @@ object AppSettings {
             null
         } ?: prefs(context).getInt(KEY_THEME_MODE, THEME_AUTO).coerceIn(THEME_AUTO, THEME_DARK)
         cachedThemeMode = resolved
+        cachedThemeStamp = fileStamp(f)
         return resolved
     }
 
@@ -127,10 +144,12 @@ object AppSettings {
         val valid = mode.coerceIn(THEME_AUTO, THEME_DARK)
         cachedThemeMode = valid
         prefs(context).edit().putInt(KEY_THEME_MODE, valid).apply()
+        val f = File(appFilesDir(context), THEME_FILE_NAME)
         try {
-            File(context.filesDir, THEME_FILE_NAME).writeText(valid.toString(), Charsets.UTF_8)
+            writeFileAtomically(f, valid.toString())
         } catch (_: Throwable) {
         }
+        cachedThemeStamp = fileStamp(f)
         applyPlatformNightMode(context, valid)
     }
 
@@ -190,9 +209,11 @@ object AppSettings {
     }
 
     fun getCustomPaletteColor(context: Context): Int {
-        cachedCustomPaletteColor?.let { return it }
+        val f = File(appFilesDir(context), CUSTOM_PALETTE_COLOR_FILE_NAME)
+        val stamp = fileStamp(f)
+        val cached = cachedCustomPaletteColor
+        if (cached != null && stamp == cachedCustomColorStamp) return cached
         val resolved = try {
-            val f = File(context.filesDir, CUSTOM_PALETTE_COLOR_FILE_NAME)
             val fromFile = if (f.isFile) CustomPalette.parseHex(f.readText(Charsets.UTF_8)) else null
             fromFile ?: CustomPalette.sanitizeSeed(
                 prefs(context).getInt(KEY_CUSTOM_PALETTE_COLOR, DEFAULT_CUSTOM_PALETTE_COLOR)
@@ -203,6 +224,7 @@ object AppSettings {
             )
         }
         cachedCustomPaletteColor = resolved
+        cachedCustomColorStamp = fileStamp(f)
         return resolved
     }
 
@@ -210,17 +232,20 @@ object AppSettings {
         val valid = CustomPalette.sanitizeSeed(color)
         cachedCustomPaletteColor = valid
         prefs(context).edit().putInt(KEY_CUSTOM_PALETTE_COLOR, valid).apply()
+        val f = File(appFilesDir(context), CUSTOM_PALETTE_COLOR_FILE_NAME)
         try {
-            File(context.filesDir, CUSTOM_PALETTE_COLOR_FILE_NAME)
-                .writeText(CustomPalette.formatHex(valid), Charsets.UTF_8)
+            writeFileAtomically(f, CustomPalette.formatHex(valid))
         } catch (_: Throwable) {
         }
+        cachedCustomColorStamp = fileStamp(f)
     }
 
     fun getColorPalette(context: Context): String {
-        cachedColorPalette?.let { return it }
+        val f = File(appFilesDir(context), PALETTE_FILE_NAME)
+        val stamp = fileStamp(f)
+        val cached = cachedColorPalette
+        if (cached != null && stamp == cachedPaletteStamp) return cached
         val resolved = try {
-            val f = File(context.filesDir, PALETTE_FILE_NAME)
             if (f.isFile) {
                 normalizeColorPalette(f.readText(Charsets.UTF_8))
             } else null
@@ -228,6 +253,7 @@ object AppSettings {
             null
         } ?: normalizeColorPalette(prefs(context).getString(KEY_COLOR_PALETTE, null))
         cachedColorPalette = resolved
+        cachedPaletteStamp = fileStamp(f)
         return resolved
     }
 
@@ -235,10 +261,12 @@ object AppSettings {
         val valid = normalizeColorPalette(palette)
         cachedColorPalette = valid
         prefs(context).edit().putString(KEY_COLOR_PALETTE, valid).apply()
+        val f = File(appFilesDir(context), PALETTE_FILE_NAME)
         try {
-            File(context.filesDir, PALETTE_FILE_NAME).writeText(valid, Charsets.UTF_8)
+            writeFileAtomically(f, valid)
         } catch (_: Throwable) {
         }
+        cachedPaletteStamp = fileStamp(f)
     }
 
     fun resolveThemeRes(context: Context, palette: String = getColorPalette(context)): Int =
@@ -262,14 +290,17 @@ object AppSettings {
     }
 
     fun getLanguageMode(context: Context): String {
-        cachedLanguageMode?.let { return it }
+        val f = File(appFilesDir(context), LANG_FILE_NAME)
+        val stamp = fileStamp(f)
+        val cached = cachedLanguageMode
+        if (cached != null && stamp == cachedLangStamp) return cached
         val resolved = try {
-            val f = File(context.filesDir, LANG_FILE_NAME)
             if (f.isFile) normalizeLang(f.readText(Charsets.UTF_8)) else null
         } catch (_: Throwable) {
             null
         } ?: normalizeLang(prefs(context).getString(KEY_LANGUAGE, LANG_AUTO))
         cachedLanguageMode = resolved
+        cachedLangStamp = fileStamp(f)
         return resolved
     }
 
@@ -277,10 +308,12 @@ object AppSettings {
         val valid = normalizeLang(lang)
         cachedLanguageMode = valid
         prefs(context).edit().putString(KEY_LANGUAGE, valid).apply()
+        val f = File(appFilesDir(context), LANG_FILE_NAME)
         try {
-            File(context.filesDir, LANG_FILE_NAME).writeText(valid, Charsets.UTF_8)
+            writeFileAtomically(f, valid)
         } catch (_: Throwable) {
         }
+        cachedLangStamp = fileStamp(f)
         Locale.setDefault(resolveLocaleForMode(valid))
     }
 
@@ -482,6 +515,92 @@ object AppSettings {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun deleteGamePrefFile(context: Context, key: String) {
+        try {
+            val dir = File(context.applicationContext.filesDir, GAME_PREFS_DIR_NAME)
+            val f = File(dir, safePrefFileName(key))
+            if (f.isFile) f.delete()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun hasPerGamePrefs(context: Context, gameId: String): Boolean {
+        if (gameId.isBlank()) return false
+        val p = prefs(context)
+        val keys = arrayOf(
+            KEY_GAME_ENCODING_PREFIX + gameId,
+            KEY_GAME_ENGINE_PREFIX + gameId,
+            KEY_SPEED_MULT_PREFIX + gameId
+        )
+        for (k in keys) {
+            if (p.contains(k) || readGamePrefFile(context, k) != null) return true
+        }
+        return gameId in getFavoriteGameIds(context)
+    }
+
+    fun migratePerGamePrefs(context: Context, fromGameId: String, toGameId: String) {
+        if (fromGameId.isBlank() || toGameId.isBlank() || fromGameId == toGameId) return
+        val p = prefs(context)
+        val editor = p.edit()
+        var prefsChanged = false
+
+        val oldEncKey = KEY_GAME_ENCODING_PREFIX + fromGameId
+        val newEncKey = KEY_GAME_ENCODING_PREFIX + toGameId
+        val encVal = readGamePrefFile(context, oldEncKey) ?: p.getString(oldEncKey, null)
+        if (encVal != null && readGamePrefFile(context, newEncKey) == null && !p.contains(newEncKey)) {
+            val valid = normalizeEncoding(encVal)
+            writeGamePrefFile(context, newEncKey, valid)
+            editor.putString(newEncKey, valid)
+            prefsChanged = true
+        }
+        if (p.contains(oldEncKey)) {
+            editor.remove(oldEncKey)
+            prefsChanged = true
+        }
+        deleteGamePrefFile(context, oldEncKey)
+
+        val oldEngKey = KEY_GAME_ENGINE_PREFIX + fromGameId
+        val newEngKey = KEY_GAME_ENGINE_PREFIX + toGameId
+        val engVal = readGamePrefFile(context, oldEngKey) ?: p.getString(oldEngKey, null)
+        if (engVal != null && readGamePrefFile(context, newEngKey) == null && !p.contains(newEngKey)) {
+            val valid = normalizeEngineOverride(engVal)
+            writeGamePrefFile(context, newEngKey, valid)
+            editor.putString(newEngKey, valid)
+            prefsChanged = true
+        }
+        if (p.contains(oldEngKey)) {
+            editor.remove(oldEngKey)
+            prefsChanged = true
+        }
+        deleteGamePrefFile(context, oldEngKey)
+
+        val oldSpdKey = KEY_SPEED_MULT_PREFIX + fromGameId
+        val newSpdKey = KEY_SPEED_MULT_PREFIX + toGameId
+        val spdVal = readGamePrefFile(context, oldSpdKey)?.toIntOrNull()
+            ?: if (p.contains(oldSpdKey)) p.getInt(oldSpdKey, DEFAULT_SPEED_MULT) else null
+        if (spdVal != null && readGamePrefFile(context, newSpdKey) == null && !p.contains(newSpdKey)) {
+            val clamped = clampSpeedMult(spdVal)
+            writeGamePrefFile(context, newSpdKey, clamped.toString())
+            editor.putInt(newSpdKey, clamped)
+            prefsChanged = true
+        }
+        if (p.contains(oldSpdKey)) {
+            editor.remove(oldSpdKey)
+            prefsChanged = true
+        }
+        deleteGamePrefFile(context, oldSpdKey)
+
+        val favs = getFavoriteGameIds(context)
+        if (fromGameId in favs) {
+            val nextFavs = HashSet(favs)
+            nextFavs.remove(fromGameId)
+            nextFavs.add(toGameId)
+            editor.putStringSet(KEY_FAVORITE_GAME_IDS, nextFavs)
+            prefsChanged = true
+        }
+        if (prefsChanged) editor.apply()
     }
 
     // --- Text Encoding (auto / cp936 / cp932 / utf8) ---
@@ -721,6 +840,22 @@ open class ThemedActivity : Activity() {
 
 object AppStorage {
     private val MIGRATE_SUBDIRS = listOf("games", "saves", "fonts", "screenshots")
+    private val migrationLock = AtomicBoolean(false)
+    private val migrationExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ElfHubStorageMigration").apply { isDaemon = true }
+    }
+
+    fun isMigrationInProgress(): Boolean = migrationLock.get()
+
+    fun tryAcquireMigrationLock(): Boolean = migrationLock.compareAndSet(false, true)
+
+    fun releaseMigrationLock() {
+        migrationLock.set(false)
+    }
+
+    fun submitMigrationTask(task: Runnable) {
+        migrationExecutor.execute(task)
+    }
 
     fun hasPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= 30) {
@@ -914,6 +1049,8 @@ object AppStorage {
         return File(parent, "${dst.name}.bak.${System.nanoTime()}")
     }
 
+    internal fun moveDirectorySafely(src: File, dst: File): Boolean = moveEntrySafely(src, dst)
+
     private fun moveEntrySafely(src: File, dst: File): Boolean {
         if (!src.exists()) return false
         if (src.isDirectory) {
@@ -942,8 +1079,8 @@ object AppStorage {
             }
             // Content differs: never silently destroy newer progress or conflicting user files.
             if (src.lastModified() > dst.lastModified()) {
-                val bak = File(dst.parentFile, "${dst.name}.bak")
-                if (!bak.exists() && !copyFileAtomically(dst, bak)) {
+                val bak = uniqueConflictTarget(dst, dst.lastModified())
+                if (!copyFileAtomically(dst, bak)) {
                     return false
                 }
                 return if (copyFileAtomically(src, dst)) {

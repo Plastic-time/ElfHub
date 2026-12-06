@@ -243,7 +243,10 @@ static int decode_wav_ms_adpcm(const uint8_t *pcm_data, size_t pcm_bytes,
             if (bpred[c] >= num_coef) bpred[c] = 0;
         }
         size_t hp = (size_t)ch;
-        for (int c = 0; c < ch; c++, hp += 2u) delta[c] = (int16_t)le16(blk + hp);
+        for (int c = 0; c < ch; c++, hp += 2u) {
+            delta[c] = (int16_t)le16(blk + hp);
+            if (delta[c] < 16) delta[c] = 16;
+        }
         for (int c = 0; c < ch; c++, hp += 2u) s1[c]    = (int16_t)le16(blk + hp);
         for (int c = 0; c < ch; c++, hp += 2u) s2[c]    = (int16_t)le16(blk + hp);
 
@@ -263,13 +266,16 @@ static int decode_wav_ms_adpcm(const uint8_t *pcm_data, size_t pcm_bytes,
                 int nib = (half == 0) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
                 int sn = (nib >= 8) ? (nib - 16) : nib;
                 int c = cur_ch;
-                int pred = ((s1[c] * (int)coef1[bpred[c]] + s2[c] * (int)coef2[bpred[c]]) / 256) + sn * delta[c];
-                if (pred > 32767) pred = 32767;
-                else if (pred < -32768) pred = -32768;
+                int64_t pred64 = (((int64_t)s1[c] * (int64_t)coef1[bpred[c]] +
+                                   (int64_t)s2[c] * (int64_t)coef2[bpred[c]]) / 256) +
+                                 (int64_t)sn * (int64_t)delta[c];
+                int pred = (pred64 > 32767) ? 32767 : (pred64 < -32768) ? -32768 : (int)pred64;
                 s2[c] = s1[c];
                 s1[c] = pred;
-                delta[c] = (delta[c] * k_ms_adapt[nib]) / 256;
-                if (delta[c] < 16) delta[c] = 16;
+                int64_t next_delta = ((int64_t)delta[c] * (int64_t)k_ms_adapt[nib]) / 256;
+                if (next_delta < 16) next_delta = 16;
+                else if (next_delta > 0x7FFF) next_delta = 0x7FFF;
+                delta[c] = (int)next_delta;
 
                 tmp[frames_out * (size_t)ch + (size_t)c] = (int16_t)pred;
                 if (++cur_ch >= ch) {
@@ -458,11 +464,14 @@ static void mix_channel(AudioChannel *ch, float gain, float *accum, size_t frame
     for (size_t i = 0; i < frames; i++) {
         if (ch->fade_step != 0.0f) {
             ch->fade_vol += ch->fade_step;
-            if (ch->fade_vol <= 0.0f) {
+            if (ch->fade_step < 0.0f && ch->fade_vol <= 0.0f) {
                 ch->fade_vol = 0.0f;
                 ch->fade_step = 0.0f;
                 atomic_store(&ch->playing, 0);
                 break;
+            } else if (ch->fade_step > 0.0f && ch->fade_vol >= 1.0f) {
+                ch->fade_vol = 1.0f;
+                ch->fade_step = 0.0f;
             }
         }
         if (ch->pos >= ch->frames) {
@@ -470,8 +479,10 @@ static void mix_channel(AudioChannel *ch, float gain, float *accum, size_t frame
             else { atomic_store(&ch->playing, 0); break; }
         }
         float g = gain * ch->fade_vol;
-        accum[i * 2u]      += (float)ch->pcm[ch->pos * 2u]      * g;
-        accum[i * 2u + 1u] += (float)ch->pcm[ch->pos * 2u + 1u] * g;
+        if (g > 0.0f) {
+            accum[i * 2u]      += (float)ch->pcm[ch->pos * 2u]      * g;
+            accum[i * 2u + 1u] += (float)ch->pcm[ch->pos * 2u + 1u] * g;
+        }
         ch->pos++;
     }
 }
@@ -489,11 +500,11 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
         float *accum = a->mix_buf;
         memset(accum, 0, chunk * 2u * sizeof(float));
 
-        if (a->bgm_on) mix_channel(&a->bgm, a->bgm_vol, accum, chunk);
-        if (a->se_on) {
-            for (int i = 0; i < AI6_SE_CHANNELS; i++) mix_channel(&a->se[i], a->se_vol, accum, chunk);
-        }
-        if (a->voice_on) mix_channel(&a->voice, a->voice_vol, accum, chunk);
+        /* Always advance channels even when muted (gain = 0.0f) so Auto Mode & wait loops finish */
+        mix_channel(&a->bgm, a->bgm_on ? a->bgm_vol : 0.0f, accum, chunk);
+        float se_gain = a->se_on ? a->se_vol : 0.0f;
+        for (int i = 0; i < AI6_SE_CHANNELS; i++) mix_channel(&a->se[i], se_gain, accum, chunk);
+        mix_channel(&a->voice, a->voice_on ? a->voice_vol : 0.0f, accum, chunk);
 
         int16_t *dst = out + done * 2u;
         for (size_t i = 0; i < chunk * 2u; i++) {
@@ -582,6 +593,21 @@ static void chan_fade(Ai6Audio *a, AudioChannel *ch, int frames_60hz) {
     float dur_samples = ((float)frames_60hz / 60.0f) * (float)MIX_RATE;
     lock_audio(a);
     if (atomic_load(&ch->playing)) ch->fade_step = -ch->fade_vol / (dur_samples > 1.0f ? dur_samples : 1.0f);
+    unlock_audio(a);
+}
+
+static void chan_fade_in(Ai6Audio *a, AudioChannel *ch, int frames_60hz) {
+    lock_audio(a);
+    if (atomic_load(&ch->playing)) {
+        if (frames_60hz <= 0) {
+            ch->fade_vol = 1.0f;
+            ch->fade_step = 0.0f;
+        } else {
+            float dur_samples = ((float)frames_60hz / 60.0f) * (float)MIX_RATE;
+            ch->fade_vol = 0.0f;
+            ch->fade_step = 1.0f / (dur_samples > 1.0f ? dur_samples : 1.0f);
+        }
+    }
     unlock_audio(a);
 }
 
@@ -732,6 +758,7 @@ int  ai6_audio_bgm_play(Ai6Audio *a, const char *name, int loop) {
 }
 void ai6_audio_bgm_stop(Ai6Audio *a) { if (a) chan_stop(a, &a->bgm); }
 void ai6_audio_bgm_fade(Ai6Audio *a, int frames) { if (a) chan_fade(a, &a->bgm, frames); }
+void ai6_audio_bgm_fade_in(Ai6Audio *a, int frames) { if (a) chan_fade_in(a, &a->bgm, frames); }
 int  ai6_audio_bgm_playing(Ai6Audio *a) { return a ? atomic_load(&a->bgm.playing) : 0; }
 
 int  ai6_audio_se_play(Ai6Audio *a, int ch, const char *name, int loop) {
@@ -760,6 +787,9 @@ void ai6_audio_se_stop(Ai6Audio *a, int ch) {
 void ai6_audio_se_fade(Ai6Audio *a, int ch, int frames) {
     if (a && ch >= 0 && ch < AI6_SE_CHANNELS) chan_fade(a, &a->se[ch], frames);
 }
+void ai6_audio_se_fade_in(Ai6Audio *a, int ch, int frames) {
+    if (a && ch >= 0 && ch < AI6_SE_CHANNELS) chan_fade_in(a, &a->se[ch], frames);
+}
 int  ai6_audio_se_playing(Ai6Audio *a, int ch) {
     return (a && ch >= 0 && ch < AI6_SE_CHANNELS) ? atomic_load(&a->se[ch].playing) : 0;
 }
@@ -769,6 +799,8 @@ int  ai6_audio_voice_play(Ai6Audio *a, const char *name) {
     return play_from_arc(a, a->voice_arc, &a->voice, name, 0);
 }
 void ai6_audio_voice_stop(Ai6Audio *a) { if (a) chan_stop(a, &a->voice); }
+void ai6_audio_voice_fade(Ai6Audio *a, int frames) { if (a) chan_fade(a, &a->voice, frames); }
+void ai6_audio_voice_fade_in(Ai6Audio *a, int frames) { if (a) chan_fade_in(a, &a->voice, frames); }
 int  ai6_audio_voice_playing(Ai6Audio *a) { return a ? atomic_load(&a->voice.playing) : 0; }
 
 void ai6_audio_pause_all(Ai6Audio *a, int paused) {

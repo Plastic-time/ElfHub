@@ -321,37 +321,66 @@ internal object ErrorReportKit {
     }
 
     fun showFromFile(activity: Activity, file: File) {
-        if (!file.isFile) return
-        val report = buildFromLogFile(activity, file)
-        showReportDialog(activity, report)
+        if (activity.isFinishing || activity.isDestroyed) return
+        val appCtx = activity.applicationContext
+        val actRef = WeakReference(activity)
+        scanExecutor.execute {
+            if (!file.isFile) return@execute
+            val report = runCatching { buildFromLogFile(appCtx, file) }.getOrNull() ?: return@execute
+            mainHandler.post {
+                val target = actRef.get() ?: return@post
+                if (target.isFinishing || target.isDestroyed) return@post
+                showReportDialog(target, report)
+            }
+        }
     }
 
     fun shareFromFile(activity: Activity, file: File) {
-        if (!file.isFile) return
-        val report = buildFromLogFile(activity, file)
-        shareReport(activity, report)
+        if (activity.isFinishing || activity.isDestroyed) return
+        val appCtx = activity.applicationContext
+        val actRef = WeakReference(activity)
+        scanExecutor.execute {
+            if (!file.isFile) return@execute
+            val report = runCatching { buildFromLogFile(appCtx, file) }.getOrNull() ?: return@execute
+            mainHandler.post {
+                val target = actRef.get() ?: return@post
+                if (target.isFinishing || target.isDestroyed) return@post
+                shareReport(target, report)
+            }
+        }
     }
 
     fun showLatestOrEmpty(activity: Activity) {
         if (activity.isFinishing || activity.isDestroyed) return
-        val newestCrash = collectCrashLogCandidates(activity)
-            .filter { it.isFile && it.length() > 0L }
-            .maxWithOrNull(compareBy<File> { effectiveCrashTimeMs(it) }.thenBy { it.lastModified() })
-        val newestHistory = collectCrashHistoryCandidates(activity)
-            .filter { it.isFile && it.length() > 0L }
-            .maxByOrNull { it.lastModified() }
-        val target = when {
-            newestCrash != null && newestHistory != null ->
-                if (newestHistory.lastModified() > newestCrash.lastModified() + 5_000L) newestHistory else newestCrash
-            newestCrash != null -> newestCrash
-            newestHistory != null -> newestHistory
-            else -> null
-        }
-        if (target != null) {
-            showFromFile(activity, target)
-        } else {
-            val lctx = AppSettings.wrapThemeContext(activity)
-            Toast.makeText(lctx, R.string.error_report_empty_toast, Toast.LENGTH_SHORT).show()
+        val appCtx = activity.applicationContext
+        val actRef = WeakReference(activity)
+        scanExecutor.execute {
+            val report = runCatching {
+                val newestCrash = collectCrashLogCandidates(appCtx)
+                    .filter { it.isFile && it.length() > 0L }
+                    .maxWithOrNull(compareBy<File> { effectiveCrashTimeMs(it) }.thenBy { it.lastModified() })
+                val newestHistory = collectCrashHistoryCandidates(appCtx)
+                    .filter { it.isFile && it.length() > 0L }
+                    .maxByOrNull { it.lastModified() }
+                val targetFile = when {
+                    newestCrash != null && newestHistory != null ->
+                        if (newestHistory.lastModified() > newestCrash.lastModified() + 5_000L) newestHistory else newestCrash
+                    newestCrash != null -> newestCrash
+                    newestHistory != null -> newestHistory
+                    else -> null
+                }
+                targetFile?.let { buildFromLogFile(appCtx, it) }
+            }.getOrNull()
+            mainHandler.post {
+                val target = actRef.get() ?: return@post
+                if (target.isFinishing || target.isDestroyed) return@post
+                if (report != null) {
+                    showReportDialog(target, report)
+                } else {
+                    val lctx = AppSettings.wrapThemeContext(target)
+                    Toast.makeText(lctx, R.string.error_report_empty_toast, Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 

@@ -82,14 +82,6 @@ void gpx_decode_offset(struct bitbuffer *b, int *x_off, int *y_off)
 }
 
 /*
- * Calculate the offset to a given x,y coordinate in an indexed CG.
- */
-static uint8_t *pixel_offset(struct cg *cg, int col, int row)
-{
-	return cg->pixels + row * cg->metrics.w + col;
-}
-
-/*
  * Decode a horizontally encoded GPX image.
  */
 static void gpx_decode_horizontal(struct cg *cg, uint8_t *data, size_t size)
@@ -179,6 +171,7 @@ struct cg *gpx_decode(uint8_t *data, size_t size)
 	cg->metrics.y = le_get16(data, 2);
 	cg->metrics.w = le_get16(data, 4);
 	cg->metrics.h = le_get16(data, 6);
+	cg->metrics.bpp = 8;
 	bool rotated = le_get16(data, 8);
 	if (!cg->metrics.w || !cg->metrics.h || cg->metrics.w > 8192 || cg->metrics.h > 8192) {
 		WARNING("Invalid GPX dimensions: %ux%u", cg->metrics.w, cg->metrics.h);

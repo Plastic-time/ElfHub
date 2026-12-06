@@ -138,6 +138,7 @@ void ai6_movie_free(Ai6MoviePlayer *mp) {
 
 int ai6_movie_load_mov(Ai6MoviePlayer *mp, const uint8_t *mov_data, size_t mov_size) {
     if (!mp) return -1;
+    ai6_movie_stop(mp);
     return ai6_mov_parse(mov_data, mov_size, &mp->table);
 }
 
@@ -230,6 +231,9 @@ static int open_vsd_file(Ai6MoviePlayer *mp, const char *game_dir, const char *v
     mp->vsd_mpg = NULL;
     mp->vsd_mpg_size = 0;
     mp->loaded_vsd[0] = 0;
+    mp->active = 0;
+    mp->cur_entry = -1;
+    mp->pending_entry = -1;
 
     uint8_t *buf = NULL;
     size_t mpg_len = 0;

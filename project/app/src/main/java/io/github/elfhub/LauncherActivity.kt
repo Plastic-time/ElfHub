@@ -26,7 +26,6 @@ import android.window.OnBackInvokedDispatcher
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class LauncherActivity : ThemedActivity() {
@@ -64,12 +63,11 @@ class LauncherActivity : ThemedActivity() {
     private var lastRenderedFavoriteIds: Set<String> = emptySet()
     private lateinit var adapter: GameCardAdapter
     private var progressDialog: Dialog? = null
+    private var migrationDialog: Dialog? = null
     private var onboardingLaunched = false
     private var availableRelease: String? = null
     private var backgroundUpdateCheckStarted = false
     private var storagePermissionPrompted = false
-    @Volatile private var migratingStorage = false
-    private val migrationCheckInProgress = AtomicBoolean(false)
     private var searchBackCallback: Any? = null
     private var cachedRunningGameId: String? = null
     private var lastInstallingStateKey: String? = null
@@ -272,27 +270,36 @@ class LauncherActivity : ThemedActivity() {
             }
             return
         }
-        if (migratingStorage || InstallManager.isInstalling()) return
-        if (!migrationCheckInProgress.compareAndSet(false, true)) return
+        if (AppStorage.isMigrationInProgress() ||
+            InstallManager.isInstalling() ||
+            ElfRuntimeUtils.isGameProcessRunning(this)
+        ) return
+        if (!AppStorage.tryAcquireMigrationLock()) return
         val appCtx = applicationContext
         try {
-            scanExecutor.execute {
+            AppStorage.submitMigrationTask {
                 val hasDataToMigrate = try {
-                    AppStorage.ensurePublicDirectories(appCtx)
-                    AppStorage.hasPrivateDataToMigrate(appCtx)
+                    if (ElfRuntimeUtils.isGameProcessRunning(appCtx)) {
+                        false
+                    } else {
+                        AppStorage.ensurePublicDirectories(appCtx)
+                        AppStorage.hasPrivateDataToMigrate(appCtx)
+                    }
                 } catch (_: Throwable) {
                     false
                 }
                 if (!hasDataToMigrate) {
-                    migrationCheckInProgress.set(false)
-                    return@execute
+                    AppStorage.releaseMigrationLock()
+                    return@submitMigrationTask
                 }
                 runOnUiThread {
-                    if (isFinishing || isDestroyed || migratingStorage || InstallManager.isInstalling()) {
-                        migrationCheckInProgress.set(false)
+                    if (isFinishing || isDestroyed ||
+                        InstallManager.isInstalling() ||
+                        ElfRuntimeUtils.isGameProcessRunning(this)
+                    ) {
+                        AppStorage.releaseMigrationLock()
                         return@runOnUiThread
                     }
-                    migratingStorage = true
                     val dlg = InstallManager.showIndefiniteDialog(
                         this,
                         getString(R.string.storage_location),
@@ -304,39 +311,52 @@ class LauncherActivity : ThemedActivity() {
                         ),
                         UiKit.primaryColor(this)
                     )
-                    Thread({
-                        val moved = try {
-                            val count = AppStorage.migratePrivateToPublic(appCtx)
-                            ErrorReportKit.markExistingCrashesSeen(appCtx)
-                            count
-                        } finally {
-                            migratingStorage = false
-                            migrationCheckInProgress.set(false)
-                        }
-                        runOnUiThread {
-                            try { dlg.dismiss() } catch (_: Throwable) {}
-                            if (!isFinishing && !isDestroyed) {
-                                reloadGames()
-                                if (moved > 0) {
-                                    Toast.makeText(
-                                        this,
-                                        GamepadBridge.tr(
+                    dismissMigrationDialog()
+                    migrationDialog = dlg
+                    try {
+                        AppStorage.submitMigrationTask {
+                            val moved = try {
+                                val count = AppStorage.migratePrivateToPublic(appCtx)
+                                ErrorReportKit.markExistingCrashesSeen(appCtx)
+                                count
+                            } finally {
+                                AppStorage.releaseMigrationLock()
+                            }
+                            runOnUiThread {
+                                if (migrationDialog === dlg) migrationDialog = null
+                                try { if (dlg.isShowing) dlg.dismiss() } catch (_: Throwable) {}
+                                if (!isFinishing && !isDestroyed) {
+                                    reloadGames()
+                                    if (moved > 0) {
+                                        Toast.makeText(
                                             this,
-                                            "已迁移至公共目录：${AppStorage.sharedStorageDirectory().absolutePath}",
-                                            "共有フォルダへ移行しました：${AppStorage.sharedStorageDirectory().absolutePath}",
-                                            "Migrated to shared folder: ${AppStorage.sharedStorageDirectory().absolutePath}"
-                                        ),
-                                        Toast.LENGTH_LONG
-                                    ).show()
+                                            GamepadBridge.tr(
+                                                this,
+                                                "已迁移至公共目录：${AppStorage.sharedStorageDirectory().absolutePath}",
+                                                "共有フォルダへ移行しました：${AppStorage.sharedStorageDirectory().absolutePath}",
+                                                "Migrated to shared folder: ${AppStorage.sharedStorageDirectory().absolutePath}"
+                                            ),
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
                                 }
                             }
                         }
-                    }, "ElfHubStorageMigration").apply { isDaemon = true }.start()
+                    } catch (_: RejectedExecutionException) {
+                        AppStorage.releaseMigrationLock()
+                        if (migrationDialog === dlg) migrationDialog = null
+                        try { if (dlg.isShowing) dlg.dismiss() } catch (_: Throwable) {}
+                    }
                 }
             }
         } catch (_: RejectedExecutionException) {
-            migrationCheckInProgress.set(false)
+            AppStorage.releaseMigrationLock()
         }
+    }
+
+    private fun dismissMigrationDialog() {
+        migrationDialog?.let { if (it.isShowing) try { it.dismiss() } catch (_: Throwable) {} }
+        migrationDialog = null
     }
 
     override fun onPause() {
@@ -350,6 +370,7 @@ class LauncherActivity : ThemedActivity() {
         scanExecutor.shutdownNow()
         unregisterSearchBackCallback()
         dismissProgressDialog()
+        dismissMigrationDialog()
         super.onDestroy()
     }
 

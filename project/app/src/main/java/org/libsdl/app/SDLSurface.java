@@ -328,17 +328,14 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
                     break;
 
                 case MotionEvent.ACTION_CANCEL:
-                    // Do not convert ACTION_CANCEL to ACTION_UP (SDL_FINGERUP), which fires
-                    // spurious clicks on CLICKONUP=1 games and 0x0cc raw mouse-callback menus.
+                    // Pass pressure = -1.0f so SDL still decrements its active finger count
+                    // while native engines (ai6_main.c / ai5-sdl2 input.c) recognize pressure < 0
+                    // as a cancelled touch and do NOT emit a spurious left-click.
                     for (i = 0; i < pointerCount; i++) {
                         pointerFingerId = event.getPointerId(i);
                         x = event.getX(i) / mWidth;
                         y = event.getY(i) / mHeight;
-                        p = event.getPressure(i);
-                        if (p > 1.0f) {
-                            p = 1.0f;
-                        }
-                        SDLActivity.onNativeTouch(touchDevId, pointerFingerId, MotionEvent.ACTION_UP, x, y, p);
+                        SDLActivity.onNativeTouch(touchDevId, pointerFingerId, MotionEvent.ACTION_UP, x, y, -1.0f);
                     }
                     break;
 

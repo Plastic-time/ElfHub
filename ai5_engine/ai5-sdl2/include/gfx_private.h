@@ -79,6 +79,7 @@ struct gfx {
 extern struct gfx gfx;
 
 bool gfx_is_backgrounded(void);
+unsigned gfx_context_epoch(void);
 
 SDL_Surface *gfx_get_surface(unsigned i);
 SDL_Surface *gfx_get_overlay(int n);

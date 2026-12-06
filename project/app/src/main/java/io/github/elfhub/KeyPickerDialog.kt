@@ -53,10 +53,9 @@ object KeyPickerDialog {
     ) {
         val rawCatalog = GamepadBridge.buildKeyActionCatalog()
         val categories = rawCatalog.map { (catName, entries) ->
-            val filtered = if (allowNone) {
-                entries
-            } else {
-                entries.filterNot { it.action.type == GamepadBridge.ACTION_NONE }
+            val filtered = entries.filterNot { entry ->
+                entry.action.type == GamepadBridge.ACTION_JOYPAD_BTN ||
+                    (!allowNone && entry.action.type == GamepadBridge.ACTION_NONE)
             }
             translateCategory(context, catName) to filtered
         }.filter { it.second.isNotEmpty() }
@@ -264,7 +263,6 @@ object KeyPickerDialog {
                 GamepadBridge.STICK_ARROWS,
                 GamepadBridge.STICK_WASD,
                 GamepadBridge.STICK_WHEEL,
-                GamepadBridge.STICK_JOYPAD,
                 GamepadBridge.STICK_NONE
             )
         } else {
@@ -272,7 +270,6 @@ object KeyPickerDialog {
                 GamepadBridge.STICK_MOUSE,
                 GamepadBridge.STICK_ARROWS,
                 GamepadBridge.STICK_WASD,
-                GamepadBridge.STICK_JOYPAD,
                 GamepadBridge.STICK_NONE
             )
         }

@@ -34,12 +34,51 @@
 
 extern atomic_bool g_app_backgrounded;
 static atomic_bool g_gfx_needs_texture_rebuild = false;
+static atomic_uint g_gfx_context_epoch = 0;
+static atomic_bool g_gfx_reset_draw_color = false;
 static SDL_mutex *g_gfx_render_mutex = NULL;
 static bool g_gfx_event_watch_registered = false;
+
+#define GFX_MAX_DEFERRED_TEXTURES 16
+static SDL_Texture *g_gfx_deferred_textures[GFX_MAX_DEFERRED_TEXTURES];
+static unsigned g_gfx_deferred_texture_count = 0;
 
 bool gfx_is_backgrounded(void)
 {
 	return atomic_load(&g_app_backgrounded);
+}
+
+unsigned gfx_context_epoch(void)
+{
+	return atomic_load(&g_gfx_context_epoch);
+}
+
+static void gfx_flush_deferred_textures_locked(void)
+{
+	if (gfx_is_backgrounded() || !gfx.renderer)
+		return;
+	for (unsigned i = 0; i < g_gfx_deferred_texture_count; i++) {
+		if (g_gfx_deferred_textures[i]) {
+			SDL_DestroyTexture(g_gfx_deferred_textures[i]);
+			g_gfx_deferred_textures[i] = NULL;
+		}
+	}
+	g_gfx_deferred_texture_count = 0;
+}
+
+static void gfx_destroy_texture_safe_locked(SDL_Texture *tex)
+{
+	if (!tex)
+		return;
+	if (!gfx_is_backgrounded() && gfx.renderer) {
+		SDL_DestroyTexture(tex);
+		return;
+	}
+	if (g_gfx_deferred_texture_count < GFX_MAX_DEFERRED_TEXTURES) {
+		g_gfx_deferred_textures[g_gfx_deferred_texture_count++] = tex;
+	} else {
+		WARNING("Deferred texture destroy queue full; skipping destroy while backgrounded");
+	}
 }
 
 static int SDLCALL gfx_event_watch(void *userdata, SDL_Event *event)
@@ -58,6 +97,7 @@ static int SDLCALL gfx_event_watch(void *userdata, SDL_Event *event)
 		}
 		break;
 	case SDL_APP_DIDENTERFOREGROUND:
+		atomic_fetch_add(&g_gfx_context_epoch, 1);
 		atomic_store(&g_gfx_needs_texture_rebuild, true);
 		atomic_store(&g_app_backgrounded, false);
 		break;
@@ -429,12 +469,16 @@ static void gfx_recreate_texture_locked(void)
 		atomic_store(&g_gfx_needs_texture_rebuild, true);
 		return;
 	}
+	gfx_flush_deferred_textures_locked();
+	atomic_fetch_add(&g_gfx_context_epoch, 1);
 	if (gfx.texture) {
 		SDL_DestroyTexture(gfx.texture);
 		gfx.texture = NULL;
 	}
 	if (SDL_RenderSetLogicalSize(gfx.renderer, gfx_view.w, gfx_view.h) < 0)
 		WARNING("SDL_RenderSetLogicalSize: %s", SDL_GetError());
+	if (atomic_exchange(&g_gfx_reset_draw_color, false))
+		SDL_SetRenderDrawColor(gfx.renderer, 0, 0, 0, 0);
 	gfx.texture = gfx_create_texture_try(gfx_view.w, gfx_view.h);
 	if (!gfx.texture)
 		atomic_store(&g_gfx_needs_texture_rebuild, true);
@@ -460,12 +504,17 @@ void gfx_fini(void)
 	}
 	atomic_store(&g_app_backgrounded, false);
 	atomic_store(&g_gfx_needs_texture_rebuild, false);
+	atomic_store(&g_gfx_reset_draw_color, false);
+	atomic_fetch_add(&g_gfx_context_epoch, 1);
 	if (g_gfx_render_mutex) {
 		SDL_LockMutex(g_gfx_render_mutex);
 		SDL_UnlockMutex(g_gfx_render_mutex);
 		SDL_DestroyMutex(g_gfx_render_mutex);
 		g_gfx_render_mutex = NULL;
 	}
+	/* Any deferred textures are owned by gfx.renderer and freed by SDL_DestroyRenderer. */
+	memset(g_gfx_deferred_textures, 0, sizeof(g_gfx_deferred_textures));
+	g_gfx_deferred_texture_count = 0;
 	gfx.hidden = false;
 	gfx.screen = 0;
 	if (gfx.display || gfx.window || gfx.renderer) {
@@ -526,6 +575,9 @@ void gfx_init(const char *name)
 	}
 	atomic_store(&g_app_backgrounded, false);
 	atomic_store(&g_gfx_needs_texture_rebuild, false);
+	atomic_store(&g_gfx_reset_draw_color, false);
+	memset(g_gfx_deferred_textures, 0, sizeof(g_gfx_deferred_textures));
+	g_gfx_deferred_texture_count = 0;
 	SDL_CALL(SDL_Init, SDL_INIT_VIDEO | SDL_INIT_TIMER);
 #ifndef USE_SDL_MIXER
 	SDL_CALL(SDL_InitSubSystem, SDL_INIT_AUDIO);
@@ -574,6 +626,8 @@ void gfx_update(void)
 		return;
 	}
 
+	gfx_flush_deferred_textures_locked();
+
 	bool rebuilt = false;
 	if (atomic_exchange(&g_gfx_needs_texture_rebuild, false) || !gfx.texture) {
 		gfx_recreate_texture_locked();
@@ -592,12 +646,18 @@ void gfx_update(void)
 	SDL_Rect blit_dst = dst_r;
 	if (SDL_BlitSurface(screen->s, &screen->damaged, gfx.display, &blit_dst) < 0)
 		WARNING("SDL_BlitSurface(screen): %s", SDL_GetError());
-	for (int i = 0; i < GFX_NR_OVERLAYS; i++) {
-		if (gfx.overlay[i].s && gfx.overlay[i].enabled) {
-			SDL_Rect ov_src = dst_r;
-			SDL_Rect ov_dst = dst_r;
-			if (SDL_BlitSurface(gfx.overlay[i].s, &ov_src, gfx.display, &ov_dst) < 0)
-				WARNING("SDL_BlitSurface(overlay %d): %s", i, SDL_GetError());
+	SDL_Rect upd_r;
+	SDL_Rect disp_bounds = { 0, 0, gfx.display->w, gfx.display->h };
+	bool has_upd = SDL_IntersectRect(&dst_r, &disp_bounds, &upd_r)
+		&& upd_r.w > 0 && upd_r.h > 0;
+	if (has_upd) {
+		for (int i = 0; i < GFX_NR_OVERLAYS; i++) {
+			if (gfx.overlay[i].s && gfx.overlay[i].enabled) {
+				SDL_Rect ov_src = upd_r;
+				SDL_Rect ov_dst = upd_r;
+				if (SDL_BlitSurface(gfx.overlay[i].s, &ov_src, gfx.display, &ov_dst) < 0)
+					WARNING("SDL_BlitSurface(overlay %d): %s", i, SDL_GetError());
+			}
 		}
 	}
 
@@ -624,11 +684,10 @@ void gfx_update(void)
 			atomic_store(&g_gfx_needs_texture_rebuild, true);
 			ok = false;
 		}
-	} else if (dst_r.w > 0 && dst_r.h > 0 && dst_r.x >= 0 && dst_r.y >= 0
-			&& dst_r.x + dst_r.w <= gfx.display->w && dst_r.y + dst_r.h <= gfx.display->h) {
-		uint8_t *p = (uint8_t*)gfx.display->pixels + dst_r.y * gfx.display->pitch
-			+ dst_r.x * gfx.display->format->BytesPerPixel;
-		if (SDL_UpdateTexture(gfx.texture, &dst_r, p, gfx.display->pitch) < 0) {
+	} else if (has_upd) {
+		uint8_t *p = (uint8_t*)gfx.display->pixels + upd_r.y * gfx.display->pitch
+			+ upd_r.x * gfx.display->format->BytesPerPixel;
+		if (SDL_UpdateTexture(gfx.texture, &upd_r, p, gfx.display->pitch) < 0) {
 			WARNING("SDL_UpdateTexture: %s; recreating texture", SDL_GetError());
 			gfx_recreate_texture_locked();
 			if (!gfx.texture || SDL_UpdateTexture(gfx.texture, NULL,
@@ -640,6 +699,8 @@ void gfx_update(void)
 	}
 
 	if (ok) {
+		if (atomic_exchange(&g_gfx_reset_draw_color, false))
+			SDL_SetRenderDrawColor(gfx.renderer, 0, 0, 0, 0);
 		if (SDL_RenderClear(gfx.renderer) < 0) {
 			WARNING("SDL_RenderClear: %s", SDL_GetError());
 			atomic_store(&g_gfx_needs_texture_rebuild, true);
@@ -675,27 +736,35 @@ void gfx_display_unfreeze(void)
 
 #define FADE_FRAME_TIME (16 * config.transition_speed)
 
-static bool gfx_fade_present_step(SDL_Texture **mask_p, uint8_t alpha, bool include_screen)
+static bool gfx_fade_present_step(SDL_Texture **mask_p, uint8_t alpha,
+		bool include_screen, unsigned fade_epoch)
 {
-	if (gfx_is_backgrounded() || !gfx.renderer)
-		return false;
 	if (g_gfx_render_mutex)
 		SDL_LockMutex(g_gfx_render_mutex);
 	if (gfx_is_backgrounded() || !gfx.renderer) {
-		if (g_gfx_render_mutex)
-			SDL_UnlockMutex(g_gfx_render_mutex);
-		return false;
-	}
-	if (atomic_load(&g_gfx_needs_texture_rebuild) || !gfx.texture) {
-		gfx_recreate_texture_locked();
 		if (*mask_p) {
-			SDL_DestroyTexture(*mask_p);
+			gfx_destroy_texture_safe_locked(*mask_p);
 			*mask_p = NULL;
 		}
 		if (g_gfx_render_mutex)
 			SDL_UnlockMutex(g_gfx_render_mutex);
 		return false;
 	}
+	gfx_flush_deferred_textures_locked();
+	if (atomic_load(&g_gfx_context_epoch) != fade_epoch
+			|| atomic_load(&g_gfx_needs_texture_rebuild) || !gfx.texture) {
+		if (*mask_p) {
+			gfx_destroy_texture_safe_locked(*mask_p);
+			*mask_p = NULL;
+		}
+		if (atomic_load(&g_gfx_needs_texture_rebuild) || !gfx.texture)
+			gfx_recreate_texture_locked();
+		if (g_gfx_render_mutex)
+			SDL_UnlockMutex(g_gfx_render_mutex);
+		return false;
+	}
+	if (atomic_exchange(&g_gfx_reset_draw_color, false))
+		SDL_SetRenderDrawColor(gfx.renderer, 0, 0, 0, 0);
 	bool ok = true;
 	if (*mask_p && SDL_SetTextureAlphaMod(*mask_p, alpha) < 0) {
 		WARNING("SDL_SetTextureAlphaMod: %s", SDL_GetError());
@@ -743,19 +812,24 @@ void _gfx_display_fade_out(uint32_t vm_color, unsigned ms, bool(*cb)(void))
 	SDL_FillRect(gfx.display, NULL, SDL_MapRGB(gfx.display->format, c.r, c.g, c.b));
 
 	SDL_Texture *mask = NULL;
+	unsigned fade_epoch = 0;
 	if (!gfx_is_backgrounded()) {
 		if (g_gfx_render_mutex)
 			SDL_LockMutex(g_gfx_render_mutex);
 		if (!gfx_is_backgrounded() && gfx.renderer) {
+			gfx_flush_deferred_textures_locked();
+			if (atomic_exchange(&g_gfx_needs_texture_rebuild, false) || !gfx.texture)
+				gfx_recreate_texture_locked();
 			mask = gfx_create_texture_try(gfx_view.w, gfx_view.h);
 			if (mask) {
 				if (SDL_UpdateTexture(mask, NULL, gfx.display->pixels, gfx.display->pitch) < 0
 						|| SDL_SetTextureBlendMode(mask, SDL_BLENDMODE_BLEND) < 0) {
 					WARNING("Failed to initialize fade mask texture: %s", SDL_GetError());
-					SDL_DestroyTexture(mask);
+					gfx_destroy_texture_safe_locked(mask);
 					mask = NULL;
 				}
 			}
+			fade_epoch = atomic_load(&g_gfx_context_epoch);
 		}
 		if (g_gfx_render_mutex)
 			SDL_UnlockMutex(g_gfx_render_mutex);
@@ -768,7 +842,7 @@ void _gfx_display_fade_out(uint32_t vm_color, unsigned ms, bool(*cb)(void))
 		int step = denom > 0.0 ? max(1, (int)roundf(256.f / (float)denom)) : 256;
 		vm_timer_t timer = vm_timer_create();
 		for (int i = 0; i < 256; i += step) {
-			if (!gfx_fade_present_step(&mask, (uint8_t)i, true))
+			if (!gfx_fade_present_step(&mask, (uint8_t)i, true, fade_epoch))
 				break;
 
 			vm_peek();
@@ -779,13 +853,15 @@ void _gfx_display_fade_out(uint32_t vm_color, unsigned ms, bool(*cb)(void))
 	}
 
 	if (mask) {
-		gfx_fade_present_step(&mask, 255, false);
-		if (g_gfx_render_mutex)
-			SDL_LockMutex(g_gfx_render_mutex);
-		if (mask)
-			SDL_DestroyTexture(mask);
-		if (g_gfx_render_mutex)
-			SDL_UnlockMutex(g_gfx_render_mutex);
+		gfx_fade_present_step(&mask, 255, false, fade_epoch);
+		if (mask) {
+			if (g_gfx_render_mutex)
+				SDL_LockMutex(g_gfx_render_mutex);
+			gfx_destroy_texture_safe_locked(mask);
+			mask = NULL;
+			if (g_gfx_render_mutex)
+				SDL_UnlockMutex(g_gfx_render_mutex);
+		}
 	}
 }
 
@@ -805,10 +881,12 @@ void _gfx_display_fade_in(unsigned ms, bool(*cb)(void))
 	}
 
 	SDL_Texture *mask = NULL;
+	unsigned fade_epoch = 0;
 	if (!gfx_is_backgrounded()) {
 		if (g_gfx_render_mutex)
 			SDL_LockMutex(g_gfx_render_mutex);
 		if (!gfx_is_backgrounded() && gfx.renderer) {
+			gfx_flush_deferred_textures_locked();
 			if (atomic_exchange(&g_gfx_needs_texture_rebuild, false) || !gfx.texture)
 				gfx_recreate_texture_locked();
 			mask = gfx_create_texture_try(gfx_view.w, gfx_view.h);
@@ -816,20 +894,22 @@ void _gfx_display_fade_in(unsigned ms, bool(*cb)(void))
 				if (SDL_UpdateTexture(mask, NULL, gfx.display->pixels, gfx.display->pitch) < 0
 						|| SDL_SetTextureBlendMode(mask, SDL_BLENDMODE_BLEND) < 0) {
 					WARNING("Failed to initialize fade-in mask texture: %s", SDL_GetError());
-					SDL_DestroyTexture(mask);
+					gfx_destroy_texture_safe_locked(mask);
 					mask = NULL;
 				}
 			}
-			SDL_BlitSurface(gfx.surface[gfx.screen].s, NULL, gfx.display, NULL);
+			SDL_BlitSurface(gfx.surface[gfx.screen].s, &gfx.surface[gfx.screen].src,
+					gfx.display, NULL);
 			if (gfx.texture && SDL_UpdateTexture(gfx.texture, NULL,
 					gfx.display->pixels, gfx.display->pitch) < 0) {
 				WARNING("SDL_UpdateTexture(fade_in): %s", SDL_GetError());
 				atomic_store(&g_gfx_needs_texture_rebuild, true);
 				if (mask) {
-					SDL_DestroyTexture(mask);
+					gfx_destroy_texture_safe_locked(mask);
 					mask = NULL;
 				}
 			}
+			fade_epoch = atomic_load(&g_gfx_context_epoch);
 		}
 		if (g_gfx_render_mutex)
 			SDL_UnlockMutex(g_gfx_render_mutex);
@@ -840,7 +920,7 @@ void _gfx_display_fade_in(unsigned ms, bool(*cb)(void))
 		int step = denom > 0.0 ? max(1, (int)roundf(256.f / (float)denom)) : 256;
 		vm_timer_t timer = vm_timer_create();
 		for (int i = 255; i >= 0; i -= step) {
-			if (!gfx_fade_present_step(&mask, (uint8_t)i, true))
+			if (!gfx_fade_present_step(&mask, (uint8_t)i, true, fade_epoch))
 				break;
 
 			vm_peek();
@@ -853,15 +933,19 @@ void _gfx_display_fade_in(unsigned ms, bool(*cb)(void))
 	if (mask) {
 		if (g_gfx_render_mutex)
 			SDL_LockMutex(g_gfx_render_mutex);
-		if (!gfx_is_backgrounded() && gfx.renderer && gfx.texture) {
+		if (!gfx_is_backgrounded() && gfx.renderer && gfx.texture
+				&& atomic_load(&g_gfx_context_epoch) == fade_epoch
+				&& !atomic_load(&g_gfx_needs_texture_rebuild)) {
+			if (atomic_exchange(&g_gfx_reset_draw_color, false))
+				SDL_SetRenderDrawColor(gfx.renderer, 0, 0, 0, 0);
 			if (SDL_RenderClear(gfx.renderer) == 0
 					&& SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) == 0)
 				SDL_RenderPresent(gfx.renderer);
 			else
 				atomic_store(&g_gfx_needs_texture_rebuild, true);
 		}
-		if (mask)
-			SDL_DestroyTexture(mask);
+		gfx_destroy_texture_safe_locked(mask);
+		mask = NULL;
 		if (g_gfx_render_mutex)
 			SDL_UnlockMutex(g_gfx_render_mutex);
 	}
@@ -885,6 +969,7 @@ void gfx_display_hide(uint32_t color)
 		if (game->bpp != 8) {
 			SDL_Color c = gfx_decode_direct(color);
 			SDL_SetRenderDrawColor(gfx.renderer, c.r, c.g, c.b, 255);
+			atomic_store(&g_gfx_reset_draw_color, false);
 		}
 		if (SDL_RenderClear(gfx.renderer) < 0) {
 			WARNING("SDL_RenderClear(hide): %s", SDL_GetError());
@@ -905,13 +990,21 @@ void gfx_display_unhide(void)
 	gfx.hidden = false;
 	gfx_screen_dirty();
 	// restore clear color
-	if (game->bpp != 8 && gfx.renderer && !gfx_is_backgrounded()) {
-		if (g_gfx_render_mutex)
-			SDL_LockMutex(g_gfx_render_mutex);
-		if (gfx.renderer && !gfx_is_backgrounded())
-			SDL_SetRenderDrawColor(gfx.renderer, 0, 0, 0, 0);
-		if (g_gfx_render_mutex)
-			SDL_UnlockMutex(g_gfx_render_mutex);
+	if (game->bpp != 8) {
+		if (gfx.renderer && !gfx_is_backgrounded()) {
+			if (g_gfx_render_mutex)
+				SDL_LockMutex(g_gfx_render_mutex);
+			if (gfx.renderer && !gfx_is_backgrounded()) {
+				SDL_SetRenderDrawColor(gfx.renderer, 0, 0, 0, 0);
+				atomic_store(&g_gfx_reset_draw_color, false);
+			} else {
+				atomic_store(&g_gfx_reset_draw_color, true);
+			}
+			if (g_gfx_render_mutex)
+				SDL_UnlockMutex(g_gfx_render_mutex);
+		} else {
+			atomic_store(&g_gfx_reset_draw_color, true);
+		}
 	}
 }
 

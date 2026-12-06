@@ -387,16 +387,21 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
         Ai6Value val;
 
         switch (op) {
-        case 0x00:
-            /* Match AI6WIN.exe (0x47291d): op 0x00 ends the current script (returning to caller
-             * if called via SC 22 sub 1/2, or ending the top-level script cleanly without leaking
-             * any preceding PUSH -1 onto the VM stack). */
-            if (v->script_depth) return_script(v);
-            else {
+        case 0x00: {
+            /* Match AI6WIN.exe: if inside a DEFLIB frame (e.g., bangai*.mes CALLLIB 23 ->
+             * liblary.lib @0x1d1d END), unwind the library call frame preserving the return
+             * value on the stack; otherwise end the current script cleanly. */
+            unsigned base_depth = v->script_depth ? v->scripts[v->script_depth - 1].depth : 0;
+            if (v->depth > base_depth) {
+                return_frame(v);
+            } else if (v->script_depth) {
+                return_script(v);
+            } else {
                 clear_stack(v);
                 v->status = AI6_VM_DONE;
             }
             break;
+        }
         case 0x01:
             return_frame(v);
             break;

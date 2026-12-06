@@ -55,8 +55,22 @@ struct menu_data {
 	int y;
 	unsigned chunk_w;
 	unsigned page;
+	bool generic_mode;
 	SDL_Rect buttons[6];
 };
+
+static void draw_generic_box(unsigned dst_y, unsigned w, unsigned h)
+{
+	uint32_t bg = gfx.text.bg;
+	uint32_t fg = gfx.text.fg;
+	if (bg == fg) {
+		bg = 10;
+		fg = 25;
+	}
+	gfx_fill(0, dst_y, w, h, 5, fg);
+	if (w > 4 && h > 4)
+		gfx_fill(2, dst_y + 2, w - 4, h - 4, 5, bg);
+}
 
 static void init_menu_entry(unsigned frame_y, unsigned dst_y, unsigned w, uint8_t color)
 {
@@ -75,6 +89,14 @@ static void draw_scroll_button(struct menu_data *menu, unsigned src_y, unsigned 
 {
 	const unsigned w = (menu->chunk_w + 1) * 16;
 	const unsigned sel_y = dst_y + MENU_BUTTON_H * 2;
+	if (menu->generic_mode) {
+		draw_generic_box(dst_y, w, MENU_BUTTON_H);
+		gfx_text_draw_glyph(menu->chunk_w * 8, dst_y + 8, 5, ch);
+		gfx_copy(0, dst_y, w, MENU_BUTTON_H, 5, 0, sel_y, 5);
+		if (w > 4)
+			gfx_invert_colors(2, sel_y + 2, w - 4, MENU_BUTTON_H - 4, 5);
+		return;
+	}
 	// copy bg
 	gfx_copy(0, src_y, w, MENU_BUTTON_H, 5, 0, dst_y, 5);
 	// copy frame
@@ -127,28 +149,36 @@ static void draw_menu(struct menu_data *menu)
 			continue;
 		}
 
-		// copy bg
-		gfx_copy(0, bg_y, w, 52, 5, 0, dst_y, 5);
-		// copy frame
-		unsigned menu_no = i + menu->page * 4;
-		uint8_t frame_type = mem_get_var4_packed(2010 + (menu->entries[menu_no].index - 1));
-		if (frame_type == 0) {
-			init_menu_entry(MENU_FRAME_GRAY_Y, dst_y, w, 24);
-		} else if (frame_type == 1) {
-			init_menu_entry(MENU_FRAME_GREEN_Y, dst_y, w, 15);
-		} else if (frame_type < 4) {
-			init_menu_entry(MENU_FRAME_BLUE_Y, dst_y, w, 16);
-		} else if (frame_type < 8) {
-			init_menu_entry(MENU_FRAME_RED_Y, dst_y, w, 17);
-		} else if (frame_type == 8) {
-			init_menu_entry(MENU_FRAME_PINK_Y, dst_y, w, 18);
-		} else {
-			WARNING("Unexpected menu frame type: %d", frame_type);
-		}
 		// call menu entry body
 		uint32_t body_addr = menu->entries[menu->page * 4 + i].body_addr;
-		draw_menu_text(body_addr, menu->chunk_w, dst_y);
-		draw_menu_text(body_addr, menu->chunk_w, dst_y + MENU_ENTRY_H * 4);
+		if (menu->generic_mode) {
+			draw_generic_box(dst_y, w, MENU_ENTRY_H);
+			draw_menu_text(body_addr, menu->chunk_w, dst_y);
+			gfx_copy(0, dst_y, w, MENU_ENTRY_H, 5, 0, dst_y + MENU_ENTRY_H * 4, 5);
+			if (w > 4)
+				gfx_invert_colors(2, dst_y + MENU_ENTRY_H * 4 + 2, w - 4, MENU_ENTRY_H - 4, 5);
+		} else {
+			// copy bg
+			gfx_copy(0, bg_y, w, 52, 5, 0, dst_y, 5);
+			// copy frame
+			unsigned menu_no = i + menu->page * 4;
+			uint8_t frame_type = mem_get_var4_packed(2010 + (menu->entries[menu_no].index - 1));
+			if (frame_type == 0) {
+				init_menu_entry(MENU_FRAME_GRAY_Y, dst_y, w, 24);
+			} else if (frame_type == 1) {
+				init_menu_entry(MENU_FRAME_GREEN_Y, dst_y, w, 15);
+			} else if (frame_type < 4) {
+				init_menu_entry(MENU_FRAME_BLUE_Y, dst_y, w, 16);
+			} else if (frame_type < 8) {
+				init_menu_entry(MENU_FRAME_RED_Y, dst_y, w, 17);
+			} else if (frame_type == 8) {
+				init_menu_entry(MENU_FRAME_PINK_Y, dst_y, w, 18);
+			} else {
+				WARNING("Unexpected menu frame type: %d", frame_type);
+			}
+			draw_menu_text(body_addr, menu->chunk_w, dst_y);
+			draw_menu_text(body_addr, menu->chunk_w, dst_y + MENU_ENTRY_H * 4);
+		}
 		// copy entry to screen
 		gfx_copy(0, dst_y, w, MENU_ENTRY_H, 5, menu->x, menu->y + MENU_BUTTON_H + y_off, 0);
 	}
@@ -244,11 +274,12 @@ static enum menu_button menu_get_selected(struct menu_data *menu)
 
 static void menu_set_button_hotspots(struct menu_data *menu)
 {
+	const unsigned btn_w = menu->chunk_w ? menu->chunk_w * 16 : 240;
 	if (menu->page > 0) {
 		menu->buttons[0] = (SDL_Rect) {
 			.x = menu->x + 8,
 			.y = menu->y + 8,
-			.w = menu->chunk_w * 16,
+			.w = btn_w,
 			.h = MENU_BUTTON_H - 16,
 		};
 	} else {
@@ -258,7 +289,7 @@ static void menu_set_button_hotspots(struct menu_data *menu)
 		menu->buttons[5] = (SDL_Rect) {
 			.x = menu->x + 8,
 			.y = menu->y + MENU_PG_DOWN_OFF + 8,
-			.w = menu->chunk_w * 16,
+			.w = btn_w,
 			.h = MENU_BUTTON_H - 16,
 		};
 	} else {
@@ -271,7 +302,7 @@ static void menu_set_button_hotspots(struct menu_data *menu)
 			menu->buttons[i + 1] = (SDL_Rect) {
 				.x = menu->x + 8,
 				.y = menu->y + MENU_ENTRY_OFF(i) + 8,
-				.w = menu->chunk_w * 16,
+				.w = btn_w,
 				.h = MENU_ENTRY_H - 16,
 			};
 		} else {
@@ -286,7 +317,7 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 {
 	if (nr_entries == 0)
 		return 0;
-	if (mode == 1) {
+	if (mode == 1 && ai5_target_game == GAME_SHUUSAKU) {
 		return menuexec_roulette(entries, nr_entries);
 	}
 
@@ -297,31 +328,51 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 	const uint16_t text_end_x = mem_get_sysvar16(mes_sysvar16_text_end_x);
 	const uint16_t text_end_y = mem_get_sysvar16(mes_sysvar16_text_end_y);
 
+	bool generic_mode = (ai5_target_game != GAME_SHUUSAKU);
 	struct menu_data menu = {
 		.entries = entries,
 		.nr_entries = nr_entries,
-		.x = mem_get_var16(110) * 8,
-		.y = mem_get_var16(111),
-		.chunk_w = mem_get_var16(112),
-		.page = min(mem_get_var16(115), (nr_entries - 1) / 4),
+		.generic_mode = generic_mode,
 	};
+	if (generic_mode) {
+		menu.chunk_w = 20;
+		menu.x = (640 - (menu.chunk_w + 1) * 16) / 2;
+		menu.y = 240;
+		menu.page = 0;
+	} else {
+		menu.x = mem_get_var16(110) * 8;
+		menu.y = mem_get_var16(111);
+		menu.chunk_w = mem_get_var16(112);
+		menu.page = min(mem_get_var16(115), (nr_entries - 1) / 4);
+		if (menu.chunk_w == 0)
+			menu.chunk_w = 15;
+		if (menu.chunk_w > 38)
+			menu.chunk_w = 38;
+		if (menu.x + (menu.chunk_w + 1) * 16 > 640)
+			menu.x = 640 - (menu.chunk_w + 1) * 16;
+	}
 	unsigned visible_entries = min(nr_entries, 4);
 
 	// convert center-y to top-y
 	menu.y -= (int)(MENU_BUTTON_H + (visible_entries * MENU_ENTRY_H) / 2);
 	if (menu.y < 0)
 		menu.y = 0;
-	mem_set_var16(113, (uint16_t)menu.y);
+	if (menu.generic_mode && menu.y + MENU_MAX_H > 480)
+		menu.y = 480 - MENU_MAX_H;
+	if (!menu.generic_mode)
+		mem_set_var16(113, (uint16_t)menu.y);
 
 	// copy area underneath menu
 	gfx_copy(menu.x, menu.y, (menu.chunk_w + 1) * 16, MENU_MAX_H, 0, 0, MENU_BG_Y, 5);
 
 	// draw frames
-	init_menu_frame(32 * 0, MENU_FRAME_GRAY_Y,  menu.chunk_w);
-	init_menu_frame(32 * 1, MENU_FRAME_GREEN_Y, menu.chunk_w);
-	init_menu_frame(32 * 2, MENU_FRAME_BLUE_Y,  menu.chunk_w);
-	init_menu_frame(32 * 3, MENU_FRAME_RED_Y,   menu.chunk_w);
-	init_menu_frame(32 * 4, MENU_FRAME_PINK_Y,  menu.chunk_w);
+	if (!menu.generic_mode) {
+		init_menu_frame(32 * 0, MENU_FRAME_GRAY_Y,  menu.chunk_w);
+		init_menu_frame(32 * 1, MENU_FRAME_GREEN_Y, menu.chunk_w);
+		init_menu_frame(32 * 2, MENU_FRAME_BLUE_Y,  menu.chunk_w);
+		init_menu_frame(32 * 3, MENU_FRAME_RED_Y,   menu.chunk_w);
+		init_menu_frame(32 * 4, MENU_FRAME_PINK_Y,  menu.chunk_w);
+	}
 
 	draw_menu(&menu);
 	menu_set_button_hotspots(&menu);
@@ -330,7 +381,11 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 	int ret = 0;
 	enum menu_button prev_selection = MENU_NONE;
 	while (true) {
-		// get selected entry
+		// Poll events and evaluate click FIRST so touch coordinates are fresh
+		handle_events();
+		bool activated = input_down(INPUT_ACTIVATE);
+
+		// get selected entry using fresh cursor coordinates
 		enum menu_button selection = menu_get_selected(&menu);
 		if (selection != prev_selection) {
 			menu_draw_selection(&menu, prev_selection, selection);
@@ -338,7 +393,7 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 		}
 
 		// handle click
-		if (input_down(INPUT_ACTIVATE)) {
+		if (activated) {
 			input_wait_until_up(INPUT_ACTIVATE);
 			switch (selection) {
 			case MENU_NONE:
@@ -347,11 +402,13 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 				menu.page -= 1;
 				draw_menu(&menu);
 				menu_set_button_hotspots(&menu);
+				prev_selection = MENU_NONE;
 				break;
 			case MENU_PAGE_DOWN:
 				menu.page += 1;
 				draw_menu(&menu);
 				menu_set_button_hotspots(&menu);
+				prev_selection = MENU_NONE;
 				break;
 			default: {
 				unsigned idx = menu.page * 4 + (unsigned)(selection - 1);
@@ -373,7 +430,8 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 
 finish:
 	gfx_copy(0, MENU_BG_Y, (menu.chunk_w + 1) * 16, MENU_MAX_H, 5, menu.x, menu.y, 0);
-	mem_set_var16(115, menu.page);
+	if (!menu.generic_mode)
+		mem_set_var16(115, menu.page);
 
 	mem_set_sysvar16(mes_sysvar16_text_cursor_x, text_cursor_x);
 	mem_set_sysvar16(mes_sysvar16_text_cursor_y, text_cursor_y);

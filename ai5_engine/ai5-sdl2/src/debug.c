@@ -258,7 +258,9 @@ static int dbg_cmd_get_var16(unsigned nr_args, char **args)
 {
 	long var_no;
 	if (!parse_number(args[0], &var_no) || var_no < 0
-			|| !mem_ptr_valid(memory_ptr.var16 + var_no, 2)) {
+			|| !memory_ptr.var16
+			|| (size_t)var_no > sizeof(struct memory) / 2
+			|| !mem_ptr_valid(memory_ptr.var16 + (size_t)var_no * 2, 2)) {
 		printf("Invalid var16 number: %s\n", args[0]);
 		return DBG_REPL;
 	}
@@ -289,11 +291,13 @@ static int dbg_cmd_set_var16(unsigned nr_args, char **args)
 {
 	long var_no, value;
 	if (!parse_number(args[0], &var_no) || var_no < 0
-			|| !mem_ptr_valid(memory_ptr.var16 + var_no, 2)) {
+			|| !memory_ptr.var16
+			|| (size_t)var_no > sizeof(struct memory) / 2
+			|| !mem_ptr_valid(memory_ptr.var16 + (size_t)var_no * 2, 2)) {
 		printf("Invalid var16 number: %s\n", args[0]);
 		return DBG_REPL;
 	}
-	if (!parse_number(args[1], &value) || value < 0 || value > 65565) {
+	if (!parse_number(args[1], &value) || value < 0 || value > 65535) {
 		printf("Invalid var16 value: %s\n", args[1]);
 		return DBG_REPL;
 	}
@@ -419,6 +423,8 @@ void dbg_repl(void)
 		break;
 	case DBG_QUIT:
 		sys_exit(0);
+	default:
+		break;
 	}
 }
 

@@ -477,9 +477,10 @@ bool read_cursor_data(struct buffer *b, struct cursor_data *cur, uint8_t **xor_b
 	unsigned h = cur->bm_info.height / 2;
 	unsigned mask_stride = (((cur->bm_info.width + 7) / 8) + 3) & ~3u;
 	size_t mask_size = (size_t)h * mask_stride;
-	size_t xor_size = (cur->bm_info.bpp == 8)
-		? (size_t)cur->bm_info.width * h
-		: (size_t)mask_size;
+	size_t xor_stride = (cur->bm_info.bpp == 8)
+		? (((size_t)cur->bm_info.width + 3) & ~3u)
+		: (size_t)mask_stride;
+	size_t xor_size = (size_t)h * xor_stride;
 	if (buffer_remaining(b) < xor_size + mask_size)
 		return false;
 	*xor_bitmap = (uint8_t*)buffer_strdata(b);
@@ -493,13 +494,15 @@ static struct cg *load_bmp_8bpp(struct bitmap_info *bm_info, struct color_map *c
 {
 	unsigned w = bm_info->width;
 	unsigned h = bm_info->height / 2;
+	unsigned mask_stride = (((w + 7) / 8) + 3) & ~3u;
+	unsigned pix_stride = (w + 3) & ~3u;
 
 	// expand mask
 	uint8_t *mask = xmalloc(w * h);
-	for (int row = 0; row < h; row++) {
+	for (unsigned row = 0; row < h; row++) {
 		uint8_t *dst = mask + row * w;
-		uint8_t *src = bitmask + row * (w/8);
-		for (int bit = 0x80, col = 0; col < w; bit >>= 1, col++, dst++) {
+		uint8_t *src = bitmask + row * mask_stride;
+		for (int bit = 0x80, col = 0; col < (int)w; bit >>= 1, col++, dst++) {
 			if (bit == 0) {
 				bit = 0x80;
 				src++;
@@ -512,7 +515,7 @@ static struct cg *load_bmp_8bpp(struct bitmap_info *bm_info, struct color_map *c
 	struct cg *cg = cg_alloc_direct(w, h);
 	for (unsigned row = 0; row < h; row++) {
 		uint8_t *dst = cg->pixels + row * w * 4;
-		uint8_t *p_src = pixels + (h - (row + 1)) * w;
+		uint8_t *p_src = pixels + (h - (row + 1)) * pix_stride;
 		uint8_t *m_src = mask + (h - (row + 1)) * w;
 		for (unsigned col = 0; col < w; col++, p_src++, m_src++, dst += 4) {
 			uint8_t c = *p_src;
@@ -532,13 +535,15 @@ static struct cg *load_bmp_4bpp(struct bitmap_info *bm_info, struct color_map *c
 {
 	unsigned w = bm_info->width;
 	unsigned h = bm_info->height / 2;
+	unsigned mask_stride = (((w + 7) / 8) + 3) & ~3u;
+	unsigned pix_stride = ((((w + 1) / 2) + 3) & ~3u);
 
 	// expand mask
 	uint8_t *mask = xmalloc(w * h);
-	for (int row = 0; row < h; row++) {
+	for (unsigned row = 0; row < h; row++) {
 		uint8_t *dst = mask + row * w;
-		uint8_t *src = bitmask + row * (((w/8) + 3) & ~3);
-		for (int bit = 0x80, col = 0; col < w; bit >>= 1, col++, dst++) {
+		uint8_t *src = bitmask + row * mask_stride;
+		for (int bit = 0x80, col = 0; col < (int)w; bit >>= 1, col++, dst++) {
 			if (bit == 0) {
 				bit = 0x80;
 				src++;
@@ -551,19 +556,25 @@ static struct cg *load_bmp_4bpp(struct bitmap_info *bm_info, struct color_map *c
 	struct cg *cg = cg_alloc_direct(w, h);
 	for (unsigned row = 0; row < h; row++) {
 		uint8_t *dst = cg->pixels + row * w * 4;
-		uint8_t *p_src = pixels + (h - (row + 1)) * w / 2;
+		uint8_t *p_src = pixels + (h - (row + 1)) * pix_stride;
 		uint8_t *m_src = mask + (h - (row + 1)) * w;
-		for (unsigned col = 0; col < w; col += 2, p_src++, m_src += 2, dst += 8) {
+		for (unsigned col = 0; col < w; col += 2, p_src++) {
 			uint8_t c = *p_src >> 4;
 			dst[0] = colors->colors[c].r;
 			dst[1] = colors->colors[c].g;
 			dst[2] = colors->colors[c].b;
 			dst[3] = m_src[0];
-			c = *p_src & 0xf;
-			dst[4] = colors->colors[c].r;
-			dst[5] = colors->colors[c].g;
-			dst[6] = colors->colors[c].b;
-			dst[7] = m_src[1];
+			dst += 4;
+			m_src++;
+			if (col + 1 < w) {
+				c = *p_src & 0xf;
+				dst[0] = colors->colors[c].r;
+				dst[1] = colors->colors[c].g;
+				dst[2] = colors->colors[c].b;
+				dst[3] = m_src[0];
+				dst += 4;
+				m_src++;
+			}
 		}
 	}
 
@@ -639,6 +650,8 @@ SDL_Cursor *read_cursor(struct buffer *b, struct resource *res)
 	struct cursor_data cur;
 	uint8_t *xor_bitmap = NULL;
 	uint8_t *and_bitmap = NULL;
+	if (res->leaf.addr >= b->size)
+		return NULL;
 	buffer_seek(b, res->leaf.addr);
 	if (!read_cursor_data(b, &cur, &xor_bitmap, &and_bitmap))
 		return NULL;
@@ -650,8 +663,10 @@ SDL_Cursor *read_cursor(struct buffer *b, struct resource *res)
 
 int read_group_cursor(struct buffer *b, struct resource *res)
 {
+	if (res->leaf.addr >= b->size)
+		return -1;
 	buffer_seek(b, res->leaf.addr);
-	if (buffer_remaining(b) < sizeof(struct cursor_dir))
+	if (buffer_remaining(b) < sizeof(struct cursor_dir) + sizeof(struct cursor_dir_entry))
 		return -1;
 
 	uint16_t count = read_member16(b, struct cursor_dir, count);
@@ -693,9 +708,10 @@ bool read_icon_data(struct buffer *b, struct icon_data *icon, uint8_t **image, u
 		return false;
 
 	unsigned h = icon->bm_info.height / 2;
-	size_t image_size = (size_t)icon->bm_info.width * h;
-	if (icon->bm_info.bpp == 4)
-		image_size /= 2;
+	size_t pix_stride = (icon->bm_info.bpp == 4)
+		? ((((size_t)icon->bm_info.width + 1) / 2 + 3) & ~3u)
+		: (((size_t)icon->bm_info.width + 3) & ~3u);
+	size_t image_size = (size_t)h * pix_stride;
 	size_t mask_stride = (((icon->bm_info.width + 7) / 8) + 3) & ~3u;
 	size_t mask_size = (size_t)h * mask_stride;
 	if (buffer_remaining(b) < 4u * nr_colors + image_size + mask_size)
@@ -718,6 +734,8 @@ SDL_Surface *read_icon(struct buffer *b, struct resource *res, struct cg **cg_ou
 	struct icon_data icon;
 	uint8_t *image;
 	uint8_t *bitmask;
+	if (res->leaf.addr >= b->size)
+		return NULL;
 	buffer_seek(b, res->leaf.addr);
 	if (!read_icon_data(b, &icon, &image, &bitmask)) {
 		//WARNING("failed to read icon data");
@@ -742,8 +760,10 @@ SDL_Surface *read_icon(struct buffer *b, struct resource *res, struct cg **cg_ou
 
 int read_group_icon(struct buffer *b, struct resource *res)
 {
+	if (res->leaf.addr >= b->size)
+		return -1;
 	buffer_seek(b, res->leaf.addr);
-	if (buffer_remaining(b) < sizeof(struct icon_dir))
+	if (buffer_remaining(b) < sizeof(struct icon_dir) + sizeof(struct icon_dir_entry))
 		return -1;
 
 	uint16_t count = read_member16(b, struct icon_dir, count);
@@ -906,7 +926,11 @@ static uint32_t anim_cb(uint32_t interval, void *_)
 	SDL_Event event = {0};
 	event.type = cursor_swap_event;
 	SDL_PushEvent(&event);
-	return cursor_frame_time[(cursor_frame + 1) % cursor_nr_frames];
+	unsigned nf = atomic_load(&cursor_nr_frames);
+	if (!nf)
+		return 500;
+	unsigned next_t = atomic_load(&cursor_frame_time[(atomic_load(&cursor_frame) + 1) % nf]);
+	return next_t ? next_t : 500;
 }
 
 void cursor_init(const char *exe_path)
@@ -1019,9 +1043,12 @@ error:
 
 void cursor_load(unsigned no, unsigned nr_frames, unsigned *frame_time)
 {
-	assert(nr_frames <= CURSOR_MAX_FRAMES);
 	CURSOR_LOG("cursor_load(%u,%u)", no, nr_frames);
-	if (no + nr_frames > nr_cursors) {
+	if (nr_frames == 0 || nr_frames > CURSOR_MAX_FRAMES) {
+		WARNING("Invalid cursor frame count: %u", nr_frames);
+		return;
+	}
+	if (nr_cursors <= 0 || no > (unsigned)nr_cursors || nr_frames > (unsigned)nr_cursors - no) {
 		WARNING("Invalid cursor number: %u+%u", no, nr_frames);
 		return;
 	}
@@ -1034,11 +1061,12 @@ void cursor_load(unsigned no, unsigned nr_frames, unsigned *frame_time)
 	current_cursor = no;
 	if (frame_time) {
 		for (unsigned i = 0; i < nr_frames; i++) {
-			cursor_frame_time[i] = frame_time[i];
+			cursor_frame_time[i] = frame_time[i] ? frame_time[i] : 500;
 		}
 	} else {
-		cursor_frame_time[0] = 500;
-		cursor_frame_time[1] = 500;
+		for (unsigned i = 0; i < nr_frames; i++) {
+			cursor_frame_time[i] = 500;
+		}
 	}
 	cursor_nr_frames = nr_frames;
 	cursor_frame = nr_frames - 1;
@@ -1105,18 +1133,22 @@ void cursor_get_pos(unsigned *x_out, unsigned *y_out)
 	int x, y;
 	SDL_GetMouseState(&x, &y);
 
-	float fx, fy;
-	SDL_RenderWindowToLogical(gfx.renderer, x, y, &fx, &fy);
-	*x_out = fx < 0 ? 0 : (fx >= gfx_view.w ? gfx_view.w - 1 : (unsigned)fx);
-	*y_out = fy < 0 ? 0 : (fy >= gfx_view.h ? gfx_view.h - 1 : (unsigned)fy);
+	float fx = (float)x, fy = (float)y;
+	if (gfx.renderer)
+		SDL_RenderWindowToLogical(gfx.renderer, x, y, &fx, &fy);
+	*x_out = (fx < 0 || gfx_view.w == 0) ? 0
+		: (fx >= gfx_view.w ? gfx_view.w - 1 : (unsigned)fx);
+	*y_out = (fy < 0 || gfx_view.h == 0) ? 0
+		: (fy >= gfx_view.h ? gfx_view.h - 1 : (unsigned)fy);
 }
 
 void cursor_swap(void)
 {
-	if (!cursor_animating)
+	unsigned nf = atomic_load(&cursor_nr_frames);
+	if (!cursor_animating || !nf || !cursors)
 		return;
 
-	cursor_frame = (cursor_frame + 1) % cursor_nr_frames;
+	cursor_frame = (cursor_frame + 1) % nf;
 	SDL_SetCursor(cursors[current_cursor + cursor_frame]);
 }
 

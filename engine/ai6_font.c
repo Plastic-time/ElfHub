@@ -117,7 +117,10 @@ static const CachedGlyph *get_glyph(Ai6Font *f, uint32_t cp) {
     g->left = slot->bitmap_left;
     g->top = slot->bitmap_top;
     g->advance = (int)(slot->advance.x >> 6);
-    if (g->advance <= 0) g->advance = (cp < 0x80) ? (f->cur_size / 2) : f->cur_size;
+    if (g->advance < 0) g->advance = 0;
+    if (g->advance == 0 && (gi == 0 || cp == ' ' || cp == '\t' || cp == 0x00A0u || cp == 0x3000u)) {
+        g->advance = (cp < 0x80u) ? (f->cur_size / 2) : f->cur_size;
+    }
 
     int pitch = slot->bitmap.pitch;
     int abs_pitch = (pitch < 0) ? -pitch : pitch;

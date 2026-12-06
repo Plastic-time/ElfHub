@@ -46,7 +46,6 @@ import android.widget.Toast
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.atomic.AtomicBoolean
 
 class SettingsActivity : ThemedActivity() {
 
@@ -75,8 +74,6 @@ class SettingsActivity : ThemedActivity() {
     }
     private val mainHandler = Handler(Looper.getMainLooper())
     private var clearingCache: Boolean = false
-    @Volatile private var migratingStorage: Boolean = false
-    private val migrationCheckInProgress = AtomicBoolean(false)
     private val trackedDialogs = mutableListOf<Dialog>()
 
     private fun <T : Dialog> trackDialog(dlg: T, applyCustomTheme: Boolean = true): T {
@@ -173,14 +170,11 @@ class SettingsActivity : ThemedActivity() {
             refreshSettingsUi()
         }
         findViewById<View>(R.id.row_settings_check_update_now).setOnClickListener {
-            val cached = AppUpdater.getAvailableRelease()
-            if (cached != null) {
-                AppUpdater.showUpdateDialog(this, cached)
-            } else {
-                AppUpdater.checkManually(this) {
-                    refreshUpdateNowLabel()
-                }
-            }
+            AppUpdater.checkManually(
+                activity = this,
+                onUpdateFound = { refreshUpdateNowLabel() },
+                onFinished = { refreshUpdateNowLabel() }
+            )
         }
         findViewById<View>(R.id.row_settings_download_concurrency).setOnClickListener { showDownloadConcurrencyDialog() }
         findViewById<View>(R.id.row_settings_storage).setOnClickListener { showStorageLocationDialog() }
@@ -272,14 +266,17 @@ class SettingsActivity : ThemedActivity() {
     }
 
     private fun maybeMigrateToPublicStorage(markSeenIfNoMigration: Boolean = false) {
-        if (migratingStorage || InstallManager.isInstalling()) return
+        if (AppStorage.isMigrationInProgress() ||
+            InstallManager.isInstalling() ||
+            ElfRuntimeUtils.isGameProcessRunning(this)
+        ) return
         if (!AppSettings.prefersPublicStorage(this) || !AppStorage.hasPermission(this)) return
-        if (!migrationCheckInProgress.compareAndSet(false, true)) return
+        if (!AppStorage.tryAcquireMigrationLock()) return
         val appCtx = applicationContext
         try {
-            ioExecutor.execute {
+            AppStorage.submitMigrationTask {
                 val shouldMigrate = try {
-                    if (AppStorage.publicRoot(appCtx) == null) false
+                    if (ElfRuntimeUtils.isGameProcessRunning(appCtx) || AppStorage.publicRoot(appCtx) == null) false
                     else {
                         AppStorage.ensurePublicDirectories(appCtx)
                         val hasData = AppStorage.hasPrivateDataToMigrate(appCtx)
@@ -290,37 +287,43 @@ class SettingsActivity : ThemedActivity() {
                     false
                 }
                 if (!shouldMigrate) {
-                    migrationCheckInProgress.set(false)
-                    return@execute
+                    AppStorage.releaseMigrationLock()
+                    return@submitMigrationTask
                 }
                 mainHandler.post {
-                    if (isFinishing || isDestroyed || migratingStorage || InstallManager.isInstalling()) {
-                        migrationCheckInProgress.set(false)
+                    if (isFinishing || isDestroyed ||
+                        InstallManager.isInstalling() ||
+                        ElfRuntimeUtils.isGameProcessRunning(this)
+                    ) {
+                        AppStorage.releaseMigrationLock()
                         return@post
                     }
-                    migratingStorage = true
-                    val progress = InstallManager.showIndefiniteDialog(
-                        this,
-                        getString(R.string.storage_location),
-                        GamepadBridge.tr(
+                    val progress = trackDialog(
+                        InstallManager.showIndefiniteDialog(
                             this,
-                            "正在将游戏与存档迁移至公共目录 ElfHub…",
-                            "ゲームとセーブデータを共有フォルダ ElfHub へ移行中…",
-                            "Migrating games and saves to ElfHub shared folder..."
+                            getString(R.string.storage_location),
+                            GamepadBridge.tr(
+                                this,
+                                "正在将游戏与存档迁移至公共目录 ElfHub…",
+                                "ゲームとセーブデータを共有フォルダ ElfHub へ移行中…",
+                                "Migrating games and saves to ElfHub shared folder..."
+                            ),
+                            UiKit.primaryColor(this)
                         ),
-                        UiKit.primaryColor(this)
+                        applyCustomTheme = false
                     )
                     try {
-                        ioExecutor.execute {
+                        AppStorage.submitMigrationTask {
                             val moved = try {
-                                AppStorage.migratePrivateToPublic(appCtx)
+                                val count = AppStorage.migratePrivateToPublic(appCtx)
+                                ErrorReportKit.markExistingCrashesSeen(appCtx)
+                                count
                             } finally {
-                                migratingStorage = false
-                                migrationCheckInProgress.set(false)
+                                AppStorage.releaseMigrationLock()
                             }
-                            ErrorReportKit.markExistingCrashesSeen(appCtx)
                             mainHandler.post {
-                                try { progress.dismiss() } catch (_: Throwable) {}
+                                trackedDialogs.remove(progress)
+                                try { if (progress.isShowing) progress.dismiss() } catch (_: Throwable) {}
                                 if (!isFinishing && !isDestroyed) {
                                     refreshStorageLabel()
                                     if (moved > 0) {
@@ -339,14 +342,14 @@ class SettingsActivity : ThemedActivity() {
                             }
                         }
                     } catch (_: RejectedExecutionException) {
-                        migratingStorage = false
-                        migrationCheckInProgress.set(false)
-                        try { progress.dismiss() } catch (_: Throwable) {}
+                        AppStorage.releaseMigrationLock()
+                        trackedDialogs.remove(progress)
+                        try { if (progress.isShowing) progress.dismiss() } catch (_: Throwable) {}
                     }
                 }
             }
         } catch (_: RejectedExecutionException) {
-            migrationCheckInProgress.set(false)
+            AppStorage.releaseMigrationLock()
         }
     }
 
@@ -453,13 +456,16 @@ class SettingsActivity : ThemedActivity() {
 
     private fun refreshCacheSizeAsync() {
         val appCtx = applicationContext
-        ioExecutor.execute {
-            val scan = scanCacheTargets(appCtx)
-            mainHandler.post {
-                if (!isFinishing && !isDestroyed) {
-                    findViewById<TextView>(R.id.value_settings_clear_cache)?.text = formatCacheSize(scan.totalBytes)
+        try {
+            ioExecutor.execute {
+                val scan = scanCacheTargets(appCtx)
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        findViewById<TextView>(R.id.value_settings_clear_cache)?.text = formatCacheSize(scan.totalBytes)
+                    }
                 }
             }
+        } catch (_: RejectedExecutionException) {
         }
     }
 
@@ -470,54 +476,57 @@ class SettingsActivity : ThemedActivity() {
             return
         }
         val appCtx = applicationContext
-        ioExecutor.execute {
-            val scan = scanCacheTargets(appCtx)
-            mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
-                findViewById<TextView>(R.id.value_settings_clear_cache)?.text = formatCacheSize(scan.totalBytes)
-                if (scan.totalBytes <= 0L) {
-                    Toast.makeText(this, R.string.settings_clear_cache_empty_toast, Toast.LENGTH_SHORT).show()
-                    return@post
-                }
-                if (scan.routineBytes > 0L && scan.resumableBytes <= 0L) {
-                    val sizeLabel = formatCacheSize(scan.routineBytes)
-                    trackDialog(
-                        AlertDialog.Builder(this)
-                            .setTitle(R.string.settings_clear_cache)
-                            .setMessage(getString(R.string.settings_clear_cache_confirm_msg, sizeLabel))
-                            .setPositiveButton(R.string.ok) { _, _ ->
-                                performClearCache(includeResumable = false, expectedBytes = scan.routineBytes)
-                            }
-                            .setNegativeButton(R.string.cancel, null)
-                            .show()
-                    )
-                } else if (scan.routineBytes > 0L && scan.resumableBytes > 0L) {
-                    val routineLabel = formatCacheSize(scan.routineBytes)
-                    val resumableLabel = formatCacheSize(scan.resumableBytes)
-                    val msg = GamepadBridge.tr(
-                        this,
-                        "${getString(R.string.settings_clear_cache_confirm_msg, routineLabel)}\n\n已自动保留暂停的断点续传下载数据（$resumableLabel）。",
-                        "${getString(R.string.settings_clear_cache_confirm_msg, routineLabel)}\n\n一時停止中のダウンロードデータ（$resumableLabel）は保持されます。",
-                        "${getString(R.string.settings_clear_cache_confirm_msg, routineLabel)}\n\nPaused download progress ($resumableLabel) will be preserved."
-                    )
-                    val clearAllLabel = GamepadBridge.tr(this, "连同续传数据一起清除", "再開データも削除", "Also Clear Paused Data")
-                    trackDialog(
-                        AlertDialog.Builder(this)
-                            .setTitle(R.string.settings_clear_cache)
-                            .setMessage(msg)
-                            .setPositiveButton(R.string.ok) { _, _ ->
-                                performClearCache(includeResumable = false, expectedBytes = scan.routineBytes)
-                            }
-                            .setNeutralButton(clearAllLabel) { _, _ ->
-                                confirmDiscardResumableDownloads(true, scan.resumableBytes, scan.totalBytes)
-                            }
-                            .setNegativeButton(R.string.cancel, null)
-                            .show()
-                    )
-                } else {
-                    confirmDiscardResumableDownloads(false, scan.resumableBytes, scan.resumableBytes)
+        try {
+            ioExecutor.execute {
+                val scan = scanCacheTargets(appCtx)
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    findViewById<TextView>(R.id.value_settings_clear_cache)?.text = formatCacheSize(scan.totalBytes)
+                    if (scan.totalBytes <= 0L) {
+                        Toast.makeText(this, R.string.settings_clear_cache_empty_toast, Toast.LENGTH_SHORT).show()
+                        return@post
+                    }
+                    if (scan.routineBytes > 0L && scan.resumableBytes <= 0L) {
+                        val sizeLabel = formatCacheSize(scan.routineBytes)
+                        trackDialog(
+                            AlertDialog.Builder(this)
+                                .setTitle(R.string.settings_clear_cache)
+                                .setMessage(getString(R.string.settings_clear_cache_confirm_msg, sizeLabel))
+                                .setPositiveButton(R.string.ok) { _, _ ->
+                                    performClearCache(includeResumable = false, expectedBytes = scan.routineBytes)
+                                }
+                                .setNegativeButton(R.string.cancel, null)
+                                .show()
+                        )
+                    } else if (scan.routineBytes > 0L && scan.resumableBytes > 0L) {
+                        val routineLabel = formatCacheSize(scan.routineBytes)
+                        val resumableLabel = formatCacheSize(scan.resumableBytes)
+                        val msg = GamepadBridge.tr(
+                            this,
+                            "${getString(R.string.settings_clear_cache_confirm_msg, routineLabel)}\n\n已自动保留暂停的断点续传下载数据（$resumableLabel）。",
+                            "${getString(R.string.settings_clear_cache_confirm_msg, routineLabel)}\n\n一時停止中のダウンロードデータ（$resumableLabel）は保持されます。",
+                            "${getString(R.string.settings_clear_cache_confirm_msg, routineLabel)}\n\nPaused download progress ($resumableLabel) will be preserved."
+                        )
+                        val clearAllLabel = GamepadBridge.tr(this, "连同续传数据一起清除", "再開データも削除", "Also Clear Paused Data")
+                        trackDialog(
+                            AlertDialog.Builder(this)
+                                .setTitle(R.string.settings_clear_cache)
+                                .setMessage(msg)
+                                .setPositiveButton(R.string.ok) { _, _ ->
+                                    performClearCache(includeResumable = false, expectedBytes = scan.routineBytes)
+                                }
+                                .setNeutralButton(clearAllLabel) { _, _ ->
+                                    confirmDiscardResumableDownloads(true, scan.resumableBytes, scan.totalBytes)
+                                }
+                                .setNegativeButton(R.string.cancel, null)
+                                .show()
+                        )
+                    } else {
+                        confirmDiscardResumableDownloads(false, scan.resumableBytes, scan.resumableBytes)
+                    }
                 }
             }
+        } catch (_: RejectedExecutionException) {
         }
     }
 
@@ -545,28 +554,32 @@ class SettingsActivity : ThemedActivity() {
         if (clearingCache || InstallManager.isInstalling() || AppUpdater.isDownloadActive()) return
         clearingCache = true
         val appCtx = applicationContext
-        ioExecutor.execute {
-            val (beforeTotal, afterTotal) = try {
-                val before = scanCacheTargets(appCtx)
-                val toDelete = ArrayList<File>()
-                if (includeRoutine) toDelete.addAll(before.routineTargets)
-                if (includeResumable) toDelete.addAll(before.resumableTargets)
-                for (target in toDelete) {
-                    runCatching { if (target.isDirectory) target.deleteRecursively() else target.delete() }
+        try {
+            ioExecutor.execute {
+                val (beforeTotal, afterTotal) = try {
+                    val before = scanCacheTargets(appCtx)
+                    val toDelete = ArrayList<File>()
+                    if (includeRoutine) toDelete.addAll(before.routineTargets)
+                    if (includeResumable) toDelete.addAll(before.resumableTargets)
+                    for (target in toDelete) {
+                        runCatching { if (target.isDirectory) target.deleteRecursively() else target.delete() }
+                    }
+                    val after = scanCacheTargets(appCtx)
+                    before.totalBytes to after.totalBytes
+                } finally {
+                    clearingCache = false
                 }
-                val after = scanCacheTargets(appCtx)
-                before.totalBytes to after.totalBytes
-            } finally {
-                clearingCache = false
-            }
-            mainHandler.post {
-                if (!isFinishing && !isDestroyed) {
-                    findViewById<TextView>(R.id.value_settings_clear_cache)?.text = formatCacheSize(afterTotal)
-                    val freed = (beforeTotal - afterTotal).coerceAtLeast(0L)
-                    val freedLabel = formatCacheSize(if (freed > 0L) freed else expectedBytes)
-                    Toast.makeText(this, getString(R.string.settings_clear_cache_done_toast, freedLabel), Toast.LENGTH_SHORT).show()
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        findViewById<TextView>(R.id.value_settings_clear_cache)?.text = formatCacheSize(afterTotal)
+                        val freed = (beforeTotal - afterTotal).coerceAtLeast(0L)
+                        val freedLabel = formatCacheSize(if (freed > 0L) freed else expectedBytes)
+                        Toast.makeText(this, getString(R.string.settings_clear_cache_done_toast, freedLabel), Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
+        } catch (_: RejectedExecutionException) {
+            clearingCache = false
         }
     }
 

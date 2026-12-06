@@ -2,13 +2,17 @@ package io.github.elfhub
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Application
 import android.app.Dialog
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.StatFs
 import android.provider.Settings
 import android.util.Log
@@ -24,6 +28,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -44,6 +49,8 @@ object AppUpdater {
     private var pendingInstallApk: File? = null
 
     private val downloadActive = AtomicBoolean(false)
+    private val lifecycleRegistered = AtomicBoolean(false)
+    private val trackedDialogs = mutableListOf<Pair<WeakReference<Activity>, WeakReference<Dialog>>>()
 
     fun isDownloadActive(): Boolean = downloadActive.get()
 
@@ -55,7 +62,60 @@ object AppUpdater {
         cachedRelease = release
     }
 
+    private fun ensureLifecycleCallback(activity: Activity) {
+        if (!lifecycleRegistered.compareAndSet(false, true)) return
+        val app = activity.application ?: run {
+            lifecycleRegistered.set(false)
+            return
+        }
+        app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(a: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(a: Activity) = Unit
+            override fun onActivityResumed(a: Activity) = Unit
+            override fun onActivityPaused(a: Activity) = Unit
+            override fun onActivityStopped(a: Activity) = Unit
+            override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(a: Activity) {
+                dismissDialogsFor(a)
+            }
+        })
+    }
+
+    private fun trackDialog(activity: Activity, dlg: Dialog) {
+        ensureLifecycleCallback(activity)
+        synchronized(trackedDialogs) {
+            trackedDialogs.removeAll { it.first.get() == null || it.second.get() == null || it.second.get()?.isShowing != true }
+            trackedDialogs.add(WeakReference(activity) to WeakReference(dlg))
+        }
+    }
+
+    private fun dismissDialogsFor(activity: Activity) {
+        val toDismiss = synchronized(trackedDialogs) {
+            val matches = mutableListOf<Dialog>()
+            val it = trackedDialogs.iterator()
+            while (it.hasNext()) {
+                val pair = it.next()
+                val owner = pair.first.get()
+                val dlg = pair.second.get()
+                if (owner == null || dlg == null || owner === activity) {
+                    if (owner === activity && dlg != null) {
+                        matches.add(dlg)
+                    }
+                    it.remove()
+                }
+            }
+            matches
+        }
+        for (dlg in toDismiss) {
+            try {
+                if (dlg.isShowing) dlg.dismiss()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun styleDialog(activity: Activity, dlg: Dialog) {
+        trackDialog(activity, dlg)
         if (CustomPalette.activeTokens(activity) != null) {
             CustomPalette.applyToDialog(dlg)
         } else if (dlg is AlertDialog) {
@@ -86,6 +146,7 @@ object AppUpdater {
 
     fun checkManually(
         activity: Activity,
+        onFinished: (() -> Unit)? = null,
         onUpdateFound: ((UpdateCheck.ReleaseInfo) -> Unit)? = null
     ) {
         if (activity.isFinishing || activity.isDestroyed) return
@@ -116,10 +177,12 @@ object AppUpdater {
                     is UpdateCheck.CheckResult.UpdateAvailable -> {
                         cachedRelease = result.release
                         onUpdateFound?.invoke(result.release)
+                        onFinished?.invoke()
                         showUpdateDialog(activity, result.release)
                     }
                     is UpdateCheck.CheckResult.UpToDate -> {
                         cachedRelease = null
+                        onFinished?.invoke()
                         Toast.makeText(
                             appCtx,
                             activity.getString(R.string.update_already_latest, BuildConfig.VERSION_NAME),
@@ -127,7 +190,8 @@ object AppUpdater {
                         ).show()
                     }
                     is UpdateCheck.CheckResult.Failed -> {
-                        showCheckFailedDialog(activity, onUpdateFound)
+                        onFinished?.invoke()
+                        showCheckFailedDialog(activity, onFinished, onUpdateFound)
                     }
                 }
             }
@@ -136,6 +200,7 @@ object AppUpdater {
 
     private fun showCheckFailedDialog(
         activity: Activity,
+        onFinished: (() -> Unit)?,
         onUpdateFound: ((UpdateCheck.ReleaseInfo) -> Unit)?
     ) {
         if (activity.isFinishing || activity.isDestroyed) return
@@ -143,7 +208,7 @@ object AppUpdater {
             .setTitle(R.string.update_check_failed_title)
             .setMessage(R.string.update_check_failed_message)
             .setPositiveButton(R.string.update_action_retry) { _, _ ->
-                checkManually(activity, onUpdateFound)
+                checkManually(activity, onFinished, onUpdateFound)
             }
             .setNeutralButton(R.string.update_action_release_page) { _, _ ->
                 openUrl(activity, UpdateCheck.latestReleasesWebUrl())
@@ -341,7 +406,7 @@ object AppUpdater {
                                 throw IOException("Downloaded APK failed integrity verification")
                             }
                             if (!verifyApkPackage(appCtx, partFile)) {
-                                throw IOException("Downloaded APK package name mismatch")
+                                throw IOException("Downloaded APK package or signing certificate mismatch")
                             }
                             if (targetApk.exists() && !targetApk.delete()) {
                                 throw IOException("Could not replace existing cached APK")
@@ -365,7 +430,10 @@ object AppUpdater {
                 Log.w(TAG, "Unexpected update error", e)
                 errorMessage = e.message
             } finally {
-                if (!succeeded) {
+                if (succeeded && !cancelled.get()) {
+                    // Record before releasing downloadActive so rotation/destroy or cache cleanup never loses the verified APK.
+                    pendingInstallApk = targetApk
+                } else {
                     try {
                         partFile?.delete()
                     } catch (_: Throwable) {
@@ -381,9 +449,15 @@ object AppUpdater {
                     } catch (_: Throwable) {
                     }
                 }
-                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                if (activity.isFinishing || activity.isDestroyed) {
+                    if (succeeded && !cancelled.get()) {
+                        pendingInstallApk = targetApk
+                    }
+                    return@runOnUiThread
+                }
                 when {
                     cancelled.get() -> {
+                        if (pendingInstallApk == targetApk) pendingInstallApk = null
                         Toast.makeText(appCtx, R.string.install_cancelled_toast, Toast.LENGTH_SHORT).show()
                     }
                     succeeded -> {
@@ -416,6 +490,12 @@ object AppUpdater {
 
     fun installApk(activity: Activity, apkFile: File): Boolean {
         if (activity.isFinishing || activity.isDestroyed || !apkFile.isFile) return false
+        if (!verifyApkPackage(activity.applicationContext, apkFile)) {
+            if (pendingInstallApk == apkFile) pendingInstallApk = null
+            runCatching { apkFile.delete() }
+            Toast.makeText(activity, R.string.update_install_launch_failed, Toast.LENGTH_LONG).show()
+            return false
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
             pendingInstallApk = apkFile
             val dlg = AlertDialog.Builder(activity)
@@ -505,18 +585,59 @@ object AppUpdater {
     }
 
     @Suppress("DEPRECATION")
+    private fun extractSigningCertDigests(info: PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val sigs: Array<Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val si = info.signingInfo
+            when {
+                si == null -> info.signatures
+                si.hasMultipleSigners() -> si.apkContentsSigners
+                else -> si.apkContentsSigners ?: si.signingCertificateHistory
+            }
+        } else {
+            info.signatures
+        }
+        if (sigs.isNullOrEmpty()) return emptySet()
+        val md = MessageDigest.getInstance("SHA-256")
+        return sigs.mapTo(HashSet()) { sig ->
+            md.reset()
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(Locale.ROOT, it) }
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun verifyApkPackage(context: Context, file: File): Boolean {
         return try {
-            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageArchiveInfo(
+            val pm = context.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+            } else {
+                PackageManager.GET_SIGNATURES
+            }
+            val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(
                     file.absolutePath,
-                    PackageManager.PackageInfoFlags.of(0L)
+                    PackageManager.PackageInfoFlags.of(flags.toLong())
                 )
             } else {
-                context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+                pm.getPackageArchiveInfo(file.absolutePath, flags)
             }
-            info != null && info.packageName == context.packageName
-        } catch (_: Throwable) {
+            if (archiveInfo == null || archiveInfo.packageName != context.packageName) {
+                return false
+            }
+            val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(flags.toLong())
+                )
+            } else {
+                pm.getPackageInfo(context.packageName, flags)
+            }
+            val archiveDigests = extractSigningCertDigests(archiveInfo)
+            val installedDigests = extractSigningCertDigests(installedInfo)
+            archiveDigests.isNotEmpty() && installedDigests.isNotEmpty() && archiveDigests == installedDigests
+        } catch (t: Throwable) {
+            Log.w(TAG, "APK package/signature verification failed", t)
             false
         }
     }
@@ -547,7 +668,7 @@ object AppUpdater {
 
     private fun checkFreeSpaceForApk(dir: File, apkBytes: Long) {
         val targetDir = if (dir.exists()) dir else (dir.parentFile ?: dir)
-        val needed = apkBytes.coerceAtLeast(0L) + APK_SPACE_MARGIN_BYTES
+        val needed = ArchiveExtractor.saturatingAddBytes(apkBytes.coerceAtLeast(0L), APK_SPACE_MARGIN_BYTES)
         val avail = try {
             StatFs(targetDir.absolutePath).availableBytes
         } catch (_: Throwable) {

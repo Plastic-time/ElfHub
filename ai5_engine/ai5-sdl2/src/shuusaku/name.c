@@ -967,7 +967,7 @@ static void update_eye(SDL_Point mouse)
 	eye_prev_pupil.y = pupil_y;
 }
 
-static void update_buttons(SDL_Point mouse)
+static void update_buttons(void)
 {
 	if (ui_pressed_button) {
 		// wait for release
@@ -980,6 +980,10 @@ static void update_buttons(SDL_Point mouse)
 
 	if (!input_down(INPUT_ACTIVATE))
 		return;
+
+	// Re-read cursor position AFTER input_down() polls touch/mouse events
+	SDL_Point mouse;
+	cursor_get_pos((unsigned*)&mouse.x, (unsigned*)&mouse.y);
 
 	for (unsigned i = 0; i < ARRAY_SIZE(buttons); i++) {
 		if (SDL_PointInRect(&mouse, &buttons[i]->pos)) {
@@ -1031,11 +1035,43 @@ handle_button_press:
 
 static void name_screen_handle_input(void)
 {
+	handle_events();
+	update_buttons();
 	SDL_Point mouse;
 	cursor_get_pos((unsigned*)&mouse.x, (unsigned*)&mouse.y);
 	if (!anim_stream_running(0))
 		update_eye(mouse);
-	update_buttons(mouse);
+}
+
+void shuusaku_name_fini(void)
+{
+	if (kana_s) {
+		SDL_FreeSurface(kana_s);
+		kana_s = NULL;
+	}
+	vector_destroy(kana_btn);
+	kana_btn = (button_list)vector_initializer;
+
+	if (kanji_s) {
+		SDL_FreeSurface(kanji_s);
+		kanji_s = NULL;
+	}
+	button_list *p;
+	vector_foreach_p(p, kanji_btn) {
+		vector_destroy(*p);
+	}
+	vector_destroy(kanji_btn);
+	kanji_btn = (button_list_list)vector_initializer;
+
+	if (kigou_s) {
+		SDL_FreeSurface(kigou_s);
+		kigou_s = NULL;
+	}
+	vector_destroy(kigou_btn);
+	kigou_btn = (button_list)vector_initializer;
+
+	ui_pressed_button = NULL;
+	kettei = false;
 }
 
 void shuusaku_name_input_screen(uint8_t *myouji, uint8_t *namae)
@@ -1044,6 +1080,7 @@ void shuusaku_name_input_screen(uint8_t *myouji, uint8_t *namae)
 	// name.gpx loaded to surface 2 & surface 0
 	// namean.gpx loaded to surface 6
 
+	shuusaku_name_fini();
 	kettei = false;
 	moji_mode = MODE_KANA;
 	kanji_row = 0;
@@ -1098,17 +1135,7 @@ void shuusaku_name_input_screen(uint8_t *myouji, uint8_t *namae)
 		vm_delay(16);
 	}
 	cursor_unload();
-
-	SDL_FreeSurface(kana_s);
-	vector_destroy(kana_btn);
-	SDL_FreeSurface(kanji_s);
-	button_list *p;
-	vector_foreach_p(p, kanji_btn) {
-		vector_destroy(*p);
-	}
-	vector_destroy(kanji_btn);
-	SDL_FreeSurface(kigou_s);
-	vector_destroy(kigou_btn);
+	shuusaku_name_fini();
 
 	text_shadow = TEXT_SHADOW_B;
 	gfx_text_set_size(16, 1);

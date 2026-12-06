@@ -23,7 +23,9 @@
 #include "popup_menu.h"
 #include "vm.h"
 
+#ifndef __ANDROID__
 static bool wayland = false;
+#endif
 
 enum menu_entry_type {
 	MENU_ENTRY_LABEL,
@@ -197,6 +199,7 @@ SDL_Color popup_menu_border_bright_color = { 250, 249, 248 };
 SDL_Color popup_menu_border_dim_color = { 103, 101, 97 };
 SDL_Color popup_menu_border_dark_color = { 60, 59, 57 };
 
+#ifndef __ANDROID__
 static uint32_t bg_color;
 static uint32_t fg_color;
 static uint32_t sel_bg_color;
@@ -834,6 +837,7 @@ static void run_delayed_close(struct popup_delayed_close *d)
 {
 	popup_window_free(d->window);
 }
+#endif /* !__ANDROID__ */
 
 void popup_menu_run(struct menu *m, int x, int y)
 {

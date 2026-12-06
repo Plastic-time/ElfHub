@@ -1544,9 +1544,9 @@ object GameCatalog {
                     trimmed.contains("同级生2") || trimmed.contains("同级生２") ||
                     norm.contains("doukyuusei2") || norm.contains("doukyusei2") ||
                     norm.contains("doukyuusei 2") || norm.contains("doukyusei 2")) &&
-                (trimmed.contains("DL", ignoreCase = true) || trimmed.contains("ＤＬ") ||
+                (containsAsciiKeyword(norm, "dl") || trimmed.contains("ＤＬ") ||
                     trimmed.contains("ダウンロード") || trimmed.contains("復刻") ||
-                    trimmed.contains("DMM", ignoreCase = true))
+                    containsAsciiKeyword(norm, "dmm"))
             ) {
                 return "doukyuusei2-dl"
             }
@@ -1584,7 +1584,7 @@ object GameCatalog {
             } else {
                 matched.ai5GameId
             }
-            "doukyuusei2" -> if (dirNamesNorm.contains("dl") || dirNamesNorm.contains("dmm") ||
+            "doukyuusei2" -> if (containsAsciiKeyword(dirNamesNorm, "dl") || containsAsciiKeyword(dirNamesNorm, "dmm") ||
                 dirNamesNorm.contains("復刻") || hasDoukyuusei2DlArchive(files)
             ) {
                 "doukyuusei2-dl"

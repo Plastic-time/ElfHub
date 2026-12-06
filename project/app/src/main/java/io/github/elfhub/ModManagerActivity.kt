@@ -310,8 +310,25 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         try { if (dlg.isShowing) dlg.dismiss() } catch (_: Throwable) {}
     }
 
+    private fun requireGameRootOrToast(): File? {
+        val root = gameRoot
+        if (root != null) return root
+        Toast.makeText(
+            this,
+            GamepadBridge.tr(
+                this,
+                "正在加载游戏目录，请稍候重试",
+                "ゲームフォルダを読み込み中です。しばらくしてから再試行してください",
+                "Loading game directory, please try again shortly"
+            ),
+            Toast.LENGTH_SHORT
+        ).show()
+        return null
+    }
+
     private fun onOnlineCnPatchClicked(cdnBase: String) {
-        if (gameRoot == null || activeCancelFlag != null || blockIfGameRunning()) return
+        if (activeCancelFlag != null || blockIfGameRunning()) return
+        if (requireGameRootOrToast() == null) return
         if (!AppSettings.isOnlineInstallEnabled(this)) {
             AlertDialog.Builder(this)
                 .setTitle(R.string.online_disclaimer_title)
@@ -330,7 +347,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun installOnlineCnPatch(cdnBase: String) {
-        val root = gameRoot ?: return
+        val root = requireGameRootOrToast() ?: return
         if (activeCancelFlag != null || blockIfGameRunning()) return
         val cancelled = AtomicBoolean(false)
         val opState = AtomicInteger(STATE_RUNNING)
@@ -369,7 +386,8 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         val cancelBtn = dlg.findViewById<Button>(R.id.btn_cancel_install)
         var lastUiUpdateMs = 0L
 
-        ioExecutor.execute {
+        try {
+            ioExecutor.execute {
             val cacheDir = AppStorage.cacheDir(this)
             val stage = File(cacheDir, "online_patch_${System.currentTimeMillis()}")
             try {
@@ -385,8 +403,14 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                     }
                     return@execute
                 }
-                val archiveTotalBytes = cnEntries.sumOf { it.size.coerceAtLeast(0L) }
-                val preflightNeeded = archiveTotalBytes * 2L + PATCH_SPACE_MARGIN_BYTES
+                var archiveTotalBytes = 0L
+                for (e in cnEntries) {
+                    archiveTotalBytes = ArchiveExtractor.saturatingAddBytes(archiveTotalBytes, e.size.coerceAtLeast(0L))
+                }
+                val preflightNeeded = ArchiveExtractor.saturatingAddBytes(
+                    ArchiveExtractor.saturatingMul2Bytes(archiveTotalBytes),
+                    PATCH_SPACE_MARGIN_BYTES
+                )
                 ensureSpaceAvailable(cacheDir, preflightNeeded)
                 ensureSpaceAvailable(root, preflightNeeded)
 
@@ -477,11 +501,15 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             } finally {
                 if (activeCancelFlag === cancelled) activeCancelFlag = null
             }
+            }
+        } catch (_: RejectedExecutionException) {
+            if (activeCancelFlag === cancelled) activeCancelFlag = null
+            safeDismissActiveProgress(dlg)
         }
     }
 
     private fun installPatchArchive(uri: Uri) {
-        val root = gameRoot ?: return
+        val root = requireGameRootOrToast() ?: return
         if (activeCancelFlag != null || blockIfGameRunning()) return
         val cancelled = AtomicBoolean(false)
         val opState = AtomicInteger(STATE_RUNNING)
@@ -517,12 +545,20 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         activeProgressDialog = progress
         if (!isFinishing && !isDestroyed) progress.show()
 
-        ioExecutor.execute {
+        try {
+            ioExecutor.execute {
             val cacheDir = AppStorage.cacheDir(this)
             val stage = File(cacheDir, "patch_${System.currentTimeMillis()}")
             try {
                 val archiveSize = ArchiveExtractor.querySafSizeBytes(this, uri).coerceAtLeast(0L)
-                val preflightNeeded = if (archiveSize > 0L) archiveSize * 2L + PATCH_SPACE_MARGIN_BYTES else PATCH_SPACE_MARGIN_BYTES
+                val preflightNeeded = if (archiveSize > 0L) {
+                    ArchiveExtractor.saturatingAddBytes(
+                        ArchiveExtractor.saturatingMul2Bytes(archiveSize),
+                        PATCH_SPACE_MARGIN_BYTES
+                    )
+                } else {
+                    PATCH_SPACE_MARGIN_BYTES
+                }
                 ensureSpaceAvailable(cacheDir, preflightNeeded)
                 ensureSpaceAvailable(root, preflightNeeded)
 
@@ -592,6 +628,10 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             } finally {
                 if (activeCancelFlag === cancelled) activeCancelFlag = null
             }
+            }
+        } catch (_: RejectedExecutionException) {
+            if (activeCancelFlag === cancelled) activeCancelFlag = null
+            safeDismissActiveProgress(progress)
         }
     }
 
@@ -664,15 +704,24 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 if (!variant.isFile) continue
                 val variantRel = variant.relativeTo(canonRoot).path.replace('\\', '/')
                 val bak = File(bdir, variantRel)
-                if (!bak.exists() && variantRel !in existingAddedSet && countedBackupPaths.add(variant.canonicalPath)) {
-                    backupBytes += variant.length().coerceAtLeast(0L)
+                if (!bak.exists() &&
+                    variantRel.lowercase(Locale.ROOT) !in addedLowerSet &&
+                    countedBackupPaths.add(variant.canonicalPath)
+                ) {
+                    backupBytes = ArchiveExtractor.saturatingAddBytes(backupBytes, variant.length().coerceAtLeast(0L))
                 }
             }
-            totalCopyBytes += src.length().coerceAtLeast(0L)
+            totalCopyBytes = ArchiveExtractor.saturatingAddBytes(totalCopyBytes, src.length().coerceAtLeast(0L))
             ops.add(PlannedOp(src, dst, variants, isNew))
         }
 
-        ensureSpaceAvailable(root, totalCopyBytes + backupBytes + APPLY_SPACE_MARGIN_BYTES)
+        ensureSpaceAvailable(
+            root,
+            ArchiveExtractor.saturatingAddBytes(
+                ArchiveExtractor.saturatingAddBytes(totalCopyBytes, backupBytes),
+                APPLY_SPACE_MARGIN_BYTES
+            )
+        )
 
         // Phase 1: Back up ALL overwritten originals atomically before touching any live file.
         val createdBackups = ArrayList<Pair<File, File>>()
@@ -682,7 +731,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                     if (!variant.isFile) continue
                     val variantRel = variant.relativeTo(canonRoot).path.replace('\\', '/')
                     val bak = File(bdir, variantRel)
-                    if (!bak.exists() && variantRel !in existingAddedSet) {
+                    if (!bak.exists() && variantRel.lowercase(Locale.ROOT) !in addedLowerSet) {
                         val bakParent = bak.parentFile
                         bakParent?.mkdirs()
                         val bakTmp = File(bakParent, ".${bak.name}.bak.tmp")
@@ -721,6 +770,11 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 val tmp = File(op.dst.parentFile, ".${op.dst.name}.patch.tmp")
                 try {
                     op.src.copyTo(tmp, overwrite = true)
+                    // Record BEFORE overwriting op.dst so a partial write/rename still rolls back this op.
+                    touchedOps.add(op)
+                    if (op.isNewlyAdded) {
+                        writtenNewFiles.add(op.dst)
+                    }
                     if (!tmp.renameTo(op.dst)) {
                         tmp.copyTo(op.dst, overwrite = true)
                         tmp.delete()
@@ -728,10 +782,6 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 } catch (t: Throwable) {
                     runCatching { tmp.delete() }
                     throw t
-                }
-                touchedOps.add(op)
-                if (op.isNewlyAdded) {
-                    writtenNewFiles.add(op.dst)
                 }
                 for (variant in op.variants) {
                     if (variant.isFile && variant.canonicalFile != op.dst.canonicalFile) {
@@ -748,34 +798,63 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 writeFileAtomically(File(bdir, ADDED_MANIFEST), finalAddedSet.sorted().joinToString("\n") + "\n")
             }
         } catch (t: Throwable) {
+            var rollbackComplete = true
             for (addedFile in writtenNewFiles) {
-                runCatching { if (addedFile.exists()) addedFile.delete() }
+                val removed = runCatching { !addedFile.exists() || addedFile.delete() }.getOrDefault(false)
+                if (!removed) rollbackComplete = false
             }
             val createdBakPaths = createdBackups.map { it.first.canonicalPath }.toSet()
             for (op in touchedOps) {
+                val variantCanonPaths = HashSet<String>()
+                var opVariantsRestored = true
                 for (variant in op.variants) {
-                    val variantRel = runCatching { variant.relativeTo(canonRoot).path.replace('\\', '/') }.getOrNull() ?: continue
+                    runCatching { variant.canonicalPath }.getOrNull()?.let { variantCanonPaths.add(it) }
+                    val variantRel = runCatching { variant.relativeTo(canonRoot).path.replace('\\', '/') }.getOrNull()
+                    if (variantRel == null) {
+                        opVariantsRestored = false
+                        rollbackComplete = false
+                        continue
+                    }
                     val bak = File(bdir, variantRel)
                     if (bak.isFile) {
-                        runCatching {
+                        val restored = runCatching {
                             variant.parentFile?.mkdirs()
                             val rtmp = File(variant.parentFile, ".${variant.name}.rollback.tmp")
-                            bak.copyTo(rtmp, overwrite = true)
-                            if (!rtmp.renameTo(variant)) {
-                                rtmp.copyTo(variant, overwrite = true)
-                                rtmp.delete()
+                            try {
+                                bak.copyTo(rtmp, overwrite = true)
+                                if (!rtmp.renameTo(variant)) {
+                                    rtmp.copyTo(variant, overwrite = true)
+                                    rtmp.delete()
+                                }
+                                true
+                            } catch (rt: Throwable) {
+                                runCatching { rtmp.delete() }
+                                throw rt
                             }
+                        }.getOrDefault(false)
+                        if (!restored) {
+                            opVariantsRestored = false
+                            rollbackComplete = false
                         }
                     }
                 }
-            }
-            for ((bak, _) in createdBackups) {
-                if (bak.canonicalPath in createdBakPaths) {
-                    runCatching { bak.delete() }
+                if (opVariantsRestored && !op.isNewlyAdded) {
+                    val dstCanon = runCatching { op.dst.canonicalPath }.getOrNull()
+                    if (dstCanon != null && dstCanon !in variantCanonPaths && op.dst.isFile) {
+                        val removed = runCatching { op.dst.delete() }.getOrDefault(false)
+                        if (!removed) rollbackComplete = false
+                    }
                 }
             }
-            if (!bdirExistedBefore && listBackedUpFiles(bdir).isEmpty() && existingAddedSet.isEmpty()) {
-                runCatching { bdir.deleteRecursively() }
+            if (rollbackComplete) {
+                for ((bak, _) in createdBackups) {
+                    if (bak.canonicalPath in createdBakPaths) {
+                        runCatching { bak.delete() }
+                    }
+                }
+                if (!bdirExistedBefore && listBackedUpFiles(bdir).isEmpty() && existingAddedSet.isEmpty()) {
+                    runCatching { bdir.deleteRecursively() }
+                }
             }
             throw t
         }
@@ -805,7 +884,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun confirmRestore() {
-        val root = gameRoot ?: return
+        val root = requireGameRootOrToast() ?: return
         if (activeCancelFlag != null || blockIfGameRunning()) return
         val snap = latestSnapshot
         val hasManaged = (snap?.backedUpFiles?.isNotEmpty() == true) || ((snap?.addedCount ?: 0) > 0)
@@ -833,7 +912,8 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             entry.accentColor
         )
         activeProgressDialog = dlg
-        ioExecutor.execute {
+        try {
+            ioExecutor.execute {
             try {
                 val bdir = File(root, BACKUP_DIR_NAME)
                 val canonRoot = root.canonicalFile
@@ -899,6 +979,10 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             } finally {
                 if (activeCancelFlag === restoreGuard) activeCancelFlag = null
             }
+            }
+        } catch (_: RejectedExecutionException) {
+            if (activeCancelFlag === restoreGuard) activeCancelFlag = null
+            safeDismissActiveProgress(dlg)
         }
     }
 

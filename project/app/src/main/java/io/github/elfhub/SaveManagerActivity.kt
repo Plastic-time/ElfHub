@@ -45,8 +45,16 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         private const val REQ_IMPORT_ZIP = 3002
         private const val SAVE_SPACE_MARGIN_BYTES = 16L * 1024L * 1024L
         private val FLAG_SLOT_REGEX = Regex("^flag(\\d{2,3})(?:\\.dat)?$", RegexOption.IGNORE_CASE)
+        private val QFLAG_REGEX = Regex("^qflag(?:\\.dat)?$", RegexOption.IGNORE_CASE)
         private val THUMB_SLOT_REGEX = Regex("^thm(\\d{2,3})(?:\\.(?:bmp|png|dat))?$", RegexOption.IGNORE_CASE)
+        private val QTHM_REGEX = Regex("^qthm(?:\\.(?:bmp|png|dat))?$", RegexOption.IGNORE_CASE)
         private val DAT_SLOT_REGEX = Regex("^(?:save|data|slot)?(\\d{1,3})\\.dat$", RegexOption.IGNORE_CASE)
+
+        // Application-scoped single-thread executor for mutating save transactions so
+        // Activity destruction never interrupts an in-progress clear/export/import mid-write.
+        private val saveTxExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "SaveManagerTx").apply { isDaemon = true }
+        }
     }
 
     private data class SaveFileItem(
@@ -56,7 +64,9 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         val lastModifiedMs: Long,
         val isLog: Boolean,
         val tagLabel: String,
-        val tagTone: UiKit.Tone
+        val tagTone: UiKit.Tone,
+        val sortPriority: Int,
+        val scenarioName: String? = null
     )
 
     private lateinit var gameId: String
@@ -181,28 +191,34 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                         entry.accentColor
                     )
                     activeProgressDialog = dlg
-                    ioExecutor.execute {
-                        try {
-                            saveDir.listFiles()?.forEach { child ->
-                                if (!(child.isDirectory && child.name.equals("screenshots", ignoreCase = true))) {
-                                    child.deleteRecursively()
+                    val targetDir = saveDir
+                    try {
+                        saveTxExecutor.execute {
+                            try {
+                                targetDir.listFiles()?.forEach { child ->
+                                    if (!(child.isDirectory && child.name.equals("screenshots", ignoreCase = true))) {
+                                        child.deleteRecursively()
+                                    }
                                 }
-                            }
-                            runOnUiThread {
-                                safeDismissProgress(dlg)
-                                if (!isFinishing && !isDestroyed) {
-                                    refresh()
-                                    Toast.makeText(this, R.string.save_cleared_toast, Toast.LENGTH_SHORT).show()
+                                runOnUiThread {
+                                    safeDismissProgress(dlg)
+                                    if (!isFinishing && !isDestroyed) {
+                                        refresh()
+                                        Toast.makeText(this, R.string.save_cleared_toast, Toast.LENGTH_SHORT).show()
+                                    }
                                 }
+                            } catch (_: Exception) {
+                                runOnUiThread {
+                                    safeDismissProgress(dlg)
+                                    if (!isFinishing && !isDestroyed) refresh()
+                                }
+                            } finally {
+                                opInProgress.set(false)
                             }
-                        } catch (_: Exception) {
-                            runOnUiThread {
-                                safeDismissProgress(dlg)
-                                if (!isFinishing && !isDestroyed) refresh()
-                            }
-                        } finally {
-                            opInProgress.set(false)
                         }
+                    } catch (_: RejectedExecutionException) {
+                        opInProgress.set(false)
+                        safeDismissProgress(dlg)
                     }
                 }
                 .setNegativeButton(R.string.cancel, null)
@@ -224,7 +240,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         refreshGeneration.incrementAndGet()
         try { if (activeProgressDialog?.isShowing == true) activeProgressDialog?.dismiss() } catch (_: Throwable) {}
         activeProgressDialog = null
-        ioExecutor.shutdownNow()
+        ioExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -263,69 +279,139 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         return super.onOptionsItemSelected(item)
     }
 
-    private fun isSaveSlotFile(fileName: String): Boolean =
-        FLAG_SLOT_REGEX.matches(fileName) || DAT_SLOT_REGEX.matches(fileName)
+    private fun isAi6Game(): Boolean {
+        val override = ElfEngine.fromId(AppSettings.getGameEngineOverride(this, gameId))
+        return (override ?: entry.engine) == ElfEngine.AI6WIN
+    }
 
-    private fun classifySaveTag(file: File): Pair<String, UiKit.Tone> {
+    private fun isSaveSlotFile(fileName: String): Boolean =
+        FLAG_SLOT_REGEX.matches(fileName) || QFLAG_REGEX.matches(fileName) || DAT_SLOT_REGEX.matches(fileName)
+
+    /**
+     * Mirrors native `ai6_save_is_valid_script_name()`: inspects the first 260 bytes of an AI6WIN
+     * save slot (`FLAG001..100` / `QFLAG`) and returns the saved scenario name when non-empty.
+     */
+    private fun inspectAi6SaveSlot(file: File): String? {
+        if (!file.isFile || file.length() < 264L) return null
+        val header = ByteArray(260)
+        val read = try {
+            FileInputStream(file).use { fis ->
+                var off = 0
+                while (off < header.size) {
+                    val n = fis.read(header, off, header.size - off)
+                    if (n <= 0) break
+                    off += n
+                }
+                off
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        if (read < 260) return null
+        var nul = 0
+        while (nul < 260 && header[nul] != 0.toByte()) nul++
+        if (nul == 0) return null
+        val rawName = String(header, 0, nul, Charsets.ISO_8859_1).trim()
+        if (rawName.isEmpty()) return null
+        if (rawName.any { it.code < 0x20 || it.code == 0x7F }) return null
+        val lower = rawName.lowercase(Locale.ROOT)
+        if (lower == "flagini.mes" || lower.endsWith(".lib")) return null
+        return rawName
+    }
+
+    private data class SaveClassification(
+        val tagLabel: String,
+        val tagTone: UiKit.Tone,
+        val sortPriority: Int,
+        val scenarioName: String? = null
+    )
+
+    private fun classifySaveFile(file: File, ai6Context: Boolean): SaveClassification {
         if (ErrorReportKit.isLogFile(file)) {
-            return getString(R.string.save_tag_log) to UiKit.Tone.WARNING
+            return SaveClassification(getString(R.string.save_tag_log), UiKit.Tone.WARNING, sortPriority = 1)
         }
         val name = file.name
+        if (QFLAG_REGEX.matches(name)) {
+            val scenario = inspectAi6SaveSlot(file)
+            return if (scenario != null) {
+                SaveClassification("QUICKSAVE", UiKit.Tone.PRIMARY, sortPriority = 2, scenarioName = scenario)
+            } else {
+                SaveClassification("EMPTY", UiKit.Tone.NEUTRAL, sortPriority = 0)
+            }
+        }
+        if (QTHM_REGEX.matches(name)) {
+            return SaveClassification("QTHUMB", UiKit.Tone.NEUTRAL, sortPriority = 1)
+        }
         val flagMatch = FLAG_SLOT_REGEX.matchEntire(name)
         if (flagMatch != null) {
             val digits = flagMatch.groupValues[1]
             val slot = digits.toIntOrNull() ?: 0
-            return if (slot == 0) {
-                "GLOBAL" to UiKit.Tone.INFO
-            } else if (digits.length == 2) {
-                String.format(Locale.US, "SLOT #%02d", slot) to UiKit.Tone.PRIMARY
-            } else {
-                String.format(Locale.US, "SLOT #%03d", slot) to UiKit.Tone.PRIMARY
+            if (slot == 0) {
+                return SaveClassification("GLOBAL", UiKit.Tone.INFO, sortPriority = 1)
             }
+            val label = if (digits.length == 2) {
+                String.format(Locale.US, "SLOT #%02d", slot)
+            } else {
+                String.format(Locale.US, "SLOT #%03d", slot)
+            }
+            if (ai6Context || (digits.length == 3 && !name.contains('.'))) {
+                val scenario = inspectAi6SaveSlot(file)
+                return if (scenario != null) {
+                    SaveClassification(label, UiKit.Tone.PRIMARY, sortPriority = 2, scenarioName = scenario)
+                } else {
+                    SaveClassification("EMPTY", UiKit.Tone.NEUTRAL, sortPriority = 0)
+                }
+            }
+            return SaveClassification(label, UiKit.Tone.PRIMARY, sortPriority = 2)
         }
         val thumbMatch = THUMB_SLOT_REGEX.matchEntire(name)
         if (thumbMatch != null) {
-            return "THUMB #${thumbMatch.groupValues[1]}" to UiKit.Tone.NEUTRAL
+            return SaveClassification("THUMB #${thumbMatch.groupValues[1]}", UiKit.Tone.NEUTRAL, sortPriority = 1)
         }
         if (name.equals("onemes.dat", ignoreCase = true)) {
-            return "READ" to UiKit.Tone.INFO
+            return SaveClassification("READ", UiKit.Tone.INFO, sortPriority = 1)
         }
         val datSlotMatch = DAT_SLOT_REGEX.matchEntire(name)
         if (datSlotMatch != null) {
             val digits = datSlotMatch.groupValues[1]
             val slot = digits.toIntOrNull() ?: 0
             return if (slot == 0) {
-                "GLOBAL" to UiKit.Tone.INFO
+                SaveClassification("GLOBAL", UiKit.Tone.INFO, sortPriority = 1)
             } else {
-                String.format(Locale.US, "SLOT #%02d", slot) to UiKit.Tone.PRIMARY
+                SaveClassification(String.format(Locale.US, "SLOT #%02d", slot), UiKit.Tone.PRIMARY, sortPriority = 2)
             }
         }
         val ext = file.extension.uppercase(Locale.ROOT)
-        return if (ext.isNotEmpty()) ext to UiKit.Tone.PRIMARY else "SAVE" to UiKit.Tone.PRIMARY
+        val fallbackLabel = if (ext.isNotEmpty()) ext else "SAVE"
+        return SaveClassification(fallbackLabel, UiKit.Tone.PRIMARY, sortPriority = 1)
     }
 
     private fun refresh() {
         targetTitle.text = entry.localizedTitle(this)
         val gen = refreshGeneration.incrementAndGet()
         val dir = saveDir
+        val ai6Context = isAi6Game()
         try {
             ioExecutor.execute {
                 val items = runCatching {
                     collectFiles(dir).map { f ->
                         val rel = f.relativeTo(dir).path
-                        val (tagLabel, tagTone) = classifySaveTag(f)
+                        val info = classifySaveFile(f, ai6Context)
                         SaveFileItem(
                             file = f,
                             relativePath = rel,
                             sizeBytes = f.length(),
                             lastModifiedMs = f.lastModified(),
                             isLog = ErrorReportKit.isLogFile(f),
-                            tagLabel = tagLabel,
-                            tagTone = tagTone
+                            tagLabel = info.tagLabel,
+                            tagTone = info.tagTone,
+                            sortPriority = info.sortPriority,
+                            scenarioName = info.scenarioName
                         )
                     }.sortedWith(
-                        compareByDescending<SaveFileItem> { isSaveSlotFile(it.file.name) }
+                        compareByDescending<SaveFileItem> { it.sortPriority }
                             .thenByDescending { it.lastModifiedMs }
+                            .thenBy { it.relativePath }
                     )
                 }.getOrDefault(emptyList())
                 val totalBytes = items.sumOf { it.sizeBytes }
@@ -352,10 +438,25 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
 
     private fun deleteSingleFile(file: File) {
         try {
-            ioExecutor.execute {
+            saveTxExecutor.execute {
                 runCatching { file.delete() }
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) refresh()
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    private fun exportLogFileAsync(file: File) {
+        val appCtx = applicationContext
+        try {
+            ioExecutor.execute {
+                val report = runCatching { ErrorReportKit.buildFromLogFile(appCtx, file) }.getOrNull() ?: return@execute
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        ErrorReportKit.startExport(this, report.exportText, file.name)
+                    }
                 }
             }
         } catch (_: RejectedExecutionException) {
@@ -378,10 +479,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                     when (which) {
                         0 -> ErrorReportKit.showFromFile(this, f)
                         1 -> ErrorReportKit.shareFromFile(this, f)
-                        2 -> {
-                            val report = ErrorReportKit.buildFromLogFile(this, f)
-                            ErrorReportKit.startExport(this, report.exportText, f.name)
-                        }
+                        2 -> exportLogFileAsync(f)
                         3 -> deleteSingleFile(f)
                     }
                 }
@@ -390,9 +488,11 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                 .also { UiKit.tintAlertDialog(it, entry.accentColor) }
             return
         }
+        val msgBase = "${ElfRuntimeUtils.formatSize(item.sizeBytes)} · ${dateFmt.format(Date(item.lastModifiedMs))}"
+        val msg = if (!item.scenarioName.isNullOrBlank()) "${item.scenarioName}\n$msgBase" else msgBase
         AlertDialog.Builder(this)
             .setTitle("$rel (${item.tagLabel})")
-            .setMessage("${ElfRuntimeUtils.formatSize(item.sizeBytes)} · ${dateFmt.format(Date(item.lastModifiedMs))}")
+            .setMessage(msg)
             .setPositiveButton(R.string.ok, null)
             .setNegativeButton(R.string.save_delete) { _, _ ->
                 if (blockIfGameRunning()) return@setNegativeButton
@@ -449,44 +549,51 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
             entry.accentColor
         )
         activeProgressDialog = dlg
-        ioExecutor.execute {
-            try {
-                val base = saveDir.canonicalFile
-                val snapshot = collectFiles(saveDir).filterNot { ErrorReportKit.isLogFile(it) }
-                val os = contentResolver.openOutputStream(uri)
-                    ?: throw IOException("Cannot open export destination")
-                os.use { rawOut ->
-                    ZipOutputStream(BufferedOutputStream(rawOut, 64 * 1024)).use { zos ->
-                        snapshot.forEach { f ->
-                            val rel = f.canonicalFile.relativeTo(base).path.replace('\\', '/')
-                            zos.putNextEntry(ZipEntry(rel))
-                            FileInputStream(f).use { it.copyTo(zos) }
-                            zos.closeEntry()
+        val appCtx = applicationContext
+        val dir = saveDir
+        try {
+            saveTxExecutor.execute {
+                try {
+                    val base = dir.canonicalFile
+                    val snapshot = collectFiles(dir).filterNot { ErrorReportKit.isLogFile(it) }
+                    val os = appCtx.contentResolver.openOutputStream(uri)
+                        ?: throw IOException("Cannot open export destination")
+                    os.use { rawOut ->
+                        ZipOutputStream(BufferedOutputStream(rawOut, 64 * 1024)).use { zos ->
+                            snapshot.forEach { f ->
+                                val rel = f.canonicalFile.relativeTo(base).path.replace('\\', '/')
+                                zos.putNextEntry(ZipEntry(rel))
+                                FileInputStream(f).use { it.copyTo(zos) }
+                                zos.closeEntry()
+                            }
                         }
                     }
-                }
-                runOnUiThread {
-                    safeDismissProgress(dlg)
-                    if (!isFinishing && !isDestroyed) {
-                        Toast.makeText(this, getString(R.string.save_export_done_toast, snapshot.size), Toast.LENGTH_SHORT).show()
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    safeDismissProgress(dlg)
-                    if (!isFinishing && !isDestroyed) {
-                        val detail = e.message?.takeIf { it.isNotBlank() }
-                        val msg = if (detail != null) {
-                            "${getString(R.string.save_export_failed_toast)}: $detail"
-                        } else {
-                            getString(R.string.save_export_failed_toast)
+                    runOnUiThread {
+                        safeDismissProgress(dlg)
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(this, getString(R.string.save_export_done_toast, snapshot.size), Toast.LENGTH_SHORT).show()
                         }
-                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        safeDismissProgress(dlg)
+                        if (!isFinishing && !isDestroyed) {
+                            val detail = e.message?.takeIf { it.isNotBlank() }
+                            val msg = if (detail != null) {
+                                "${getString(R.string.save_export_failed_toast)}: $detail"
+                            } else {
+                                getString(R.string.save_export_failed_toast)
+                            }
+                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                } finally {
+                    opInProgress.set(false)
                 }
-            } finally {
-                opInProgress.set(false)
             }
+        } catch (_: RejectedExecutionException) {
+            opInProgress.set(false)
+            safeDismissProgress(dlg)
         }
     }
 
@@ -499,207 +606,216 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
             entry.accentColor
         )
         activeProgressDialog = dlg
-        ioExecutor.execute {
-            saveDir.mkdirs()
-            val workParent = saveDir.parentFile?.takeIf { it.isDirectory || it.mkdirs() } ?: AppStorage.cacheDir(this)
-            val stamp = System.currentTimeMillis()
-            val stageDir = File(workParent, ".${saveDir.name}_import_stage_$stamp")
-            val rollbackDir = File(workParent, ".${saveDir.name}_import_rollback_$stamp")
-            var rollbackAttempted = false
-            var rollbackComplete = true
-            try {
-                stageDir.mkdirs()
-                var stagedCount = 0
-                val extractedByLibarchive = try {
-                    val res = ArchiveExtractor.extractUriToDirectory(
-                        context = this,
-                        uri = uri,
-                        destDir = stageDir
-                    )
-                    if (res.passwordProtected) {
-                        throw IOException(getString(R.string.import_encrypted_hint))
+        val appCtx = applicationContext
+        val dir = saveDir
+        val encryptedHint = getString(R.string.import_encrypted_hint)
+        val noSpaceMsg = getString(R.string.import_no_space)
+        try {
+            saveTxExecutor.execute {
+                dir.mkdirs()
+                val workParent = dir.parentFile?.takeIf { it.isDirectory || it.mkdirs() } ?: AppStorage.cacheDir(appCtx)
+                val stamp = System.currentTimeMillis()
+                val stageDir = File(workParent, ".${dir.name}_import_stage_$stamp")
+                val rollbackDir = File(workParent, ".${dir.name}_import_rollback_$stamp")
+                var rollbackAttempted = false
+                var rollbackComplete = true
+                try {
+                    stageDir.mkdirs()
+                    var stagedCount = 0
+                    val extractedByLibarchive = try {
+                        val res = ArchiveExtractor.extractUriToDirectory(
+                            context = appCtx,
+                            uri = uri,
+                            destDir = stageDir
+                        )
+                        if (res.passwordProtected) {
+                            throw IOException(encryptedHint)
+                        }
+                        stagedCount = res.filesExtracted
+                        true
+                    } catch (_: UnsatisfiedLinkError) {
+                        false
                     }
-                    stagedCount = res.filesExtracted
-                    true
-                } catch (_: UnsatisfiedLinkError) {
-                    false
-                }
 
-                if (!extractedByLibarchive) {
-                    val buf = ByteArray(64 * 1024)
-                    val charsets = listOf(
-                        Charsets.UTF_8,
-                        runCatching { java.nio.charset.Charset.forName("Shift_JIS") }.getOrNull(),
-                        runCatching { java.nio.charset.Charset.forName("GBK") }.getOrNull()
-                    ).filterNotNull()
-                    var lastZipErr: Exception? = null
-                    var decodedOk = false
-                    for (cs in charsets) {
-                        runCatching { stageDir.listFiles()?.forEach { it.deleteRecursively() } }
-                        val stageResolver = ArchiveExtractor.CaseInsensitivePathResolver(stageDir)
-                        stagedCount = 0
-                        var stagedBytes = 0L
-                        var lastSpaceCheck = 0L
-                        try {
-                            val ins = contentResolver.openInputStream(uri)
-                                ?: throw IOException("Cannot open selected archive")
-                            ins.use { rawIn ->
-                                ZipInputStream(BufferedInputStream(rawIn, 64 * 1024), cs).use { zis ->
-                                    while (true) {
-                                        val ze = zis.nextEntry ?: break
-                                        if (ze.isDirectory) {
-                                            zis.closeEntry()
-                                            continue
-                                        }
-                                        val rel = ArchiveExtractor.sanitizeRelPath(ze.name)
-                                        if (rel == null ||
-                                            rel.startsWith("__MACOSX/", ignoreCase = true) ||
-                                            rel.substringAfterLast('/').equals(".DS_Store", ignoreCase = true)
-                                        ) {
-                                            zis.closeEntry()
-                                            continue
-                                        }
-                                        val stagedOut = stageResolver.resolveFile(rel, createParentDirs = true)
-                                            ?: throw IOException("Unsafe zip entry: ${ze.name}")
-                                        stagedOut.parentFile?.mkdirs()
-                                        FileOutputStream(stagedOut).use { fos ->
-                                            while (true) {
-                                                val n = zis.read(buf)
-                                                if (n < 0) break
-                                                fos.write(buf, 0, n)
-                                                stagedBytes += n
-                                                if (stagedBytes - lastSpaceCheck >= 4L * 1024L * 1024L) {
-                                                    lastSpaceCheck = stagedBytes
-                                                    if (StatFs(workParent.absolutePath).availableBytes < SAVE_SPACE_MARGIN_BYTES) {
-                                                        throw IOException(getString(R.string.import_no_space))
+                    if (!extractedByLibarchive) {
+                        val buf = ByteArray(64 * 1024)
+                        val charsets = listOf(
+                            Charsets.UTF_8,
+                            runCatching { java.nio.charset.Charset.forName("Shift_JIS") }.getOrNull(),
+                            runCatching { java.nio.charset.Charset.forName("GBK") }.getOrNull()
+                        ).filterNotNull()
+                        var lastZipErr: Exception? = null
+                        var decodedOk = false
+                        for (cs in charsets) {
+                            runCatching { stageDir.listFiles()?.forEach { it.deleteRecursively() } }
+                            val stageResolver = ArchiveExtractor.CaseInsensitivePathResolver(stageDir)
+                            stagedCount = 0
+                            var stagedBytes = 0L
+                            var lastSpaceCheck = 0L
+                            try {
+                                val ins = appCtx.contentResolver.openInputStream(uri)
+                                    ?: throw IOException("Cannot open selected archive")
+                                ins.use { rawIn ->
+                                    ZipInputStream(BufferedInputStream(rawIn, 64 * 1024), cs).use { zis ->
+                                        while (true) {
+                                            val ze = zis.nextEntry ?: break
+                                            if (ze.isDirectory) {
+                                                zis.closeEntry()
+                                                continue
+                                            }
+                                            val rel = ArchiveExtractor.sanitizeRelPath(ze.name)
+                                            if (rel == null ||
+                                                rel.startsWith("__MACOSX/", ignoreCase = true) ||
+                                                rel.substringAfterLast('/').equals(".DS_Store", ignoreCase = true)
+                                            ) {
+                                                zis.closeEntry()
+                                                continue
+                                            }
+                                            val stagedOut = stageResolver.resolveFile(rel, createParentDirs = true)
+                                                ?: throw IOException("Unsafe zip entry: ${ze.name}")
+                                            stagedOut.parentFile?.mkdirs()
+                                            FileOutputStream(stagedOut).use { fos ->
+                                                while (true) {
+                                                    val n = zis.read(buf)
+                                                    if (n < 0) break
+                                                    fos.write(buf, 0, n)
+                                                    stagedBytes += n
+                                                    if (stagedBytes - lastSpaceCheck >= 4L * 1024L * 1024L) {
+                                                        lastSpaceCheck = stagedBytes
+                                                        if (StatFs(workParent.absolutePath).availableBytes < SAVE_SPACE_MARGIN_BYTES) {
+                                                            throw IOException(noSpaceMsg)
+                                                        }
                                                     }
                                                 }
                                             }
+                                            zis.closeEntry()
+                                            stagedCount++
                                         }
-                                        zis.closeEntry()
-                                        stagedCount++
                                     }
                                 }
+                                decodedOk = true
+                                break
+                            } catch (e: IllegalArgumentException) {
+                                lastZipErr = e
                             }
-                            decodedOk = true
-                            break
-                        } catch (e: IllegalArgumentException) {
-                            lastZipErr = e
+                        }
+                        if (!decodedOk) {
+                            throw lastZipErr ?: IOException("Unable to decode archive entries")
                         }
                     }
-                    if (!decodedOk) {
-                        throw lastZipErr ?: IOException("Unable to decode archive entries")
-                    }
-                }
-                if (stagedCount <= 0) throw IOException("Archive contains no valid save files")
+                    if (stagedCount <= 0) throw IOException("Archive contains no valid save files")
 
-                val payloadRoot = unwrapSaveStageDir(stageDir)
-                val canonSave = saveDir.canonicalFile
-                val canonSavePrefix = canonSave.path + File.separator
-                val liveResolver = ArchiveExtractor.CaseInsensitivePathResolver(canonSave)
-                val stagedFiles = payloadRoot.walkTopDown()
-                    .filter { f ->
-                        if (!f.isFile) return@filter false
-                        val relPath = f.relativeTo(payloadRoot).path.replace('\\', '/')
-                        !relPath.split('/').any { it.equals("__macosx", ignoreCase = true) } &&
-                            !f.name.equals(".DS_Store", ignoreCase = true) &&
-                            !f.name.equals("Thumbs.db", ignoreCase = true) &&
-                            !f.name.equals("desktop.ini", ignoreCase = true) &&
-                            !f.name.startsWith("._")
+                    val payloadRoot = unwrapSaveStageDir(stageDir)
+                    val canonSave = dir.canonicalFile
+                    val canonSavePrefix = canonSave.path + File.separator
+                    val liveResolver = ArchiveExtractor.CaseInsensitivePathResolver(canonSave)
+                    val stagedFiles = payloadRoot.walkTopDown()
+                        .filter { f ->
+                            if (!f.isFile) return@filter false
+                            val relPath = f.relativeTo(payloadRoot).path.replace('\\', '/')
+                            !relPath.split('/').any { it.equals("__macosx", ignoreCase = true) } &&
+                                !f.name.equals(".DS_Store", ignoreCase = true) &&
+                                !f.name.equals("Thumbs.db", ignoreCase = true) &&
+                                !f.name.equals("desktop.ini", ignoreCase = true) &&
+                                !f.name.startsWith("._")
+                        }
+                        .toList()
+                    val planned = ArrayList<Triple<File, File, List<File>>>(stagedFiles.size)
+                    for (src in stagedFiles) {
+                        val rel = ArchiveExtractor.sanitizeRelPath(src.relativeTo(payloadRoot).path) ?: continue
+                        val variants = liveResolver.findCaseVariants(rel)
+                        val dst = if (variants.isNotEmpty()) variants[0] else {
+                            liveResolver.resolveFile(rel, createParentDirs = false)?.canonicalFile ?: continue
+                        }
+                        if (!dst.path.startsWith(canonSavePrefix)) continue
+                        planned.add(Triple(src, dst, variants))
                     }
-                    .toList()
-                val planned = ArrayList<Triple<File, File, List<File>>>(stagedFiles.size)
-                for (src in stagedFiles) {
-                    val rel = ArchiveExtractor.sanitizeRelPath(src.relativeTo(payloadRoot).path) ?: continue
-                    val variants = liveResolver.findCaseVariants(rel)
-                    val dst = if (variants.isNotEmpty()) variants[0] else {
-                        liveResolver.resolveFile(rel, createParentDirs = false)?.canonicalFile ?: continue
+                    if (planned.isEmpty()) throw IOException("Archive contains no valid save files")
+
+                    val movedToRollback = ArrayList<Pair<File, File>>()
+                    val backedUpPaths = HashSet<String>()
+                    val writtenTargets = LinkedHashSet<File>()
+                    var appliedCount = 0
+
+                    fun moveFile(from: File, to: File) {
+                        val toParent = to.parentFile ?: throw IOException("Missing parent")
+                        toParent.mkdirs()
+                        if (from.renameTo(to)) return
+                        val tmp = File(toParent, ".${to.name}.$stamp.tmp")
+                        try {
+                            from.copyTo(tmp, overwrite = true)
+                            if (!tmp.renameTo(to)) {
+                                tmp.copyTo(to, overwrite = true)
+                                tmp.delete()
+                            }
+                            from.delete()
+                        } catch (t: Throwable) {
+                            runCatching { tmp.delete() }
+                            throw t
+                        }
                     }
-                    if (!dst.path.startsWith(canonSavePrefix)) continue
-                    planned.add(Triple(src, dst, variants))
-                }
-                if (planned.isEmpty()) throw IOException("Archive contains no valid save files")
 
-                val movedToRollback = ArrayList<Pair<File, File>>()
-                val backedUpPaths = HashSet<String>()
-                val writtenTargets = LinkedHashSet<File>()
-                var appliedCount = 0
-
-                fun moveFile(from: File, to: File) {
-                    val toParent = to.parentFile ?: throw IOException("Missing parent")
-                    toParent.mkdirs()
-                    if (from.renameTo(to)) return
-                    val tmp = File(toParent, ".${to.name}.$stamp.tmp")
                     try {
-                        from.copyTo(tmp, overwrite = true)
-                        if (!tmp.renameTo(to)) {
-                            tmp.copyTo(to, overwrite = true)
-                            tmp.delete()
-                        }
-                        from.delete()
-                    } catch (t: Throwable) {
-                        runCatching { tmp.delete() }
-                        throw t
-                    }
-                }
-
-                try {
-                    for ((src, dst, variants) in planned) {
-                        for (variant in variants) {
-                            if (variant.isFile && backedUpPaths.add(variant.path)) {
-                                val origRel = variant.relativeTo(canonSave).path.replace('\\', '/')
-                                val bak = File(rollbackDir, origRel)
-                                moveFile(variant, bak)
-                                movedToRollback.add(bak to variant)
+                        for ((src, dst, variants) in planned) {
+                            for (variant in variants) {
+                                if (variant.isFile && backedUpPaths.add(variant.path)) {
+                                    val origRel = variant.relativeTo(canonSave).path.replace('\\', '/')
+                                    val bak = File(rollbackDir, origRel)
+                                    moveFile(variant, bak)
+                                    movedToRollback.add(bak to variant)
+                                }
                             }
+                            writtenTargets.add(dst)
+                            moveFile(src, dst)
+                            appliedCount++
                         }
-                        writtenTargets.add(dst)
-                        moveFile(src, dst)
-                        appliedCount++
+                    } catch (applyErr: Throwable) {
+                        rollbackAttempted = true
+                        rollbackComplete = true
+                        for (written in writtenTargets) runCatching { if (written.exists()) written.delete() }
+                        for ((bak, origLive) in movedToRollback.asReversed()) {
+                            val restored = runCatching {
+                                origLive.parentFile?.mkdirs()
+                                if (origLive.exists()) origLive.delete()
+                                bak.renameTo(origLive) || run { bak.copyTo(origLive, overwrite = true); bak.delete(); true }
+                            }.getOrDefault(false)
+                            if (!restored) rollbackComplete = false
+                        }
+                        throw applyErr
                     }
-                } catch (applyErr: Throwable) {
-                    rollbackAttempted = true
-                    rollbackComplete = true
-                    for (written in writtenTargets) runCatching { if (written.exists()) written.delete() }
-                    for ((bak, origLive) in movedToRollback.asReversed()) {
-                        val restored = runCatching {
-                            origLive.parentFile?.mkdirs()
-                            if (origLive.exists()) origLive.delete()
-                            bak.renameTo(origLive) || run { bak.copyTo(origLive, overwrite = true); bak.delete(); true }
-                        }.getOrDefault(false)
-                        if (!restored) rollbackComplete = false
-                    }
-                    throw applyErr
-                }
 
-                runOnUiThread {
-                    safeDismissProgress(dlg)
-                    if (!isFinishing && !isDestroyed) {
-                        refresh()
-                        Toast.makeText(this, getString(R.string.save_import_done_toast, appliedCount), Toast.LENGTH_SHORT).show()
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    safeDismissProgress(dlg)
-                    if (!isFinishing && !isDestroyed) {
-                        refresh()
-                        val detail = e.message?.takeIf { it.isNotBlank() }
-                        val msg = if (detail != null) {
-                            getString(R.string.import_failed, detail)
-                        } else {
-                            getString(R.string.save_import_failed_toast)
+                    runOnUiThread {
+                        safeDismissProgress(dlg)
+                        if (!isFinishing && !isDestroyed) {
+                            refresh()
+                            Toast.makeText(this, getString(R.string.save_import_done_toast, appliedCount), Toast.LENGTH_SHORT).show()
                         }
-                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        safeDismissProgress(dlg)
+                        if (!isFinishing && !isDestroyed) {
+                            refresh()
+                            val detail = e.message?.takeIf { it.isNotBlank() }
+                            val msg = if (detail != null) {
+                                getString(R.string.import_failed, detail)
+                            } else {
+                                getString(R.string.save_import_failed_toast)
+                            }
+                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                } finally {
+                    runCatching { stageDir.deleteRecursively() }
+                    if (!rollbackAttempted || rollbackComplete) {
+                        runCatching { rollbackDir.deleteRecursively() }
+                    }
+                    opInProgress.set(false)
                 }
-            } finally {
-                runCatching { stageDir.deleteRecursively() }
-                if (!rollbackAttempted || rollbackComplete) {
-                    runCatching { rollbackDir.deleteRecursively() }
-                }
-                opInProgress.set(false)
             }
+        } catch (_: RejectedExecutionException) {
+            opInProgress.set(false)
+            safeDismissProgress(dlg)
         }
     }
 
@@ -713,8 +829,9 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                 .inflate(R.layout.list_item_entry, parent, false)
             val item = getItem(position)
             view.findViewById<TextView>(R.id.title).text = item.relativePath
+            val metaBase = "${ElfRuntimeUtils.formatSize(item.sizeBytes)} · ${dateFmt.format(Date(item.lastModifiedMs))}"
             view.findViewById<TextView>(R.id.meta).text =
-                "${ElfRuntimeUtils.formatSize(item.sizeBytes)} · ${dateFmt.format(Date(item.lastModifiedMs))}"
+                if (!item.scenarioName.isNullOrBlank()) "${item.scenarioName} · $metaBase" else metaBase
             val chips = listOf(UiKit.Chip(item.tagLabel, item.tagTone))
             UiKit.bindChips(view, chips)
             if (item.tagTone == UiKit.Tone.PRIMARY) {

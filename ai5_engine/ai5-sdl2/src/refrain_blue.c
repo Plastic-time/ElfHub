@@ -1176,30 +1176,43 @@ static unsigned rb_anim_param(struct param_list *params, unsigned i)
 	unsigned b = vm_expr_param(params, i + 1);
 	if (a >= ANIM_MAX_STREAMS / 10 || b >= 10) {
 		WARNING("Invalid animation stream index: %u:%u", a, b);
-		return 0;
+		return ANIM_MAX_STREAMS;
 	}
 	return a * 10 + b;
 }
 
 static void rb_sys_anim(struct param_list *params)
 {
+	unsigned s;
 	switch (vm_expr_param(params, 0)) {
-	case 0: {
-		unsigned s = rb_anim_param(params, 1);
-		anim_init_stream(s, s);
+	case 0:
+		s = rb_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_init_stream(s, s);
 		break;
-	}
 	case 1:
-		anim_start(rb_anim_param(params, 1));
+		s = rb_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_start(s);
 		break;
 	case 2: {
 		unsigned a = vm_expr_param(params, 1);
 		rb_last_stopped_stream_was_0 = (a == 0);
-		anim_stop(rb_anim_param(params, 1));
+		s = rb_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_stop(s);
 		break;
 	}
-	case 3: anim_halt(rb_anim_param(params, 1)); break;
-	case 4: anim_wait(rb_anim_param(params, 1)); break;
+	case 3:
+		s = rb_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_halt(s);
+		break;
+	case 4:
+		s = rb_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_wait(s);
+		break;
 	case 5: anim_stop_all(); break;
 	case 6: anim_halt_all(); break;
 	case 7: anim_reset_all(); break;
@@ -1216,15 +1229,37 @@ static void rb_resume_load(struct param_list *params)
 	unsigned sys_no = (params->nr_params > 2) ? vm_expr_param(params, 2) : 0;
 	snprintf(sys_name, sizeof(sys_name), "%s", _sys_save_name(sys_no));
 
-	uint8_t tmp[MEM16_SIZE] = {0};
-	memcpy(tmp, memory_raw, MEM16_SIZE);
+	if (!savedata_exists(save_name)) {
+		WARNING("Resume load failed: save file \"%s\" does not exist", save_name);
+		return;
+	}
+	uint8_t slot_buf[MEM16_SIZE] = {0};
+	if (!savedata_read(save_name, slot_buf, 0, MEM16_SIZE)) {
+		WARNING("Resume load failed to read \"%s\"", save_name);
+		return;
+	}
+	slot_buf[MES_NAME_SIZE - 1] = '\0';
+	if (slot_buf[0] == '\0' || !asset_mes_exists((const char *)slot_buf)) {
+		WARNING("Save file \"%s\" has invalid MES name \"%s\"; ignoring resume load",
+				save_name, (const char *)slot_buf);
+		return;
+	}
 
-	savedata_read(save_name, memory_raw, 0, MEM16_SIZE);
-	memory_raw[MES_NAME_SIZE - 1] = '\0';
-	savedata_read(sys_name, tmp, 0, MEM16_SIZE);
+	uint8_t sys_buf[VAR4_OFF + VAR4_SIZE];
+	memcpy(sys_buf, memory_raw, sizeof(sys_buf));
+	if (savedata_exists(sys_name)) {
+		uint8_t disk_sys[VAR4_OFF + VAR4_SIZE] = {0};
+		if (savedata_read(sys_name, disk_sys, VAR4_OFF, VAR4_SIZE)) {
+			memcpy(sys_buf + VAR4_OFF, disk_sys + VAR4_OFF, VAR4_SIZE);
+		} else {
+			WARNING("Failed to read system save \"%s\"; keeping live global flags", sys_name);
+		}
+	}
+
+	memcpy(memory_raw, slot_buf, MEM16_SIZE);
 
 	uint8_t *dst_v4 = memory_raw + VAR4_OFF;
-	const uint8_t *src_v4 = tmp + VAR4_OFF;
+	const uint8_t *src_v4 = sys_buf + VAR4_OFF;
 
 	/* Exact bitwise-OR merge ranges from AI5WIN.exe 0x444e42 */
 	for (unsigned i = 2050; i <= 4089; i++)
@@ -1249,7 +1284,13 @@ static void rb_save_union_var4_2050(const char *save_name)
 {
 	uint8_t buf[MEM16_SIZE];
 	memset(buf, 0, sizeof(buf));
-	savedata_read(save_name, buf, VAR4_OFF + 2050, 2040);
+	bool existed = savedata_exists(save_name);
+	if (!savedata_read(save_name, buf, VAR4_OFF + 2050, 2040)) {
+		if (existed) {
+			WARNING("Failed to read existing save \"%s\"; aborting union write", save_name);
+			return;
+		}
+	}
 	uint8_t *dst = buf + VAR4_OFF + 2050;
 	const uint8_t *src = memory_ptr.var4 + 2050;
 	for (unsigned i = 0; i < 2040; i++)
@@ -2165,7 +2206,7 @@ static void rb_util_0(struct param_list *params)
 {
 	int y = (int)vm_expr_param(params, 2);
 	SDL_Surface *s1 = gfx_get_surface(1);
-	if (!s1 || !gfx.display || !gfx.renderer || !gfx.texture || gfx.hidden)
+	if (!s1 || !gfx.display || !gfx.renderer || !gfx.texture || gfx.hidden || gfx_is_backgrounded())
 		return;
 	int sy = y + 480;
 	if (sy < 0) sy = 0;
@@ -2704,6 +2745,11 @@ static void rb_util_301(struct param_list *params)
 	}
 }
 
+static void rb_fini(void)
+{
+	rb_reset_state();
+}
+
 /* ------------------------------------------------------------------------- */
 /* Game Descriptor                                                           */
 /* ------------------------------------------------------------------------- */
@@ -2727,6 +2773,7 @@ struct game game_refrain_blue = {
 	.var4_size = VAR4_SIZE,
 	.mem16_size = MEM16_SIZE,
 	.init = rb_init,
+	.fini = rb_fini,
 	.mem_init = rb_mem_init,
 	.mem_restore = rb_mem_restore,
 	.unprefixed_zen = rb_stmt_zenkaku_unprefixed,

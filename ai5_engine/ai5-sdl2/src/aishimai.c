@@ -25,6 +25,7 @@
 
 #include "ai5_encoding.h"
 #include "anim.h"
+#include "asset.h"
 #include "audio.h"
 #include "backlog.h"
 #include "char.h"
@@ -591,28 +592,66 @@ static unsigned vm_anim_param(struct param_list *params, unsigned i)
 	unsigned b = vm_expr_param(params, i+1);
 	if (a >= ANIM_MAX_STREAMS / 10 || b >= 10) {
 		WARNING("Invalid animation stream index: %u:%u", a, b);
-		return 0;
+		return ANIM_MAX_STREAMS;
 	}
 	unsigned stream = a * 10 + b;
 	if (stream >= ANIM_MAX_STREAMS) {
 		WARNING("Invalid animation stream index: %u:%u", a, b);
-		return 0;
+		return ANIM_MAX_STREAMS;
 	}
 	return stream;
 }
 
 static void ai_shimai_anim(struct param_list *params)
 {
+	unsigned s;
 	switch (vm_expr_param(params, 0)) {
-	case 0: anim_init_stream(vm_anim_param(params, 1), vm_anim_param(params, 1)); break;
-	case 1: anim_start(vm_anim_param(params, 1)); break;
-	case 2: anim_stop(vm_anim_param(params, 1)); break;
-	case 3: anim_halt(vm_anim_param(params, 1)); break;
-	case 4: anim_wait(vm_anim_param(params, 1)); break;
+	case 0:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_init_stream(s, s);
+		break;
+	case 1:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_start(s);
+		break;
+	case 2:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_stop(s);
+		break;
+	case 3:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_halt(s);
+		break;
+	case 4:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_wait(s);
+		break;
 	case 5: anim_stop_all(); break;
 	case 6: anim_halt_all(); break;
 	case 7: anim_reset_all(); break;
-	//case 8: TODO
+	case 8: anim_unpause_all(); break;
+	case 9:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_init_stream_from(s, s, mem_get_var32(2));
+		break;
+	case 10:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_init_stream_from(s, s, vm_expr_param(params, 3));
+		break;
+	case 12:
+		s = vm_anim_param(params, 1);
+		mem_set_var16(18, s < ANIM_MAX_STREAMS ? !anim_stream_running(s) : 1);
+		break;
+	case 13:
+		mem_set_var16(18, anim_running());
+		break;
 	default: WARNING("System.Anim.function[%u] not implemented",
 				 params->params[0].val);
 	}
@@ -620,17 +659,34 @@ static void ai_shimai_anim(struct param_list *params)
 
 static void ai_shimai_resume_load(const char *save_name)
 {
-	uint8_t buf[VAR4_OFF + VAR4_SIZE] = {0};
-	uint8_t *var4 = buf + VAR4_OFF;
-	uint8_t *mem_var4 = memory_raw + VAR4_OFF;
-	savedata_read(save_name, memory_raw, 0, MEM16_SIZE);
-	memory_raw[MES_NAME_SIZE - 1] = '\0';
-	savedata_read("FLAG00", buf, VAR4_OFF, VAR4_SIZE);
+	if (!savedata_exists(save_name)) {
+		WARNING("Resume load failed: save file \"%s\" does not exist",
+				save_name ? save_name : "");
+		return;
+	}
+	uint8_t slot_buf[MEM16_SIZE] = {0};
+	if (!savedata_read(save_name, slot_buf, 0, MEM16_SIZE)) {
+		WARNING("Resume load failed to read \"%s\"", save_name);
+		return;
+	}
+	slot_buf[MES_NAME_SIZE - 1] = '\0';
+	if (slot_buf[0] == '\0' || !asset_mes_exists((const char *)slot_buf)) {
+		WARNING("Save file \"%s\" has invalid MES name \"%s\"; ignoring resume load",
+				save_name, (const char *)slot_buf);
+		return;
+	}
 
-	memcpy(mem_var4 + 700, var4 + 700, 181);
-	memcpy(mem_var4 + 1065, var4 + 1065, 735);
-	mem_var4[2005] = var4[2005];
-	mem_var4[2009] = var4[2009];
+	memcpy(memory_raw, slot_buf, MEM16_SIZE);
+
+	uint8_t flag_buf[VAR4_OFF + VAR4_SIZE] = {0};
+	if (savedata_exists("FLAG00") && savedata_read("FLAG00", flag_buf, VAR4_OFF, VAR4_SIZE)) {
+		uint8_t *var4 = flag_buf + VAR4_OFF;
+		uint8_t *mem_var4 = memory_raw + VAR4_OFF;
+		memcpy(mem_var4 + 700, var4 + 700, 181);
+		memcpy(mem_var4 + 1065, var4 + 1065, 735);
+		mem_var4[2005] = var4[2005];
+		mem_var4[2009] = var4[2009];
+	}
 
 	ai_shimai_mem_restore();
 	vm_load_mes(mem_mes_name());
@@ -720,12 +776,12 @@ static bool have_prepared_voice = false;
 
 static void ai_shimai_voice(struct param_list *params)
 {
-
-	if (!vm_flag_is_on(FLAG_VOICE_ENABLE))
-		return;
 	if (params->nr_params > 2 && vm_expr_param(params, 2) != 0) {
 		switch (vm_expr_param(params, 0)) {
-		case 0: audio_voicesub_play(vm_string_param(params, 1)); break;
+		case 0:
+			if (vm_flag_is_on(FLAG_VOICE_ENABLE))
+				audio_voicesub_play(vm_string_param(params, 1));
+			break;
 		case 1: audio_voicesub_stop(); break;
 		case 5: mem_set_var32(18, audio_voicesub_is_playing()); break;
 		default: WARNING("System.Voice(sub).function[%u] not implemented",
@@ -734,7 +790,10 @@ static void ai_shimai_voice(struct param_list *params)
 		return;
 	}
 	switch (vm_expr_param(params, 0)) {
-	case 0: audio_voice_play(vm_string_param(params, 1), 0); break;
+	case 0:
+		if (vm_flag_is_on(FLAG_VOICE_ENABLE))
+			audio_voice_play(vm_string_param(params, 1), 0);
+		break;
 	case 1: audio_stop(AUDIO_CH_VOICE0); break;
 	//case 2: audio_voice_play_sync(vm_string_param(params, 1)); break;
 	case 3:
@@ -747,8 +806,9 @@ static void ai_shimai_voice(struct param_list *params)
 		if (vm_flag_is_on(FLAG_LOG))
 			backlog_set_has_voice();
 		if (have_prepared_voice) {
-			audio_voice_play(prepared_voice, 0);
-			have_prepared_voice = 0;
+			if (vm_flag_is_on(FLAG_VOICE_ENABLE))
+				audio_voice_play(prepared_voice, 0);
+			have_prepared_voice = false;
 			mem_set_var32(18, 1);
 		} else {
 			mem_set_var32(18, 0);
@@ -973,30 +1033,66 @@ static void ime_disable(void)
 	ime_enabled = false;
 }
 
+static inline bool ime_is_sjis_lead(uint8_t b)
+{
+	return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC);
+}
+
+static inline bool ime_is_gbk_lead(uint8_t b)
+{
+	return b >= 0x81 && b <= 0xFE;
+}
+
 /*
  * Calculate the byte-offset for a (character-indexed) cursor position
- * in a sjis string.
+ * in a string encoded in the active encoding.
  */
-static unsigned calc_cursor_pos(const char *sjis, unsigned cursor)
+static unsigned calc_cursor_pos(const char *str, unsigned cursor, enum ai5_encoding enc)
 {
 	unsigned len = 0;
-	for (unsigned i = 0; i < cursor && *sjis; i++) {
-		if (SJIS_2BYTE(*sjis)) {
-			if (!sjis[1]) {
-				len++;
-				break;
-			}
-			len += 2;
-			sjis += 2;
+	const uint8_t *p = (const uint8_t *)str;
+	for (unsigned i = 0; i < cursor && *p; i++) {
+		if (enc == AI5_ENC_UTF8) {
+			unsigned clen = 1;
+			if ((*p & 0xE0) == 0xC0 && p[1])
+				clen = 2;
+			else if ((*p & 0xF0) == 0xE0 && p[1] && p[2])
+				clen = 3;
+			else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3])
+				clen = 4;
+			len += clen;
+			p += clen;
 		} else {
-			len++;
-			sjis++;
+			bool is_2byte = (enc == AI5_ENC_CP936)
+					? ime_is_gbk_lead(*p)
+					: ime_is_sjis_lead(*p);
+			if (is_2byte) {
+				if (!p[1]) {
+					len++;
+					break;
+				}
+				len += 2;
+				p += 2;
+			} else {
+				len++;
+				p++;
+			}
 		}
 	}
 	return len;
 }
 
 static uint16_t hanzen_table[256] = {
+	[' '] = 0x8140,
+	['!'] = 0x8149, ['"'] = 0x8168, ['#'] = 0x8194, ['$'] = 0x8190,
+	['%'] = 0x8193, ['&'] = 0x8195, ['\''] = 0x8166, ['('] = 0x8169,
+	[')'] = 0x816a, ['*'] = 0x8196, ['+'] = 0x817b, [','] = 0x8143,
+	['-'] = 0x817c, ['.'] = 0x8144, ['/'] = 0x815e,
+	['0'] = 0x824f, ['1'] = 0x8250, ['2'] = 0x8251, ['3'] = 0x8252,
+	['4'] = 0x8253, ['5'] = 0x8254, ['6'] = 0x8255, ['7'] = 0x8256,
+	['8'] = 0x8257, ['9'] = 0x8258,
+	[':'] = 0x8146, [';'] = 0x8147, ['='] = 0x8181, ['?'] = 0x8148,
+	['@'] = 0x8197, ['_'] = 0x8151,
 	['a'] = 0x8281, ['A'] = 0x8260,
 	['b'] = 0x8282, ['B'] = 0x8261,
 	['c'] = 0x8283, ['C'] = 0x8262,
@@ -1089,51 +1185,109 @@ static uint16_t hanzen_table[256] = {
 };
 
 /*
- * Convert hankaku characters to zenkaku.
+ * Convert hankaku characters to zenkaku in the active encoding.
  */
-string ime_convert_zenkaku(string in)
+static string ime_convert_zenkaku_enc(string in, enum ai5_encoding enc)
 {
-	unsigned han_count = 0;
-	for (char *p = in; *p; p++) {
-		if (!SJIS_2BYTE(*p))
-			han_count++;
-		else {
+	if (enc == AI5_ENC_UTF8) {
+		string out = string_empty();
+		const uint8_t *p = (const uint8_t *)in;
+		while (*p) {
+			uint8_t b = *p;
+			if (b == ' ') {
+				const uint8_t sp[3] = { 0xE3, 0x80, 0x80 };
+				out = string_concat_len(out, sp, 3);
+				p++;
+			} else if (b >= 0x21 && b <= 0x7E) {
+				uint32_t cp = 0xFF00u + (uint32_t)(b - 0x20u);
+				uint8_t u[3] = {
+					(uint8_t)(0xE0 | (cp >> 12)),
+					(uint8_t)(0x80 | ((cp >> 6) & 0x3F)),
+					(uint8_t)(0x80 | (cp & 0x3F)),
+				};
+				out = string_concat_len(out, u, 3);
+				p++;
+			} else if (b < 0x80) {
+				out = string_concat_len(out, p, 1);
+				p++;
+			} else {
+				unsigned clen = 1;
+				if ((b & 0xE0) == 0xC0 && p[1])
+					clen = 2;
+				else if ((b & 0xF0) == 0xE0 && p[1] && p[2])
+					clen = 3;
+				else if ((b & 0xF8) == 0xF0 && p[1] && p[2] && p[3])
+					clen = 4;
+				out = string_concat_len(out, p, clen);
+				p += clen;
+			}
+		}
+		string_free(in);
+		return out;
+	}
+
+	if (enc == AI5_ENC_CP936) {
+		string out = string_empty();
+		const uint8_t *p = (const uint8_t *)in;
+		while (*p) {
+			uint8_t b = *p;
+			if (ime_is_gbk_lead(b)) {
+				if (!p[1])
+					break;
+				out = string_concat_len(out, p, 2);
+				p += 2;
+			} else {
+				uint8_t z[2];
+				if (b == ' ') {
+					z[0] = 0xA1;
+					z[1] = 0xA1;
+				} else if (b >= 0x21 && b <= 0x7E) {
+					z[0] = 0xA3;
+					z[1] = (uint8_t)(b + 0x80);
+				} else {
+					z[0] = 0xA3;
+					z[1] = 0xBF;
+				}
+				out = string_concat_len(out, z, 2);
+				p++;
+			}
+		}
+		string_free(in);
+		return out;
+	}
+
+	/* Shift-JIS (CP932) */
+	string out = string_empty();
+	const uint8_t *p = (const uint8_t *)in;
+	while (*p) {
+		uint8_t b = *p;
+		if (ime_is_sjis_lead(b)) {
 			if (!p[1])
 				break;
-			p++;
-		}
-	}
-	if (han_count == 0)
-		return in;
-
-	string out = string_new_len(NULL, string_length(in) + han_count);
-	for (char *p_in = in, *p_out = out; *p_in; p_in++, p_out += 2) {
-		if (!SJIS_2BYTE(*p_in)) {
-			if (hanzen_table[(uint8_t)*p_in]) {
-				p_out[0] = hanzen_table[(uint8_t)*p_in] >> 8;
-				p_out[1] = hanzen_table[(uint8_t)*p_in] & 0xff;
-			} else {
-				p_out[0] = 0x81;
-				p_out[1] = 0x48;
-			}
+			out = string_concat_len(out, p, 2);
+			p += 2;
 		} else {
-			p_out[0] = p_in[0];
-			if (!p_in[1]) {
-				p_out[1] = 0;
-				break;
+			uint8_t z[2];
+			uint16_t mapped = hanzen_table[b];
+			if (mapped) {
+				z[0] = (uint8_t)(mapped >> 8);
+				z[1] = (uint8_t)(mapped & 0xff);
+			} else {
+				z[0] = 0x81;
+				z[1] = 0x48;
 			}
-			p_out[1] = p_in[1];
-			p_in++;
+			out = string_concat_len(out, z, 2);
+			p++;
 		}
 	}
 	string_free(in);
 	return out;
 }
 
-static void _ime_set_text(string sjis)
+static void _ime_set_text(string text)
 {
-	size_t len = min((size_t)(IME_BUF_LEN - 2), string_length(sjis));
-	memcpy((char*)ime_buf, sjis, len);
+	size_t len = min((size_t)(IME_BUF_LEN - 2), string_length(text));
+	memcpy((char*)ime_buf, text, len);
 	ime_buf[len] = '\0';
 	ime_buf[len + 1] = '\0';
 }
@@ -1143,12 +1297,14 @@ static void _ime_set_text(string sjis)
  */
 static void ime_set_text(const char *utf8, int cursor)
 {
-	string sjis = utf8_cstring_to_sjis(utf8, 0);
-	ime_cursor_pos = calc_cursor_pos(sjis, cursor);
-	ime_cursor_inside = sjis[ime_cursor_pos] != '\0';
-	IME_LOG("ime_set_text(\"%s\", %u, %s)", sjis, ime_cursor_pos, ime_cursor_inside ? "true" : "false");
-	_ime_set_text(sjis);
-	string_free(sjis);
+	enum ai5_encoding enc = ai5_encoding_effective();
+	string text = (enc == AI5_ENC_UTF8) ? string_new(utf8) : utf8_cstring_to_sjis(utf8, 0);
+	unsigned cpos = cursor > 0 ? (unsigned)cursor : 0;
+	ime_cursor_pos = calc_cursor_pos(text, cpos, enc);
+	ime_cursor_inside = text[ime_cursor_pos] != '\0';
+	IME_LOG("ime_set_text(\"%s\", %u, %s)", text, ime_cursor_pos, ime_cursor_inside ? "true" : "false");
+	_ime_set_text(text);
+	string_free(text);
 }
 
 /*
@@ -1156,14 +1312,16 @@ static void ime_set_text(const char *utf8, int cursor)
  */
 static void ime_commit_text(const char *utf8)
 {
-	string sjis = ime_convert_zenkaku(utf8_cstring_to_sjis(utf8, 0));
+	enum ai5_encoding enc = ai5_encoding_effective();
+	string raw = (enc == AI5_ENC_UTF8) ? string_new(utf8) : utf8_cstring_to_sjis(utf8, 0);
+	string text = ime_convert_zenkaku_enc(raw, enc);
 	ime_composition_started = false;
 	ime_composition_finished = true;
 	ime_cursor_pos = 0;
 	ime_cursor_inside = false;
-	IME_LOG("ime_commit_text(\"%s\")", sjis);
-	_ime_set_text(sjis);
-	string_free(sjis);
+	IME_LOG("ime_commit_text(\"%s\")", text);
+	_ime_set_text(text);
+	string_free(text);
 }
 
 static void sys_ime_get_text(struct param_list *params)
@@ -1560,10 +1718,28 @@ static void ai_shimai_init(void)
 {
 	audio_have_next = false;
 	have_prepared_voice = false;
+	memset(audio_next_bgm, 0, sizeof(audio_next_bgm));
+	memset(prepared_voice, 0, sizeof(prepared_voice));
+	if (ime_enabled)
+		SDL_StopTextInput();
 	ime_reset();
 	ime_enabled = false;
+	memset(ime_buf, 0, sizeof(ime_buf));
 	gfx_text_set_colors(0, 0xffffff);
 	gfx_overlay_enable(0);
+}
+
+static void ai_shimai_fini(void)
+{
+	if (ime_enabled)
+		ime_disable();
+	else
+		ime_reset();
+	memset(ime_buf, 0, sizeof(ime_buf));
+	audio_have_next = false;
+	have_prepared_voice = false;
+	memset(audio_next_bgm, 0, sizeof(audio_next_bgm));
+	memset(prepared_voice, 0, sizeof(prepared_voice));
 }
 
 static bool ai_shimai_handle_event(SDL_Event *e)
@@ -1615,6 +1791,7 @@ struct game game_ai_shimai = {
 	.mem_init = ai_shimai_mem_init,
 	.mem_restore = ai_shimai_mem_restore,
 	.init = ai_shimai_init,
+	.fini = ai_shimai_fini,
 	.draw_text_zen = ai_shimai_TXT,
 	.vm = VM_AI5,
 	.expr_op = { DEFAULT_EXPR_OP },
@@ -1689,7 +1866,7 @@ static void generic_24bit_mem_restore(void)
 	mem_set_sysvar32(mes_sysvar32_map_data, 0);
 
 	uint16_t flags = mem_get_sysvar16(mes_sysvar16_flags);
-	mem_set_sysvar16(mes_sysvar16_flags, (flags & 0xffbf) | 0x21);
+	mem_set_sysvar16(mes_sysvar16_flags, flags | 4);
 	mem_set_sysvar16(0, GEN24_HEAP_OFF);
 }
 
@@ -1753,9 +1930,51 @@ static void generic_24bit_init(void)
 {
 	audio_have_next = false;
 	have_prepared_voice = false;
+	memset(audio_next_bgm, 0, sizeof(audio_next_bgm));
+	memset(prepared_voice, 0, sizeof(prepared_voice));
+	if (ime_enabled)
+		SDL_StopTextInput();
 	ime_reset();
 	ime_enabled = false;
+	memset(ime_buf, 0, sizeof(ime_buf));
 	gfx_text_set_colors(0, 0xffffff);
+}
+
+static void generic_24bit_cursor(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: cursor_show(); break;
+	case 1: cursor_hide(); break;
+	case 2: sys_cursor_save_pos(params); break;
+	case 3: cursor_set_pos(vm_expr_param(params, 1), vm_expr_param(params, 2)); break;
+	case 4:
+		if (params->nr_params > 1) {
+			unsigned no = vm_expr_param(params, 1);
+			if (no == 0)
+				cursor_unload();
+			else if (no < 256)
+				cursor_load(no - 1, 1, NULL);
+			else
+				WARNING("Invalid cursor number: %u", no);
+		}
+		break;
+	case 5: cursor_set_direction(CURSOR_DIR_NONE); break;
+	case 6:
+		mem_set_var32(18, cursor_get_direction());
+		cursor_set_direction(CURSOR_DIR_NONE);
+		break;
+	default: WARNING("System.Cursor.function[%u] not implemented",
+				 vm_expr_param(params, 0));
+	}
+}
+
+static void generic_24bit_file(struct param_list *params)
+{
+	if (params->nr_params >= 2 && params->params[0].type == MES_PARAM_STRING) {
+		sys_load_file(params);
+	} else {
+		sys_file(params);
+	}
 }
 
 static void generic_24bit_savedata(struct param_list *params)
@@ -1811,6 +2030,24 @@ static void generic_24bit_display(struct param_list *params)
 	}
 }
 
+static void generic_24bit_compose24(struct param_list *params)
+{
+	int fg_x = vm_expr_param(params, 1);
+	int fg_y = vm_expr_param(params, 2);
+	int w = (vm_expr_param(params, 3) - fg_x) + 1;
+	int h = (vm_expr_param(params, 4) - fg_y) + 1;
+	unsigned fg_i = vm_expr_param(params, 5);
+	int bg_x = vm_expr_param(params, 6);
+	int bg_y = vm_expr_param(params, 7);
+	unsigned bg_i = vm_expr_param(params, 8);
+	int dst_x = vm_expr_param(params, 9);
+	int dst_y = vm_expr_param(params, 10);
+	unsigned dst_i = vm_expr_param(params, 11);
+	uint32_t mask_color = mem_get_sysvar32(mes_sysvar32_mask_color);
+	gfx_copy(bg_x, bg_y, w, h, bg_i, dst_x, dst_y, dst_i);
+	gfx_copy_masked(fg_x, fg_y, w, h, fg_i, dst_x, dst_y, dst_i, mask_color);
+}
+
 static void generic_24bit_graphics(struct param_list *params)
 {
 	switch (vm_expr_param(params, 0)) {
@@ -1820,13 +2057,16 @@ static void generic_24bit_graphics(struct param_list *params)
 	case 3: sys_graphics_copy_swap(params); break;
 	case 4: sys_graphics_swap_bg_fg(params); break;
 	case 5: sys_graphics_copy_progressive(params); break;
-	case 6: {
-		vm_timer_t timer = vm_timer_create();
-		sys_graphics_blend(params);
-		if (!input_down(INPUT_CTRL))
-			vm_timer_tick(&timer, config.transition_speed * 16);
+	case 6:
+		if (params->nr_params >= 12) {
+			generic_24bit_compose24(params);
+		} else {
+			vm_timer_t timer = vm_timer_create();
+			sys_graphics_blend(params);
+			if (!input_down(INPUT_CTRL))
+				vm_timer_tick(&timer, config.transition_speed * 16);
+		}
 		break;
-	}
 	case 7: sys_graphics_blend_masked(params); break;
 	default:
 		WARNING("System.Graphics.function[%u] not implemented",
@@ -1857,6 +2097,7 @@ struct game game_generic_24bit = {
 	.mem_init = generic_24bit_mem_init,
 	.mem_restore = generic_24bit_mem_restore,
 	.init = generic_24bit_init,
+	.fini = ai_shimai_fini,
 	.draw_text_zen = NULL,
 	.draw_text_han = NULL,
 	.vm = VM_AI5,
@@ -1865,12 +2106,12 @@ struct game game_generic_24bit = {
 	.sys = {
 		[0]  = sys_set_font_size,
 		[1]  = sys_display_number,
-		[2]  = ai_shimai_cursor,
+		[2]  = generic_24bit_cursor,
 		[3]  = ai_shimai_anim,
 		[4]  = generic_24bit_savedata,
 		[5]  = generic_24bit_audio,
 		[6]  = ai_shimai_voice,
-		[7]  = sys_file,
+		[7]  = generic_24bit_file,
 		[8]  = sys_load_image,
 		[9]  = generic_24bit_display,
 		[10] = generic_24bit_graphics,

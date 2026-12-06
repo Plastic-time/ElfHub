@@ -194,21 +194,26 @@ class ElfGameActivity : SDLActivity() {
             "--encoding", encoding
         )
         if (engineMode == ElfEngine.AI6WIN) {
-            val catalogEntry = ElfRuntimeUtils.entryFor(this, gameId)
+            val catalogEntry = GameCatalog.findById(gameId)
             val savedMult = AppSettings.getGameSpeedMult(this, gameId)
             if (gameId.isNotEmpty()) {
                 args += "--game-id"
                 args += gameId
             }
-            args += "--width"
-            args += catalogEntry.width.toString()
-            args += "--height"
-            args += catalogEntry.height.toString()
+            if (catalogEntry != null) {
+                args += "--width"
+                args += catalogEntry.width.toString()
+                args += "--height"
+                args += catalogEntry.height.toString()
+            }
             args += "--speed"
             args += savedMult.toString()
-        } else if (engineMode == ElfEngine.AI5WIN && ai5GameId.isNotEmpty()) {
-            args += "--game-id"
-            args += ai5GameId
+        } else if (engineMode == ElfEngine.AI5WIN) {
+            if (ai5GameId.isNotEmpty()) {
+                args += "--game-id"
+                args += ai5GameId
+            }
+            args += "--controller-disable"
         }
         return args.toTypedArray()
     }
@@ -294,6 +299,7 @@ class ElfGameActivity : SDLActivity() {
 
     override fun onPause() {
         cancelFullscreenFollowUps()
+        resetSkipAndAutoLatches(notifyNative = !exitRequested)
         releaseAllRuntimeInputs()
         super.onPause()
     }
@@ -314,6 +320,19 @@ class ElfGameActivity : SDLActivity() {
         } else {
             cancelFullscreenFollowUps()
             releaseAllRuntimeInputs()
+        }
+    }
+
+    private fun resetSkipAndAutoLatches(notifyNative: Boolean) {
+        if (GamepadBridge.isCtrlSkipLatched() || skipLatched) {
+            GamepadBridge.setCtrlSkipLatched(false, notifyNative = notifyNative)
+        }
+        if (autoLatched) {
+            autoLatched = false
+            floatingOverlay?.setAutoLatched(false)
+            if (notifyNative) {
+                ElfEngineBridge.toggleAutoSafe()
+            }
         }
     }
 
@@ -523,15 +542,16 @@ class ElfGameActivity : SDLActivity() {
 
     private fun captureScreenshot() {
         if (engineMode == ElfEngine.AI5WIN) {
+            val shotDir = File(saveDir, "Screenshots").absolutePath
             ElfEngineBridge.sendSdlKeySafe(ElfEngineBridge.SDLK_F10, true)
             ElfEngineBridge.sendSdlKeySafe(ElfEngineBridge.SDLK_F10, false)
             Toast.makeText(
                 this,
                 GamepadBridge.tr(
                     this,
-                    "已触发截图（保存于游戏目录）",
-                    "スクリーンショットを撮影しました",
-                    "Screenshot captured"
+                    "已触发截图（保存于 $shotDir）",
+                    "スクリーンショットを保存しました（$shotDir）",
+                    "Screenshot saved to $shotDir"
                 ),
                 Toast.LENGTH_SHORT
             ).show()
@@ -752,15 +772,19 @@ class ElfGameActivity : SDLActivity() {
             gameTitle = gameTitle,
             engine = engineMode,
             onToggleSkip = {
-                skipLatched = !skipLatched
-                ElfEngineBridge.toggleSkipSafe()
-                gamepadView?.setCtrlToggleLatched(skipLatched)
-                skipLatched
+                val next = !GamepadBridge.isCtrlSkipLatched()
+                GamepadBridge.setCtrlSkipLatched(next, notifyNative = true)
+                GamepadBridge.isCtrlSkipLatched()
             },
             onToggleAuto = {
-                autoLatched = !autoLatched
+                val next = !autoLatched
+                autoLatched = next
                 ElfEngineBridge.toggleAutoSafe()
-                autoLatched
+                floatingOverlay?.setAutoLatched(next)
+                if (next && GamepadBridge.isCtrlSkipLatched()) {
+                    GamepadBridge.setCtrlSkipLatched(false, notifyNative = false)
+                }
+                next
             },
             onOpenBacklog = { ElfEngineBridge.openBacklogSafe() },
             onQuickSave = { ElfEngineBridge.quickSaveSafe() },
@@ -779,7 +803,10 @@ class ElfGameActivity : SDLActivity() {
             },
             onOpenGamepadConfig = { openGamepadConfigDialog() },
             onScreenshot = { captureScreenshot() },
-            onReturnToTitle = { ElfEngineBridge.returnTitleSafe() },
+            onReturnToTitle = {
+                ElfEngineBridge.returnTitleSafe()
+                resetSkipAndAutoLatches(notifyNative = false)
+            },
             onExitGame = { showExitConfirmDialog() }
         )
         floatingOverlay = overlay
@@ -808,7 +835,12 @@ class ElfGameActivity : SDLActivity() {
             skipLatched = latched
             floatingOverlay?.setSkipLatched(latched)
             gamepadView?.setCtrlToggleLatched(latched)
+            if (latched && autoLatched) {
+                autoLatched = false
+                floatingOverlay?.setAutoLatched(false)
+            }
         }
+        GamepadBridge.setCtrlSkipLatched(false, notifyNative = false)
 
         reloadGamepadProfile()
     }
@@ -885,7 +917,12 @@ class ElfGameActivity : SDLActivity() {
                 if (gamepadConfigDialog === dlg) gamepadConfigDialog = null
                 reapplyImmersiveFullscreen(scheduleFollowUps = true)
             }
+            dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
             dlg.show()
+            dlg.window?.let { dlgWin ->
+                SDLActivity.applyWindowFullscreenStyle(dlgWin, true)
+                dlgWin.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            }
             UiKit.tintAlertDialog(dlg, accent)
             gamepadConfigDialog = dlg
         } catch (_: WindowManager.BadTokenException) {

@@ -405,18 +405,18 @@ static void get_mouse_state(void)
 {
 	mouse_btn = 0;
 
-	unsigned x, y;
-	cursor_get_pos(&x, &y);
-	if (x >= MAP_X && x < 640 - MAP_X && y >= MAP_Y && y < 400 - 8) {
-		mouse_tx = (x - MAP_X) / TILE_SIZE;
-		mouse_ty = (y - MAP_Y) / TILE_SIZE;
-	}
-
 	if (input_down(INPUT_ACTIVATE)) {
 		mouse_btn = 1;
 	}
 	if (input_down(INPUT_CANCEL)) {
 		mouse_btn = 2;
+	}
+
+	unsigned x, y;
+	cursor_get_pos(&x, &y);
+	if (x >= MAP_X && x < 640 - MAP_X && y >= MAP_Y && y < 400 - 8) {
+		mouse_tx = (x - MAP_X) / TILE_SIZE;
+		mouse_ty = (y - MAP_Y) / TILE_SIZE;
 	}
 }
 

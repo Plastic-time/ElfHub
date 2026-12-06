@@ -15,12 +15,54 @@ typedef struct {
     uint32_t ip;
 } Ai6SavedScriptFrame;
 
-/* Byte-exact PC-compatible save/FLAG%03u (or save/QFLAG) + backward-compatible AI6E trailer */
+#define AI6_SAVE_MAX_3D_OVERRIDES 64
+#define AI6_SAVE_MAX_AREAS        4
+#define AI6_SAVE_MAX_SPRITES      32
+
+typedef struct {
+    int16_t tx;
+    int16_t tz;
+    uint8_t val;
+} Ai6Saved3dOverride;
+
+typedef struct {
+    int      loaded;
+    char     map_name[64];
+    int32_t  tile_x;
+    int32_t  tile_z;
+    int32_t  dir;
+    int32_t  light_mode;
+    int32_t  show_minimap;
+    uint32_t override_count;
+    Ai6Saved3dOverride overrides[AI6_SAVE_MAX_3D_OVERRIDES];
+} Ai6Saved3dState;
+
+typedef struct {
+    int32_t slot_idx;
+    int32_t visible;
+    char    name[128];
+    int32_t x, y, sx, sy, sw, sh;
+    uint8_t alpha;
+} Ai6SavedSpriteState;
+
+/* Extended scene state persisted in AI6E v3 trailer (3D map, .area files, SC 20 sprites) */
+typedef struct {
+    Ai6Saved3dState     map3d;
+    char                area_names[AI6_SAVE_MAX_AREAS][64];
+    uint32_t            sprite_count;
+    Ai6SavedSpriteState sprites[AI6_SAVE_MAX_SPRITES];
+} Ai6SaveExtV3;
+
+/* Byte-exact PC-compatible save/FLAG%03u (or save/QFLAG) + backward-compatible AI6E v1/v2/v3 trailer */
 int ai6_save_write_flag(const char *save_dir, int slot, const Ai6Vm *vm,
                         const char *script_name, uint32_t ckpt_id);
 int ai6_save_write_flag_ex(const char *save_dir, int slot, const Ai6Vm *vm,
                            const char *script_name, uint32_t ckpt_id,
                            const char *bg_name, const char *bgm_name);
+int ai6_save_write_flag_v3(const char *save_dir, int slot, const Ai6Vm *vm,
+                           const char *script_name, uint32_t ckpt_id,
+                           const char *bg_name, const char *bgm_name,
+                           const Ai6SaveExtV3 *ext);
 int ai6_save_read_flag(const char *save_dir, int slot, Ai6Vm *vm,
                        char *out_script_name, size_t script_cap, int load_global_only);
 int ai6_save_read_flag_ex(const char *save_dir, int slot, Ai6Vm *vm,
@@ -34,16 +76,25 @@ int ai6_save_read_flag_v2(const char *save_dir, int slot, Ai6Vm *vm,
                           char *out_bgm_name, size_t bgm_cap,
                           Ai6SavedScriptFrame *out_stack, unsigned max_stack,
                           unsigned *out_stack_count, int load_global_only);
+int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
+                          char *out_script_name, size_t script_cap,
+                          char *out_bg_name, size_t bg_cap,
+                          char *out_bgm_name, size_t bgm_cap,
+                          Ai6SavedScriptFrame *out_stack, unsigned max_stack,
+                          unsigned *out_stack_count,
+                          Ai6SaveExtV3 *out_ext, int load_global_only);
 int ai6_save_is_valid_script_name(const char *sname);
 int ai6_save_peek_slot(const char *save_dir, int slot,
                        char *out_script, size_t script_cap, uint32_t *out_ckpt);
 int ai6_save_slot_exists(const char *save_dir, int slot);
 
-/* Global persistent bytes (FLAG000) & ranged restore (SC 14 sub 3/4/6/11) */
+/* Global persistent bytes (FLAG000) & ranged read/write (SC 14 sub 3..12) */
 int ai6_save_load_global(const char *save_dir, Ai6Vm *vm);
 int ai6_save_write_global(const char *save_dir, const Ai6Vm *vm);
 int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm);
+int ai6_save_remerge_global_into_vm(const char *save_dir, Ai6Vm *vm);
 int ai6_save_read_range(const char *save_dir, int slot, Ai6Vm *vm, int kind, int start, int count);
+int ai6_save_write_range(const char *save_dir, int slot, const Ai6Vm *vm, int kind, int start, int count);
 
 /* Save thumbnail (Thm%03u or QThm) & read-message bitset (onemes.dat) */
 int ai6_save_write_thumb(const char *save_dir, int slot, const Ai6Image *screen);

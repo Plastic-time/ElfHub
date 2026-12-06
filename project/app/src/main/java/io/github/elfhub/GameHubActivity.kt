@@ -550,7 +550,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
         val effEncoding = g.effectiveEncoding(this)
         val title = g.entry.localizedTitle(this)
         val ai5Id = if (effEngine == ElfEngine.AI5WIN) {
-            GameCatalog.detectAi5GameId(root)
+            g.ai5GameId
                 ?: g.entry.ai5GameId
                 ?: GameCatalog.findById(g.entry.id)?.id
                 ?: ""

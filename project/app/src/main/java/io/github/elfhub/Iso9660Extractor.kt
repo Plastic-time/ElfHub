@@ -255,7 +255,11 @@ object Iso9660Extractor {
         } catch (_: Throwable) {
             Long.MAX_VALUE
         }
-        val requiredTemp = if (safSize > 0L) safSize + MIN_FREE_HEADROOM_BYTES else MIN_FREE_HEADROOM_BYTES
+        val requiredTemp = if (safSize > 0L) {
+            ArchiveExtractor.saturatingAddBytes(safSize.coerceAtMost(Long.MAX_VALUE / 2L), MIN_FREE_HEADROOM_BYTES)
+        } else {
+            MIN_FREE_HEADROOM_BYTES
+        }
         if (availBefore < requiredTemp) {
             throw GameList.InstallFailureException(R.string.import_no_space)
         }

@@ -179,21 +179,47 @@ void ai5_encoding_probe_buffer(const uint8_t *data, size_t len)
 			utf8_score += u_cjk * 3;
 
 		/* Check if all high bytes in this run fall in Shift-JIS half-width katakana (0xA1..0xDF).
-		 * Pairing 0xA1..0xDF bytes looks like GB2312 Level-1 Hanzi, so do not award GBK points
-		 * for runs containing only half-width katakana bytes.
+		 * Only treat the run as half-width katakana (and skip GBK scoring) if it has an odd
+		 * high-byte sub-run or contains a pair that is not valid GB2312 Level-1 Hanzi / punct;
+		 * otherwise even-length Chinese menu strings whose bytes happen to fall in 0xA1..0xDF
+		 * (e.g. "开始游戏") would be misclassified as Shift-JIS katakana.
 		 */
-		bool pure_hankaku_kana = true;
+		bool all_hankaku_range = true;
+		bool all_valid_gb2312_pairs = true;
 		int hankaku_kana_cnt = 0;
-		for (size_t p = start; p < i; p++) {
-			uint8_t b = data[p];
-			if (b >= 0x80) {
+		for (size_t p = start; p < i; ) {
+			if (data[p] < 0x80) {
+				p++;
+				continue;
+			}
+			size_t hstart = p;
+			while (p < i && data[p] >= 0x80) {
+				uint8_t b = data[p];
 				if (b >= 0xA1 && b <= 0xDF)
 					hankaku_kana_cnt++;
 				else
-					pure_hankaku_kana = false;
+					all_hankaku_range = false;
+				p++;
+			}
+			size_t hlen = p - hstart;
+			if ((hlen & 1) != 0) {
+				all_valid_gb2312_pairs = false;
+			} else if (all_hankaku_range && all_valid_gb2312_pairs) {
+				for (size_t q = hstart; q < p; q += 2) {
+					uint8_t b0 = data[q];
+					uint8_t b1 = data[q + 1];
+					bool ok_l1 = (b0 >= 0xB0 && b0 <= 0xD7 && b1 >= 0xA1 && b1 <= 0xFE
+							&& k_cp936_double[b0 - 0x81][b1 - 0x40] != 0);
+					bool ok_punct = ((b0 == 0xA1 || b0 == 0xA3) && b1 >= 0xA1 && b1 <= 0xFE
+							&& k_cp936_double[b0 - 0x81][b1 - 0x40] != 0);
+					if (!ok_l1 && !ok_punct) {
+						all_valid_gb2312_pairs = false;
+						break;
+					}
+				}
 			}
 		}
-		if (pure_hankaku_kana && hankaku_kana_cnt >= 4) {
+		if (all_hankaku_range && hankaku_kana_cnt >= 4 && !all_valid_gb2312_pairs) {
 			sjis_score += 2;
 			continue;
 		}
@@ -251,6 +277,8 @@ void ai5_encoding_probe_buffer(const uint8_t *data, size_t len)
 	if (gbk_unambig >= 3 && gbk_score >= 12 && gbk_score > sjis_score * 2) {
 		atomic_store(&g_auto_enc, AI5_ENC_CP936);
 		atomic_store(&g_auto_locked, true);
+	} else if (gbk_unambig >= 2 && gbk_score >= 12 && sjis_score == 0) {
+		atomic_store(&g_auto_enc, AI5_ENC_CP936);
 	} else if (utf8_score >= 12 && utf8_score > sjis_score * 2 && utf8_score > gbk_score * 2) {
 		atomic_store(&g_auto_enc, AI5_ENC_UTF8);
 		atomic_store(&g_auto_locked, true);
@@ -542,8 +570,12 @@ static unsigned utf8_char_to_sjis_bounded(char *dst, const char *_src, size_t ma
 		u = ((src[0] & 0x0F) << 12) | ((src[1] & 0x3F) << 6) | (src[2] & 0x3F);
 		*out = (const char *)(src + 3);
 	} else {
-		const uint8_t *end = src + max_len;
-		do src++; while (src < end && *src && (*src & 0xC0) == 0x80);
+		size_t rem = max_len - 1;
+		src++;
+		while (rem > 0 && *src && (*src & 0xC0) == 0x80) {
+			src++;
+			rem--;
+		}
 		*out = (const char *)src;
 		*dst = '?';
 		return 1;

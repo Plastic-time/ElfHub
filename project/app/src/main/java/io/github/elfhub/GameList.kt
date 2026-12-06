@@ -10,7 +10,8 @@ data class InstalledGame(
     val entry: ElfCatalogEntry,
     val gameRoot: File?,
     val detectedEngine: ElfEngine?,
-    val hasChinesePatch: Boolean
+    val hasChinesePatch: Boolean,
+    val ai5GameId: String? = null
 ) {
     val isInstalled: Boolean get() = gameRoot != null && detectedEngine != null
 
@@ -113,6 +114,8 @@ object GameList {
         return best.root to best.engine
     }
 
+    private val legacyMigrationLock = Any()
+
     private fun buildCustomGameId(folderName: String): String {
         val slug = folderName.lowercase(Locale.ROOT)
             .replace(Regex("[^a-z0-9]+"), "_")
@@ -128,13 +131,83 @@ object GameList {
         return if (slug.isNotEmpty()) "custom_${slug}_$hash8" else "custom_$hash8"
     }
 
+    private fun buildLegacyCustomGameId(folderName: String): String =
+        "custom_" + folderName.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_]"), "_")
+
+    private fun hasAnyFileRecursively(dir: File): Boolean {
+        if (!dir.isDirectory) return false
+        return dir.walkTopDown().any { it.isFile }
+    }
+
+    private fun hasSaveFilesForId(context: Context, gameId: String): Boolean {
+        if (gameId.isBlank()) return false
+        for (saveRoot in AppStorage.saveRoots(context)) {
+            if (hasAnyFileRecursively(File(saveRoot, gameId))) return true
+        }
+        return false
+    }
+
+    private fun hasCustomArtifacts(context: Context, gameId: String): Boolean {
+        if (gameId.isBlank()) return false
+        return hasSaveFilesForId(context, gameId) ||
+            AppSettings.hasPerGamePrefs(context, gameId) ||
+            GamepadBridge.hasPerGameOverride(context, gameId)
+    }
+
+    private fun migrateLegacyCustomGameArtifacts(context: Context, legacyId: String, newId: String): Boolean {
+        if (legacyId == newId) return true
+        if (ElfRuntimeUtils.isGameProcessRunning(context)) return false
+        synchronized(legacyMigrationLock) {
+            if (ElfRuntimeUtils.isGameProcessRunning(context)) return false
+            if (!hasCustomArtifacts(context, legacyId)) return true
+            if (hasCustomArtifacts(context, newId)) return false
+
+            for (saveRoot in AppStorage.saveRoots(context)) {
+                val oldDir = File(saveRoot, legacyId)
+                if (!oldDir.isDirectory || !hasAnyFileRecursively(oldDir)) continue
+                val newDir = File(saveRoot, newId)
+                if (newDir.isDirectory && !hasAnyFileRecursively(newDir)) {
+                    runCatching { newDir.deleteRecursively() }
+                }
+                if (newDir.exists()) return false
+                if (!oldDir.renameTo(newDir) && !AppStorage.moveDirectorySafely(oldDir, newDir)) {
+                    return false
+                }
+            }
+            AppSettings.migratePerGamePrefs(context, legacyId, newId)
+            GamepadBridge.migratePerGameProfile(context, legacyId, newId)
+            return true
+        }
+    }
+
+    private fun resolveAi5IdIfNeeded(
+        context: Context,
+        gameId: String,
+        root: File?,
+        detectedEngine: ElfEngine?,
+        entryEngine: ElfEngine
+    ): String? {
+        if (root == null) return null
+        val override = ElfEngine.fromId(AppSettings.getGameEngineOverride(context, gameId))
+        val effective = override ?: detectedEngine ?: entryEngine
+        return if (effective == ElfEngine.AI5WIN) GameCatalog.detectAi5GameId(root) else null
+    }
+
+    private data class ScannedCustomCandidate(
+        val folderName: String,
+        val root: File,
+        val detectedEngine: ElfEngine,
+        val newId: String,
+        val legacyId: String
+    )
+
     fun scanAll(
         context: Context,
         sortMode: GameSortMode = AppSettings.getGameSortMode(context)
     ): List<InstalledGame> {
         val detectedById = mutableMapOf<String, Pair<File, ElfEngine>>()
-        val customEntries = mutableListOf<InstalledGame>()
-        val seenCustomIds = HashSet<String>()
+        val customCandidates = mutableListOf<ScannedCustomCandidate>()
+        val seenNewCustomIds = HashSet<String>()
 
         for (gamesDir in AppStorage.gameRoots(context)) {
             val folders = gamesDir.listFiles()
@@ -150,33 +223,70 @@ object GameList {
                 if (catalogMatch != null) {
                     detectedById.putIfAbsent(catalogMatch.id, root to detectedEngine)
                 } else {
-                    val customId = buildCustomGameId(folder.name)
-                    if (seenCustomIds.add(customId)) {
-                        val customEntry = ElfCatalogEntry(
-                            id = customId,
-                            titleJa = folder.name,
-                            titleZh = folder.name,
-                            titleEn = folder.name,
-                            year = 0,
-                            engine = detectedEngine,
-                            accentColor = if (detectedEngine == ElfEngine.AI6WIN) 0xFFD84374.toInt() else 0xFF00897B.toInt()
+                    val newId = buildCustomGameId(folder.name)
+                    if (seenNewCustomIds.add(newId)) {
+                        customCandidates += ScannedCustomCandidate(
+                            folderName = folder.name,
+                            root = root,
+                            detectedEngine = detectedEngine,
+                            newId = newId,
+                            legacyId = buildLegacyCustomGameId(folder.name)
                         )
-                        val hasCn = GameCatalog.hasChinesePatch(root)
-                        customEntries += InstalledGame(customEntry, root, detectedEngine, hasCn)
                     }
                 }
+            }
+        }
+
+        val legacyIdCounts = HashMap<String, Int>()
+        for (cand in customCandidates) {
+            legacyIdCounts[cand.legacyId] = (legacyIdCounts[cand.legacyId] ?: 0) + 1
+        }
+
+        val customEntries = mutableListOf<InstalledGame>()
+        val seenEffectiveCustomIds = HashSet<String>()
+        for (cand in customCandidates) {
+            val effectiveId = if (
+                cand.legacyId != cand.newId &&
+                legacyIdCounts[cand.legacyId] == 1 &&
+                hasCustomArtifacts(context, cand.legacyId) &&
+                !hasCustomArtifacts(context, cand.newId)
+            ) {
+                if (migrateLegacyCustomGameArtifacts(context, cand.legacyId, cand.newId)) {
+                    cand.newId
+                } else {
+                    cand.legacyId
+                }
+            } else {
+                cand.newId
+            }
+            if (seenEffectiveCustomIds.add(effectiveId)) {
+                val customEntry = ElfCatalogEntry(
+                    id = effectiveId,
+                    titleJa = cand.folderName,
+                    titleZh = cand.folderName,
+                    titleEn = cand.folderName,
+                    year = 0,
+                    engine = cand.detectedEngine,
+                    accentColor = if (cand.detectedEngine == ElfEngine.AI6WIN) 0xFFD84374.toInt() else 0xFF00897B.toInt()
+                )
+                val hasCn = GameCatalog.hasChinesePatch(cand.root)
+                val ai5Id = resolveAi5IdIfNeeded(context, effectiveId, cand.root, cand.detectedEngine, cand.detectedEngine)
+                customEntries += InstalledGame(customEntry, cand.root, cand.detectedEngine, hasCn, ai5Id)
             }
         }
 
         val builtIn = GameCatalog.entries.map { entry ->
             val found = detectedById[entry.id]
             val root = found?.first
+            val eng = found?.second
             val hasCn = root?.let { GameCatalog.hasChinesePatch(it) } ?: false
+            val ai5Id = resolveAi5IdIfNeeded(context, entry.id, root, eng, entry.engine)
             InstalledGame(
                 entry = entry,
                 gameRoot = root,
-                detectedEngine = found?.second,
-                hasChinesePatch = hasCn
+                detectedEngine = eng,
+                hasChinesePatch = hasCn,
+                ai5GameId = ai5Id
             )
         }
 
@@ -211,7 +321,8 @@ object GameList {
                     val found = findElfGameRoot(exactDir, maxDepth = 3)
                     if (found != null) {
                         val (root, eng) = found
-                        return InstalledGame(builtInEntry, root, eng, GameCatalog.hasChinesePatch(root))
+                        val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine)
+                        return InstalledGame(builtInEntry, root, eng, GameCatalog.hasChinesePatch(root), ai5Id)
                     }
                 }
                 val others = gamesDir.listFiles()
@@ -228,13 +339,22 @@ object GameList {
                     val (root, eng) = found
                     val matched = GameCatalog.matchDirectory(root) ?: GameCatalog.matchDirectory(folder)
                     if (matched?.id == id) {
-                        return InstalledGame(builtInEntry, root, eng, GameCatalog.hasChinesePatch(root))
+                        val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine)
+                        return InstalledGame(builtInEntry, root, eng, GameCatalog.hasChinesePatch(root), ai5Id)
                     }
                 }
             }
             return InstalledGame(builtInEntry, null, null, false)
         }
-        return scanAll(context, GameSortMode.CATALOG).firstOrNull { it.entry.id == id }
+        val scanned = scanAll(context, GameSortMode.CATALOG)
+        scanned.firstOrNull { it.entry.id == id }?.let { return it }
+        if (id.startsWith("custom_")) {
+            val legacyMatches = scanned.filter { g ->
+                g.entry.id.startsWith("custom_") && buildLegacyCustomGameId(g.entry.titleJa) == id
+            }
+            if (legacyMatches.size == 1) return legacyMatches[0]
+        }
+        return null
     }
 
     fun deleteGame(context: Context, game: InstalledGame): Boolean {

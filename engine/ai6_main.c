@@ -383,15 +383,24 @@ int main(int argc, char **argv) {
     SDL_AddEventWatch(app_event_watch, NULL);
 
     Uint32 last_ticks = SDL_GetTicks();
+    int need_tex_recreate = 0;
     int two_finger_down = 0;
     int finger1_active = 0;
     SDL_FingerID finger1_id = 0;
     int finger1_down_x = 0, finger1_down_y = 0;
+    int finger1_last_y = 0;
+    int finger1_scroll_accum = 0;
     int finger1_dragged = 0;
 
     while (!atomic_load(&g_quit_requested)) {
         int out_w = rt->screen_w, out_h = rt->screen_h;
-        if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) != 0 || out_w <= 0 || out_h <= 0) {
+        int got_out = 0;
+        render_lock();
+        if (!atomic_load(&g_app_paused)) {
+            got_out = (SDL_GetRendererOutputSize(ren, &out_w, &out_h) == 0 && out_w > 0 && out_h > 0);
+        }
+        render_unlock();
+        if (!got_out) {
             SDL_GetWindowSize(win, &out_w, &out_h);
         }
         SDL_Rect vp;
@@ -405,26 +414,26 @@ int main(int argc, char **argv) {
                 atomic_store(&g_quit_requested, 1);
                 break;
             case SDL_APP_WILLENTERBACKGROUND:
-                atomic_store(&g_app_paused, 1);
+                /* g_app_paused is written exclusively by app_event_watch */
                 if (rt->audio) ai6_audio_pause_all(rt->audio, 1);
                 ai6_save_merge_global(rt->save_dir, rt->vm);
                 ai6_onemes_save(rt->save_dir, rt->onemes, sizeof(rt->onemes));
                 break;
             case SDL_APP_DIDENTERBACKGROUND:
-                atomic_store(&g_app_paused, 1);
                 if (rt->audio) ai6_audio_pause_all(rt->audio, 1);
                 break;
             case SDL_APP_DIDENTERFOREGROUND:
-                atomic_store(&g_app_paused, 0);
-                if (rt->audio) ai6_audio_pause_all(rt->audio, 0);
-                render_lock();
                 if (!atomic_load(&g_app_paused)) {
-                    SDL_RenderSetViewport(ren, NULL);
-                    SDL_RenderSetClipRect(ren, NULL);
-                    SDL_RenderSetLogicalSize(ren, tex_w, tex_h);
+                    if (rt->audio) ai6_audio_pause_all(rt->audio, 0);
+                    render_lock();
+                    if (!atomic_load(&g_app_paused)) {
+                        SDL_RenderSetViewport(ren, NULL);
+                        SDL_RenderSetClipRect(ren, NULL);
+                        SDL_RenderSetLogicalSize(ren, rt->screen_w, rt->screen_h);
+                    }
+                    render_unlock();
+                    last_ticks = SDL_GetTicks();
                 }
-                render_unlock();
-                last_ticks = SDL_GetTicks();
                 break;
             case SDL_WINDOWEVENT:
                 if (ev.window.event == SDL_WINDOWEVENT_RESIZED ||
@@ -435,7 +444,7 @@ int main(int argc, char **argv) {
                     if (!atomic_load(&g_app_paused)) {
                         SDL_RenderSetViewport(ren, NULL);
                         SDL_RenderSetClipRect(ren, NULL);
-                        SDL_RenderSetLogicalSize(ren, tex_w, tex_h);
+                        SDL_RenderSetLogicalSize(ren, rt->screen_w, rt->screen_h);
                     }
                     render_unlock();
                 }
@@ -443,8 +452,8 @@ int main(int argc, char **argv) {
             case SDL_RENDER_DEVICE_RESET:
             case SDL_RENDER_TARGETS_RESET:
                 render_lock();
-                if (tex) { SDL_DestroyTexture(tex); tex = NULL; }
                 if (!atomic_load(&g_app_paused)) {
+                    if (tex) { SDL_DestroyTexture(tex); tex = NULL; }
                     tex_w = rt->screen_w;
                     tex_h = rt->screen_h;
                     SDL_RenderSetLogicalSize(ren, tex_w, tex_h);
@@ -453,6 +462,9 @@ int main(int argc, char **argv) {
                     if (!tex) {
                         ALOGE("Failed to recreate texture after render reset: %s", SDL_GetError());
                     }
+                    need_tex_recreate = 0;
+                } else {
+                    need_tex_recreate = 1;
                 }
                 render_unlock();
                 break;
@@ -478,6 +490,7 @@ int main(int argc, char **argv) {
                 if (SDL_GetNumTouchFingers(ev.tfinger.touchId) >= 2) {
                     two_finger_down = 1;
                     finger1_active = 0;
+                    rt->mouse_down = 0;
                     ai6_runtime_mouse_button(rt, 3, 1, lx, ly);
                 } else {
                     /* Defer left-click until SDL_FINGERUP so two-finger right-click never triggers a left-click */
@@ -486,7 +499,10 @@ int main(int argc, char **argv) {
                     finger1_id = ev.tfinger.fingerId;
                     finger1_down_x = lx;
                     finger1_down_y = ly;
+                    finger1_last_y = ly;
+                    finger1_scroll_accum = 0;
                     finger1_dragged = 0;
+                    rt->mouse_down = 1;
                 }
                 break;
             }
@@ -502,6 +518,22 @@ int main(int argc, char **argv) {
                     if (dx * dx + dy * dy > 32 * 32) {
                         finger1_dragged = 1;
                     }
+                    if (rt->mode == AI6_MODE_BACKLOG) {
+                        finger1_scroll_accum += (ly - finger1_last_y);
+                        finger1_last_y = ly;
+                        while (finger1_scroll_accum >= 40) {
+                            ai6_runtime_mouse_wheel(rt, 1);
+                            finger1_scroll_accum -= 40;
+                            finger1_dragged = 1;
+                        }
+                        while (finger1_scroll_accum <= -40) {
+                            ai6_runtime_mouse_wheel(rt, -1);
+                            finger1_scroll_accum += 40;
+                            finger1_dragged = 1;
+                        }
+                    } else {
+                        finger1_last_y = ly;
+                    }
                 }
                 break;
             }
@@ -510,13 +542,24 @@ int main(int argc, char **argv) {
                 int py = (int)(ev.tfinger.y * (float)out_h);
                 int lx, ly;
                 map_to_logical(px, py, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
+                if (ev.tfinger.pressure < 0.0f) {
+                    /* Cancelled touch (e.g. Android ACTION_CANCEL): drop gesture without emitting click */
+                    if (two_finger_down) ai6_runtime_mouse_button(rt, 3, 0, lx, ly);
+                    finger1_active = 0;
+                    two_finger_down = 0;
+                    finger1_dragged = 0;
+                    rt->mouse_down = 0;
+                    break;
+                }
                 if (two_finger_down) {
                     ai6_runtime_mouse_button(rt, 3, 0, lx, ly);
+                    rt->mouse_down = 0;
                     if (SDL_GetNumTouchFingers(ev.tfinger.touchId) == 0) {
                         two_finger_down = 0;
                     }
                 } else if (finger1_active && ev.tfinger.fingerId == finger1_id) {
                     finger1_active = 0;
+                    rt->mouse_down = 0;
                     if (!finger1_dragged) {
                         ai6_runtime_mouse_button(rt, 1, 1, lx, ly);
                         ai6_runtime_mouse_button(rt, 1, 0, lx, ly);
@@ -554,13 +597,14 @@ int main(int argc, char **argv) {
 
         render_lock();
         if (!atomic_load(&g_app_paused) && rt->screen.bgra) {
-            if (!tex || rt->screen_w != tex_w || rt->screen_h != tex_h) {
+            if (need_tex_recreate || !tex || rt->screen_w != tex_w || rt->screen_h != tex_h) {
                 if (tex) { SDL_DestroyTexture(tex); tex = NULL; }
                 tex_w = rt->screen_w;
                 tex_h = rt->screen_h;
                 SDL_RenderSetLogicalSize(ren, tex_w, tex_h);
                 tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
                                         tex_w, tex_h);
+                need_tex_recreate = 0;
             }
             if (tex && rt->screen.w == tex_w && rt->screen.h == tex_h) {
                 if (SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4) != 0) {

@@ -64,11 +64,6 @@ static struct { int x, y; } point_offset_v[] = {
 	{  1, -7 }, {  0, -7 }, { -1, -7 }, { -2, -7 }, { -3, -7 }, { -4, -7 },
 };
 
-static uint8_t *pixel_offset(struct cg *cg, int col, int row)
-{
-	return cg->pixels + row * cg->metrics.w * 4 + col * 4;
-}
-
 static void write_bgr555(uint8_t *dst, uint16_t px)
 {
 	dst[0] = (((px >> 10) & 0x1f) / 31.f) * 255;
@@ -275,6 +270,8 @@ struct cg *gpr_decode(uint8_t *data, size_t size)
 	cg->metrics.y = le_get16(data, 6);
 	cg->metrics.w = le_get16(data, 8);
 	cg->metrics.h = le_get16(data, 10);
+	cg->metrics.bpp = mask ? 32 : 24;
+	cg->metrics.has_alpha = mask;
 	uint16_t vertical = le_get16(data, 12);
 	if (!cg->metrics.w || !cg->metrics.h || cg->metrics.w > 8192 || cg->metrics.h > 8192) {
 		WARNING("Invalid GPR dimensions: %ux%u", cg->metrics.w, cg->metrics.h);

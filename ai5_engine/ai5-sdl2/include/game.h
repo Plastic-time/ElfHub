@@ -105,6 +105,8 @@ struct game {
 	uint32_t mem16_size;
 	// called immediately before running the initial mes file
 	void (*init)(void);
+	// optional cleanup hook called on exit/shutdown
+	void (*fini)(void);
 	// called in vm_peek
 	void (*update)(void);
 	// called for all input events, before built-in input handling

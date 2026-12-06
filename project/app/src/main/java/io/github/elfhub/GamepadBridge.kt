@@ -444,7 +444,15 @@ object GamepadBridge {
     private var cursorX = 400f
     private var cursorY = 300f
     private var cursorInitialized = false
+    private var cursorUsingRealSurface = false
     private var cursorVisible = false
+
+    private data class ViewportBounds(
+        val minX: Float,
+        val minY: Float,
+        val maxX: Float,
+        val maxY: Float
+    )
 
     private val stickTickRunnable = object : Runnable {
         override fun run() {
@@ -463,20 +471,28 @@ object GamepadBridge {
     fun invalidateCanvasSizeCache() {
         cachedCanvasW = 0
         cachedCanvasH = 0
+        val surf = surfaceProvider?.invoke()
+        if (surf == null || surf.width <= 0 || surf.height <= 0) {
+            cursorInitialized = false
+            cursorUsingRealSurface = false
+        } else if (cursorInitialized) {
+            val bounds = computeGameViewportBounds(surf.width, surf.height)
+            if (!cursorUsingRealSurface) {
+                cursorX = (bounds.minX + bounds.maxX) * 0.5f
+                cursorY = (bounds.minY + bounds.maxY) * 0.5f
+                cursorUsingRealSurface = true
+            } else {
+                cursorX = cursorX.coerceIn(bounds.minX, bounds.maxX)
+                cursorY = cursorY.coerceIn(bounds.minY, bounds.maxY)
+            }
+            if (cursorVisible) {
+                ElfEngineBridge.injectMouseMoveSafe(cursorX, cursorY)
+                notifyCursorUpdated(surf.width, surf.height)
+            }
+        }
     }
 
-    fun queryCanvasSize(forceRefresh: Boolean = false): Pair<Int, Int> {
-        if (!forceRefresh) {
-            val cw = cachedCanvasW
-            val ch = cachedCanvasH
-            if (cw > 0 && ch > 0) return cw to ch
-        }
-        val surf = surfaceProvider?.invoke()
-        if (surf != null && surf.width > 0 && surf.height > 0) {
-            cachedCanvasW = surf.width
-            cachedCanvasH = surf.height
-            return surf.width to surf.height
-        }
+    private fun queryLogicalGameSize(): Pair<Int, Int> {
         val entry = ElfEngineBridge.getActiveGameId()
             .takeIf { it.isNotBlank() }
             ?.let { GameCatalog.findById(it) }
@@ -486,26 +502,63 @@ object GamepadBridge {
         return if (ElfEngineBridge.getActiveEngine() == ElfEngine.AI5WIN) 640 to 480 else 800 to 600
     }
 
-    private fun ensureCursorInitialized(cw: Int, ch: Int) {
-        val maxX = (cw - 1).coerceAtLeast(0).toFloat()
-        val maxY = (ch - 1).coerceAtLeast(0).toFloat()
-        if (!cursorInitialized) {
-            cursorX = cw * 0.5f
-            cursorY = ch * 0.5f
+    private fun computeGameViewportBounds(cw: Int, ch: Int): ViewportBounds {
+        if (cw <= 0 || ch <= 0) return ViewportBounds(0f, 0f, 0f, 0f)
+        val (lw, lh) = queryLogicalGameSize()
+        val scale = minOf(cw.toFloat() / lw.toFloat(), ch.toFloat() / lh.toFloat())
+        val vpW = (lw * scale).coerceIn(1f, cw.toFloat())
+        val vpH = (lh * scale).coerceIn(1f, ch.toFloat())
+        val vpLeft = ((cw.toFloat() - vpW) * 0.5f).coerceAtLeast(0f)
+        val vpTop = ((ch.toFloat() - vpH) * 0.5f).coerceAtLeast(0f)
+        val maxX = (vpLeft + vpW - 1f).coerceIn(vpLeft, (cw - 1).coerceAtLeast(0).toFloat())
+        val maxY = (vpTop + vpH - 1f).coerceIn(vpTop, (ch - 1).coerceAtLeast(0).toFloat())
+        return ViewportBounds(vpLeft, vpTop, maxX, maxY)
+    }
+
+    private fun querySurfaceInfo(forceRefresh: Boolean = false): Triple<Int, Int, Boolean> {
+        if (!forceRefresh) {
+            val cw = cachedCanvasW
+            val ch = cachedCanvasH
+            if (cw > 0 && ch > 0) return Triple(cw, ch, true)
+        }
+        val surf = surfaceProvider?.invoke()
+        if (surf != null && surf.width > 0 && surf.height > 0) {
+            cachedCanvasW = surf.width
+            cachedCanvasH = surf.height
+            return Triple(surf.width, surf.height, true)
+        }
+        val (lw, lh) = queryLogicalGameSize()
+        return Triple(lw, lh, false)
+    }
+
+    fun queryCanvasSize(forceRefresh: Boolean = false): Pair<Int, Int> {
+        val (cw, ch, _) = querySurfaceInfo(forceRefresh)
+        return cw to ch
+    }
+
+    private fun ensureCursorInitialized(cw: Int, ch: Int, isRealSurface: Boolean) {
+        val bounds = computeGameViewportBounds(cw, ch)
+        if (!cursorInitialized || (!cursorUsingRealSurface && isRealSurface)) {
+            cursorX = (bounds.minX + bounds.maxX) * 0.5f
+            cursorY = (bounds.minY + bounds.maxY) * 0.5f
             cursorInitialized = true
+            cursorUsingRealSurface = isRealSurface
         } else {
-            cursorX = cursorX.coerceIn(0f, maxX)
-            cursorY = cursorY.coerceIn(0f, maxY)
+            cursorX = cursorX.coerceIn(bounds.minX, bounds.maxX)
+            cursorY = cursorY.coerceIn(bounds.minY, bounds.maxY)
         }
     }
 
     fun getCurrentPointerOrCenter(): Pair<Int, Int> {
-        val (cw, ch) = queryCanvasSize()
+        val (cw, ch, isReal) = querySurfaceInfo()
+        val bounds = computeGameViewportBounds(cw, ch)
         return if (cursorVisible && cursorInitialized) {
-            cursorX.toInt().coerceIn(0, (cw - 1).coerceAtLeast(0)) to
-                cursorY.toInt().coerceIn(0, (ch - 1).coerceAtLeast(0))
+            ensureCursorInitialized(cw, ch, isReal)
+            cursorX.toInt().coerceIn(bounds.minX.toInt(), bounds.maxX.toInt()) to
+                cursorY.toInt().coerceIn(bounds.minY.toInt(), bounds.maxY.toInt())
         } else {
-            (cw / 2) to (ch / 2)
+            ((bounds.minX + bounds.maxX) * 0.5f).toInt() to
+                ((bounds.minY + bounds.maxY) * 0.5f).toInt()
         }
     }
 
@@ -521,13 +574,24 @@ object GamepadBridge {
         }
     }
 
-    fun setCtrlSkipLatched(latched: Boolean) {
+    fun isCtrlSkipLatched(): Boolean = ctrlLatched
+
+    private fun notifyCtrlToggleChanged(latched: Boolean) {
+        val cb = onCtrlToggleChanged ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cb.invoke(latched)
+        } else {
+            mainHandler.post { onCtrlToggleChanged?.invoke(latched) }
+        }
+    }
+
+    fun setCtrlSkipLatched(latched: Boolean, notifyNative: Boolean = true) {
         val changed = ctrlLatched != latched
         ctrlLatched = latched
-        if (changed) {
+        if (changed && notifyNative) {
             ElfEngineBridge.toggleSkipSafe()
         }
-        mainHandler.post { onCtrlToggleChanged?.invoke(latched) }
+        notifyCtrlToggleChanged(latched)
     }
 
     fun nativeSetGamepadConfigJson(json: String) {
@@ -682,16 +746,16 @@ object GamepadBridge {
     }
 
     private fun stepMouseCursor(sx: Float, sy: Float, dtSec: Float) {
-        val (cw, ch) = queryCanvasSize()
-        ensureCursorInitialized(cw, ch)
+        val (cw, ch, isReal) = querySurfaceInfo()
+        ensureCursorInitialized(cw, ch, isReal)
+        val bounds = computeGameViewportBounds(cw, ch)
+        val vpW = (bounds.maxX - bounds.minX).coerceAtLeast(1f)
         val speedPct = activeProfile.physical.cursorSpeedPct
             .coerceIn(CURSOR_SPEED_PCT_MIN, CURSOR_SPEED_PCT_MAX) / 100f
-        val pxPerSec = cw.toFloat() * 0.65f * speedPct
+        val pxPerSec = vpW * 0.65f * speedPct
         val step = pxPerSec * dtSec
-        val maxX = (cw - 1).coerceAtLeast(0).toFloat()
-        val maxY = (ch - 1).coerceAtLeast(0).toFloat()
-        cursorX = (cursorX + sx * step).coerceIn(0f, maxX)
-        cursorY = (cursorY + sy * step).coerceIn(0f, maxY)
+        cursorX = (cursorX + sx * step).coerceIn(bounds.minX, bounds.maxX)
+        cursorY = (cursorY + sy * step).coerceIn(bounds.minY, bounds.maxY)
         cursorVisible = true
         ElfEngineBridge.injectMouseMoveSafe(cursorX, cursorY)
         notifyCursorUpdated(cw, ch)
@@ -1008,8 +1072,8 @@ object GamepadBridge {
     }
 
     private fun setMouseBtnHeldBySource(sourceKey: String, btn: Int, pressed: Boolean) {
-        val (cw, ch) = queryCanvasSize()
-        ensureCursorInitialized(cw, ch)
+        val (cw, ch, isReal) = querySurfaceInfo()
+        ensureCursorInitialized(cw, ch, isReal)
         val cx = cursorX.toInt()
         val cy = cursorY.toInt()
         if (pressed) {
@@ -1039,8 +1103,8 @@ object GamepadBridge {
                 val r = Runnable {
                     pendingMouseRelease.remove(btn)
                     if (mouseBtnHoldSources[btn].isNullOrEmpty() && heldMouseButtons.remove(btn)) {
-                        val (rw, rh) = queryCanvasSize()
-                        ensureCursorInitialized(rw, rh)
+                        val (rw, rh, rIsReal) = querySurfaceInfo()
+                        ensureCursorInitialized(rw, rh, rIsReal)
                         ElfEngineBridge.injectMouseButtonSafe(btn, false, cursorX, cursorY)
                     }
                 }
@@ -1154,8 +1218,8 @@ object GamepadBridge {
         for (vk in heldVks.toList()) {
             ElfEngineBridge.sendVkSafe(vk, false)
         }
-        val (cw, ch) = queryCanvasSize()
-        ensureCursorInitialized(cw, ch)
+        val (cw, ch, isReal) = querySurfaceInfo()
+        ensureCursorInitialized(cw, ch, isReal)
         for (btn in heldMouseButtons.toList()) {
             ElfEngineBridge.injectMouseButtonSafe(btn, false, cursorX, cursorY)
         }
@@ -1175,7 +1239,7 @@ object GamepadBridge {
         if (wasCtrlLatched) ElfEngineBridge.toggleSkipSafe()
         clearLocalVirtualInputState()
         if (wasCtrlLatched) {
-            mainHandler.post { onCtrlToggleChanged?.invoke(false) }
+            notifyCtrlToggleChanged(false)
         }
         if (wasCursorVisible) {
             notifyCursorUpdated(cw, ch)
@@ -1418,10 +1482,12 @@ object GamepadBridge {
     }
 
     fun nativeResetGamepadCursor(visible: Boolean) {
-        val (cw, ch) = queryCanvasSize(forceRefresh = true)
-        cursorX = cw * 0.5f
-        cursorY = ch * 0.5f
+        val (cw, ch, isReal) = querySurfaceInfo(forceRefresh = true)
+        val bounds = computeGameViewportBounds(cw, ch)
+        cursorX = (bounds.minX + bounds.maxX) * 0.5f
+        cursorY = (bounds.minY + bounds.maxY) * 0.5f
         cursorInitialized = true
+        cursorUsingRealSurface = isReal
         cursorVisible = visible
         if (visible) {
             ElfEngineBridge.injectMouseMoveSafe(cursorX, cursorY)
@@ -1578,6 +1644,32 @@ object GamepadBridge {
     fun clearPerGameOverride(context: Context, profileKey: String?) {
         val key = normalizeGameProfileKey(profileKey) ?: return
         disablePerGameOverrideFile(context, key)
+    }
+
+    fun migratePerGameProfile(context: Context, fromKey: String?, toKey: String?): Boolean {
+        val oldNorm = normalizeGameProfileKey(fromKey) ?: return false
+        val newNorm = normalizeGameProfileKey(toKey) ?: return false
+        if (oldNorm == newNorm) return true
+        synchronized(profileIoLock) {
+            val dst = gameProfileFile(context, newNorm)
+            if (dst.isFile) return true
+            val directSrc = gameProfileFile(context, oldNorm)
+            val legacySrc = legacyGameProfileKey(oldNorm)?.let { gameProfileFile(context, it) }
+            val src = when {
+                directSrc.isFile -> directSrc
+                legacySrc?.isFile == true -> legacySrc
+                else -> return true
+            }
+            dst.parentFile?.mkdirs()
+            if (src.renameTo(dst)) return true
+            return try {
+                src.copyTo(dst, overwrite = false)
+                src.delete()
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
     }
 
     fun syncProfileToNative(profile: GamepadProfile) {

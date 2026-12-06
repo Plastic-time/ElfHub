@@ -108,6 +108,7 @@ static int char_select_handle_input(void)
 		return 0;
 	}
 
+	bool activated = input_down(INPUT_ACTIVATE);
 	SDL_Point mouse;
 	cursor_get_pos((unsigned*)&mouse.x, (unsigned*)&mouse.y);
 
@@ -123,7 +124,7 @@ static int char_select_handle_input(void)
 					blit_unhover(&characters[char_hovered]);
 				char_hovered = i;
 			}
-			if (input_down(INPUT_ACTIVATE)) {
+			if (activated) {
 				input_wait_until_up(INPUT_ACTIVATE);
 				return i + 1;
 			}
@@ -356,6 +357,7 @@ static int scene_select_handle_input(struct scene *scenes, bool scene_enabled[20
 		return 0;
 	}
 
+	bool activated = input_down(INPUT_ACTIVATE);
 	SDL_Point mouse;
 	cursor_get_pos((unsigned*)&mouse.x, (unsigned*)&mouse.y);
 
@@ -371,7 +373,7 @@ static int scene_select_handle_input(struct scene *scenes, bool scene_enabled[20
 					blit_thumbnail(scene_hovered);
 				scene_hovered = i;
 			}
-			if (input_down(INPUT_ACTIVATE)) {
+			if (activated) {
 				input_wait_until_up(INPUT_ACTIVATE);
 				return i + 1;
 			}

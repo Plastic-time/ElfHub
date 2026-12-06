@@ -20,6 +20,8 @@ object ElfEngineBridge {
 
     private val mouseButtonLock = Any()
     private var heldMouseButtonsMask: Int = 0
+    private var lastMouseX: Float = 0f
+    private var lastMouseY: Float = 0f
 
     fun setActiveEngine(engine: ElfEngine) {
         activeEngine = engine
@@ -43,14 +45,23 @@ object ElfEngineBridge {
     fun isEngineReady(): Boolean = engineReady
 
     fun resetMouseButtons(notifyNative: Boolean = false) {
-        val hadHeld = synchronized(mouseButtonLock) {
-            val prev = heldMouseButtonsMask
+        val prevMask: Int
+        val releaseX: Float
+        val releaseY: Float
+        synchronized(mouseButtonLock) {
+            prevMask = heldMouseButtonsMask
             heldMouseButtonsMask = 0
-            prev != 0
+            releaseX = lastMouseX
+            releaseY = lastMouseY
         }
-        if (notifyNative && hadHeld && engineReady) {
-            runCatching {
-                SDLActivity.onNativeMouse(0, MotionEvent.ACTION_UP, 0f, 0f, false)
+        if (notifyNative && prevMask != 0 && engineReady) {
+            var remainingMask = prevMask
+            while (remainingMask != 0) {
+                val lowestBit = remainingMask and -remainingMask
+                remainingMask = remainingMask and lowestBit.inv()
+                runCatching {
+                    SDLActivity.onNativeMouse(remainingMask, MotionEvent.ACTION_UP, releaseX, releaseY, false)
+                }
             }
         }
     }
@@ -222,7 +233,11 @@ object ElfEngineBridge {
 
     fun injectMouseMoveSafe(surfaceX: Float, surfaceY: Float) {
         if (!engineReady) return
-        val stateMask = synchronized(mouseButtonLock) { heldMouseButtonsMask }
+        val stateMask = synchronized(mouseButtonLock) {
+            lastMouseX = surfaceX
+            lastMouseY = surfaceY
+            heldMouseButtonsMask
+        }
         runCatching {
             SDLActivity.onNativeMouse(stateMask, MotionEvent.ACTION_MOVE, surfaceX, surfaceY, false)
         }
@@ -236,6 +251,8 @@ object ElfEngineBridge {
             else -> MotionEvent.BUTTON_PRIMARY
         }
         val stateMask = synchronized(mouseButtonLock) {
+            lastMouseX = surfaceX
+            lastMouseY = surfaceY
             heldMouseButtonsMask = if (down) {
                 heldMouseButtonsMask or androidButton
             } else {

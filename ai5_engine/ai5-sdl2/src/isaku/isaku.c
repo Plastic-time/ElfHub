@@ -32,7 +32,9 @@
 #include "game.h"
 #include "gfx_private.h"
 #include "input.h"
+#ifndef __ANDROID__
 #include "popup_menu.h"
+#endif
 #include "savedata.h"
 #include "sys.h"
 #include "vm_private.h"
@@ -54,6 +56,9 @@ _Static_assert(HEAP_OFF == 0xa48);
 
 static bool overlay_on = false;
 static struct cg *bad_end_cg[13] = {0};
+static uint32_t cursor_uk = 0;
+static int gfx_frame = 0;
+static vm_timer_t gfx_timer = 0;
 
 static void isaku_mem_restore(void)
 {
@@ -82,6 +87,9 @@ static void isaku_mem_init(void)
 		}
 	}
 	overlay_on = false;
+	cursor_uk = 0;
+	gfx_frame = 0;
+	gfx_timer = 0;
 
 	// set up pointer table for memory access
 	memory_ptr.mes_name = memory_raw;
@@ -132,17 +140,16 @@ static unsigned cursor_no(unsigned n)
 
 static void isaku_cursor(struct param_list *params)
 {
-	static uint32_t uk = 0;
 	switch (vm_expr_param(params, 0)) {
 	case 0: cursor_show(); break;
 	case 1: cursor_hide(); break;
 	case 2: sys_cursor_save_pos(params); break;
 	case 3: cursor_set_pos(vm_expr_param(params, 1), vm_expr_param(params, 2)); break;
 	case 4: cursor_load(cursor_no(vm_expr_param(params, 1)), 2, NULL); break;
-	case 5: uk = 0; break;
+	case 5: cursor_uk = 0; break;
 	case 6: mem_set_var16(18, 0); break;
-	case 7: mem_set_var32(18, uk); break;
-	case 8: uk = vm_expr_param(params, 1); break;
+	case 7: mem_set_var32(18, cursor_uk); break;
+	case 8: cursor_uk = vm_expr_param(params, 1); break;
 	default: WARNING("System.Cursor.function[%u] not implemented",
 				 params->params[0].val); break;
 	}
@@ -154,23 +161,48 @@ static unsigned vm_anim_param(struct param_list *params, unsigned i)
 	unsigned b = vm_expr_param(params, i+1);
 	if (a >= ANIM_MAX_STREAMS / 10 || b >= 10) {
 		WARNING("Invalid animation stream index: %u:%u", a, b);
-		return 0;
+		return ANIM_MAX_STREAMS;
 	}
 	return a * 10 + b;
 }
 
 static void isaku_anim(struct param_list *params)
 {
+	unsigned s;
 	switch (vm_expr_param(params, 0)) {
-	case 0: anim_init_stream(vm_anim_param(params, 1), vm_anim_param(params, 1)); break;
-	case 1: anim_start(vm_anim_param(params, 1)); break;
-	case 2: anim_stop(vm_anim_param(params, 1)); break;
-	case 3: anim_halt(vm_anim_param(params, 1)); break;
-	case 4: anim_wait(vm_anim_param(params, 1)); break;
+	case 0:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_init_stream(s, s);
+		break;
+	case 1:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_start(s);
+		break;
+	case 2:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_stop(s);
+		break;
+	case 3:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_halt(s);
+		break;
+	case 4:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_wait(s);
+		break;
 	case 5: anim_stop_all(); break;
 	case 6: anim_halt_all(); break;
 	case 7: anim_reset_all(); break;
-	case 8: anim_exec_copy_call(vm_anim_param(params, 1)); break;
+	case 8:
+		s = vm_anim_param(params, 1);
+		if (s < ANIM_MAX_STREAMS)
+			anim_exec_copy_call(s);
+		break;
 	default: WARNING("System.Anim.function[%u] not implemented",
 				 params->params[0].val); break;
 	}
@@ -336,24 +368,22 @@ static void isaku_graphics_crossfade(struct param_list *params)
 
 static void isaku_graphics(struct param_list *params)
 {
-	static int frame = 0;
-	static vm_timer_t timer = 0;
 	switch (vm_expr_param(params, 0)) {
 	case 0:
 		sys_graphics_copy(params);
 		if (vm_expr_param(params, 2) == vm_expr_param(params, 4)) {
-			if (!frame) {
-				vm_timer_tick(&timer, 4);
+			if (!gfx_frame) {
+				vm_timer_tick(&gfx_timer, 4);
 			}
-			frame = (frame + 1) % 4;
+			gfx_frame = (gfx_frame + 1) % 4;
 		}
 		break;
 	case 1:
 		sys_graphics_copy_masked(params);
 		if (vm_expr_param(params, 2) == vm_expr_param(params, 4)) {
-			if (!frame)
-				vm_timer_tick(&timer, 4);
-			frame = (frame + 1) % 4;
+			if (!gfx_frame)
+				vm_timer_tick(&gfx_timer, 4);
+			gfx_frame = (gfx_frame + 1) % 4;
 		}
 		break;
 	case 2: sys_graphics_fill_bg(params); break;
@@ -848,6 +878,7 @@ static void util_credits_scroll(struct param_list *params)
 	SDL_CALL(SDL_SetColorKey, src, SDL_FALSE, 0);
 }
 
+#ifndef __ANDROID__
 static void item_window_clicked(void *_)
 {
 	isaku_item_window_toggle();
@@ -962,12 +993,14 @@ static void open_context_menu(void)
 
 	popup_menu_free(m);
 }
+#endif
 
 static bool isaku_handle_event(SDL_Event *e)
 {
 	if (isaku_item_window_is_open() && isaku_item_window_event(e))
 		return true;
 
+#ifndef __ANDROID__
 	switch (e->type) {
 	case SDL_MOUSEBUTTONDOWN:
 		if (e->button.windowID == gfx.window_id && e->button.button == SDL_BUTTON_RIGHT)
@@ -980,6 +1013,7 @@ static bool isaku_handle_event(SDL_Event *e)
 		}
 		break;
 	}
+#endif
 	return false;
 }
 
@@ -1011,6 +1045,19 @@ static void isaku_draw_text(const char *text)
 
 static void isaku_init(void)
 {
+	isaku_item_window_reset();
+	save_menu.enabled = false;
+	save_menu.requested = false;
+	load_menu.enabled = false;
+	load_menu.requested = false;
+	message_clear_enabled = false;
+	message_cleared = false;
+	isaku_builtin_se_enabled = false;
+	memset(bgm_name, 0, sizeof(bgm_name));
+	cursor_uk = 0;
+	gfx_frame = 0;
+	gfx_timer = 0;
+
 	audio_set_volume(AUDIO_CH_BGM, -1500);
 	audio_set_volume(AUDIO_CH_SE0, -1500);
 	audio_set_volume(AUDIO_CH_VOICE0, -500);
@@ -1018,6 +1065,18 @@ static void isaku_init(void)
 	map_controller_button_implicitly(SDL_CONTROLLER_BUTTON_START, INPUT_L);
 	if (config.controller.ui)
 		isaku_item_window_use_overlay();
+}
+
+static void isaku_fini(void)
+{
+	for (int i = 0; i < 13; i++) {
+		if (bad_end_cg[i]) {
+			cg_free(bad_end_cg[i]);
+			bad_end_cg[i] = NULL;
+		}
+	}
+	overlay_on = false;
+	isaku_item_window_reset();
 }
 
 static void isaku_update(void)
@@ -1085,6 +1144,7 @@ struct game game_isaku = {
 	.draw_text_zen = isaku_draw_text,
 	.draw_text_han = isaku_draw_text,
 	.init = isaku_init,
+	.fini = isaku_fini,
 	.update = isaku_update,
 	.vm = VM_AI5,
 	.expr_op = { DEFAULT_EXPR_OP },

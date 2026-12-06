@@ -37,5 +37,6 @@ void isaku_item_window_enable(void);
 void isaku_item_window_disable(void);
 void isaku_item_window_get_mouse_state(bool *lmb_down, bool *rmb_down);
 void isaku_item_window_update(void);
+void isaku_item_window_reset(void);
 
 #endif // ISAKU_H

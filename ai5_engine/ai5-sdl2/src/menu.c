@@ -140,7 +140,8 @@ void menu_exec(void)
 	vm_call_procedure(38);
 	texthook_set_buffered(true);
 	while (true) {
-		if (vm_flag_is_on(FLAG_MENU_RETURN) || vm_flag_is_on(FLAG_RETURN))
+		if (vm_flag_is_on(FLAG_MENU_RETURN) || vm_flag_is_on(FLAG_RETURN)
+				|| vm_restart_requested())
 			break;
 		// update menu
 		vm_call_procedure(39);

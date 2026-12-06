@@ -142,10 +142,24 @@ static void yuno_anim(struct param_list *params)
 
 static void yuno_savedata_load_jewel_save(const char *save_name)
 {
+	if (!savedata_exists(save_name)) {
+		WARNING("Jewel save \"%s\" does not exist; ignoring load",
+				save_name ? save_name : "");
+		return;
+	}
 	uint8_t buf[MEMORY_MEM16_MAX_SIZE] = {0};
+	if (!savedata_read(save_name, buf, 0, VAR4_OFF + VAR4_SIZE)) {
+		WARNING("Failed to read jewel save \"%s\"; ignoring load", save_name);
+		return;
+	}
+	buf[MES_NAME_SIZE - 1] = '\0';
+	if (buf[0] == '\0' || !asset_mes_exists((const char *)buf)) {
+		WARNING("Jewel save \"%s\" has invalid MES name \"%s\"; ignoring load",
+				save_name, (const char *)buf);
+		return;
+	}
 	uint8_t *load_var4 = buf + VAR4_OFF;
 	uint8_t *cur_var4 = mem_var4();
-	savedata_read(save_name, buf, 0, VAR4_OFF + VAR4_SIZE);
 	memcpy(memory_raw, buf, MES_NAME_SIZE);
 	memory_raw[MES_NAME_SIZE - 1] = '\0';
 	cur_var4[18] = load_var4[18];
@@ -167,7 +181,13 @@ static void yuno_savedata_save_jewel_save(const char *save_name)
 	uint8_t buf[MEMORY_MEM16_MAX_SIZE] = {0};
 	uint8_t *out_var4 = buf + VAR4_OFF;
 	uint8_t *cur_var4 = mem_var4();
-	savedata_read(save_name, buf, 0, VAR4_OFF + VAR4_SIZE);
+	bool existed = savedata_exists(save_name);
+	if (!savedata_read(save_name, buf, 0, VAR4_OFF + VAR4_SIZE)) {
+		if (existed) {
+			WARNING("Failed to read existing jewel save \"%s\"; aborting write", save_name);
+			return;
+		}
+	}
 	memcpy(buf, stashed_mes_name, MES_NAME_SIZE);
 	for (int i = 50; i < 90; i++) {
 		out_var4[i] = cur_var4[i];
@@ -1054,6 +1074,18 @@ static void yuno_init(void)
 	asset_effect_is_bgm = false;
 }
 
+static void yuno_fini(void)
+{
+	free(saved_cg_name);
+	saved_cg_name = NULL;
+	free(saved_data_name);
+	saved_data_name = NULL;
+	memset(stashed_mes_name, 0, sizeof(stashed_mes_name));
+	memset(saved_anim_running, 0, sizeof(saved_anim_running));
+	reflector_initialized = false;
+	reflector_frames_ready = false;
+}
+
 struct game game_yuno = {
 	.id = GAME_YUNO,
 	.surface_sizes = {
@@ -1068,6 +1100,7 @@ struct game game_yuno = {
 	.var4_size = VAR4_SIZE,
 	.mem16_size = MEM16_SIZE,
 	.init = yuno_init,
+	.fini = yuno_fini,
 	.update = yuno_update,
 	.mem_init = yuno_mem_init,
 	.mem_restore = yuno_mem_restore,

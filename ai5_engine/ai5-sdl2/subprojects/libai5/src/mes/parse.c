@@ -93,6 +93,7 @@ static struct mes_expression *_mes_parse_expression(struct buffer *mes)
 			switch (ai5_target_game) {
 			case GAME_DOUKYUUSEI:
 			case GAME_DOUKYUUSEI2:
+			case GAME_DOUKYUUSEI2_DL:
 			case GAME_KAKYUUSEI:
 				expr->sub_a = xcalloc(1, sizeof(struct mes_expression));
 				expr->sub_a->op = MES_EXPR_IMM16;
@@ -286,7 +287,7 @@ bool mes_char_is_hankaku(uint8_t b)
 	enum ai5_encoding enc = ai5_encoding_effective();
 	if (enc == AI5_ENC_CP936 || enc == AI5_ENC_UTF8)
 		return b < 0x80;
-	return !in_range(b, 0x81, 0x9f) && !in_range(b, 0xe0, 0xef);
+	return !in_range(b, 0x81, 0x9f) && !in_range(b, 0xe0, 0xef) && !in_range(b, 0xfa, 0xfc);
 }
 
 bool mes_char_is_zenkaku(uint8_t b)
@@ -586,11 +587,11 @@ bool mes_parse_statements(uint8_t *data, size_t data_size, mes_statement_list *s
 		// address table
 		if (data_size < 4)
 			return false;
-		uint32_t table_size = 4 + le_get32(data, 0) * 4;
+		uint64_t table_size = 4ULL + (uint64_t)le_get32(data, 0) * 4ULL;
 		if (data_size < table_size)
 			return false;
-		data += table_size;
-		data_size -= table_size;
+		data += (size_t)table_size;
+		data_size -= (size_t)table_size;
 	}
 
 	struct buffer mes;

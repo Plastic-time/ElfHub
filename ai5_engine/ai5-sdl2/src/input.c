@@ -415,6 +415,15 @@ void handle_events(void)
 			gfx_screen_dirty();
 			continue;
 		}
+		if (e.type == SDL_FINGERUP && e.tfinger.pressure < 0.0f) {
+			/* Cancelled touch (Android ACTION_CANCEL): clear touch state without firing click */
+			key_down[INPUT_ACTIVATE] = false;
+			key_down_timestamp[INPUT_ACTIVATE] = 0;
+			key_down[INPUT_CANCEL] = false;
+			key_down_timestamp[INPUT_CANCEL] = 0;
+			touch_two_finger = false;
+			continue;
+		}
 		if (game->handle_event && game->handle_event(&e))
 			continue;
 		switch (e.type) {

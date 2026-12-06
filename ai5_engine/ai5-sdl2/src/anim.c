@@ -567,8 +567,10 @@ static bool anim_stream_execute(struct anim_stream *anim)
 			}
 			uint16_t addr = le_get16(anim->bytecode, anim->ip);
 			STREAM_LOG("LOAD_PALETTE %u;", addr);
-			if (mem_ptr_valid(anim->file_data + addr, 1))
+			if (mem_ptr_valid(anim->file_data + addr, 708))
 				anim_load_palette(anim->file_data + addr);
+			else
+				WARNING("Animation palette offset out of bounds: 0x%x", addr);
 			anim->ip += 2;
 		} else {
 			return anim_stream_draw(anim, op);

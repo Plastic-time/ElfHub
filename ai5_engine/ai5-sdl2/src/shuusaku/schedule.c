@@ -346,6 +346,8 @@ void schedule_window_draw(void)
 	}
 }
 
+static struct sched_cam_event *clicked_cam_event = NULL;
+
 static void schedule_window_destroy_handles(void)
 {
 	if (schedule.texture)
@@ -362,12 +364,28 @@ static void schedule_window_destroy_handles(void)
 		SDL_FreeSurface(schedule.saved);
 }
 
+void shuusaku_schedule_fini(void)
+{
+	schedule_window_destroy_handles();
+	memset(&schedule, 0, sizeof(schedule));
+	schedule.current_t = -1;
+	schedule.plan_t = -1;
+	shuusaku_running_cam_event = false;
+	clicked_cam_event = NULL;
+	for (int loc = 0; loc < NR_LOC; loc++) {
+		free(away_events[loc]);
+		away_events[loc] = NULL;
+	}
+}
+
 void schedule_window_init(void)
 {
 	schedule_window_destroy_handles();
 	memset(&schedule, 0, sizeof(schedule));
 	schedule.current_t = -1;
 	schedule.plan_t = -1;
+	shuusaku_running_cam_event = false;
+	clicked_cam_event = NULL;
 	shuusaku_init_away_events(away_events);
 #ifdef __ANDROID__
 	/* Android SDL2 does not support multiple SDL_Windows; keep schedule subwindow disabled. */
@@ -717,8 +735,6 @@ static void run_cam_event(struct sched_cam_event *ev)
 	game->flags[FLAG_ANIM_ENABLE] = FLAG_ALWAYS_ON;
 	shuusaku_running_cam_event = false;
 }
-
-static struct sched_cam_event *clicked_cam_event = NULL;
 
 static void schedule_mouse_down(int x, int y)
 {

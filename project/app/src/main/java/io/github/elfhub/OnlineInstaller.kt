@@ -75,9 +75,13 @@ object OnlineInstaller {
     const val CDN_ROOT = "https://elf.000.moe"
     private const val USER_AGENT = "ElfHub/1.1 (Android)"
     private const val STAGING_MARKER = ".staging_elfhub_v1"
+    private const val STAGING_RESUMABLE_MARKER = ".resumable"
+    private const val STAGING_CANCELLED_MARKER = ".cancelled"
+    private const val MAX_REDIRECTS = 6
     private const val CATALOG_TTL_MS = 5L * 60L * 1000L
     private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
     private val SAFE_GAME_ID_REGEX = Regex("^[a-z0-9_-]+$")
+    private val activeStagingPaths = ConcurrentHashMap.newKeySet<String>()
 
     /** Seed map so known uploaded games show up immediately before catalog.json finishes fetching. */
     val DEFAULT_ONLINE_GAMES: Map<String, Long> = mapOf(
@@ -435,10 +439,78 @@ object OnlineInstaller {
         gamesDir.mkdirs()
         val gamesCanonPrefix = gamesDir.canonicalPath + File.separator
 
-        val staging = File(gamesDir, ".staging_$cleanGameId")
-        if (!staging.canonicalPath.startsWith(gamesCanonPrefix)) {
-            throw IOException("Unsafe staging directory: ${staging.path}")
+        val staging = acquireSessionStagingDir(gamesDir, gamesCanonPrefix, cleanGameId)
+        val stagingCanonPath = staging.canonicalPath
+        try {
+            return installGameInStaging(
+                context = context,
+                cleanGameId = cleanGameId,
+                cdnBase = cdnBase,
+                gamesDir = gamesDir,
+                gamesCanonPrefix = gamesCanonPrefix,
+                staging = staging,
+                baseFiles = baseFiles,
+                baseTotalBytes = baseTotalBytes,
+                paused = paused,
+                cancelled = cancelled,
+                onProgress = onProgress
+            )
+        } finally {
+            activeStagingPaths.remove(stagingCanonPath)
         }
+    }
+
+    private fun acquireSessionStagingDir(gamesDir: File, gamesCanonPrefix: String, cleanGameId: String): File {
+        val sessionStaging = File(gamesDir, ".staging_${cleanGameId}_${System.nanoTime()}")
+        if (!sessionStaging.canonicalPath.startsWith(gamesCanonPrefix)) {
+            throw IOException("Unsafe staging directory: ${sessionStaging.path}")
+        }
+        val prefix = ".staging_${cleanGameId}_"
+        val legacyName = ".staging_$cleanGameId"
+        val resumableCandidate = gamesDir.listFiles()
+            ?.filter { d ->
+                d.isDirectory &&
+                    (d.name == legacyName || d.name.startsWith(prefix)) &&
+                    runCatching { d.canonicalPath }.getOrNull()?.let { it !in activeStagingPaths } == true &&
+                    !File(d, STAGING_CANCELLED_MARKER).exists() &&
+                    (File(d, STAGING_RESUMABLE_MARKER).isFile ||
+                        (d.name == legacyName && File(d, STAGING_MARKER).isFile))
+            }
+            ?.maxByOrNull { it.lastModified() }
+        if (resumableCandidate != null) {
+            val candPath = runCatching { resumableCandidate.canonicalPath }.getOrNull()
+            if (candPath != null && activeStagingPaths.add(candPath)) {
+                try {
+                    if (resumableCandidate.renameTo(sessionStaging)) {
+                        File(sessionStaging, STAGING_RESUMABLE_MARKER).delete()
+                    }
+                } finally {
+                    activeStagingPaths.remove(candPath)
+                }
+            }
+        }
+        activeStagingPaths.add(sessionStaging.canonicalPath)
+        return sessionStaging
+    }
+
+    private fun installGameInStaging(
+        context: Context,
+        cleanGameId: String,
+        cdnBase: String,
+        gamesDir: File,
+        gamesCanonPrefix: String,
+        staging: File,
+        baseFiles: List<OnlineManifestEntry>,
+        baseTotalBytes: Long,
+        paused: AtomicBoolean,
+        cancelled: AtomicBoolean,
+        onProgress: (OnlineInstallProgress) -> Unit
+    ): File {
+        fun checkAbort() {
+            if (cancelled.get()) throw InstallCancelledException()
+            if (paused.get()) throw InstallPausedException()
+        }
+
         val existingStagedBytes = if (staging.isDirectory) {
             staging.walkTopDown().filter { it.isFile }.sumOf { it.length() }
         } else 0L
@@ -446,8 +518,11 @@ object OnlineInstaller {
         val stat = StatFs(gamesDir.absolutePath)
         // Account for 2 * zipBytes for extract=true entries (downloaded archive + extracted payload).
         val extractZipBytes = baseFiles.filter { it.extract }.sumOf { it.size.coerceAtLeast(0L) }
-        val requiredTotal = baseTotalBytes + extractZipBytes
-        val needed = (requiredTotal - existingStagedBytes).coerceAtLeast(0L) + 128L * 1024L * 1024L
+        val requiredTotal = ArchiveExtractor.saturatingAddBytes(baseTotalBytes, extractZipBytes)
+        val needed = ArchiveExtractor.saturatingAddBytes(
+            (requiredTotal - existingStagedBytes).coerceAtLeast(0L),
+            128L * 1024L * 1024L
+        )
         if (stat.availableBytes < needed) {
             val lctx = AppSettings.wrapThemeContext(context)
             throw IOException(
@@ -511,6 +586,8 @@ object OnlineInstaller {
         val stopWorkers = AtomicBoolean(false)
         val activeConnections = Collections.synchronizedSet(HashSet<HttpURLConnection>())
         val abortDispatched = AtomicBoolean(false)
+        val runningWorkers = AtomicInteger(0)
+        val cleanupOnWorkerExit = AtomicBoolean(false)
 
         fun triggerImmediateAbort() {
             if (abortDispatched.compareAndSet(false, true)) {
@@ -523,10 +600,25 @@ object OnlineInstaller {
             }
         }
 
+        fun scheduleCancelledCleanup() {
+            runCatching { File(staging, STAGING_CANCELLED_MARKER).writeText("cancelled\n") }
+            cleanupOnWorkerExit.set(true)
+            if (runningWorkers.get() == 0) {
+                runCatching { staging.deleteRecursively() }
+            }
+        }
+
+        fun markStagingResumable() {
+            if (!cancelled.get() && staging.isDirectory) {
+                runCatching { File(staging, STAGING_RESUMABLE_MARKER).writeText("resumable\n") }
+            }
+        }
+
         // Phase 1: Download & SHA-256 verify all entries concurrently.
         try {
             val futures = baseFiles.mapIndexed { entryIdx, entry ->
                 pool.submit {
+                    runningWorkers.incrementAndGet()
                     try {
                         if (stopWorkers.get()) return@submit
                         checkAbort()
@@ -553,6 +645,10 @@ object OnlineInstaller {
                     } catch (t: Throwable) {
                         failure.compareAndSet(null, t)
                         stopWorkers.set(true)
+                    } finally {
+                        if (runningWorkers.decrementAndGet() == 0 && cleanupOnWorkerExit.get()) {
+                            runCatching { staging.deleteRecursively() }
+                        }
                     }
                 }
             }
@@ -585,20 +681,23 @@ object OnlineInstaller {
         }
 
         if (cancelled.get()) {
-            staging.deleteRecursively()
+            scheduleCancelledCleanup()
             throw InstallCancelledException()
         }
         if (paused.get()) {
+            markStagingResumable()
             throw InstallPausedException()
         }
         failure.get()?.let { err ->
             if (err is InstallCancelledException) {
-                staging.deleteRecursively()
+                scheduleCancelledCleanup()
                 throw err
             }
             if (err is InstallPausedException) {
+                markStagingResumable()
                 throw err
             }
+            markStagingResumable()
             throw (err as? Exception) ?: IOException(err.message ?: "Download error", err)
         }
 
@@ -622,13 +721,21 @@ object OnlineInstaller {
             }
             checkAbort()
         } catch (e: InstallCancelledException) {
-            staging.deleteRecursively()
+            scheduleCancelledCleanup()
             throw e
+        } catch (e: InstallPausedException) {
+            markStagingResumable()
+            throw e
+        } catch (t: Throwable) {
+            markStagingResumable()
+            throw t
         }
 
         staging.listFiles()?.forEach { f ->
             if (f.isFile && (
                 f.name == STAGING_MARKER ||
+                f.name == STAGING_RESUMABLE_MARKER ||
+                f.name == STAGING_CANCELLED_MARKER ||
                 (f.name.startsWith(".extracted_") && f.name.endsWith(".ok")) ||
                 (f.name.startsWith(".pending_") && f.name.endsWith(".zip"))
             )) {
@@ -762,12 +869,14 @@ object OnlineInstaller {
 
             var conn: HttpURLConnection? = null
             try {
-                conn = openConnection(url, readTimeoutMs = 30_000)
-                activeConnections?.add(conn)
+                conn = openConnection(
+                    url = url,
+                    readTimeoutMs = 30_000,
+                    rangeHeader = if (existing > 0L) "bytes=$existing-" else null,
+                    activeConnections = activeConnections,
+                    checkAbort = checkAbort
+                )
                 checkAbort()
-                if (existing > 0L) {
-                    conn.setRequestProperty("Range", "bytes=$existing-")
-                }
                 val code = conn.responseCode
                 val append: Boolean
                 var written: Long
@@ -887,7 +996,6 @@ object OnlineInstaller {
         }
         if (extractedByNative) return
 
-        val canonRoot = destDir.canonicalPath + File.separator
         val buf = ByteArray(64 * 1024)
         val charsets = listOfNotNull(
             Charsets.UTF_8,
@@ -895,10 +1003,17 @@ object OnlineInstaller {
             runCatching { java.nio.charset.Charset.forName("GBK") }.getOrNull()
         )
         var lastCharsetErr: Exception? = null
-        for (cs in charsets) {
-            val resolver = ArchiveExtractor.CaseInsensitivePathResolver(destDir)
+        val attemptParent = destDir.parentFile?.takeIf { it.isDirectory || it.mkdirs() } ?: destDir
+        for ((csIdx, cs) in charsets.withIndex()) {
+            val attemptDir = File(attemptParent, ".zip_attempt_${csIdx}_${System.nanoTime()}")
+            if (!attemptDir.mkdirs() && !attemptDir.isDirectory) {
+                throw IOException("Cannot create temporary extraction directory")
+            }
+            val attemptCanonRoot = attemptDir.canonicalPath + File.separator
+            val resolver = ArchiveExtractor.CaseInsensitivePathResolver(attemptDir)
             var writtenTotal = 0L
             var lastSpaceCheck = 0L
+            var attemptSucceeded = false
             try {
                 ZipInputStream(BufferedInputStream(FileInputStream(zipFile), 64 * 1024), cs).use { zis ->
                     while (true) {
@@ -915,8 +1030,8 @@ object OnlineInstaller {
                             continue
                         }
                         val cleanRel = cleanSegments.joinToString("/")
-                        val rawCheck = File(destDir, cleanRel)
-                        if (!rawCheck.canonicalPath.startsWith(canonRoot) && rawCheck.canonicalFile != resolver.canonRoot) {
+                        val rawCheck = File(attemptDir, cleanRel)
+                        if (!rawCheck.canonicalPath.startsWith(attemptCanonRoot) && rawCheck.canonicalFile != resolver.canonRoot) {
                             throw IOException("Zip slip detected: ${entry.name}")
                         }
                         if (entry.isDirectory) {
@@ -948,22 +1063,86 @@ object OnlineInstaller {
                         zis.closeEntry()
                     }
                 }
+                val destResolver = ArchiveExtractor.CaseInsensitivePathResolver(destDir)
+                val extractedFiles = attemptDir.walkTopDown().filter { it.isFile }.toList()
+                for (src in extractedFiles) {
+                    checkAbort()
+                    val rel = ArchiveExtractor.sanitizeRelPath(src.relativeTo(attemptDir).path)
+                        ?: throw IOException("Unsafe extracted entry path")
+                    val dst = destResolver.resolveFile(rel, createParentDirs = true)
+                        ?: throw IOException("Path collision during extraction: $rel")
+                    dst.parentFile?.mkdirs()
+                    if (dst.exists()) dst.delete()
+                    if (!src.renameTo(dst)) {
+                        src.copyTo(dst, overwrite = true)
+                        src.delete()
+                    }
+                }
+                attemptSucceeded = true
                 return
             } catch (e: IllegalArgumentException) {
                 lastCharsetErr = e
+            } finally {
+                if (!attemptSucceeded || attemptDir.exists()) {
+                    runCatching { attemptDir.deleteRecursively() }
+                }
             }
         }
         throw lastCharsetErr ?: IOException("Unable to decode ZIP archive entries")
     }
 
-    private fun openConnection(url: String, readTimeoutMs: Int): HttpURLConnection {
-        val conn = (URL(url).openConnection() as HttpURLConnection)
-        conn.instanceFollowRedirects = true
-        conn.connectTimeout = 15_000
-        conn.readTimeout = readTimeoutMs
-        conn.setRequestProperty("User-Agent", USER_AGENT)
-        conn.setRequestProperty("Accept-Encoding", "identity")
-        return conn
+    private fun openConnection(
+        url: String,
+        readTimeoutMs: Int,
+        rangeHeader: String? = null,
+        activeConnections: MutableSet<HttpURLConnection>? = null,
+        checkAbort: (() -> Unit)? = null
+    ): HttpURLConnection {
+        var currentUrl = URL(url)
+        var hops = 0
+        while (hops <= MAX_REDIRECTS) {
+            checkAbort?.invoke()
+            if (!currentUrl.protocol.equals("https", ignoreCase = true)) {
+                throw IOException("Refusing non-HTTPS URL: ${currentUrl.protocol}")
+            }
+            val conn = currentUrl.openConnection() as HttpURLConnection
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 15_000
+            conn.readTimeout = readTimeoutMs
+            conn.setRequestProperty("User-Agent", USER_AGENT)
+            conn.setRequestProperty("Accept-Encoding", "identity")
+            if (!rangeHeader.isNullOrEmpty()) {
+                conn.setRequestProperty("Range", rangeHeader)
+            }
+            activeConnections?.add(conn)
+            try {
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                    code == HttpURLConnection.HTTP_SEE_OTHER ||
+                    code == 307 ||
+                    code == 308
+                ) {
+                    val location = conn.getHeaderField("Location")
+                        ?: throw IOException("Redirect without Location header")
+                    val nextUrl = URL(currentUrl, location)
+                    if (!nextUrl.protocol.equals("https", ignoreCase = true)) {
+                        throw IOException("Refusing HTTP downgrade redirect to ${nextUrl.protocol}")
+                    }
+                    activeConnections?.remove(conn)
+                    runCatching { conn.disconnect() }
+                    currentUrl = nextUrl
+                    hops++
+                    continue
+                }
+                return conn
+            } catch (t: Throwable) {
+                activeConnections?.remove(conn)
+                runCatching { conn.disconnect() }
+                throw t
+            }
+        }
+        throw IOException("Too many redirects for $url")
     }
 
     private fun safeChild(root: File, relPath: String): File {

@@ -144,29 +144,43 @@ object ArchiveExtractor {
         return parts.joinToString("/")
     }
 
+    internal fun saturatingAddBytes(a: Long, b: Long): Long {
+        val ca = a.coerceAtLeast(0L)
+        val cb = b.coerceAtLeast(0L)
+        return if (ca > Long.MAX_VALUE - cb) Long.MAX_VALUE else ca + cb
+    }
+
+    internal fun saturatingMul2Bytes(a: Long): Long {
+        val ca = a.coerceAtLeast(0L)
+        return if (ca > Long.MAX_VALUE / 2L) Long.MAX_VALUE else ca * 2L
+    }
+
     class CaseInsensitivePathResolver(rootDir: File) {
+        private data class IndexedEntry(val file: File, val isDir: Boolean)
+
         val canonRoot: File = rootDir.canonicalFile
         private val canonPrefix: String = canonRoot.path + File.separator
-        private val dirIndex = HashMap<String, MutableMap<String, File>>()
+        private val dirIndex = HashMap<String, MutableMap<String, IndexedEntry>>()
 
-        private fun indexDir(dir: File): MutableMap<String, File> {
+        private fun indexDir(dir: File): MutableMap<String, IndexedEntry> {
             val key = dir.canonicalPath
             return dirIndex.getOrPut(key) {
-                val map = HashMap<String, File>()
+                val map = HashMap<String, IndexedEntry>()
                 if (dir.isDirectory) {
                     dir.listFiles()?.forEach { child ->
                         val low = child.name.lowercase(Locale.ROOT)
+                        val childIsDir = child.isDirectory
                         val prev = map[low]
                         val preferChild = when {
                             prev == null -> true
-                            !prev.isDirectory && child.isDirectory -> true
-                            prev.isDirectory && !child.isDirectory -> false
-                            child.name == low && prev.name != low -> true
-                            prev.name == low && child.name != low -> false
-                            else -> child.name < prev.name
+                            !prev.isDir && childIsDir -> true
+                            prev.isDir && !childIsDir -> false
+                            child.name == low && prev.file.name != low -> true
+                            prev.file.name == low && child.name != low -> false
+                            else -> child.name < prev.file.name
                         }
                         if (preferChild) {
-                            map[low] = child
+                            map[low] = IndexedEntry(child, childIsDir)
                         }
                     }
                 }
@@ -181,15 +195,20 @@ object ArchiveExtractor {
                 val low = seg.lowercase(Locale.ROOT)
                 val match = map[low]
                 cur = when {
-                    match != null && (match.isDirectory || !match.exists()) -> {
-                        if (createDirs && !match.isDirectory) match.mkdirs()
-                        match
+                    match != null && match.isDir -> {
+                        if (match.file.exists() && !match.file.isDirectory) return null
+                        if (createDirs && !match.file.isDirectory && !match.file.mkdirs() && !match.file.isDirectory) {
+                            return null
+                        }
+                        match.file
                     }
                     match != null -> return null
                     else -> {
                         val next = File(cur, seg)
-                        if (createDirs) next.mkdirs()
-                        map[low] = next
+                        if (createDirs && !next.isDirectory && !next.mkdirs() && !next.isDirectory) {
+                            return null
+                        }
+                        map[low] = IndexedEntry(next, isDir = true)
                         next
                     }
                 }
@@ -220,11 +239,11 @@ object ArchiveExtractor {
             val existing = map[lowLeaf]
 
             val target = when {
-                existing != null && existing.isDirectory -> return null
-                existing != null -> existing
+                existing != null && (existing.isDir || existing.file.isDirectory) -> return null
+                existing != null -> existing.file
                 else -> {
                     val created = File(parent, leaf)
-                    map[lowLeaf] = created
+                    map[lowLeaf] = IndexedEntry(created, isDir = false)
                     created
                 }
             }
@@ -284,15 +303,15 @@ object ArchiveExtractor {
             var cur = canonRoot
             for (seg in parts.dropLast(1)) {
                 val match = indexDir(cur)[seg.lowercase(Locale.ROOT)] ?: return null
-                if (!match.isDirectory) return null
-                cur = match
+                if (!match.isDir || !match.file.isDirectory) return null
+                cur = match.file
             }
             val leaf = parts.last().lowercase(Locale.ROOT)
             val match = indexDir(cur)[leaf] ?: return null
-            if (!match.isFile) return null
-            val canonMatch = match.canonicalFile
+            if (match.isDir || !match.file.isFile) return null
+            val canonMatch = match.file.canonicalFile
             if (!canonMatch.path.startsWith(canonPrefix)) return null
-            return match
+            return match.file
         }
     }
 
@@ -355,7 +374,11 @@ object ArchiveExtractor {
             val useFd: Int
             var stagedPfd: android.os.ParcelFileDescriptor? = null
             if (nativeIsFdSeekable(fd)) {
-                val requiredDest = if (safSize > 0L) safSize + STAGE_SPACE_MARGIN_BYTES else STAGE_SPACE_MARGIN_BYTES
+                val requiredDest = if (safSize > 0L) {
+                    saturatingAddBytes(safSize.coerceAtMost(Long.MAX_VALUE / 2L), STAGE_SPACE_MARGIN_BYTES)
+                } else {
+                    STAGE_SPACE_MARGIN_BYTES
+                }
                 if (StatFs(destDir.absolutePath).availableBytes < requiredDest) {
                     throw IOException(lctx.getString(R.string.import_no_space))
                 }
@@ -363,7 +386,11 @@ object ArchiveExtractor {
             } else {
                 val cacheDir = AppStorage.cacheDir(context)
                 val availBefore = StatFs(cacheDir.absolutePath).availableBytes
-                val requiredBefore = if (safSize > 0L) safSize + STAGE_SPACE_MARGIN_BYTES else STAGE_SPACE_MARGIN_BYTES
+                val requiredBefore = if (safSize > 0L) {
+                    saturatingAddBytes(safSize.coerceAtMost(Long.MAX_VALUE / 2L), STAGE_SPACE_MARGIN_BYTES)
+                } else {
+                    STAGE_SPACE_MARGIN_BYTES
+                }
                 if (availBefore < requiredBefore) {
                     throw IOException(lctx.getString(R.string.import_no_space))
                 }
@@ -390,7 +417,7 @@ object ArchiveExtractor {
                     }
                 }
                 if (isCancelled()) throw InstallCancelledException()
-                val requiredDest = stagedBytes + STAGE_SPACE_MARGIN_BYTES
+                val requiredDest = saturatingAddBytes(stagedBytes, STAGE_SPACE_MARGIN_BYTES)
                 if (StatFs(destDir.absolutePath).availableBytes < requiredDest) {
                     throw IOException(lctx.getString(R.string.import_no_space))
                 }
@@ -419,7 +446,7 @@ object ArchiveExtractor {
         if (isCancelled()) throw InstallCancelledException()
         if (!archiveFile.isFile) throw IOException("Archive not found: ${archiveFile.name}")
         destDir.mkdirs()
-        val requiredDest = archiveFile.length().coerceAtLeast(0L) + STAGE_SPACE_MARGIN_BYTES
+        val requiredDest = saturatingAddBytes(archiveFile.length().coerceAtLeast(0L), STAGE_SPACE_MARGIN_BYTES)
         if (StatFs(destDir.absolutePath).availableBytes < requiredDest) {
             throw IOException("Insufficient storage space")
         }
@@ -469,10 +496,18 @@ object ArchiveExtractor {
 
                 override fun onProgress(totalBytesWritten: Long) {
                     if (isCancelled()) throw InstallCancelledException()
+                    val delta = (totalBytesWritten - written).coerceAtLeast(0L)
                     written = totalBytesWritten
-                    if (totalBytesWritten - lastSpaceCheck >= STAGE_SPACE_CHECK_INTERVAL_BYTES) {
+                    val isLargeSparseJump = delta > 4L * 1024L * 1024L
+                    if (isLargeSparseJump || totalBytesWritten - lastSpaceCheck >= STAGE_SPACE_CHECK_INTERVAL_BYTES) {
                         lastSpaceCheck = totalBytesWritten
-                        if (StatFs(destDir.absolutePath).availableBytes < STAGE_SPACE_MARGIN_BYTES) {
+                        val avail = StatFs(destDir.absolutePath).availableBytes
+                        val needed = if (isLargeSparseJump) {
+                            saturatingAddBytes(delta, STAGE_SPACE_MARGIN_BYTES)
+                        } else {
+                            STAGE_SPACE_MARGIN_BYTES
+                        }
+                        if (avail < needed) {
                             throw IOException(noSpaceMsg)
                         }
                     }

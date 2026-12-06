@@ -38,6 +38,8 @@ struct {
 	bool created;
 	bool lmb_down;
 	bool rmb_down;
+	uint32_t lmb_latch_until;
+	uint32_t rmb_latch_until;
 	bool use_overlay;
 	int selected;
 } item_window = {0};
@@ -59,6 +61,13 @@ static void item_window_destroy_handles(void)
 		item_window.window = NULL;
 	}
 	item_window.window_id = 0;
+}
+
+void isaku_item_window_reset(void)
+{
+	item_window_destroy_handles();
+	memset(&item_window, 0, sizeof(item_window));
+	item_window.selected = -1;
 }
 
 static void item_window_create(void)
@@ -109,6 +118,8 @@ void isaku_item_window_create(void)
 	item_window.opened = false;
 	item_window.lmb_down = false;
 	item_window.rmb_down = false;
+	item_window.lmb_latch_until = 0;
+	item_window.rmb_latch_until = 0;
 	item_window.selected = -1;
 }
 
@@ -171,6 +182,8 @@ void isaku_item_window_toggle(void)
 		item_window.opened = false;
 		item_window.lmb_down = false;
 		item_window.rmb_down = false;
+		item_window.lmb_latch_until = 0;
+		item_window.rmb_latch_until = 0;
 	} else {
 		if (item_window.use_overlay)
 			gfx_overlay_enable(1);
@@ -225,8 +238,12 @@ static void handle_button_event(SDL_MouseButtonEvent *e)
 {
 	if (e->button == SDL_BUTTON_LEFT) {
 		item_window.lmb_down = e->state == SDL_PRESSED;
+		if (!item_window.lmb_down)
+			item_window.lmb_latch_until = 0;
 	} else if (e->button == SDL_BUTTON_RIGHT) {
 		item_window.rmb_down = e->state == SDL_PRESSED;
+		if (!item_window.rmb_down)
+			item_window.rmb_latch_until = 0;
 	}
 }
 
@@ -296,15 +313,22 @@ static bool item_overlay_event(SDL_Event *e)
 		ai5_touch_clear_active();
 		handle_button_event(&e->button);
 		return true;
-	case SDL_FINGERDOWN:
+	case SDL_FINGERDOWN: {
 		item_overlay_touch_pos(e->tfinger.x, e->tfinger.y);
+		uint32_t until = SDL_GetTicks() + 30;
+		if (!until)
+			until = 1;
 		if (SDL_GetNumTouchFingers(e->tfinger.touchId) >= 2) {
 			item_window.lmb_down = false;
+			item_window.lmb_latch_until = 0;
 			item_window.rmb_down = true;
+			item_window.rmb_latch_until = until;
 		} else {
 			item_window.lmb_down = true;
+			item_window.lmb_latch_until = until;
 		}
 		return true;
+	}
 	case SDL_FINGERMOTION:
 		item_overlay_touch_pos(e->tfinger.x, e->tfinger.y);
 		return true;
@@ -399,6 +423,8 @@ void isaku_item_window_disable(void)
 	item_window.enabled = false;
 	item_window.lmb_down = false;
 	item_window.rmb_down = false;
+	item_window.lmb_latch_until = 0;
+	item_window.rmb_latch_until = 0;
 	if (item_window.opened) {
 		if (item_window.use_overlay)
 			gfx_overlay_disable(1);
@@ -415,12 +441,21 @@ void isaku_item_window_get_mouse_state(bool *lmb_down, bool *rmb_down)
 		*rmb_down = false;
 		return;
 	}
-	*lmb_down = item_window.lmb_down;
-	*rmb_down = item_window.rmb_down;
+	bool activate_down = false;
 	if (item_window.use_overlay) {
-		if (input_down(INPUT_ACTIVATE))
-			*lmb_down = true;
+		activate_down = input_down(INPUT_ACTIVATE);
 	}
+	uint32_t now = SDL_GetTicks();
+	bool lmb_latched = item_window.lmb_latch_until
+			&& (int32_t)(item_window.lmb_latch_until - now) > 0;
+	bool rmb_latched = item_window.rmb_latch_until
+			&& (int32_t)(item_window.rmb_latch_until - now) > 0;
+	if (!lmb_latched)
+		item_window.lmb_latch_until = 0;
+	if (!rmb_latched)
+		item_window.rmb_latch_until = 0;
+	*lmb_down = item_window.lmb_down || lmb_latched || activate_down;
+	*rmb_down = item_window.rmb_down || rmb_latched;
 }
 
 void isaku_item_window_use_overlay(void)

@@ -23,15 +23,19 @@ int  ai6_audio_decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, s
 int  ai6_audio_bgm_play(Ai6Audio *a, const char *name, int loop);
 void ai6_audio_bgm_stop(Ai6Audio *a);
 void ai6_audio_bgm_fade(Ai6Audio *a, int frames);
+void ai6_audio_bgm_fade_in(Ai6Audio *a, int frames);
 int  ai6_audio_bgm_playing(Ai6Audio *a);
 
 int  ai6_audio_se_play(Ai6Audio *a, int ch, const char *name, int loop);
 void ai6_audio_se_stop(Ai6Audio *a, int ch);
 void ai6_audio_se_fade(Ai6Audio *a, int ch, int frames);
+void ai6_audio_se_fade_in(Ai6Audio *a, int ch, int frames);
 int  ai6_audio_se_playing(Ai6Audio *a, int ch);
 
 int  ai6_audio_voice_play(Ai6Audio *a, const char *name);
 void ai6_audio_voice_stop(Ai6Audio *a);
+void ai6_audio_voice_fade(Ai6Audio *a, int frames);
+void ai6_audio_voice_fade_in(Ai6Audio *a, int frames);
 int  ai6_audio_voice_playing(Ai6Audio *a);
 
 void ai6_audio_pause_all(Ai6Audio *a, int paused);

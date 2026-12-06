@@ -30,9 +30,10 @@ void buffer_init(struct buffer *r, uint8_t *buf, size_t size)
 
 string buffer_read_string(struct buffer *r)
 {
-	int len = strlen(buffer_strdata(r));
-	string s = string_new_len(buffer_strdata, len);
-	buffer_skip(r, len + 1);
+	size_t rem = buffer_remaining(r);
+	size_t len = strnlen(buffer_strdata(r), rem);
+	string s = string_new_len(buffer_strdata(r), len);
+	buffer_skip(r, len < rem ? len + 1 : len);
 	return s;
 }
 
@@ -46,9 +47,9 @@ char *buffer_skip_string(struct buffer *r)
 string buffer_read_pascal_string(struct buffer *r)
 {
 	uint32_t len = buffer_read_u32(r);
-	if (len > r->size - (r->index + 4))
+	if (len > buffer_remaining(r))
 		ERROR("Invalid string length: %u", len);
-	string s = string_new_len(r->buf + r->index, len);
+	string s = string_new_len((const char *)(r->buf + r->index), len);
 	r->index += len;
 	return s;
 }
