@@ -503,6 +503,11 @@ int main(int argc, char **argv) {
         if (frame_ms < 16) SDL_Delay(16 - frame_ms);
     }
 
+    int fatal_exit = rt->fatal_error;
+    if (fatal_exit) {
+        log_crash_diag("AI6WIN exited due to fatal VM error: %s", rt->status_msg);
+    }
+
     SDL_DelEventWatch(app_event_watch, NULL);
     ai6_runtime_destroy(rt);
     if (tex) SDL_DestroyTexture(tex);
@@ -513,5 +518,5 @@ int main(int argc, char **argv) {
     g_cmd_mtx = NULL;
 #endif
     SDL_Quit();
-    return 0;
+    return fatal_exit ? 3 : 0;
 }

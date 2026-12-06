@@ -119,7 +119,7 @@ int ai6_vm_pop_int(Ai6Vm *v, int32_t *out) {
 }
 
 static int valid_op(unsigned op) {
-    return op <= 0x1b || op == 0x1d || (op >= 0x32 && op <= 0x43) || op >= 0xfa;
+    return op <= 0x1d || (op >= 0x32 && op <= 0x43) || op >= 0xfa;
 }
 
 int ai6_vm_find_module(const Ai6Vm *v, const char *name) {
@@ -406,18 +406,27 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
         }
         case 0x02: /* LOAD_BYTE */
             if (ai6_vm_pop_int(v, &idx) != 0) break;
-            if (idx < 0 || (unsigned)idx >= AI6_VM_BYTES_CAP) { vm_fail(v, "byte index OOB"); break; }
-            ai6_vm_push_int(v, v->bytes[idx]);
+            if (idx < 0 || (unsigned)idx >= AI6_VM_BYTES_CAP) {
+                ai6_vm_push_int(v, 0);
+            } else {
+                ai6_vm_push_int(v, v->bytes[idx]);
+            }
             break;
         case 0x03: /* LOAD_WORD */
             if (ai6_vm_pop_int(v, &idx) != 0) break;
-            if (idx < 0 || (unsigned)idx >= AI6_VM_WORDS_CAP) { vm_fail(v, "word index OOB"); break; }
-            ai6_vm_push_int(v, v->words[idx]);
+            if (idx < 0 || (unsigned)idx >= AI6_VM_WORDS_CAP) {
+                ai6_vm_push_int(v, 0);
+            } else {
+                ai6_vm_push_int(v, v->words[idx]);
+            }
             break;
         case 0x04: case 0x05: { /* LOAD_G0 / LOAD_G1 */
             if (ai6_vm_pop_int(v, &idx) != 0) break;
-            if (idx < 0 || (unsigned)idx >= AI6_VM_GLOBALS_CAP) { vm_fail(v, "global index OOB"); break; }
-            ai6_vm_push(v, ai6_val_dup(&v->globals[op - 4][idx]));
+            if (idx < 0 || (unsigned)idx >= AI6_VM_GLOBALS_CAP) {
+                ai6_vm_push_int(v, 0);
+            } else {
+                ai6_vm_push(v, ai6_val_dup(&v->globals[op - 4][idx]));
+            }
             break;
         }
         case 0x06: { /* LOAD_ARG */
@@ -438,27 +447,44 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
                 ai6_vm_push_int(v, v->gbytes[idx]);
             }
             break;
-        case 0x08: case 0x09: /* Rare/extended load opcodes -> push 0 safely */
+        case 0x08: /* LOAD_GWORD */
             if (ai6_vm_pop_int(v, &idx) != 0) break;
-            ai6_vm_push_int(v, 0);
+            if (idx < 0 || (unsigned)idx >= AI6_VM_WORDS_CAP) {
+                ai6_vm_push_int(v, 0);
+            } else {
+                ai6_vm_push_int(v, v->gwords[idx]);
+            }
+            break;
+        case 0x09: /* LOAD_GDWORD */
+            if (ai6_vm_pop_int(v, &idx) != 0) break;
+            if (idx < 0 || (unsigned)idx >= AI6_VM_WORDS_CAP) {
+                ai6_vm_push_int(v, 0);
+            } else {
+                ai6_vm_push_int(v, (int32_t)v->gdwords[idx]);
+            }
             break;
         case 0x0c: /* STORE_BYTE */
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
-            if (idx < 0 || (unsigned)idx >= AI6_VM_BYTES_CAP) { ai6_val_free(&val); vm_fail(v, "byte store OOB"); break; }
-            v->bytes[idx] = (uint8_t)val.number;
+            if (idx >= 0 && (unsigned)idx < AI6_VM_BYTES_CAP) {
+                v->bytes[idx] = (uint8_t)val.number;
+            }
             ai6_val_free(&val);
             break;
         case 0x0d: /* STORE_WORD */
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
-            if (idx < 0 || (unsigned)idx >= AI6_VM_WORDS_CAP) { ai6_val_free(&val); vm_fail(v, "word store OOB"); break; }
-            v->words[idx] = (uint16_t)val.number;
+            if (idx >= 0 && (unsigned)idx < AI6_VM_WORDS_CAP) {
+                v->words[idx] = (uint16_t)val.number;
+            }
             ai6_val_free(&val);
             break;
         case 0x0e: case 0x0f: { /* STORE_G0 / STORE_G1 */
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
-            if (idx < 0 || (unsigned)idx >= AI6_VM_GLOBALS_CAP) { ai6_val_free(&val); vm_fail(v, "global store OOB"); break; }
-            ai6_val_free(&v->globals[op - 0x0e][idx]);
-            v->globals[op - 0x0e][idx] = val;
+            if (idx >= 0 && (unsigned)idx < AI6_VM_GLOBALS_CAP) {
+                ai6_val_free(&v->globals[op - 0x0e][idx]);
+                v->globals[op - 0x0e][idx] = val;
+            } else {
+                ai6_val_free(&val);
+            }
             break;
         }
         case 0x10: { /* STORE_ARG */
@@ -479,8 +505,18 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             }
             ai6_val_free(&val);
             break;
-        case 0x12: case 0x13: /* Rare/extended store opcodes -> discard safely */
+        case 0x12: /* STORE_GWORD */
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
+            if (idx >= 0 && (unsigned)idx < AI6_VM_WORDS_CAP) {
+                v->gwords[idx] = (uint16_t)val.number;
+            }
+            ai6_val_free(&val);
+            break;
+        case 0x13: /* STORE_GDWORD */
+            if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
+            if (idx >= 0 && (unsigned)idx < AI6_VM_WORDS_CAP) {
+                v->gdwords[idx] = (uint32_t)val.number;
+            }
             ai6_val_free(&val);
             break;
         case 0x14: /* JZ */
@@ -553,8 +589,21 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
         case 0x3e: case 0x3f: case 0x40: case 0x41: case 0x42: case 0x43:
             exec_binary(v, op);
             break;
+        case 0xfe: /* AI6WIN.exe 0x473550: pops 3 arguments */
+            for (int k = 0; k < 3 && v->sp > 0; k++) {
+                Ai6Value tmp;
+                if (ai6_vm_pop(v, &tmp) == 0) ai6_val_free(&tmp);
+            }
+            break;
+        case 0xff: /* AI6WIN.exe 0x473710: pops 1 argument */
+            if (v->sp > 0) {
+                Ai6Value tmp;
+                if (ai6_vm_pop(v, &tmp) == 0) ai6_val_free(&tmp);
+            }
+            break;
+        case 0x1c:
         case 0x1d:
-        case 0xfa: case 0xfb: case 0xfc: case 0xfd: case 0xfe: case 0xff:
+        case 0xfa: case 0xfb: case 0xfc: case 0xfd:
             /* Marker / NOP opcodes */
             break;
         default:

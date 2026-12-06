@@ -16,6 +16,12 @@ data class InstalledGame(
     fun effectiveEngine(context: Context): ElfEngine {
         val override = AppSettings.getGameEngineOverride(context, entry.id)
         ElfEngine.fromId(override)?.let { return it }
+        val root = gameRoot
+        if (root != null && GameCatalog.findById(entry.id) != null && detectedEngine != entry.engine) {
+            if (!GameCatalog.hasExplicitEngineFiles(root, detectedEngine)) {
+                return entry.engine
+            }
+        }
         return detectedEngine ?: entry.engine
     }
 

@@ -16,8 +16,9 @@
 
 #define AI6_SCREEN_W 800
 #define AI6_SCREEN_H 600
-#define AI6_MAX_LAYERS 12
+#define AI6_MAX_LAYERS 32
 #define AI6_MAX_BACKLOG 64
+#define AI6_MAX_CHOICES 32
 #define AI6_ONEMES_BITS 50600
 #define AI6_ONEMES_BYTES ((AI6_ONEMES_BITS + 7) / 8)
 
@@ -71,6 +72,7 @@ typedef struct {
     int headless;
     int initialized;
     int vm_err_streak;
+    int fatal_error;
     int speed_mult; /* 1..4x */
 
     /* Archives */
@@ -163,7 +165,7 @@ typedef struct {
     Ai6Image title_btn2; /* title_p2.rmt */
 
     /* Choices */
-    Ai6ChoiceItem choices[16];
+    Ai6ChoiceItem choices[AI6_MAX_CHOICES];
     int choice_count;
     int choice_hover;
 
@@ -191,6 +193,7 @@ typedef struct {
     int bgm_playing_idx;
     int dresser_char;
     int dresser_outfit;
+    int dresser_push_ret;
     float credits_scroll;
     int credits_img_idx;
 

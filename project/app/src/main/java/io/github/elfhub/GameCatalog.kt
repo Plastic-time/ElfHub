@@ -1172,11 +1172,16 @@ object GameCatalog {
         "ai6win.exe",
         "ai6win_cn.exe",
         "ai6win_chs.exe",
+        "ai6win_sc.exe",
         "ai6win_cht.exe",
+        "ai6win_zh.exe",
         "ai6win.ini",
         "ai6win_cn.ini",
         "ai6win_chs.ini",
+        "ai6win_sc.ini",
         "ai6win_cht.ini",
+        "ai6win_zh.ini",
+        "ai6win_gb.ini",
         "ai6.exe",
         "xermaoarchive.bin",
         "layer.arc"
@@ -1301,6 +1306,15 @@ object GameCatalog {
         return FRANCHISE_FAMILIES.any { a in it && b in it }
     }
 
+    fun hasExplicitEngineFiles(gameDir: File, engine: ElfEngine?): Boolean {
+        if (engine == null || !gameDir.isDirectory) return false
+        val namesLower = gameDir.listFiles()?.filter { it.isFile }?.map { it.name.lowercase(Locale.ROOT) }?.toSet().orEmpty()
+        return when (engine) {
+            ElfEngine.AI6WIN -> namesLower.any { it in AI6_EXACT_FILENAMES || it.startsWith("ai6win") }
+            ElfEngine.AI5WIN -> namesLower.any { it in AI5_EXACT_FILENAMES || it.startsWith("ai5win") || it.startsWith("ai5eng") }
+        }
+    }
+
     /**
      * Detects whether [gameDir] itself is an AI6WIN or AI5WIN Elf game root by inspecting
      * executables, INI configuration files, archive layout (`layer.arc` vs `BG.ARC`/`BGM.ARC`),
@@ -1326,11 +1340,21 @@ object GameCatalog {
             return ElfEngine.AI5WIN
         }
 
-        // Distinguish AI6WIN vs AI5WIN archive table structure directly from mes.arc header:
-        // AI6WIN uses 4-byte LE count + count * 272-byte entries with big-endian packed/size/offset.
-        val mesArc = files.firstOrNull { it.name.equals("mes.arc", ignoreCase = true) }
-        if (mesArc != null) {
-            when (looksLikeAi6Archive(mesArc)) {
+        // Check custom-named INI files for AI6WIN `[Script]` + `StartUp=` / `Encode=` markers.
+        for (ini in files) {
+            val lower = ini.name.lowercase(Locale.ROOT)
+            if (lower.endsWith(".ini") && lower != "id.ini" && lower != "desktop.ini") {
+                if (looksLikeAi6Ini(ini)) return ElfEngine.AI6WIN
+            }
+        }
+
+        // Distinguish AI6WIN vs AI5WIN archive table structure directly from mes*.arc / data.arc header.
+        val scriptArc = files.firstOrNull {
+            val l = it.name.lowercase(Locale.ROOT)
+            l == "mes.arc" || l == "mes_cn.arc" || l == "mes_chs.arc" || l == "mes_sc.arc"
+        } ?: files.firstOrNull { it.name.equals("data.arc", ignoreCase = true) }
+        if (scriptArc != null) {
+            when (looksLikeAi6Archive(scriptArc)) {
                 true -> return ElfEngine.AI6WIN
                 false -> return ElfEngine.AI5WIN
                 null -> Unit
@@ -1338,6 +1362,14 @@ object GameCatalog {
         }
 
         if ("music.arc" in namesLower && "effect.arc" in namesLower) {
+            return ElfEngine.AI6WIN
+        }
+
+        val looseMes = files.firstOrNull {
+            val l = it.name.lowercase(Locale.ROOT)
+            l == "start.mes" || l == "main.mes"
+        }
+        if (looseMes != null && looksLikeAi6Script(looseMes)) {
             return ElfEngine.AI6WIN
         }
 
@@ -1922,51 +1954,165 @@ object GameCatalog {
             lower in AI6_EXACT_FILENAMES ||
                 lower in AI5_EXACT_FILENAMES ||
                 lower == "mes.arc" ||
+                lower == "mes_cn.arc" ||
+                lower == "mes_chs.arc" ||
+                lower == "mes_sc.arc" ||
                 lower == "data.arc" ||
                 lower == "start.mes" ||
                 lower == "main.mes"
         }
     }
 
+    private fun looksLikeAi6Ini(file: File): Boolean {
+        val len = file.length()
+        if (len <= 0L || len > 128 * 1024L) return false
+        return runCatching {
+            val raw = file.readBytes()
+            val text = if (raw.size >= 2 && raw[0] == 0xFF.toByte() && raw[1] == 0xFE.toByte()) {
+                String(raw, 2, raw.size - 2, Charsets.UTF_16LE)
+            } else {
+                String(raw, Charsets.ISO_8859_1)
+            }.lowercase(Locale.ROOT)
+            text.contains("[script]") && (text.contains("startup") || text.contains("encode") || text.contains("[layer]"))
+        }.getOrDefault(false)
+    }
+
+    private fun looksLikeAi6Script(file: File): Boolean {
+        val len = file.length()
+        if (len < 12L || len > 16 * 1024 * 1024L) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val sampleSize = minOf(len.toInt(), 512)
+                val buf = ByteArray(sampleSize)
+                raf.readFully(buf)
+                val ckptCnt = readLe32(buf, 0)
+                val base = 4L + ckptCnt * 4L
+                if (ckptCnt > 65536L || base >= len || base + 4L > sampleSize) return@use false
+                var p = base.toInt()
+                var ops = 0
+                while (p < sampleSize && ops < 12) {
+                    val op = buf[p++].toInt() and 0xFF
+                    val valid = op <= 0x1D || (op in 0x32..0x43) || op >= 0xFA
+                    if (!valid) return@use false
+                    when {
+                        op == 0x0A || op == 0x0B || op == 0x33 -> {
+                            while (p < sampleSize && buf[p].toInt() != 0) p++
+                            if (p >= sampleSize) break
+                            p++
+                        }
+                        op == 0x14 || op == 0x15 || op == 0x16 || op == 0x19 || op == 0x1A || op == 0x32 -> {
+                            if (p + 4 > sampleSize) break
+                            p += 4
+                        }
+                        op == 0x1B -> {
+                            if (p + 1 > sampleSize) break
+                            p += 1
+                        }
+                    }
+                    ops++
+                }
+                ops >= 3
+            }
+        }.getOrDefault(false)
+    }
+
     /**
-     * Inspects the binary header of `mes.arc` using ElfHub's AI6WIN archive format
-     * (`ai6_arc.c`): 4-byte LE entry count followed by `count * 272`-byte records where
-     * filenames are obfuscated via `raw[k] - (nameLen - k + 1)` and packed/size/offset are BE32.
+     * Inspects the binary header of an `.arc` file using ElfHub's AI6WIN archive formats
+     * (`ai6_arc.c`): 272-byte fixed records (obfuscated `sub (n-k+1)`, `sub (n-k)`, or plain;
+     * BE32 or LE32) and Silky variable-length index tables.
+     * Matches `AI6WIN.exe` by stopping at the FIRST NUL byte in `name[260]` and allowing
+     * Shift-JIS / GBK multibyte filenames.
      */
     private fun looksLikeAi6Archive(file: File): Boolean? {
         val fileLen = file.length()
-        if (fileLen < 276L) return null
+        if (fileLen < 18L) return null
         return runCatching {
             RandomAccessFile(file, "r").use { raf ->
-                val hdr = ByteArray(276)
-                raf.readFully(hdr)
-                val count = (hdr[0].toInt() and 0xFF) or
-                    ((hdr[1].toInt() and 0xFF) shl 8) or
-                    ((hdr[2].toInt() and 0xFF) shl 16) or
-                    ((hdr[3].toInt() and 0xFF) shl 24)
-                val countU = count.toLong() and 0xFFFFFFFFL
-                val hdrEnd = 4L + countU * 272L
-                if (countU == 0L || countU > 1_000_000L || hdrEnd > fileLen) {
-                    return@use false
+                if (fileLen >= 276L) {
+                    val hdr = ByteArray(276)
+                    raf.readFully(hdr)
+                    val countU = readLe32(hdr, 0)
+                    val hdrEnd = 4L + countU * 272L
+                    if (countU in 1L..1_000_000L && hdrEnd <= fileLen) {
+                        // Scan forward to FIRST NUL byte (matches AI6WIN.exe CArcFile::Open strlen).
+                        var n = 0
+                        while (n < 260 && hdr[4 + n].toInt() != 0) n++
+                        if (n > 0) {
+                            for (obfMode in intArrayOf(1, 2, 0)) {
+                                if (!isValidAi6EntryName(hdr, 4, n, obfMode)) continue
+                                for (le in booleanArrayOf(false, true)) {
+                                    val packed = if (le) readLe32(hdr, 4 + 260) else readBe32(hdr, 4 + 260)
+                                    val offset = if (le) readLe32(hdr, 4 + 268) else readBe32(hdr, 4 + 268)
+                                    val boundsOk = if (packed > 0L) {
+                                        offset >= hdrEnd && offset <= fileLen && packed <= fileLen - offset
+                                    } else {
+                                        offset <= fileLen
+                                    }
+                                    if (boundsOk) return@use true
+                                }
+                            }
+                        }
+                    }
                 }
-                // Decode first 260-byte obfuscated filename.
-                var n = 260
-                while (n > 0 && hdr[4 + n - 1].toInt() == 0) n--
-                if (n == 0) return@use false
 
-                val decoded = CharArray(n)
-                for (k in 0 until n) {
-                    val b = (hdr[4 + k].toInt() and 0xFF) - (n - k + 1)
-                    val ch = (b and 0xFF)
-                    if (ch < 0x20 || ch > 0x7E) return@use false
-                    decoded[k] = ch.toChar()
+                // Fallback probe: Silky / older AI6WIN variable-length index table
+                raf.seek(0L)
+                val vhdr = ByteArray(minOf(fileLen.toInt(), 320))
+                raf.readFully(vhdr)
+                val idxSize = readLe32(vhdr, 0)
+                val hdrEnd = 4L + idxSize
+                if (idxSize in 14L..(32L * 1024L * 1024L) && hdrEnd <= fileLen && vhdr.size >= 18) {
+                    val n = vhdr[4].toInt() and 0xFF
+                    if (n in 1..255 && 5 + n + 12 <= vhdr.size && (n.toLong() + 13L) <= idxSize) {
+                        var an = 0
+                        while (an < n && vhdr[5 + an].toInt() != 0) an++
+                        if (an > 0) {
+                            for (obfMode in intArrayOf(2, 1, 0)) {
+                                if (!isValidAi6EntryName(vhdr, 5, an, obfMode)) continue
+                                for (le in booleanArrayOf(false, true)) {
+                                    val mOff = 5 + n
+                                    val packed = if (le) readLe32(vhdr, mOff) else readBe32(vhdr, mOff)
+                                    val offset = if (le) readLe32(vhdr, mOff + 8) else readBe32(vhdr, mOff + 8)
+                                    val boundsOk = if (packed > 0L) {
+                                        offset >= hdrEnd && offset <= fileLen && packed <= fileLen - offset
+                                    } else {
+                                        offset <= fileLen
+                                    }
+                                    if (boundsOk) return@use true
+                                }
+                            }
+                        }
+                    }
                 }
-                val firstName = String(decoded).lowercase(Locale.ROOT)
-                val packed = readBe32(hdr, 4 + 260)
-                val offset = readBe32(hdr, 4 + 268)
-                offset >= hdrEnd && offset + packed <= fileLen && firstName.contains('.')
+                false
             }
         }.getOrNull()
+    }
+
+    private fun isValidAi6EntryName(buf: ByteArray, off: Int, len: Int, obfMode: Int): Boolean {
+        var hasDot = false
+        var hasNonSpace = false
+        for (k in 0 until len) {
+            val raw = buf[off + k].toInt() and 0xFF
+            val dec = when (obfMode) {
+                1 -> (raw - (len - k + 1)) and 0xFF
+                2 -> (raw - (len - k)) and 0xFF
+                else -> raw
+            }
+            if (dec < 0x20 || dec == 0x7F) return false
+            if (dec == '<'.code || dec == '>'.code || dec == ':'.code || dec == '"'.code ||
+                dec == '|'.code || dec == '?'.code || dec == '*'.code) return false
+            if (dec != 0x20) hasNonSpace = true
+            if (dec == '.'.code) hasDot = true
+        }
+        return hasNonSpace && hasDot
+    }
+
+    private fun readLe32(buf: ByteArray, off: Int): Long {
+        return (buf[off].toLong() and 0xFFL) or
+            ((buf[off + 1].toLong() and 0xFFL) shl 8) or
+            ((buf[off + 2].toLong() and 0xFFL) shl 16) or
+            ((buf[off + 3].toLong() and 0xFFL) shl 24)
     }
 
     private fun readBe32(buf: ByteArray, off: Int): Long {

@@ -38,10 +38,12 @@ static void ensure_dir(const char *path) {
     mkdir(tmp, 0755);
 }
 
-static int write_globals(FILE *fp, const Ai6Value *arr, uint32_t count) {
+static int write_globals(FILE *fp, const Ai6Value *arr, uint32_t count, int override_idx, int32_t override_num) {
     if (w_u32(fp, count) != 0) return -1;
     for (uint32_t i = 0; i < count; i++) {
-        if (arr[i].str) {
+        if (override_idx >= 0 && i == (uint32_t)override_idx) {
+            if (w_u32(fp, 0) != 0 || w_u32(fp, (uint32_t)override_num) != 0 || w_u32(fp, 0) != 0) return -1;
+        } else if (arr[i].str) {
             uint32_t sl = (uint32_t)strlen(arr[i].str);
             if (w_u32(fp, 1) != 0 || w_u32(fp, 0) != 0 || w_u32(fp, sl) != 0) return -1;
             if (sl > 0 && fwrite(arr[i].str, 1, sl, fp) != sl) return -1;
@@ -110,11 +112,7 @@ int ai6_save_write_flag(const char *save_dir, int slot, const Ai6Vm *vm,
     uint32_t g0_cnt = vm->global_count[0];
     if (g0_cnt < 51u) g0_cnt = 51u;
     if (g0_cnt > AI6_VM_GLOBALS_CAP) g0_cnt = AI6_VM_GLOBALS_CAP;
-    Ai6Value g0_copy[AI6_VM_GLOBALS_CAP];
-    for (uint32_t i = 0; i < g0_cnt; i++) g0_copy[i] = vm->globals[0][i];
-    Ai6Value ck = { (int32_t)ckpt_id, NULL };
-    g0_copy[48] = ck;
-    if (ok && write_globals(fp, g0_copy, g0_cnt) != 0) ok = 0;
+    if (ok && write_globals(fp, vm->globals[0], g0_cnt, 48, (int32_t)ckpt_id) != 0) ok = 0;
 
     uint32_t bc = vm->byte_count ? vm->byte_count : 4096u;
     if (bc > AI6_VM_BYTES_CAP) bc = AI6_VM_BYTES_CAP;
@@ -126,7 +124,7 @@ int ai6_save_write_flag(const char *save_dir, int slot, const Ai6Vm *vm,
 
     uint32_t g1_cnt = vm->global_count[1] ? vm->global_count[1] : 100u;
     if (g1_cnt > AI6_VM_GLOBALS_CAP) g1_cnt = AI6_VM_GLOBALS_CAP;
-    if (ok && write_globals(fp, vm->globals[1], g1_cnt) != 0) ok = 0;
+    if (ok && write_globals(fp, vm->globals[1], g1_cnt, -1, 0) != 0) ok = 0;
 
     uint32_t gbc = vm->gbyte_count ? vm->gbyte_count : 6000u;
     if (gbc > AI6_VM_GBYTES_CAP) gbc = AI6_VM_GBYTES_CAP;

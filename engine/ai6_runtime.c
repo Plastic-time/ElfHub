@@ -1,13 +1,16 @@
 #include "ai6_runtime.h"
+#include "ai6_lzss.h"
 #include "ai6_tables.h"
 #include <SDL.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -25,6 +28,26 @@ static void log_msg(const char *fmt, ...) {
     va_end(ap);
 }
 
+static void log_crash_diag_rt(const char *fmt, ...) {
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    log_msg("%s", msg);
+
+    const char *crash_path = getenv("ELFHUB_CRASH_LOG_PATH");
+    if (crash_path && crash_path[0]) {
+        FILE *fp = fopen(crash_path, "ab");
+        if (fp) {
+            fprintf(fp, "[AI6WIN] %s\n", msg);
+            fflush(fp);
+            fclose(fp);
+        }
+    }
+}
+
 static Ai6ZipOverlay *rt_zip(Ai6Runtime *rt) {
     return (rt && rt->has_zip_overlay) ? &rt->zip_overlay : NULL;
 }
@@ -37,6 +60,12 @@ static int is_overlay_mode(Ai6ModalMode m) {
 typedef struct {
     int width, height;
     int codepage;
+    int script_encode;
+    int data_encode;
+    int layer_encode;
+    int music_encode;
+    int effect_encode;
+    int voice_encode;
     char startup[64];
     char mes_arc[64];
     char data_arc[64];
@@ -54,20 +83,141 @@ static void trim_ws(char *s) {
     if (p != s) memmove(s, p, strlen(p) + 1);
 }
 
-static void parse_ai6_ini(const char *path, Ai6IniCfg *cfg) {
+static void clean_ini_value(char *v) {
+    trim_ws(v);
+    if (!v[0]) return;
+    /* Strip inline ';' comment when preceded by whitespace and outside quotes */
+    int in_quote = 0;
+    char qch = 0;
+    for (char *p = v; *p; p++) {
+        if (!in_quote && (*p == '"' || *p == '\'')) {
+            in_quote = 1;
+            qch = *p;
+        } else if (in_quote && *p == qch) {
+            in_quote = 0;
+        } else if (!in_quote && *p == ';' && p > v && (p[-1] == ' ' || p[-1] == '\t')) {
+            *p = 0;
+            break;
+        }
+    }
+    trim_ws(v);
+    size_t n = strlen(v);
+    if (n >= 2 && ((v[0] == '"' && v[n - 1] == '"') || (v[0] == '\'' && v[n - 1] == '\''))) {
+        v[n - 1] = 0;
+        memmove(v, v + 1, n - 1);
+        trim_ws(v);
+    }
+}
+
+static void sanitize_ini_filename(const char *src, char *dst, size_t dst_cap) {
+    if (!src || !dst || dst_cap == 0) return;
+    const char *p = src;
+    /* Strip leading .\ or ./ */
+    while ((p[0] == '.' && (p[1] == '\\' || p[1] == '/'))) p += 2;
+    /* If absolute Windows drive path (e.g. D:\game\mes.arc), keep basename only */
+    if (isalpha((unsigned char)p[0]) && p[1] == ':') {
+        const char *slash = strrchr(p, '/');
+        const char *bslash = strrchr(p, '\\');
+        const char *last = (bslash && (!slash || bslash > slash)) ? bslash : slash;
+        if (last && last[1]) p = last + 1;
+    }
+    snprintf(dst, dst_cap, "%s", p);
+}
+
+/* Reads an INI file as UTF-8/ANSI text, decoding UTF-16LE if detected. */
+static char *read_ini_text(const char *path) {
     FILE *fp = fopen(path, "rb");
-    if (!fp) return;
-    char line[512], sec[64] = "";
-    int first_line = 1;
-    while (fgets(line, sizeof(line), fp)) {
-        if (first_line) {
-            first_line = 0;
-            if ((unsigned char)line[0] == 0xEF &&
-                (unsigned char)line[1] == 0xBB &&
-                (unsigned char)line[2] == 0xBF) {
-                memmove(line, line + 3, strlen(line + 3) + 1);
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long len = ftell(fp);
+    if (len <= 0 || len > 512 * 1024 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    uint8_t *raw = (uint8_t *)malloc((size_t)len + 2u);
+    if (!raw) { fclose(fp); return NULL; }
+    if (fread(raw, 1, (size_t)len, fp) != (size_t)len) {
+        free(raw);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    raw[len] = 0;
+    raw[len + 1] = 0;
+
+    int is_utf16le = 0;
+    size_t start = 0;
+    if (len >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        is_utf16le = 1;
+        start = 2;
+    } else if (len >= 16) {
+        int odd_nul = 0, sample = len < 64 ? (int)len : 64;
+        for (int i = 1; i < sample; i += 2) {
+            if (raw[i] == 0) odd_nul++;
+        }
+        if (odd_nul * 3 >= sample) is_utf16le = 1;
+    }
+
+    if (is_utf16le) {
+        size_t units = ((size_t)len - start) / 2u;
+        char *utf8 = (char *)malloc(units * 3u + 1u);
+        if (!utf8) { free(raw); return NULL; }
+        size_t o = 0;
+        for (size_t i = 0; i < units; i++) {
+            uint16_t ch = (uint16_t)raw[start + i * 2u] | ((uint16_t)raw[start + i * 2u + 1u] << 8);
+            if (ch == 0) continue;
+            if (ch < 0x80u) {
+                utf8[o++] = (char)ch;
+            } else if (ch < 0x800u) {
+                utf8[o++] = (char)(0xC0u | (ch >> 6));
+                utf8[o++] = (char)(0x80u | (ch & 0x3Fu));
+            } else {
+                utf8[o++] = (char)(0xE0u | (ch >> 12));
+                utf8[o++] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+                utf8[o++] = (char)(0x80u | (ch & 0x3Fu));
             }
         }
+        utf8[o] = 0;
+        free(raw);
+        return utf8;
+    }
+
+    if (len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        memmove(raw, raw + 3, (size_t)len - 2u);
+    }
+    return (char *)raw;
+}
+
+static int parse_ai6_ini(const char *path, Ai6IniCfg *cfg, int require_script_section) {
+    char *text = read_ini_text(path);
+    if (!text) return 0;
+
+    if (require_script_section) {
+        int found = 0;
+        const char *p = text;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (strncasecmp(p, "[Script]", 8) == 0 || strncasecmp(p, "[Mes]", 5) == 0) {
+                found = 1;
+                break;
+            }
+            while (*p && *p != '\n') p++;
+        }
+        if (!found) {
+            free(text);
+            return 0;
+        }
+    }
+
+    char sec[64] = "";
+    char *cur = text;
+    while (*cur) {
+        char *nl = strchr(cur, '\n');
+        if (nl) *nl = 0;
+        char line[512];
+        snprintf(line, sizeof(line), "%.511s", cur);
+        cur = nl ? (nl + 1) : (cur + strlen(cur));
+
         trim_ws(line);
         if (!line[0] || line[0] == ';' || line[0] == '#') continue;
         if (line[0] == '[') {
@@ -83,7 +233,8 @@ static void parse_ai6_ini(const char *path, Ai6IniCfg *cfg) {
         if (!eq) continue;
         *eq = 0;
         char *k = line, *v = eq + 1;
-        trim_ws(k); trim_ws(v);
+        trim_ws(k);
+        clean_ini_value(v);
         if (!v[0]) continue;
         if (strcasecmp(k, "CodePage") == 0) {
             cfg->codepage = atoi(v);
@@ -92,21 +243,37 @@ static void parse_ai6_ini(const char *path, Ai6IniCfg *cfg) {
             if (strcasecmp(k, "Width") == 0 || strcasecmp(k, "ScreenWidth") == 0) cfg->width = atoi(v);
             else if (strcasecmp(k, "Height") == 0 || strcasecmp(k, "ScreenHeight") == 0) cfg->height = atoi(v);
         } else if (strcasecmp(sec, "Script") == 0 || strcasecmp(sec, "Mes") == 0) {
-            if (strcasecmp(k, "StartUp") == 0 || strcasecmp(k, "Start") == 0) snprintf(cfg->startup, sizeof(cfg->startup), "%.63s", v);
-            else if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) snprintf(cfg->mes_arc, sizeof(cfg->mes_arc), "%.63s", v);
+            if (strcasecmp(k, "StartUp") == 0 || strcasecmp(k, "Start") == 0) sanitize_ini_filename(v, cfg->startup, sizeof(cfg->startup));
+            else if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) sanitize_ini_filename(v, cfg->mes_arc, sizeof(cfg->mes_arc));
+            else if (strcasecmp(k, "Encode") == 0) cfg->script_encode = atoi(v) ? 1 : 0;
         } else if (strcasecmp(sec, "Layer") == 0 || strcasecmp(sec, "Graph") == 0 || strcasecmp(sec, "CG") == 0) {
-            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) snprintf(cfg->layer_arc, sizeof(cfg->layer_arc), "%.63s", v);
+            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) sanitize_ini_filename(v, cfg->layer_arc, sizeof(cfg->layer_arc));
+            else if (strcasecmp(k, "Encode") == 0) cfg->layer_encode = atoi(v) ? 1 : 0;
         } else if (strcasecmp(sec, "Data") == 0) {
-            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) snprintf(cfg->data_arc, sizeof(cfg->data_arc), "%.63s", v);
+            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) sanitize_ini_filename(v, cfg->data_arc, sizeof(cfg->data_arc));
+            else if (strcasecmp(k, "Encode") == 0) cfg->data_encode = atoi(v) ? 1 : 0;
         } else if (strcasecmp(sec, "Music") == 0 || strcasecmp(sec, "BGM") == 0) {
-            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) snprintf(cfg->music_arc, sizeof(cfg->music_arc), "%.63s", v);
+            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) sanitize_ini_filename(v, cfg->music_arc, sizeof(cfg->music_arc));
+            else if (strcasecmp(k, "Encode") == 0) cfg->music_encode = atoi(v) ? 1 : 0;
         } else if (strcasecmp(sec, "Effect") == 0 || strcasecmp(sec, "SE") == 0) {
-            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) snprintf(cfg->effect_arc, sizeof(cfg->effect_arc), "%.63s", v);
+            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) sanitize_ini_filename(v, cfg->effect_arc, sizeof(cfg->effect_arc));
+            else if (strcasecmp(k, "Encode") == 0) cfg->effect_encode = atoi(v) ? 1 : 0;
         } else if (strcasecmp(sec, "Voice") == 0) {
-            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) snprintf(cfg->voice_arc, sizeof(cfg->voice_arc), "%.63s", v);
+            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) sanitize_ini_filename(v, cfg->voice_arc, sizeof(cfg->voice_arc));
+            else if (strcasecmp(k, "Encode") == 0) cfg->voice_encode = atoi(v) ? 1 : 0;
         }
     }
+    free(text);
+    return 1;
+}
+
+static int file_has_zip_magic(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    uint8_t sig[4] = {0, 0, 0, 0};
+    size_t n = fread(sig, 1, 4, fp);
     fclose(fp);
+    return (n == 4 && sig[0] == 'P' && sig[1] == 'K' && sig[2] == 0x03 && sig[3] == 0x04);
 }
 
 static void detect_ini_and_encoding(Ai6Runtime *rt, Ai6Encoding req_enc, Ai6IniCfg *cfg) {
@@ -114,6 +281,12 @@ static void detect_ini_and_encoding(Ai6Runtime *rt, Ai6Encoding req_enc, Ai6IniC
     memset(cfg, 0, sizeof(*cfg));
     cfg->width = AI6_SCREEN_W;
     cfg->height = AI6_SCREEN_H;
+    cfg->script_encode = 1;
+    cfg->data_encode = 1;
+    cfg->layer_encode = -1;
+    cfg->music_encode = -1;
+    cfg->effect_encode = -1;
+    cfg->voice_encode = -1;
     snprintf(cfg->startup, sizeof(cfg->startup), "start.mes");
     snprintf(cfg->mes_arc, sizeof(cfg->mes_arc), "mes.arc");
     snprintf(cfg->data_arc, sizeof(cfg->data_arc), "data.arc");
@@ -122,17 +295,65 @@ static void detect_ini_and_encoding(Ai6Runtime *rt, Ai6Encoding req_enc, Ai6IniC
     snprintf(cfg->effect_arc, sizeof(cfg->effect_arc), "effect.arc");
     snprintf(cfg->voice_arc, sizeof(cfg->voice_arc), "voice.arc");
 
-    if (ai6_find_file_ci(rt->game_dir, "AI6Win.ini", p, sizeof(p)) == 0) parse_ai6_ini(p, cfg);
-    if (ai6_find_file_ci(rt->game_dir, "AI6Win_CN.ini", p, sizeof(p)) == 0) parse_ai6_ini(p, cfg);
-    if (ai6_find_file_ci(rt->game_dir, "AI6Win_CHS.ini", p, sizeof(p)) == 0) parse_ai6_ini(p, cfg);
+    /* 1. Scan for custom-named AI6WIN INI files (containing [Script]) as lowest priority */
+    DIR *d = opendir(rt->game_dir);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            size_t nl = strlen(de->d_name);
+            if (nl < 5 || strcasecmp(de->d_name + nl - 4, ".ini") != 0) continue;
+            if (strncasecmp(de->d_name, "ai6win", 6) == 0 ||
+                strcasecmp(de->d_name, "id.ini") == 0 ||
+                strcasecmp(de->d_name, "desktop.ini") == 0) continue;
+            if ((size_t)snprintf(p, sizeof(p), "%s/%s", rt->game_dir, de->d_name) < sizeof(p)) {
+                if (parse_ai6_ini(p, cfg, 1)) {
+                    log_msg("[ai6] Parsed custom INI: %s", de->d_name);
+                }
+            }
+        }
+        closedir(d);
+    }
+
+    /* 2. Standard AI6Win.ini and Chinese patch override INIs in priority order */
+    static const char *k_ini_names[] = {
+        "AI6Win.ini", "AI6Win_CN.ini", "AI6Win_CHS.ini", "AI6Win_SC.ini",
+        "AI6Win_CHT.ini", "AI6Win_ZH.ini", "AI6Win_GB.ini"
+    };
+    int has_cn_ini = 0;
+    for (size_t i = 0; i < sizeof(k_ini_names) / sizeof(k_ini_names[0]); i++) {
+        if (ai6_find_file_ci(rt->game_dir, k_ini_names[i], p, sizeof(p)) == 0) {
+            parse_ai6_ini(p, cfg, 0);
+            if (i >= 1) has_cn_ini = 1;
+        }
+    }
     if (cfg->width < 320 || cfg->width > 1920) cfg->width = AI6_SCREEN_W;
     if (cfg->height < 240 || cfg->height > 1200) cfg->height = AI6_SCREEN_H;
 
-    /* Auto-detect xermaoarchive.bin or CN/CHS INI/EXE for GBK Chinese patch */
+    /* Auto-detect xermaoarchive.bin or any ZIP-format patch .bin overlay */
     if (ai6_find_file_ci(rt->game_dir, "xermaoarchive.bin", p, sizeof(p)) == 0) {
         if (ai6_zip_open(&rt->zip_overlay, p) == 0) {
             rt->has_zip_overlay = 1;
             log_msg("[ai6] Loaded Chinese patch overlay: %s (%u files)", p, rt->zip_overlay.count);
+        }
+    }
+    if (!rt->has_zip_overlay) {
+        DIR *zd = opendir(rt->game_dir);
+        if (zd) {
+            struct dirent *de;
+            while ((de = readdir(zd)) != NULL) {
+                size_t nl = strlen(de->d_name);
+                if (nl < 5) continue;
+                int is_bin = (strcasecmp(de->d_name + nl - 4, ".bin") == 0);
+                int is_zip = (strcasecmp(de->d_name + nl - 4, ".zip") == 0);
+                if (!is_bin && !is_zip) continue;
+                if ((size_t)snprintf(p, sizeof(p), "%s/%s", rt->game_dir, de->d_name) >= sizeof(p)) continue;
+                if (file_has_zip_magic(p) && ai6_zip_open(&rt->zip_overlay, p) == 0) {
+                    rt->has_zip_overlay = 1;
+                    log_msg("[ai6] Loaded ZIP patch overlay: %s (%u files)", p, rt->zip_overlay.count);
+                    break;
+                }
+            }
+            closedir(zd);
         }
     }
     if (req_enc == AI6_ENC_AUTO) {
@@ -142,11 +363,15 @@ static void detect_ini_and_encoding(Ai6Runtime *rt, Ai6Encoding req_enc, Ai6IniC
             rt->encoding = AI6_ENC_CP932;
         } else if (cfg->codepage == 65001) {
             rt->encoding = AI6_ENC_UTF8;
-        } else if (rt->has_zip_overlay ||
-            ai6_find_file_ci(rt->game_dir, "AI6Win_CN.ini", p, sizeof(p)) == 0 ||
-            ai6_find_file_ci(rt->game_dir, "AI6Win_CHS.ini", p, sizeof(p)) == 0 ||
+        } else if (rt->has_zip_overlay || has_cn_ini ||
             ai6_find_file_ci(rt->game_dir, "AI6WIN_CN.exe", p, sizeof(p)) == 0 ||
-            ai6_find_file_ci(rt->game_dir, "AI6WIN_CHS.exe", p, sizeof(p)) == 0) {
+            ai6_find_file_ci(rt->game_dir, "AI6WIN_CHS.exe", p, sizeof(p)) == 0 ||
+            ai6_find_file_ci(rt->game_dir, "AI6WIN_SC.exe", p, sizeof(p)) == 0 ||
+            ai6_find_file_ci(rt->game_dir, "AI6WIN_CHT.exe", p, sizeof(p)) == 0 ||
+            ai6_find_file_ci(rt->game_dir, "AI6WIN_ZH.exe", p, sizeof(p)) == 0 ||
+            ai6_find_file_ci(rt->game_dir, "mes_cn.arc", p, sizeof(p)) == 0 ||
+            ai6_find_file_ci(rt->game_dir, "mes_chs.arc", p, sizeof(p)) == 0 ||
+            ai6_find_file_ci(rt->game_dir, "mes_sc.arc", p, sizeof(p)) == 0) {
             rt->encoding = AI6_ENC_CP936;
         } else {
             rt->encoding = AI6_ENC_CP932;
@@ -167,7 +392,48 @@ int ai6_runtime_load_script(Ai6Runtime *rt, const char *name) {
         return -1;
     }
     int id = ai6_vm_add_module(rt->vm, name, buf, sz);
+
+    /* Fallback 1: repacked uncompressed mes.arc whose INI still has Encode=1 */
+    if (id < 0 && rt->mes_arc.fp && rt->mes_arc.encode_mode != 0) {
+        int aidx = ai6_arc_find(&rt->mes_arc, name);
+        if (aidx >= 0) {
+            uint8_t *raw = NULL;
+            size_t rsz = 0;
+            if (ai6_arc_read_index_raw(&rt->mes_arc, (uint32_t)aidx, &raw, &rsz) == 0) {
+                id = ai6_vm_add_module(rt->vm, name, raw, rsz);
+                free(raw);
+                if (id >= 0) {
+                    log_msg("[ai6] Auto-detected uncompressed mes archive (switching Encode=0) on %s", name);
+                    ai6_arc_set_encode_mode(&rt->mes_arc, 0);
+                }
+            }
+        }
+    }
+
+    /* Fallback 2: loose or Encode=0 LZSS-compressed .mes file (never double-decompress!) */
+    if (id < 0 && sz > 0) {
+        int came_from_encoded_arc = (rt->mes_arc.fp && rt->mes_arc.encode_mode == 1 &&
+                                     ai6_arc_find(&rt->mes_arc, name) >= 0);
+        if (!came_from_encoded_arc) {
+            size_t cap = sz * 8u + 4096u;
+            if (cap > 16u * 1024u * 1024u) cap = 16u * 1024u * 1024u;
+            uint8_t *dec = (uint8_t *)malloc(cap + 1u);
+            if (dec) {
+                size_t written = 0;
+                if (ai6_lzss_decompress_ex(buf, sz, dec, cap, &written) == 0 && written >= 4u) {
+                    dec[written] = 0;
+                    id = ai6_vm_add_module(rt->vm, name, dec, written);
+                    if (id >= 0) {
+                        log_msg("[ai6] Loaded LZSS-decompressed script fallback: %s (%zu -> %zu bytes)",
+                                name, sz, written);
+                    }
+                }
+                free(dec);
+            }
+        }
+    }
     free(buf);
+
     if (id < 0) log_msg("[ai6] Failed to parse script %s: %s", name, rt->vm->error);
     return id;
 }
@@ -426,12 +692,22 @@ Ai6Runtime *ai6_runtime_create(const char *game_dir, const char *save_dir,
     open_archive_ci(&rt->mes_arc,    rt->game_dir, ini.mes_arc);
     if (!rt->mes_arc.fp) open_archive_ci(&rt->mes_arc, rt->game_dir, "mes_cn.arc");
     if (!rt->mes_arc.fp) open_archive_ci(&rt->mes_arc, rt->game_dir, "mes_chs.arc");
+    if (!rt->mes_arc.fp) open_archive_ci(&rt->mes_arc, rt->game_dir, "mes_sc.arc");
+    if (!rt->mes_arc.fp) open_archive_ci(&rt->mes_arc, rt->game_dir, "mes_cht.arc");
+    if (!rt->mes_arc.fp) open_archive_ci(&rt->mes_arc, rt->game_dir, "mes_zh.arc");
     if (!rt->mes_arc.fp) open_archive_ci(&rt->mes_arc, rt->game_dir, "mes.arc");
     if (!rt->mes_arc.fp) open_archive_ci(&rt->mes_arc, rt->game_dir, "script.arc");
+    if (!rt->mes_arc.fp) open_archive_ci(&rt->mes_arc, rt->game_dir, "patch.arc");
+    if (!rt->mes_arc.fp) open_archive_ci(&rt->mes_arc, rt->game_dir, "cn.arc");
+    if (!rt->mes_arc.fp) open_archive_ci(&rt->mes_arc, rt->game_dir, "chs.arc");
+    ai6_arc_set_encode_mode(&rt->mes_arc, ini.script_encode);
     init_archive_loose_fallback(&rt->mes_arc, rt->game_dir, "mes");
 
     open_archive_ci(&rt->data_arc,   rt->game_dir, ini.data_arc);
+    if (!rt->data_arc.fp) open_archive_ci(&rt->data_arc, rt->game_dir, "data_cn.arc");
+    if (!rt->data_arc.fp) open_archive_ci(&rt->data_arc, rt->game_dir, "data_chs.arc");
     if (!rt->data_arc.fp) open_archive_ci(&rt->data_arc, rt->game_dir, "data.arc");
+    ai6_arc_set_encode_mode(&rt->data_arc, ini.data_encode);
     init_archive_loose_fallback(&rt->data_arc, rt->game_dir, "data");
 
     open_archive_ci(&rt->layer_arc,  rt->game_dir, ini.layer_arc);
@@ -441,20 +717,24 @@ Ai6Runtime *ai6_runtime_create(const char *game_dir, const char *save_dir,
     if (!rt->layer_arc.fp) open_archive_ci(&rt->layer_arc, rt->game_dir, "chip.arc");
     if (!rt->layer_arc.fp) open_archive_ci(&rt->layer_arc, rt->game_dir, "graphic.arc");
     if (!rt->layer_arc.fp) open_archive_ci(&rt->layer_arc, rt->game_dir, "bg.arc");
+    ai6_arc_set_encode_mode(&rt->layer_arc, ini.layer_encode);
     init_archive_loose_fallback(&rt->layer_arc, rt->game_dir, "layer");
 
     open_archive_ci(&rt->music_arc,  rt->game_dir, ini.music_arc);
     if (!rt->music_arc.fp) open_archive_ci(&rt->music_arc, rt->game_dir, "music.arc");
     if (!rt->music_arc.fp) open_archive_ci(&rt->music_arc, rt->game_dir, "bgm.arc");
+    ai6_arc_set_encode_mode(&rt->music_arc, ini.music_encode);
     init_archive_loose_fallback(&rt->music_arc, rt->game_dir, "music");
 
     open_archive_ci(&rt->effect_arc, rt->game_dir, ini.effect_arc);
     if (!rt->effect_arc.fp) open_archive_ci(&rt->effect_arc, rt->game_dir, "effect.arc");
     if (!rt->effect_arc.fp) open_archive_ci(&rt->effect_arc, rt->game_dir, "se.arc");
+    ai6_arc_set_encode_mode(&rt->effect_arc, ini.effect_encode);
     init_archive_loose_fallback(&rt->effect_arc, rt->game_dir, "effect");
 
     open_archive_ci(&rt->voice_arc,  rt->game_dir, ini.voice_arc);
     if (!rt->voice_arc.fp) open_archive_ci(&rt->voice_arc, rt->game_dir, "voice.arc");
+    ai6_arc_set_encode_mode(&rt->voice_arc, ini.voice_encode);
     init_archive_loose_fallback(&rt->voice_arc, rt->game_dir, "voice");
 
     if (!rt->mes_arc.fp) {
@@ -517,13 +797,36 @@ Ai6Runtime *ai6_runtime_create(const char *game_dir, const char *save_dir,
     ai6_save_load_global(rt->save_dir, rt->vm);
     ai6_onemes_load(rt->save_dir, rt->onemes, sizeof(rt->onemes));
 
-    /* Boot startup script (default start.mes) */
+    /* Boot startup script (INI StartUp -> common fallbacks -> first .mes in mes_arc) */
     int start_mod = ai6_runtime_load_script(rt, rt->startup_script);
-    if (start_mod < 0 && strcasecmp(rt->startup_script, "start.mes") != 0) {
-        start_mod = ai6_runtime_load_script(rt, "start.mes");
+    if (start_mod < 0) {
+        static const char *k_startup_fallbacks[] = { "start.mes", "main.mes", "open.mes", "title.mes" };
+        for (size_t i = 0; i < sizeof(k_startup_fallbacks) / sizeof(k_startup_fallbacks[0]) && start_mod < 0; i++) {
+            if (strcasecmp(rt->startup_script, k_startup_fallbacks[i]) == 0) continue;
+            start_mod = ai6_runtime_load_script(rt, k_startup_fallbacks[i]);
+            if (start_mod >= 0) {
+                snprintf(rt->startup_script, sizeof(rt->startup_script), "%.63s", k_startup_fallbacks[i]);
+            }
+        }
+    }
+    if (start_mod < 0 && rt->mes_arc.fp) {
+        for (uint32_t i = 0; i < rt->mes_arc.count; i++) {
+            const char *en = rt->mes_arc.entries[i].name;
+            size_t el = strlen(en);
+            if (el >= 4 && strcasecmp(en + el - 4, ".mes") == 0) {
+                start_mod = ai6_runtime_load_script(rt, en);
+                if (start_mod >= 0) {
+                    snprintf(rt->startup_script, sizeof(rt->startup_script), "%.63s", en);
+                    break;
+                }
+            }
+        }
     }
     if (start_mod < 0) {
-        log_msg("[ai6] ERROR: Missing startup script (%s) in %s", rt->startup_script, rt->game_dir);
+        log_crash_diag_rt("Missing/invalid startup script (%s) in %s [mes_arc=%u data_arc=%u layer_arc=%u encode=%d vm_err=%s]",
+                          rt->startup_script, rt->game_dir,
+                          rt->mes_arc.count, rt->data_arc.count, rt->layer_arc.count,
+                          rt->mes_arc.encode_mode, rt->vm ? rt->vm->error : "");
         ai6_runtime_destroy(rt);
         return NULL;
     }
@@ -668,7 +971,7 @@ static void collect_choices_from_list(Ai6Runtime *rt, int32_t list_id) {
     rt->choice_hover = 0;
     Ai6ListGroup *lg = ai6_vm_list_find(rt->vm, list_id);
     if (!lg) return;
-    for (unsigned i = 0; i < lg->count && rt->choice_count < 16; i++) {
+    for (unsigned i = 0; i < lg->count && rt->choice_count < AI6_MAX_CHOICES; i++) {
         Ai6ListItem *it = &lg->items[i];
         Ai6ChoiceItem *ci = &rt->choices[rt->choice_count++];
         memset(ci, 0, sizeof(*ci));
@@ -970,24 +1273,49 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         start_transition(rt, 0, dur);
         break;
     }
-    case 23: /* Special effect */
+    case 21: { /* AI6WIN.exe 0x4456e0: pop subcmd; if subcmd==0 pop 1 more */
+        int subcmd = pop_i(v);
+        if (subcmd == 0) (void)pop_i(v);
         rt->frame_dirty = 1;
         break;
+    }
+    case 22: { /* AI6WIN.exe 0x445d70: pop 2 */
+        (void)pop_i(v);
+        (void)pop_i(v);
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 23: { /* AI6WIN.exe 0x4461a0: special effect, pop 3 */
+        (void)pop_i(v);
+        (void)pop_i(v);
+        (void)pop_i(v);
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 24: { /* AI6WIN.exe 0x446da0: pop 1, push 2 */
+        Ai6Value arg;
+        if (ai6_vm_pop(v, &arg) == 0) ai6_val_free(&arg);
+        ai6_vm_push_int(v, 0);
+        ai6_vm_push_int(v, 0);
+        break;
+    }
     case 25: { /* Floor move transition (move.rmt) */
         int arg = pop_i(v);
         (void)arg;
         start_transition(rt, 0, 0.25f);
         break;
     }
-    case 26: { /* CDresser */
+    case 26: { /* CDresser (AI6WIN.exe 0x446390: pops 1, pushes 0) */
         int ch = pop_i(v);
         rt->dresser_char = ch;
         rt->dresser_outfit = 0;
+        rt->dresser_push_ret = 0;
         rt->mode = AI6_MODE_DRESSER;
         break;
     }
-    case 27: /* CDrChar -> pushes chosen char id or -1 */
+    case 27: /* CDrChar (AI6WIN.exe 0x4464a0: pops 0, pushes 1) */
         rt->dresser_char = 0;
+        rt->dresser_push_ret = 1;
         rt->mode = AI6_MODE_DRESSER;
         break;
     case 28: /* CMovieView */
@@ -1088,6 +1416,38 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         ai6_vm_push_str(v, buf);
         break;
     }
+    case 12: { /* CFuncMouse (AI6WIN.exe 0x44bcc0) */
+        if (sub == 3) {
+            (void)pop_i(v);
+            (void)pop_i(v);
+        } else if (sub == 4) {
+            ai6_vm_push_int(v, rt->mouse_down ? 1 : 0);
+        } else if (sub == 5 || sub == 6) {
+            (void)pop_i(v);
+        }
+        break;
+    }
+    case 13: { /* CFuncAnime (AI6WIN.exe 0x4428d0) */
+        if (sub == 0) {
+            char fn[128];
+            pop_s(v, fn, sizeof(fn));
+            uint8_t *raw = NULL;
+            size_t sz = 0;
+            if (fn[0] && ai6_arc_read_name(&rt->data_arc, rt_zip(rt), fn, &raw, &sz) == 0) {
+                ai6_ax_load(&rt->ax, fn, raw, sz);
+                free(raw);
+            }
+        } else if ((sub >= 1 && sub <= 5) || sub == 8 || sub == 9) {
+            int bank = pop_i(v);
+            int cell = pop_i(v);
+            if (rt->ax.data && bank >= 0 && cell >= 0) {
+                ai6_ax_control(&rt->ax, sub, (unsigned)bank, (unsigned)cell);
+            }
+        } else if (sub == 6 || sub == 7 || sub == 10 || sub == 11) {
+            if (rt->ax.data) ai6_ax_control(&rt->ax, sub, 0, 0);
+        }
+        break;
+    }
     case 14: { /* CFuncFlag */
         switch (sub) {
         case 0: {
@@ -1121,6 +1481,16 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             int val = pop_i(v), start = pop_i(v), cnt = pop_i(v);
             for (int i = 0; i < cnt && start + i < AI6_VM_GBYTES_CAP; i++) {
                 if (start + i >= 0) v->gbytes[start + i] = (uint8_t)val;
+            }
+            break;
+        }
+        case 9: case 10: { /* AI6WIN.exe 0x4483a0: fill/copy gwords/gdwords (3 args) */
+            int val = pop_i(v), start = pop_i(v), cnt = pop_i(v);
+            for (int i = 0; i < cnt && start + i < AI6_VM_WORDS_CAP; i++) {
+                if (start + i >= 0) {
+                    if (sub == 9) v->gwords[start + i] = (uint16_t)val;
+                    else v->gdwords[start + i] = (uint32_t)val;
+                }
             }
             break;
         }
@@ -1233,6 +1603,13 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         case 7: { (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); break; }
         case 9: { (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); break; }
         default: break;
+        }
+        break;
+    }
+    case 20: { /* CFuncSprite (AI6WIN.exe 0x4508c0: sub 0/1 pop 1) */
+        if (sub == 0 || sub == 1) {
+            Ai6Value arg;
+            if (ai6_vm_pop(v, &arg) == 0) ai6_val_free(&arg);
         }
         break;
     }
@@ -1402,13 +1779,25 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         }
         break;
     }
-    case 26: { /* CFuncIni */
-        if (sub == 1) {
+    case 26: { /* CFuncIni (AI6WIN.exe 0x44a580) */
+        if (sub == 0) {
             char sec[64], key[64];
             pop_s(v, sec, sizeof(sec));
             pop_s(v, key, sizeof(key));
-            int val = pop_i(v);
-            (void)sec; (void)key; (void)val;
+            Ai6Value def_val;
+            if (ai6_vm_pop(v, &def_val) == 0) {
+                ai6_vm_push(v, def_val);
+            } else {
+                ai6_vm_push_int(v, 0);
+            }
+            (void)sec; (void)key;
+        } else if (sub == 1) {
+            char sec[64], key[64];
+            pop_s(v, sec, sizeof(sec));
+            pop_s(v, key, sizeof(key));
+            Ai6Value val;
+            if (ai6_vm_pop(v, &val) == 0) ai6_val_free(&val);
+            (void)sec; (void)key;
         }
         break;
     }
@@ -1442,6 +1831,17 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             rt->last_ckpt_id = (uint32_t)v->globals[0][48].number;
             break;
         default: break;
+        }
+        break;
+    }
+    case 29: { /* CFuncWait (AI6WIN.exe 0x451f10: sub 0/1 pop 2) */
+        if (sub == 0 || sub == 1) {
+            int a = pop_i(v), b = pop_i(v);
+            int ms = (a > 0) ? a : (b > 0 ? b : 0);
+            if (ms > 0 && ms <= 10000 && !rt->skip_mode) {
+                rt->wait_timer_sec = (float)ms / 1000.0f;
+                rt->mode = AI6_MODE_WAIT_TIMER;
+            }
         }
         break;
     }
@@ -1543,18 +1943,30 @@ static void step_vm(Ai6Runtime *rt) {
             break;
         } else if (st == AI6_VM_ERROR) {
             rt->vm_err_streak++;
-            log_msg("[ai6] VM ERROR (#%d): %s", rt->vm_err_streak, rt->vm->error);
+            log_crash_diag_rt("VM ERROR (#%d): %s [sp=%u last_sc=%d]",
+                              rt->vm_err_streak, rt->vm->error, rt->vm->sp, rt->vm->syscall_id);
             snprintf(rt->status_msg, sizeof(rt->status_msg), "VM Error: %.240s", rt->vm->error);
             if (rt->vm_err_streak >= 3) {
-                log_msg("[ai6] Consecutive VM error limit (%d) reached; halting script loop", rt->vm_err_streak);
+                log_crash_diag_rt("Consecutive VM error limit (%d) reached; halting script loop", rt->vm_err_streak);
+                rt->fatal_error = 1;
                 rt->mode = AI6_MODE_QUIT;
                 break;
             }
-            /* Attempt graceful recovery back to main.mes or startup script */
-            int m = ai6_runtime_load_script(rt, "main.mes");
-            if (m < 0 && rt->startup_script[0]) m = ai6_runtime_load_script(rt, rt->startup_script);
+            /* Recover to startup_script if lib funcs are not initialized yet, else main.mes first */
+            int has_funcs = 0;
+            for (unsigned fi = 0; fi < AI6_VM_MAX_FUNCS; fi++) {
+                if (rt->vm->functions[fi].valid) { has_funcs = 1; break; }
+            }
+            int m = -1;
+            if (has_funcs) {
+                m = ai6_runtime_load_script(rt, "main.mes");
+                if (m < 0 && rt->startup_script[0]) m = ai6_runtime_load_script(rt, rt->startup_script);
+            } else {
+                if (rt->startup_script[0]) m = ai6_runtime_load_script(rt, rt->startup_script);
+                if (m < 0) m = ai6_runtime_load_script(rt, "main.mes");
+            }
             if (m >= 0) ai6_vm_start(rt->vm, m);
-            else rt->mode = AI6_MODE_QUIT;
+            else { rt->fatal_error = 1; rt->mode = AI6_MODE_QUIT; }
             break;
         }
     }

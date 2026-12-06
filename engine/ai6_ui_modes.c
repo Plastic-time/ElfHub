@@ -1152,7 +1152,7 @@ void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
     case AI6_MODE_MOVIE_VIEW:   update_draw_movie_view(rt); break;
     case AI6_MODE_NG_GALLERY:   update_draw_simple_extra(rt, "NG CG 鉴赏", 0); break;
     case AI6_MODE_SCENE_MODE:   update_draw_simple_extra(rt, "场景回想 (SCENE REPLAY)", 1); break;
-    case AI6_MODE_DRESSER:      update_draw_simple_extra(rt, "换装模式 (DRESSER)", 1); break;
+    case AI6_MODE_DRESSER:      update_draw_simple_extra(rt, "换装模式 (DRESSER)", rt->dresser_push_ret); break;
     case AI6_MODE_CREDITS:
         rt->credits_scroll += dt_sec * 40.0f;
         draw_str_utf8(rt, (W - 240) / 2, H - 56, 260, 18, "Staff Roll — 点击跳过", 240, 235, 245);

@@ -4,17 +4,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AI6_VM_MAX_MODULES 512
+#define AI6_VM_MAX_MODULES 1024
 #define AI6_VM_STACK_CAP   4096
-#define AI6_VM_MAX_FUNCS   1024
+#define AI6_VM_MAX_FUNCS   2048
 #define AI6_VM_MAX_FRAMES  64
 #define AI6_VM_MAX_SCRIPTS 64
-#define AI6_VM_MAX_LISTS   32
-#define AI6_VM_MAX_LIST_ITEMS 64
-#define AI6_VM_BYTES_CAP   8192
-#define AI6_VM_WORDS_CAP   1024
-#define AI6_VM_GBYTES_CAP  8192
-#define AI6_VM_GLOBALS_CAP 256
+#define AI6_VM_MAX_LISTS   64
+#define AI6_VM_MAX_LIST_ITEMS 128
+#define AI6_VM_BYTES_CAP   16384
+#define AI6_VM_WORDS_CAP   4096
+#define AI6_VM_GBYTES_CAP  16384
+#define AI6_VM_GLOBALS_CAP 1024
 
 typedef enum {
     AI6_VM_READY = 0,
@@ -104,6 +104,8 @@ typedef struct {
     unsigned word_count;
     uint8_t  gbytes[AI6_VM_GBYTES_CAP]; /* persistent global flags (CG/BGM/Movie/Scene/etc.) */
     unsigned gbyte_count;
+    uint16_t gwords[AI6_VM_WORDS_CAP];  /* op 0x08/0x12 global words */
+    uint32_t gdwords[AI6_VM_WORDS_CAP]; /* op 0x09/0x13 global dwords */
     Ai6Value globals[2][AI6_VM_GLOBALS_CAP]; /* g0 (51+) and g1 (100+) */
     unsigned global_count[2];
 

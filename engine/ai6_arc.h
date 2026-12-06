@@ -18,6 +18,7 @@ typedef struct {
     char stem[128];
     uint32_t count;
     Ai6ArcEntry *entries;
+    int encode_mode; /* -1 = auto (packed != size), 0 = raw (Encode=0), 1 = LZSS (Encode=1) */
 } Ai6Archive;
 
 /* Optional ZIP overlay (e.g. xermaoarchive.bin for Chinese translation RMTs). */
@@ -38,8 +39,10 @@ typedef struct {
 
 int  ai6_arc_open(Ai6Archive *arc, const char *path);
 void ai6_arc_close(Ai6Archive *arc);
+void ai6_arc_set_encode_mode(Ai6Archive *arc, int encode_mode);
 int  ai6_arc_find(const Ai6Archive *arc, const char *name);
 int  ai6_arc_read_index(Ai6Archive *arc, uint32_t index, uint8_t **out_data, size_t *out_size);
+int  ai6_arc_read_index_raw(Ai6Archive *arc, uint32_t index, uint8_t **out_data, size_t *out_size);
 /* Reads by name with loose-file override + optional ZIP overlay + archive fallback. */
 int  ai6_arc_read_name(Ai6Archive *arc, Ai6ZipOverlay *zip_overlay, const char *name,
                        uint8_t **out_data, size_t *out_size);
