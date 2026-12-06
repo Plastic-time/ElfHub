@@ -65,7 +65,10 @@ static int get_linear_volume(int vol)
 
 static void channel_play(struct channel *ch, struct archive_data *file, bool check_playing)
 {
-	if (check_playing && ch->file_name && !strcmp(file->name, ch->file_name)) {
+	if (!file)
+		return;
+	const char *fname = file->name ? file->name : "";
+	if (check_playing && ch->file_name && !strcmp(fname, ch->file_name)) {
 		if (ch->ch && mixer_stream_is_playing(ch->ch))
 			return;
 	}
@@ -74,7 +77,7 @@ static void channel_play(struct channel *ch, struct archive_data *file, bool che
 
 	if ((ch->ch = mixer_stream_open(file, ch->id))) {
 		mixer_stream_play(ch->ch);
-		ch->file_name = strdup(file->name);
+		ch->file_name = strdup(fname);
 	}
 }
 
@@ -88,12 +91,24 @@ static void channel_fade(struct channel *ch, int vol, int t, bool stop, bool syn
 	if (!ch->ch)
 		return;
 	unsigned end_vol = get_linear_volume(vol);
-	if (mixer_stream_get_volume(ch->ch) == end_vol)
+	if (mixer_stream_get_volume(ch->ch) == end_vol) {
+		if (stop)
+			channel_stop(ch);
 		return;
+	}
 
 	mixer_stream_fade(ch->ch, t, end_vol, stop);
 	if (sync) {
-		while (mixer_stream_is_fading(ch->ch)) {
+		uint32_t start_t = vm_get_ticks();
+		uint32_t max_ms = (uint32_t)(t > 0 ? t : 0) + 2000;
+		while (ch->ch && mixer_stream_is_fading(ch->ch)) {
+			if (vm_get_ticks() - start_t > max_ms) {
+				if (stop)
+					channel_stop(ch);
+				else
+					mixer_stream_set_volume(ch->ch, (int)end_vol);
+				break;
+			}
 			vm_peek();
 			vm_delay(16);
 		}
@@ -104,12 +119,23 @@ static void channel_mixer_fade(struct channel *ch, int vol, int t, bool stop, bo
 {
 	int cur_vol;
 	unsigned end_vol = get_linear_volume(vol);
-	if (mixer_get_volume(ch->id, &cur_vol) && cur_vol == end_vol)
+	if (mixer_get_volume(ch->id, &cur_vol) && cur_vol == (int)end_vol) {
+		if (stop)
+			mixer_stop(ch->id);
 		return;
+	}
 
 	mixer_fade(ch->id, t, end_vol, stop);
 	if (sync) {
+		uint32_t start_t = vm_get_ticks();
+		uint32_t max_ms = (uint32_t)(t > 0 ? t : 0) + 2000;
 		while (mixer_is_fading(ch->id)) {
+			if (vm_get_ticks() - start_t > max_ms) {
+				if (stop)
+					mixer_stop(ch->id);
+				mixer_set_volume(ch->id, (int)end_vol);
+				break;
+			}
 			vm_peek();
 			vm_delay(16);
 		}

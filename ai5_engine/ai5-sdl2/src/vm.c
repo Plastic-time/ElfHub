@@ -49,6 +49,60 @@ struct memory memory = {0};
 struct memory_ptr memory_ptr = {0};
 struct game *game = NULL;
 
+static uint32_t vm_mes_size = 0;
+static uint16_t nonomura_args[4096];
+static struct vm_pointer nonomura_subs[VM_MAX_PROCEDURES];
+static char next_mes[33] = {0};
+static bool load_next_mes = false;
+
+static void vm_check_ip(uint32_t n)
+{
+	if (unlikely(!vm.ip.code))
+		VM_ERROR("VM instruction code pointer is NULL");
+	if (vm.ip.code == memory.file_data) {
+		uint32_t limit = vm_mes_size ? vm_mes_size : MEMORY_FILE_DATA_SIZE;
+		if (unlikely(vm.ip.ptr > limit || n > limit - vm.ip.ptr))
+			VM_ERROR("VM instruction pointer out of bounds: 0x%x + %u (limit 0x%x)",
+					vm.ip.ptr, n, limit);
+	} else {
+		if (unlikely(vm.ip.code < memory_raw || vm.ip.code > memory_end))
+			VM_ERROR("VM code pointer outside VM memory");
+		size_t max_len = (size_t)(memory_end - vm.ip.code);
+		if (unlikely((size_t)vm.ip.ptr > max_len || n > max_len - (size_t)vm.ip.ptr))
+			VM_ERROR("VM instruction pointer out of bounds: 0x%x + %u (limit 0x%zx)",
+					vm.ip.ptr, n, max_len);
+	}
+}
+
+static uint8_t *vm_checked_mem_off(uint64_t base_off, int64_t byte_off, size_t size)
+{
+	if (unlikely(base_off > sizeof(struct memory)))
+		return NULL;
+	int64_t target_off = (int64_t)base_off + byte_off;
+	if (unlikely(target_off < 0 || (uint64_t)target_off > sizeof(struct memory)))
+		return NULL;
+	uint8_t *p = memory_raw + (size_t)target_off;
+	if (unlikely(!mem_ptr_valid(p, size)))
+		return NULL;
+	return p;
+}
+
+static inline bool aiw_list_end(uint8_t b)
+{
+	if (ai5_target_game == GAME_KAWARAZAKIKE)
+		return b == 0xff || b == 0xfe;
+	return b == 0xff;
+}
+
+static bool vm_allow_missing_call(void)
+{
+#ifdef __ANDROID__
+	return true;
+#else
+	return (game && (game->is_generic || game->id == GAME_REFRAIN_BLUE));
+#endif
+}
+
 void _vm_break(const char *file, const char *func, int line, const char *fmt, ...)
 {
 	va_list ap;
@@ -82,10 +136,42 @@ void vm_init(void)
 	vm.ip.code = memory.file_data;
 }
 
+void vm_reset_for_restart(void)
+{
+	memset(vm.procedures, 0, sizeof(vm.procedures));
+	memset(aiw_menu_entries, 0, sizeof(aiw_menu_entries));
+	memset(aiw_menu_nr_entries, 0, sizeof(aiw_menu_nr_entries));
+	memset(nonomura_args, 0, sizeof(nonomura_args));
+	memset(nonomura_subs, 0, sizeof(nonomura_subs));
+	memset(next_mes, 0, sizeof(next_mes));
+	load_next_mes = false;
+	vm_mes_size = 0;
+	vm.stack_ptr = 0;
+	vm.ip.code = memory.file_data;
+	vm.ip.ptr = 0;
+}
+
+void vm_reset(void)
+{
+	memset(&vm, 0, sizeof(vm));
+	memset(&memory, 0, sizeof(memory));
+	memset(&memory_ptr, 0, sizeof(memory_ptr));
+	memset(aiw_menu_entries, 0, sizeof(aiw_menu_entries));
+	memset(aiw_menu_nr_entries, 0, sizeof(aiw_menu_nr_entries));
+	memset(nonomura_args, 0, sizeof(nonomura_args));
+	memset(nonomura_subs, 0, sizeof(nonomura_subs));
+	memset(next_mes, 0, sizeof(next_mes));
+	load_next_mes = false;
+	vm_mes_size = 0;
+	han_line_breaks = false;
+	vm.ip.code = memory.file_data;
+}
+
 #define LOGGING (vm_flag_is_on(FLAG_LOG) && vm_flag_is_on(FLAG_LOG_ENABLE))
 
 uint8_t vm_read_byte(void)
 {
+	vm_check_ip(1);
 	uint8_t c = vm.ip.code[vm.ip.ptr++];
 	if (LOGGING)
 		backlog_push_byte(c);
@@ -94,11 +180,13 @@ uint8_t vm_read_byte(void)
 
 uint8_t vm_peek_byte(void)
 {
+	vm_check_ip(1);
 	return vm.ip.code[vm.ip.ptr];
 }
 
 static uint16_t vm_read_word(void)
 {
+	vm_check_ip(2);
 	uint16_t v = le_get16(vm.ip.code, vm.ip.ptr);
 	if (LOGGING) {
 		backlog_push_byte(vm.ip.code[vm.ip.ptr]);
@@ -110,6 +198,7 @@ static uint16_t vm_read_word(void)
 
 static uint32_t vm_read_dword(void)
 {
+	vm_check_ip(4);
 	uint32_t v = le_get32(vm.ip.code, vm.ip.ptr);
 	if (LOGGING) {
 		backlog_push_byte(vm.ip.code[vm.ip.ptr]);
@@ -123,9 +212,9 @@ static uint32_t vm_read_dword(void)
 
 static void vm_stack_push(uint32_t val)
 {
-	vm.stack[vm.stack_ptr++] = val;
 	if (unlikely(vm.stack_ptr >= VM_STACK_SIZE))
 		VM_ERROR("Stack overflow");
+	vm.stack[vm.stack_ptr++] = val;
 }
 
 static uint32_t vm_stack_pop(void)
@@ -152,7 +241,7 @@ void vm_load_data_file(const char *name, uint32_t offset)
 		WARNING("Failed to read data file \"%s\"", name);
 		return;
 	}
-	if (offset + data->size > MEMORY_FILE_DATA_SIZE) {
+	if (offset > MEMORY_FILE_DATA_SIZE || data->size > MEMORY_FILE_DATA_SIZE - offset) {
 		WARNING("Tried to read file beyond end of buffer");
 		goto end;
 	}
@@ -174,8 +263,24 @@ void vm_load_mes(char *name)
 	struct archive_data *file = asset_mes_load(name);
 	if (!file)
 		VM_ERROR("Failed to load MES file \"%s\"", name);
-	ai5_encoding_probe_buffer(file->data, file->size);
-	vm_load_file(file, 0);
+	struct archive_data slice = *file;
+	if (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_NONOMURA) {
+		if (slice.size < 4) {
+			archive_data_release(file);
+			VM_ERROR("MES file \"%s\" truncated before address table", name);
+		}
+		uint64_t table_size = 4ULL + (uint64_t)le_get32(slice.data, 0) * 4ULL;
+		if (table_size > slice.size) {
+			archive_data_release(file);
+			VM_ERROR("MES file \"%s\" invalid address table size (%llu > %zu)",
+					name, (unsigned long long)table_size, slice.size);
+		}
+		slice.data += (size_t)table_size;
+		slice.size -= (size_t)table_size;
+	}
+	ai5_encoding_probe_buffer(slice.data, slice.size);
+	vm_load_file(&slice, 0);
+	vm_mes_size = (uint32_t)slice.size;
 	archive_data_release(file);
 }
 
@@ -208,22 +313,23 @@ void vm_expr_ptr16_get16(void)
 {
 	int32_t i = vm_stack_pop();
 	uint8_t var = vm_read_byte();
-	uint8_t *src = memory_ptr.system_var16;
-	if (var)
-		src = memory_raw + mem_get_var16(var - 1);
-	if (unlikely(!mem_ptr_valid(src + i * 2, 2)))
+	uint64_t base_off = var
+		? (uint64_t)mem_get_var16(var - 1)
+		: (uint64_t)(memory_ptr.system_var16 - memory_raw);
+	uint8_t *p = vm_checked_mem_off(base_off, (int64_t)i * 2, 2);
+	if (unlikely(!p))
 		VM_ERROR("Out of bounds read");
-	vm_stack_push(le_get16(src, i * 2));
+	vm_stack_push(le_get16(p, 0));
 }
 
 void vm_expr_ptr16_get8(void)
 {
 	uint32_t i = vm_stack_pop();
 	uint8_t var = vm_read_byte();
-	uint8_t *src = memory_raw + mem_get_var16(var);
-	if (unlikely(!mem_ptr_valid(src + i, 1)))
+	uint8_t *p = vm_checked_mem_off((uint64_t)mem_get_var16(var), (int64_t)(uint64_t)i, 1);
+	if (unlikely(!p))
 		VM_ERROR("Out of bounds read");
-	vm_stack_push(src[i]);
+	vm_stack_push(*p);
 }
 
 #define VM_EXPR_OPERATOR(name, op) \
@@ -236,8 +342,6 @@ void vm_expr_ptr16_get8(void)
 VM_EXPR_OPERATOR(vm_expr_plus,   +)
 VM_EXPR_OPERATOR(vm_expr_minus,  -)
 VM_EXPR_OPERATOR(vm_expr_mul,    *)
-VM_EXPR_OPERATOR(vm_expr_div,    /)
-VM_EXPR_OPERATOR(vm_expr_mod,    %)
 VM_EXPR_OPERATOR(vm_expr_and,   &&)
 VM_EXPR_OPERATOR(vm_expr_or,    ||)
 VM_EXPR_OPERATOR(vm_expr_bitand, &)
@@ -250,6 +354,30 @@ VM_EXPR_OPERATOR(vm_expr_gte,   >=)
 VM_EXPR_OPERATOR(vm_expr_eq,    ==)
 VM_EXPR_OPERATOR(vm_expr_neq,   !=)
 #undef VM_EXPR_OPERATOR
+
+void vm_expr_div(void)
+{
+	uint32_t b = vm_stack_pop();
+	uint32_t a = vm_stack_pop();
+	if (unlikely(b == 0)) {
+		WARNING("VM division by zero");
+		vm_stack_push(0);
+		return;
+	}
+	vm_stack_push(a / b);
+}
+
+void vm_expr_mod(void)
+{
+	uint32_t b = vm_stack_pop();
+	uint32_t a = vm_stack_pop();
+	if (unlikely(b == 0)) {
+		WARNING("VM modulo by zero");
+		vm_stack_push(0);
+		return;
+	}
+	vm_stack_push(a % b);
+}
 
 void vm_expr_minus_unsigned(void)
 {
@@ -264,14 +392,24 @@ void vm_expr_minus_unsigned(void)
 void vm_expr_rand(void)
 {
 	uint32_t range = vm_stack_pop();
-	vm_stack_push(rand() % range);
+	if (unlikely(range == 0)) {
+		WARNING("VM rand() with range 0");
+		vm_stack_push(0);
+		return;
+	}
+	vm_stack_push((uint32_t)rand() % range);
 }
 
 // doukyuusei
 void vm_expr_rand_with_imm_range(void)
 {
 	uint16_t range = vm_read_word();
-	vm_stack_push(rand() % range);
+	if (unlikely(range == 0)) {
+		WARNING("VM rand() with immediate range 0");
+		vm_stack_push(0);
+		return;
+	}
+	vm_stack_push((uint32_t)rand() % range);
 }
 
 void vm_expr_imm16(void)
@@ -286,55 +424,85 @@ void vm_expr_imm32(void)
 
 void vm_expr_cflag(void)
 {
-	vm_stack_push(mem_get_var4(vm_read_word()));
+	uint32_t i = vm_read_word();
+	if (unlikely(i >= game->var4_size || !mem_ptr_valid(memory_ptr.var4 + i, 1))) {
+		WARNING("Out of bounds flag read: %u (size %u)", i, game->var4_size);
+		vm_stack_push(0);
+		return;
+	}
+	vm_stack_push(mem_get_var4(i));
 }
 
 void vm_expr_cflag_packed(void)
 {
-	vm_stack_push(mem_get_var4_packed(vm_read_word()));
+	uint32_t i = vm_read_word();
+	if (unlikely((i / 2) >= game->var4_size || !mem_ptr_valid(memory_ptr.var4 + (i / 2), 1))) {
+		WARNING("Out of bounds packed flag read: %u (size %u)", i, game->var4_size);
+		vm_stack_push(0);
+		return;
+	}
+	vm_stack_push(mem_get_var4_packed(i));
 }
 
 void vm_expr_eflag(void)
 {
-	vm_stack_push(mem_get_var4(vm_stack_pop()));
+	uint32_t i = vm_stack_pop();
+	if (unlikely(i >= game->var4_size || !mem_ptr_valid(memory_ptr.var4 + i, 1))) {
+		WARNING("Out of bounds flag read: %u (size %u)", i, game->var4_size);
+		vm_stack_push(0);
+		return;
+	}
+	vm_stack_push(mem_get_var4(i));
 }
 
 void vm_expr_eflag_packed(void)
 {
-	vm_stack_push(mem_get_var4_packed(vm_stack_pop()));
+	uint32_t i = vm_stack_pop();
+	if (unlikely((i / 2) >= game->var4_size || !mem_ptr_valid(memory_ptr.var4 + (i / 2), 1))) {
+		WARNING("Out of bounds packed flag read: %u (size %u)", i, game->var4_size);
+		vm_stack_push(0);
+		return;
+	}
+	vm_stack_push(mem_get_var4_packed(i));
 }
 
 void vm_expr_ptr32_get32(void)
 {
 	int32_t i = vm_stack_pop();
 	uint8_t var = vm_read_byte();
-	uint8_t *src = memory_ptr.system_var32;
-	if (var)
-		src = memory_raw + mem_get_var32(var - 1);
-	if (unlikely(!mem_ptr_valid(src + i * 4, 4)))
+	uint64_t base_off = var
+		? (uint64_t)mem_get_var32(var - 1)
+		: (uint64_t)(memory_ptr.system_var32 - memory_raw);
+	uint8_t *p = vm_checked_mem_off(base_off, (int64_t)i * 4, 4);
+	if (unlikely(!p))
 		VM_ERROR("Out of bounds read");
-	vm_stack_push(le_get32(src, i * 4));
-
+	vm_stack_push(le_get32(p, 0));
 }
 
 void vm_expr_ptr32_get16(void)
 {
 	int32_t i = vm_stack_pop();
 	uint8_t var = vm_read_byte();
-	uint8_t *src = memory_raw + mem_get_var32(var - 1);
-	if (unlikely(!mem_ptr_valid(src + i * 2, 2)))
+	uint64_t base_off = var
+		? (uint64_t)mem_get_var32(var - 1)
+		: (uint64_t)(memory_ptr.system_var32 - memory_raw);
+	uint8_t *p = vm_checked_mem_off(base_off, (int64_t)i * 2, 2);
+	if (unlikely(!p))
 		VM_ERROR("Out of bounds read");
-	vm_stack_push(le_get16(src, i * 2));
+	vm_stack_push(le_get16(p, 0));
 }
 
 void vm_expr_ptr32_get8(void)
 {
 	int32_t i = vm_stack_pop();
 	uint8_t var = vm_read_byte();
-	uint8_t *src = memory_raw + mem_get_var32(var - 1);
-	if (unlikely(!mem_ptr_valid(src + i, 1)))
+	uint64_t base_off = var
+		? (uint64_t)mem_get_var32(var - 1)
+		: (uint64_t)(memory_ptr.system_var32 - memory_raw);
+	uint8_t *p = vm_checked_mem_off(base_off, (int64_t)i, 1);
+	if (unlikely(!p))
 		VM_ERROR("Out of bounds read");
-	vm_stack_push(src[i]);
+	vm_stack_push(*p);
 }
 
 void vm_expr_var32(void)
@@ -419,7 +587,7 @@ void vm_read_params_aiw(struct param_list *params)
 {
 	int i;
 	uint8_t b;
-	for (i = 0; (b = vm_peek_byte()) != 0xff; i++) {
+	for (i = 0; !aiw_list_end((b = vm_peek_byte())); i++) {
 		if (unlikely(i >= MAX_PARAMS))
 			VM_ERROR("Too many parameters");
 		if (b == 0xf5) {
@@ -617,6 +785,8 @@ unterminated:
 
 void vm_read_text_aiw(char *str, uint8_t term)
 {
+	if (term == 0xff && (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_KISAKU))
+		term = 0;
 	uint8_t c;
 	int str_i = 0;
 	bool utf8 = (ai5_encoding_effective() == AI5_ENC_UTF8);
@@ -793,8 +963,16 @@ void vm_unprefixed_str_new_log(void)
 
 #define CHECK_FLAG(i) \
 	do { \
-		if (unlikely(!mem_ptr_valid(memory_ptr.var4 + i, 1))) \
-			VM_ERROR("Out of bounds write"); \
+		uint32_t _fi = (uint32_t)(i); \
+		if (unlikely(_fi >= game->var4_size || !mem_ptr_valid(memory_ptr.var4 + _fi, 1))) \
+			VM_ERROR("Out of bounds flag write: %u (size %u)", _fi, game->var4_size); \
+	} while (0)
+
+#define CHECK_FLAG_PACKED(i) \
+	do { \
+		uint32_t _fi = (uint32_t)(i); \
+		if (unlikely((_fi / 2) >= game->var4_size || !mem_ptr_valid(memory_ptr.var4 + (_fi / 2), 1))) \
+			VM_ERROR("Out of bounds packed flag write: %u (size %u)", _fi, game->var4_size); \
 	} while (0)
 
 void vm_stmt_set_flag_const16(void)
@@ -855,9 +1033,9 @@ void vm_stmt_set_flag_const16_aiw(void)
 {
 	uint16_t i = vm_read_word();
 	do {
-		CHECK_FLAG(i);
+		CHECK_FLAG_PACKED(i);
 		mem_set_var4_packed(i++, min(game->vm.eval(), 0xf));
-	} while (vm_peek_byte() != 0xff);
+	} while (!aiw_list_end(vm_peek_byte()));
 	vm_read_byte();
 }
 
@@ -865,16 +1043,18 @@ void vm_stmt_set_flag_expr_aiw(void)
 {
 	int32_t i = game->vm.eval();
 	do {
-		CHECK_FLAG(i);
+		CHECK_FLAG_PACKED(i);
 		mem_set_var4_packed(i++, min(game->vm.eval(), 0xf));
-	} while (vm_peek_byte() != 0xff);
+	} while (!aiw_list_end(vm_peek_byte()));
 	vm_read_byte();
 }
 
 #define CHECK_VAR16(i) \
 	do { \
-		if (unlikely(!mem_ptr_valid(memory_ptr.var16 + (i) * 2, 2))) \
-			VM_ERROR(""); \
+		uint64_t _vi = (uint64_t)(uint32_t)(i); \
+		if (unlikely(!memory_ptr.var16 || _vi * 2 > (uint64_t)(memory_end - memory_ptr.var16) || \
+				!mem_ptr_valid(memory_ptr.var16 + _vi * 2, 2))) \
+			VM_ERROR("Out of bounds var16 write: %u", (unsigned)_vi); \
 	} while (0)
 
 void vm_stmt_set_var16_const8(void)
@@ -892,7 +1072,7 @@ void vm_stmt_set_var16_const16_aiw(void)
 	do {
 		CHECK_VAR16(i);
 		mem_set_var16(i++, min(0xffff, game->vm.eval()));
-	} while (vm_peek_byte() != 0xff);
+	} while (!aiw_list_end(vm_peek_byte()));
 	vm_read_byte();
 }
 
@@ -902,14 +1082,16 @@ void vm_stmt_set_var16_expr_aiw(void)
 	do {
 		CHECK_VAR16(i);
 		mem_set_var16(i++, min(0xffff, game->vm.eval()));
-	} while (vm_peek_byte() != 0xff);
+	} while (!aiw_list_end(vm_peek_byte()));
 	vm_read_byte();
 }
 
 #define CHECK_VAR32(i) \
 	do { \
-		if (unlikely(!mem_ptr_valid(memory_ptr.var32 + i * 4, 4))) \
-			VM_ERROR("Out of bounds write"); \
+		uint64_t _vi = (uint64_t)(uint32_t)(i); \
+		if (unlikely(!memory_ptr.var32 || _vi * 4 > (uint64_t)(memory_end - memory_ptr.var32) || \
+				!mem_ptr_valid(memory_ptr.var32 + _vi * 4, 4))) \
+			VM_ERROR("Out of bounds var32 write: %u", (unsigned)_vi); \
 	} while (0)
 
 void vm_stmt_set_var32_const8(void)
@@ -930,8 +1112,10 @@ void vm_stmt_set_var32_const8_aiw(void)
 
 #define CHECK_SYSVAR16(i) \
 	do { \
-		if (unlikely(!mem_ptr_valid(memory_ptr.system_var16 + (i) * 2, 2))) \
-			VM_ERROR("Out of bounds write"); \
+		uint64_t _vi = (uint64_t)(uint32_t)(i); \
+		if (unlikely(!memory_ptr.system_var16 || _vi * 2 > (uint64_t)(memory_end - memory_ptr.system_var16) || \
+				!mem_ptr_valid(memory_ptr.system_var16 + _vi * 2, 2))) \
+			VM_ERROR("Out of bounds sysvar16 write: %u", (unsigned)_vi); \
 	} while (0)
 
 void vm_stmt_set_sysvar16_const16_aiw(void)
@@ -940,7 +1124,7 @@ void vm_stmt_set_sysvar16_const16_aiw(void)
 	do {
 		CHECK_SYSVAR16(i);
 		mem_set_sysvar16(i++, min(game->vm.eval(), 0xffff));
-	} while (vm_peek_byte() != 0xff);
+	} while (!aiw_list_end(vm_peek_byte()));
 	vm_read_byte();
 }
 
@@ -950,7 +1134,7 @@ void vm_stmt_set_sysvar16_expr_aiw(void)
 	do {
 		CHECK_SYSVAR16(i);
 		mem_set_sysvar16(i++, min(game->vm.eval(), 0xffff));
-	} while (vm_peek_byte() != 0xff);
+	} while (!aiw_list_end(vm_peek_byte()));
 	vm_read_byte();
 }
 
@@ -958,12 +1142,14 @@ void vm_stmt_ptr16_set8(void)
 {
 	int32_t i = game->vm.eval();
 	uint8_t var = vm_read_byte();
-	uint8_t *dst = memory_raw + mem_get_var16(var) + i;
+	uint64_t base_off = mem_get_var16(var);
 
 	do {
-		if (unlikely(!mem_ptr_valid(dst, 1)))
+		uint8_t *p = vm_checked_mem_off(base_off, (int64_t)i, 1);
+		if (unlikely(!p))
 			VM_ERROR("Out of bounds write");
-		*dst++ = game->vm.eval();
+		*p = game->vm.eval();
+		i++;
 	} while (vm_read_byte());
 }
 
@@ -971,14 +1157,15 @@ void vm_stmt_ptr16_set16(void)
 {
 	int32_t i = game->vm.eval();
 	uint8_t var = vm_read_byte();
-	uint8_t *dst = memory_ptr.system_var16;
-	if (var)
-		dst = memory_raw + mem_get_var16(var - 1);
+	uint64_t base_off = var
+		? (uint64_t)mem_get_var16(var - 1)
+		: (uint64_t)(memory_ptr.system_var16 - memory_raw);
 
 	do {
-		if (unlikely(!mem_ptr_valid(dst + i * 2, 2)))
+		uint8_t *p = vm_checked_mem_off(base_off, (int64_t)i * 2, 2);
+		if (unlikely(!p))
 			VM_ERROR("Out of bounds write");
-		le_put16(dst, i * 2, game->vm.eval());
+		le_put16(p, 0, game->vm.eval());
 		i++;
 	} while (vm_read_byte());
 }
@@ -987,14 +1174,15 @@ void vm_stmt_ptr32_set32(void)
 {
 	int32_t i = game->vm.eval();
 	uint8_t var = vm_read_byte();
-	uint8_t *dst = memory_ptr.system_var32;
-	if (var)
-		dst = memory_raw + mem_get_var32(var - 1);
+	uint64_t base_off = var
+		? (uint64_t)mem_get_var32(var - 1)
+		: (uint64_t)(memory_ptr.system_var32 - memory_raw);
 
 	do {
-		if (unlikely(!mem_ptr_valid(dst + i*4, 4)))
+		uint8_t *p = vm_checked_mem_off(base_off, (int64_t)i * 4, 4);
+		if (unlikely(!p))
 			VM_ERROR("Out of bounds write");
-		le_put32(dst, i * 4, game->vm.eval());
+		le_put32(p, 0, game->vm.eval());
 		i++;
 	} while (vm_read_byte());
 }
@@ -1003,12 +1191,15 @@ void vm_stmt_ptr32_set16(void)
 {
 	int32_t i = game->vm.eval();
 	uint8_t var = vm_read_byte();
-	uint8_t *dst = memory_raw + mem_get_var32(var - 1);
+	uint64_t base_off = var
+		? (uint64_t)mem_get_var32(var - 1)
+		: (uint64_t)(memory_ptr.system_var32 - memory_raw);
 
 	do {
-		if (unlikely(!mem_ptr_valid(dst + i*2, 2)))
+		uint8_t *p = vm_checked_mem_off(base_off, (int64_t)i * 2, 2);
+		if (unlikely(!p))
 			VM_ERROR("Out of bounds write");
-		le_put16(dst, i * 2, game->vm.eval());
+		le_put16(p, 0, game->vm.eval());
 		i++;
 	} while (vm_read_byte());
 }
@@ -1017,12 +1208,16 @@ void vm_stmt_ptr32_set8(void)
 {
 	int32_t i = game->vm.eval();
 	uint8_t var = vm_read_byte();
-	uint8_t *dst = memory_raw + mem_get_var32(var - 1) + i;
+	uint64_t base_off = var
+		? (uint64_t)mem_get_var32(var - 1)
+		: (uint64_t)(memory_ptr.system_var32 - memory_raw);
 
 	do {
-		if (unlikely(!mem_ptr_valid(dst, 1)))
+		uint8_t *p = vm_checked_mem_off(base_off, (int64_t)i, 1);
+		if (unlikely(!p))
 			VM_ERROR("Out of bounds write");
-		*dst++ = game->vm.eval();
+		*p = game->vm.eval();
+		i++;
 	} while (vm_read_byte());
 }
 
@@ -1037,6 +1232,7 @@ void vm_stmt_jz(void)
 
 void vm_stmt_jmp(void)
 {
+	vm_check_ip(4);
 	vm.ip.ptr = le_get32(vm.ip.code, vm.ip.ptr);
 }
 
@@ -1047,15 +1243,19 @@ static void _vm_stmt_sys(void)
 	game->vm.read_params(&params);
 
 	if (unlikely(no >= GAME_MAX_SYS)) {
-		if (game->id == GAME_REFRAIN_BLUE) {
+		if (vm_allow_missing_call()) {
 			WARNING("Invalid System call number: %u", no);
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
 			return;
 		}
 		VM_ERROR("Invalid System call number: %u", no);
 	}
 	if (unlikely(!game->sys[no])) {
-		if (game->id == GAME_REFRAIN_BLUE) {
+		if (vm_allow_missing_call()) {
 			WARNING("System.function[%u] not implemented", no);
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
 			return;
 		}
 		VM_ERROR("System.function[%u] not implemented", no);
@@ -1103,11 +1303,13 @@ static void _vm_stmt_mescall(bool save_procedures)
 	game->vm.read_params(&params);
 	vm_string_param(&params, 0);
 
+	if (unlikely(vm.mes_call_stack_ptr >= ARRAY_SIZE(vm.mes_call_stack)))
+		VM_ERROR("MES call stack overflow");
+
 	// save current VM state
 	struct vm_mes_call *frame = &vm.mes_call_stack[vm.mes_call_stack_ptr++];
 	frame->ip = vm.ip;
-	memcpy(frame->mes_name, mem_mes_name(), 12);
-	frame->mes_name[12] = '\0';
+	snprintf(frame->mes_name, sizeof(frame->mes_name), "%s", mem_mes_name());
 	if (save_procedures)
 		memcpy(frame->procedures, vm.procedures, sizeof(vm.procedures));
 
@@ -1118,6 +1320,8 @@ static void _vm_stmt_mescall(bool save_procedures)
 	game->vm.exec();
 
 	// restore previous VM state
+	if (unlikely(vm.mes_call_stack_ptr == 0))
+		VM_ERROR("MES call stack underflow");
 	frame = &vm.mes_call_stack[--vm.mes_call_stack_ptr];
 	vm.ip.code = frame->ip.code;
 	if (!vm_flag_is_on(FLAG_RETURN)) {
@@ -1162,6 +1366,8 @@ void vm_stmt_defmenu_aiw(void)
 
 	vm.ip.ptr = vm_read_dword();
 	uint8_t nr_entries = vm_read_byte();
+	if (unlikely(nr_entries > AIW_MAX_MENU_ENTRIES))
+		VM_ERROR("Too many AIW menu entries: %u (max %d)", nr_entries, AIW_MAX_MENU_ENTRIES);
 
 	for (unsigned i = 0; i < nr_entries; i++) {
 		aiw_menu_entries[no][i].cond_addr = vm_read_dword();
@@ -1216,15 +1422,19 @@ void vm_stmt_util(void)
 		VM_ERROR("Util without parameters");
 	uint32_t no = vm_expr_param(&params, 0);
 	if (unlikely(no >= GAME_MAX_UTIL)) {
-		if (game->id == GAME_REFRAIN_BLUE) {
+		if (vm_allow_missing_call()) {
 			WARNING("Invalid Util number: %u", no);
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
 			return;
 		}
 		VM_ERROR("Invalid Util number: %u", no);
 	}
 	if (unlikely(!game->util[no])) {
-		if (game->id == GAME_REFRAIN_BLUE) {
+		if (vm_allow_missing_call()) {
 			WARNING("Util.function[%u] not implemented", no);
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
 			return;
 		}
 		VM_ERROR("Util.function[%u] not implemented", no);
@@ -1250,7 +1460,7 @@ void vm_stmt_line_old_log(void)
 	if (vm_flag_is_on(FLAG_LOG_TEXT)) {
 		vm_flag_on(FLAG_LOG);
 		if (vm_flag_is_on(FLAG_LOG_ENABLE))
-			backlog_push_byte(mes_code_tables.stmt_op_to_int[MES_STMT_CALL_PROC]);
+			backlog_push_byte(mes_code_tables.stmt_op_to_int[MES_STMT_LINE]);
 	}
 	vm_stmt_line();
 	if (vm_flag_is_on(FLAG_LOG))
@@ -1290,6 +1500,9 @@ bool vm_exec_statement(void)
 		}
 	}
 #endif
+
+	if (vm.ip.code == memory.file_data && vm_mes_size > 0 && vm.ip.ptr == vm_mes_size)
+		return false;
 
 	uint8_t op = vm_peek_byte();
 retry:
@@ -1352,12 +1565,9 @@ void vm_exec(void)
 	vm.scope_counter--;
 }
 
-static char next_mes[33] = {0};
-static bool load_next_mes = false;
-
 void vm_mesjmp_aiw(const char *name)
 {
-	strncpy(next_mes, name, 32);
+	snprintf(next_mes, sizeof(next_mes), "%s", name);
 	load_next_mes = true;
 }
 
@@ -1374,11 +1584,13 @@ void vm_stmt_mescall_aiw(void)
 	game->vm.read_params(&params);
 	vm_string_param(&params, 0);
 
+	if (unlikely(vm.mes_call_stack_ptr >= ARRAY_SIZE(vm.mes_call_stack)))
+		VM_ERROR("MES call stack overflow");
+
 	// save current VM state
 	struct vm_mes_call *frame = &vm.mes_call_stack[vm.mes_call_stack_ptr++];
 	frame->ip = vm.ip;
-	memcpy(frame->mes_name, mem_mes_name(), 31);
-	frame->mes_name[31] = '\0';
+	snprintf(frame->mes_name, sizeof(frame->mes_name), "%s", mem_mes_name());
 
 	// load and execute mes file
 	vm.ip.ptr = 0;
@@ -1387,6 +1599,8 @@ void vm_stmt_mescall_aiw(void)
 	game->vm.exec();
 
 	// restore previous VM state
+	if (unlikely(vm.mes_call_stack_ptr == 0))
+		VM_ERROR("MES call stack underflow");
 	frame = &vm.mes_call_stack[--vm.mes_call_stack_ptr];
 	vm.ip.code = frame->ip.code;
 	vm.ip.ptr = frame->ip.ptr;
@@ -1409,4 +1623,148 @@ void vm_exec_aiw(void)
 		}
 		vm_peek();
 	}
+}
+
+/*
+ * Nonomura Byouin no Hitobito specific expression/statement handlers
+ */
+void vm_expr_nonomura_arg_const(void)
+{
+	uint16_t i = vm_read_word();
+	vm_stack_push(i < ARRAY_SIZE(nonomura_args) ? nonomura_args[i] : 0);
+}
+
+void vm_expr_nonomura_arg_expr(void)
+{
+	uint32_t i = vm_stack_pop();
+	vm_stack_push(i < ARRAY_SIZE(nonomura_args) ? nonomura_args[i] : 0);
+}
+
+void vm_stmt_nonomura_set_arg_const(void)
+{
+	uint16_t i = vm_read_word();
+	do {
+		uint32_t v = game->vm.eval();
+		if (i < ARRAY_SIZE(nonomura_args))
+			nonomura_args[i] = (uint16_t)v;
+		else
+			WARNING("Nonomura arg index out of bounds: %u", i);
+		i++;
+	} while (vm_read_byte());
+}
+
+void vm_stmt_nonomura_set_arg_expr(void)
+{
+	uint32_t i = game->vm.eval();
+	do {
+		uint32_t v = game->vm.eval();
+		if (i < ARRAY_SIZE(nonomura_args))
+			nonomura_args[i] = (uint16_t)v;
+		else
+			WARNING("Nonomura arg index out of bounds: %u", i);
+		i++;
+	} while (vm_read_byte());
+}
+
+void vm_stmt_nonomura_menuexec(void)
+{
+	struct param_list params = {0};
+	game->vm.read_params(&params);
+	menu_exec();
+}
+
+void vm_stmt_nonomura_skip_u32(void)
+{
+	uint32_t v = vm_read_dword();
+	WARNING("Nonomura unimplemented u32 statement (0x%x)", v);
+}
+
+void vm_stmt_nonomura_skip_expr(void)
+{
+	uint32_t v = game->vm.eval();
+	WARNING("Nonomura unimplemented expr statement (0x%x)", v);
+}
+
+void vm_stmt_nonomura_noop(void)
+{
+}
+
+void vm_stmt_nonomura_skip_params(void)
+{
+	struct param_list params = {0};
+	game->vm.read_params(&params);
+	WARNING("Nonomura unimplemented params statement (nr=%u)", params.nr_params);
+}
+
+void vm_stmt_nonomura_defsub(void)
+{
+	uint32_t i = game->vm.eval();
+	uint32_t skip_addr = vm_read_dword();
+	if (i < VM_MAX_PROCEDURES) {
+		nonomura_subs[i] = vm.ip;
+	} else {
+		WARNING("Invalid Nonomura sub number: %u", i);
+	}
+	vm.ip.ptr = skip_addr;
+}
+
+void vm_stmt_nonomura_callsub(void)
+{
+	struct param_list params = {0};
+	game->vm.read_params(&params);
+	if (params.nr_params < 1)
+		return;
+	uint32_t no = vm_expr_param(&params, 0);
+	if (no >= VM_MAX_PROCEDURES || !nonomura_subs[no].code) {
+		WARNING("Invalid or undefined Nonomura sub: %u", no);
+		return;
+	}
+	struct vm_pointer saved_ip = vm.ip;
+	vm.ip = nonomura_subs[no];
+	game->vm.exec();
+	vm.ip = saved_ip;
+}
+
+void vm_install_nonomura_ops(struct game *g)
+{
+	if (!g)
+		return;
+	g->expr_op[0xf4] = NULL;
+	g->expr_op[0xf5] = vm_expr_eflag;
+	g->expr_op[0xf6] = vm_expr_nonomura_arg_const;
+	g->expr_op[0xf7] = vm_expr_nonomura_arg_expr;
+	g->expr_op[0xf8] = vm_expr_var32;
+	g->expr_op[0xf9] = vm_expr_ptr32_get32;
+
+	memset(g->stmt_op, 0, sizeof(g->stmt_op));
+	g->stmt_op[0x01] = vm_stmt_txt_new_log;
+	g->stmt_op[0x02] = vm_stmt_str_new_log;
+	g->stmt_op[0x03] = vm_stmt_set_flag_const16;
+	g->stmt_op[0x04] = vm_stmt_set_var16_const8;
+	g->stmt_op[0x05] = vm_stmt_set_flag_expr;
+	g->stmt_op[0x06] = vm_stmt_ptr16_set8;
+	g->stmt_op[0x07] = vm_stmt_ptr16_set16;
+	g->stmt_op[0x08] = vm_stmt_ptr32_set32;
+	g->stmt_op[0x09] = vm_stmt_nonomura_set_arg_const;
+	g->stmt_op[0x0a] = vm_stmt_nonomura_set_arg_expr;
+	g->stmt_op[0x0b] = vm_stmt_jz;
+	g->stmt_op[0x0c] = vm_stmt_jmp;
+	g->stmt_op[0x0d] = vm_stmt_sys;
+	g->stmt_op[0x0e] = vm_stmt_mesjmp;
+	g->stmt_op[0x0f] = vm_stmt_mescall;
+	g->stmt_op[0x10] = vm_stmt_defmenu;
+	g->stmt_op[0x11] = vm_stmt_call;
+	g->stmt_op[0x12] = vm_stmt_util;
+	g->stmt_op[0x13] = vm_stmt_line;
+	g->stmt_op[0x14] = vm_stmt_defproc;
+	g->stmt_op[0x15] = vm_stmt_nonomura_menuexec;
+	g->stmt_op[0x16] = vm_stmt_set_var32_const8;
+	g->stmt_op[0x17] = vm_stmt_nonomura_skip_u32;
+	g->stmt_op[0x18] = vm_stmt_nonomura_skip_expr;
+	g->stmt_op[0x19] = vm_stmt_nonomura_noop;
+	g->stmt_op[0x1a] = vm_stmt_nonomura_noop;
+	g->stmt_op[0x1b] = vm_stmt_nonomura_skip_params;
+	g->stmt_op[0x1c] = vm_stmt_nonomura_defsub;
+	g->stmt_op[0x1d] = vm_stmt_nonomura_callsub;
+	g->stmt_op[0x1f] = vm_stmt_nonomura_skip_u32;
 }

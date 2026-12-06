@@ -15,6 +15,8 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 #include <SDL.h>
 
 #include "nulib.h"
@@ -50,8 +52,22 @@
 #define HEAP_OFF     (SYSVAR32_OFF + 161 * 4)
 _Static_assert(HEAP_OFF == 0x13d8);
 
+static uint8_t stashed_mes_name[MES_NAME_SIZE];
+static char *saved_cg_name = NULL;
+static char *saved_data_name = NULL;
+static bool saved_anim_running[10] = {0};
+static bool reflector_initialized = false;
+static bool reflector_frames_ready = false;
+static uint16_t eng_x_last = 0;
+static uint16_t eng_x_col_last = 0;
+static uint16_t eng_y_last = 0;
+
 static void yuno_mem_restore(void)
 {
+	eng_x_last = 0;
+	eng_x_col_last = 0;
+	eng_y_last = 0;
+
 	// XXX: In AI5WIN.EXE, these are 32-bit pointers into the VM's own
 	//      address space. Since we support 64-bit systems, we treat
 	//      32-bit pointers as offsets into the `memory` struct (similar
@@ -71,6 +87,18 @@ static void yuno_mem_restore(void)
 
 static void yuno_mem_init(void)
 {
+	memset(stashed_mes_name, 0, sizeof(stashed_mes_name));
+	free(saved_cg_name);
+	saved_cg_name = NULL;
+	free(saved_data_name);
+	saved_data_name = NULL;
+	memset(saved_anim_running, 0, sizeof(saved_anim_running));
+	reflector_initialized = false;
+	reflector_frames_ready = false;
+	eng_x_last = 0;
+	eng_x_col_last = 0;
+	eng_y_last = 0;
+
 	// set up pointer table for memory access
 	memory_ptr.mes_name = memory_raw;
 	memory_ptr.var4 = memory_raw + VAR4_OFF;
@@ -108,17 +136,18 @@ static void yuno_anim(struct param_list *params)
 	case 6:  anim_halt_all(); break;
 	case 20: anim_set_offset(vm_expr_param(params, 1), vm_expr_param(params, 2) * 8,
 				vm_expr_param(params, 3)); break;
-	default: VM_ERROR("System.Anim.function[%u] not implemented", params->params[0].val);
+	default: WARNING("System.Anim.function[%u] not implemented", params->params[0].val); break;
 	}
 }
 
 static void yuno_savedata_load_jewel_save(const char *save_name)
 {
-	uint8_t buf[MEMORY_MEM16_MAX_SIZE];
+	uint8_t buf[MEMORY_MEM16_MAX_SIZE] = {0};
 	uint8_t *load_var4 = buf + VAR4_OFF;
 	uint8_t *cur_var4 = mem_var4();
 	savedata_read(save_name, buf, 0, VAR4_OFF + VAR4_SIZE);
 	memcpy(memory_raw, buf, MES_NAME_SIZE);
+	memory_raw[MES_NAME_SIZE - 1] = '\0';
 	cur_var4[18] = load_var4[18];
 	cur_var4[21] = load_var4[21];
 	cur_var4[29] = load_var4[29];
@@ -133,11 +162,9 @@ static void yuno_savedata_load_jewel_save(const char *save_name)
 	vm_flag_on(FLAG_RETURN);
 }
 
-static uint8_t stashed_mes_name[MES_NAME_SIZE];
-
 static void yuno_savedata_save_jewel_save(const char *save_name)
 {
-	uint8_t buf[MEMORY_MEM16_MAX_SIZE];
+	uint8_t buf[MEMORY_MEM16_MAX_SIZE] = {0};
 	uint8_t *out_var4 = buf + VAR4_OFF;
 	uint8_t *cur_var4 = mem_var4();
 	savedata_read(save_name, buf, 0, VAR4_OFF + VAR4_SIZE);
@@ -161,16 +188,36 @@ static void yuno_savedata(struct param_list *params)
 	case 4: savedata_read(sys_save_name(params), memory_raw, VAR4_OFF, VAR4_SIZE); break;
 	case 5: savedata_save_var4(sys_save_name(params)); break;
 	case 6: savedata_save_union_var4(sys_save_name(params)); break;
-	case 7: savedata_load_var4_slice(sys_save_name(params), vm_expr_param(params, 2),
-				vm_expr_param(params, 3)); break;
-	case 8: savedata_save_var4_slice(sys_save_name(params), vm_expr_param(params, 2),
-				vm_expr_param(params, 3)); break;
-	case 9: savedata_copy(sys_save_name(params),
-				_sys_save_name(vm_expr_param(params, 2))); break;
+	case 7: {
+		unsigned from = vm_expr_param(params, 2);
+		unsigned to = vm_expr_param(params, 3);
+		if (from > to || to >= VAR4_SIZE) {
+			WARNING("Invalid var4 slice [%u..%u] in System.savedata[7]", from, to);
+			break;
+		}
+		savedata_load_var4_slice(sys_save_name(params), from, to);
+		break;
+	}
+	case 8: {
+		unsigned from = vm_expr_param(params, 2);
+		unsigned to = vm_expr_param(params, 3);
+		if (from > to || to >= VAR4_SIZE) {
+			WARNING("Invalid var4 slice [%u..%u] in System.savedata[8]", from, to);
+			break;
+		}
+		savedata_save_var4_slice(sys_save_name(params), from, to);
+		break;
+	}
+	case 9: {
+		char src_name[16];
+		snprintf(src_name, sizeof(src_name), "%s", sys_save_name(params));
+		savedata_copy(src_name, _sys_save_name(vm_expr_param(params, 2)));
+		break;
+	}
 	case 11: yuno_savedata_load_jewel_save(sys_save_name(params)); break;
 	case 12: yuno_savedata_save_jewel_save(sys_save_name(params)); break;
 	case 13: savedata_set_mes_name(sys_save_name(params), vm_string_param(params, 2)); break;
-	default: VM_ERROR("System.savedata.function[%u] not implemented", params->params[0].val);
+	default: WARNING("System.savedata.function[%u] not implemented", params->params[0].val); break;
 	}
 }
 
@@ -299,8 +346,8 @@ static void yuno_graphics(struct param_list *params)
 	case 5:  yuno_graphics_compose(params); break;
 	case 6:  yuno_graphics_invert_colors(params); break;
 	case 20: yuno_graphics_copy_progressive(params); break;
-	default: VM_ERROR("System.Image.function[%d] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Image.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -403,7 +450,7 @@ static void util_check_cursor(struct param_list *params)
 	// check timer
 	uint32_t current_t = vm_get_ticks();
 	mem_set_var16(18, 0);
-	if (current_t < start_t + wait_t)
+	if ((uint32_t)(current_t - start_t) < wait_t)
 		return;
 
 	// return TRUE if cursor didn't move
@@ -423,18 +470,17 @@ static void util_check_cursor(struct param_list *params)
 static void util_delay(struct param_list *params)
 {
 	unsigned nr_ticks = vm_expr_param(params, 1);
-	vm_timer_t timer = vm_timer_create();
-	vm_timer_t target_t = timer + nr_ticks * 15;
-	while (timer < target_t) {
+	uint32_t dur = nr_ticks * 15u;
+	uint32_t start = vm_get_ticks();
+	vm_timer_t timer = start;
+	while ((uint32_t)(vm_get_ticks() - start) < dur) {
 		vm_peek();
-		vm_timer_tick(&timer, min(target_t - timer, 15));
+		uint32_t elapsed = vm_get_ticks() - start;
+		if (elapsed >= dur)
+			break;
+		vm_timer_tick(&timer, min(dur - elapsed, 15u));
 	}
 }
-
-static char *saved_cg_name = NULL;
-static char *saved_data_name = NULL;
-
-static bool saved_anim_running[10] = {0};
 
 static void util_save_animation(struct param_list *params)
 {
@@ -446,8 +492,10 @@ static void util_save_animation(struct param_list *params)
 
 static void util_restore_animation(struct param_list *params)
 {
-	if (!saved_cg_name || !saved_data_name)
-		VM_ERROR("No saved animation in Util.restore_animation");
+	if (!saved_cg_name || !saved_data_name) {
+		WARNING("No saved animation in Util.restore_animation");
+		return;
+	}
 	_sys_load_image(saved_cg_name, 1, 8);
 	vm_load_data_file(saved_data_name, mem_get_sysvar32(mes_sysvar32_data_offset));
 	for (int i = 0; i < 10; i++) {
@@ -573,6 +621,7 @@ static void util_yume(struct param_list *params)
 	const uint16_t start_y = mem_get_sysvar16(mes_sysvar16_text_start_y);
 
 	// XXX: text colors are 0,7, but both are black
+	SDL_Color saved_pal7 = gfx.palette[7];
 	gfx.palette[7] = (SDL_Color) { 255, 255, 255, 255 };
 	gfx_update_palette(0, 256);
 
@@ -594,6 +643,8 @@ static void util_yume(struct param_list *params)
 		gfx_fill(0, 0, 640, 400, 0, 0);
 	}
 	gfx_display_unfreeze();
+	gfx.palette[7] = saved_pal7;
+	gfx_update_palette(7, 1);
 
 	for (int i = 0; i < nr_lines; i++) {
 		free(text[i]);
@@ -617,7 +668,7 @@ static void util_bgm_play(struct param_list *params)
 {
 	// XXX: lazy hack to fix issue where mixer volume remains at 0 in the
 	//      music room (due to prior fade out).
-	if (!strcmp(mem_mes_name(), "MUSICMODE.MES"))
+	if (!strcasecmp(mem_mes_name(), "MUSICMODE.MES"))
 		audio_set_volume(AUDIO_CH_BGM, 0);
 	audio_bgm_play(vm_string_param(params, 1), false);
 }
@@ -639,11 +690,18 @@ static void util_get_ticks(struct param_list *params)
 
 static void util_wait_until(struct param_list *params)
 {
-	if (!vm.procedures[110].code || !vm.procedures[111].code)
-		VM_ERROR("procedures 110-111 not defined in Util.wait_until");
+	if (!vm.procedures[110].code || !vm.procedures[111].code) {
+		WARNING("procedures 110-111 not defined in Util.wait_until");
+		return;
+	}
 
 	uint32_t stop_t = vm_expr_param(params, 1);
 	vm_timer_t t = vm_timer_create();
+	int32_t initial_rem = (int32_t)(stop_t - t);
+	if (initial_rem > 60000) {
+		WARNING("Util.wait_until: clamping stale stop_t (rem=%d ms)", initial_rem);
+		stop_t = t;
+	}
 	do {
 		vm_peek();
 		if (input_down(INPUT_ACTIVATE)) {
@@ -655,14 +713,21 @@ static void util_wait_until(struct param_list *params)
 		}
 
 		vm_timer_tick(&t, 16);
-	} while (t < stop_t);
+	} while ((int32_t)(stop_t - t) > 0);
 }
 
 static void util_wait_until2(struct param_list *params)
 {
 	uint32_t stop_t = vm_expr_param(params, 1);
 	vm_timer_t t = vm_timer_create();
-	while (t < stop_t) {
+	int32_t initial_rem = (int32_t)(stop_t - t);
+	if (initial_rem <= 0)
+		return;
+	if (initial_rem > 60000) {
+		WARNING("Util.wait_until2: ignoring stale stop_t (rem=%d ms)", initial_rem);
+		return;
+	}
+	while ((int32_t)(stop_t - t) > 0) {
 		vm_peek();
 		vm_timer_tick(&t, 16);
 	}
@@ -740,18 +805,18 @@ static void generate_frame(uint8_t prev[W*H], uint8_t frame[W*H])
 #define MAPORB_X 21
 #define MAPORB_Y 69
 
-static void generate_reflector_frames(void)
+static bool generate_reflector_frames(void)
 {
 	// load CG containing base frame
 	struct cg *cg = asset_cg_load("maporb.gp8");
 	if (!cg) {
 		WARNING("Failed to decode CG: MAPORB.GP8");
-		return;
+		return false;
 	}
 	if (cg->metrics.w < MAPORB_X + W || cg->metrics.h < MAPORB_Y + H) {
 		cg_free(cg);
 		WARNING("Unexpected dimensions for CG: MAPORB.GP8");
-		return;
+		return false;
 	}
 
 	// load base frame
@@ -772,6 +837,7 @@ static void generate_reflector_frames(void)
 	generate_frame(yuno_reflector_frame0, yuno_reflector_frame1);
 	generate_frame(yuno_reflector_frame1, yuno_reflector_frame2);
 	generate_frame(yuno_reflector_frame2, yuno_reflector_frame3);
+	return true;
 }
 
 #define DRAW_X 581
@@ -780,7 +846,11 @@ static void generate_reflector_frames(void)
 static void draw_frame(uint8_t frame[W*H])
 {
 	SDL_Surface *s = gfx_get_surface(gfx.screen);
-	uint8_t *base = s->pixels + DRAW_Y * s->pitch + DRAW_X;
+	if (!s || !s->pixels || DRAW_X + W > s->w || DRAW_Y + H > s->h)
+		return;
+	if (SDL_MUSTLOCK(s))
+		SDL_CALL(SDL_LockSurface, s);
+	uint8_t *base = (uint8_t*)s->pixels + DRAW_Y * s->pitch + DRAW_X;
 	for (int row = 0; row < H; row++) {
 		uint8_t *dst = base + row * s->pitch;
 		uint8_t *src = &frame[row*W];
@@ -789,6 +859,8 @@ static void draw_frame(uint8_t frame[W*H])
 				*dst = *src;
 		}
 	}
+	if (SDL_MUSTLOCK(s))
+		SDL_UnlockSurface(s);
 }
 
 #define FRAME_TIME 250
@@ -797,11 +869,12 @@ static void yuno_reflector_animation(void)
 {
 	static uint32_t t = 0;
 	static unsigned frame = 0;
-	static bool initialized = false;
-	if (!initialized) {
-		generate_reflector_frames();
-		initialized = true;
+	if (!reflector_initialized) {
+		reflector_frames_ready = generate_reflector_frames();
+		reflector_initialized = true;
 	}
+	if (!reflector_frames_ready)
+		return;
 
 	uint32_t now_t = vm_get_ticks();
 	if (now_t - t < FRAME_TIME)
@@ -932,17 +1005,13 @@ static unsigned en_char_size(unsigned ch)
 
 static void yuno_eng_draw_text(const char *text)
 {
-	static uint16_t x_last = 0;
-	static uint16_t x_col_last = 0;
-	static uint16_t y_last = 0;
-
 	// XXX: System.text_cursor_x stores the text position as a multiple of
 	//      8, but AI5ENG.EXE continues from the precise position when
 	//      drawing characters individually. Hence this hack.
 	uint16_t x = mem_get_sysvar16(mes_sysvar16_text_cursor_x);
 	uint16_t y = mem_get_sysvar16(mes_sysvar16_text_cursor_y);
-	if (x == x_col_last && y == y_last)
-		x = x_last;
+	if (x == eng_x_col_last && y == eng_y_last)
+		x = eng_x_last;
 	else
 		x *= 8;
 
@@ -954,11 +1023,11 @@ static void yuno_eng_draw_text(const char *text)
 		x += en_char_size(ch);
 	}
 
-	x_last = x;
-	x_col_last = ((x+7u) & ~7u) / 8;
-	y_last = y;
-	mem_set_sysvar16(mes_sysvar16_text_cursor_x, x_col_last);
-	mem_set_sysvar16(mes_sysvar16_text_cursor_y, y_last);
+	eng_x_last = x;
+	eng_x_col_last = ((x+7u) & ~7u) / 8;
+	eng_y_last = y;
+	mem_set_sysvar16(mes_sysvar16_text_cursor_x, eng_x_col_last);
+	mem_set_sysvar16(mes_sysvar16_text_cursor_y, eng_y_last);
 }
 
 static void yuno_draw_text(const char *text)
@@ -1019,7 +1088,7 @@ struct game game_yuno = {
 		[3] = yuno_anim,
 		[4] = yuno_savedata,
 		[5] = classics_audio,
-		[6] = NULL,
+		[6] = util_warn_unimplemented,
 		[7] = sys_file,
 		[8] = yuno_load_image,
 		[9] = classics_palette,

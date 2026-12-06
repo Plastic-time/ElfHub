@@ -57,10 +57,29 @@ static bool controller_rtrigger_mapped_explicitly = false;
 
 static uint32_t key_down_timestamp[INPUT_NR_INPUTS] = {0};
 static bool key_down[INPUT_NR_INPUTS] = {0};
+static bool touch_two_finger = false;
+static vm_timer_t controller_poll_timer = 0;
 
 uint32_t cursor_swap_event = 0;
 
 static SDL_GameController *controller = NULL;
+
+static void input_clear_state(void)
+{
+	memset(key_down, 0, sizeof(key_down));
+	memset(key_down_timestamp, 0, sizeof(key_down_timestamp));
+	touch_two_finger = false;
+}
+
+void input_reset(void)
+{
+	input_clear_state();
+	if (controller) {
+		SDL_GameControllerClose(controller);
+		controller = NULL;
+	}
+	controller_poll_timer = 0;
+}
 
 static SDL_GameController *find_controller(void)
 {
@@ -189,14 +208,21 @@ static enum input_event_type input_event_from_controller_button(SDL_GameControll
 	return controller_mappings[b];
 }
 
+static void input_set_key_state(enum input_event_type type, bool down)
+{
+	key_down[type] = down;
+	if (down) {
+		uint32_t ts = SDL_GetTicks();
+		key_down_timestamp[type] = ts ? ts : 1;
+	}
+}
+
 void input_key_event(enum input_event_type type, bool down)
 {
 	if (type == INPUT_NONE)
 		return;
 	assert(type >= 0 && type < INPUT_NR_INPUTS);
-	key_down[type] = down;
-	if (down)
-		key_down_timestamp[type] = SDL_GetTicks();
+	input_set_key_state(type, down);
 }
 
 static void key_event(SDL_KeyboardEvent *ev, bool down)
@@ -219,9 +245,7 @@ static void mouse_event(SDL_MouseButtonEvent *ev, bool down)
 	enum input_event_type type = input_event_from_button(ev->button);
 	if (type == INPUT_NONE)
 		return;
-	key_down[type] = down;
-	if (down)
-		key_down_timestamp[type] = SDL_GetTicks();
+	input_set_key_state(type, down);
 }
 
 static void controller_button_event(SDL_ControllerButtonEvent *ev)
@@ -230,12 +254,8 @@ static void controller_button_event(SDL_ControllerButtonEvent *ev)
 	enum input_event_type type = input_event_from_controller_button(ev->button);
 	if (type == INPUT_NONE)
 		return;
-	key_down[type] = down;
-	if (down)
-		key_down_timestamp[type] = SDL_GetTicks();
+	input_set_key_state(type, down);
 }
-
-static vm_timer_t controller_poll_timer = 0;
 
 static float controller_get_stick_axis(SDL_GameControllerAxis axis)
 {
@@ -249,12 +269,12 @@ static float controller_get_stick_axis(SDL_GameControllerAxis axis)
 static bool controller_get_trigger_down(SDL_GameControllerAxis axis)
 {
 	int i = SDL_GameControllerGetAxis(controller, axis);
-	return i > 3267 / 2;
+	return i > 32767 / 2;
 }
 
 static void controller_update_analog(void)
 {
-	if (!config.controller.enabled || !controller)
+	if (!config.controller.enabled || !controller || !gfx.renderer || !gfx.window)
 		return;
 	if (!vm_timer_tick_async(&controller_poll_timer, 33))
 		return;
@@ -301,13 +321,22 @@ void handle_window_event(struct SDL_WindowEvent *e)
 	if (e->windowID != gfx.window_id)
 		return;
 	switch (e->event) {
-	case SDL_WINDOWEVENT_SHOWN:
-	case SDL_WINDOWEVENT_EXPOSED:
 	case SDL_WINDOWEVENT_RESIZED:
 	case SDL_WINDOWEVENT_SIZE_CHANGED:
+		if (gfx.renderer && !gfx_is_backgrounded())
+			SDL_RenderSetLogicalSize(gfx.renderer, gfx_view.w, gfx_view.h);
+		gfx_screen_dirty();
+		break;
+	case SDL_WINDOWEVENT_SHOWN:
+	case SDL_WINDOWEVENT_EXPOSED:
 	case SDL_WINDOWEVENT_MAXIMIZED:
 	case SDL_WINDOWEVENT_RESTORED:
 		gfx_screen_dirty();
+		break;
+	case SDL_WINDOWEVENT_FOCUS_LOST:
+	case SDL_WINDOWEVENT_HIDDEN:
+	case SDL_WINDOWEVENT_MINIMIZED:
+		input_clear_state();
 		break;
 	case SDL_WINDOWEVENT_CLOSE:
 		if (gfx_confirm_quit())
@@ -322,9 +351,7 @@ static bool active_controller(int which)
 			SDL_GameControllerGetJoystick(controller));
 }
 
-static bool touch_two_finger = false;
-
-static void touch_map_logical(float nx, float ny, unsigned *lx_out, unsigned *ly_out)
+static bool touch_map_logical(float nx, float ny, unsigned *lx_out, unsigned *ly_out)
 {
 	int win_w = (int)gfx_view.w, win_h = (int)gfx_view.h;
 	if (gfx.window)
@@ -334,8 +361,11 @@ static void touch_map_logical(float nx, float ny, unsigned *lx_out, unsigned *ly
 	float fx = (float)px, fy = (float)py;
 	if (gfx.renderer)
 		SDL_RenderWindowToLogical(gfx.renderer, px, py, &fx, &fy);
-	*lx_out = fx < 0.0f ? 0u : (fx >= (float)gfx_view.w ? gfx_view.w - 1 : (unsigned)fx);
-	*ly_out = fy < 0.0f ? 0u : (fy >= (float)gfx_view.h ? gfx_view.h - 1 : (unsigned)fy);
+	if (fx < 0.0f || fx >= (float)gfx_view.w || fy < 0.0f || fy >= (float)gfx_view.h)
+		return false;
+	*lx_out = (unsigned)fx;
+	*ly_out = (unsigned)fy;
+	return true;
 }
 
 void handle_events(void)
@@ -343,20 +373,45 @@ void handle_events(void)
 	if (atomic_load(&g_ai5_quit_requested))
 		sys_exit(0);
 
+	while (gfx_is_backgrounded()) {
+		input_clear_state();
+		if (atomic_load(&g_ai5_quit_requested))
+			sys_exit(0);
+		SDL_Event bg_ev;
+		if (SDL_WaitEventTimeout(&bg_ev, 100)) {
+			if (bg_ev.type == SDL_QUIT || bg_ev.type == SDL_APP_TERMINATING) {
+				atomic_store(&g_ai5_quit_requested, true);
+				sys_exit(0);
+			}
+			if (bg_ev.type == SDL_APP_DIDENTERFOREGROUND) {
+				mixer_pause(false);
+				gfx_recreate_texture();
+				gfx_screen_dirty();
+				break;
+			}
+			if (bg_ev.type == SDL_APP_WILLENTERBACKGROUND
+					|| bg_ev.type == SDL_APP_DIDENTERBACKGROUND) {
+				mixer_pause(true);
+				input_clear_state();
+			}
+		}
+	}
+
 	SDL_Event e;
 	while (SDL_PollEvent(&e)) {
 		if (e.type == SDL_QUIT || e.type == SDL_APP_TERMINATING) {
 			atomic_store(&g_ai5_quit_requested, true);
 			sys_exit(0);
 		}
-		if (e.type == SDL_APP_WILLENTERBACKGROUND) {
+		if (e.type == SDL_APP_WILLENTERBACKGROUND
+				|| e.type == SDL_APP_DIDENTERBACKGROUND) {
 			mixer_pause(true);
+			input_clear_state();
 			continue;
 		}
 		if (e.type == SDL_APP_DIDENTERFOREGROUND) {
 			mixer_pause(false);
-			if (gfx.renderer)
-				SDL_RenderSetLogicalSize(gfx.renderer, gfx_view.w, gfx_view.h);
+			gfx_recreate_texture();
 			gfx_screen_dirty();
 			continue;
 		}
@@ -399,7 +454,8 @@ void handle_events(void)
 			break;
 		case SDL_FINGERDOWN: {
 			unsigned lx, ly;
-			touch_map_logical(e.tfinger.x, e.tfinger.y, &lx, &ly);
+			if (!touch_map_logical(e.tfinger.x, e.tfinger.y, &lx, &ly))
+				break;
 			ai5_touch_set_pos(lx, ly);
 			if (SDL_GetNumTouchFingers(e.tfinger.touchId) >= 2) {
 				touch_two_finger = true;
@@ -413,14 +469,15 @@ void handle_events(void)
 		}
 		case SDL_FINGERMOTION: {
 			unsigned lx, ly;
-			touch_map_logical(e.tfinger.x, e.tfinger.y, &lx, &ly);
+			if (!touch_map_logical(e.tfinger.x, e.tfinger.y, &lx, &ly))
+				break;
 			ai5_touch_set_pos(lx, ly);
 			break;
 		}
 		case SDL_FINGERUP: {
 			unsigned lx, ly;
-			touch_map_logical(e.tfinger.x, e.tfinger.y, &lx, &ly);
-			ai5_touch_set_pos(lx, ly);
+			if (touch_map_logical(e.tfinger.x, e.tfinger.y, &lx, &ly))
+				ai5_touch_set_pos(lx, ly);
 			if (touch_two_finger) {
 				input_key_event(INPUT_CANCEL, false);
 				if (SDL_GetNumTouchFingers(e.tfinger.touchId) == 0)
@@ -534,7 +591,8 @@ bool input_down(enum input_event_type type)
 	handle_events();
 	if (type == INPUT_CTRL && atomic_load(&g_ai5_skip_active))
 		return true;
-	if (key_down[type] || SDL_GetTicks() - key_down_timestamp[type] < 30)
+	if (key_down[type] || (key_down_timestamp[type] != 0
+			&& SDL_GetTicks() - key_down_timestamp[type] < 30))
 		return true;
 	if (have_analog_dpad() && event_is_dir(type)) {
 		if (config.controller.left_stick == CONFIG_STICK_DPAD) {

@@ -17,8 +17,11 @@
 #ifndef AI5_MEMORY_H
 #define AI5_MEMORY_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
+#include "nulib.h"
 #include "nulib/little_endian.h"
 
 #define MEMORY_FILE_DATA_SIZE 0x630d40
@@ -74,9 +77,9 @@ extern struct memory memory;
 #define memory_end (memory_raw+sizeof(struct memory))
 extern struct memory_ptr memory_ptr;
 
-static inline bool mem_ptr_valid(uint8_t *p, int size)
+static inline bool mem_ptr_valid(const uint8_t *p, size_t size)
 {
-	return p >= memory_raw && (p + size) <= memory_end;
+	return p >= memory_raw && p <= memory_end && size <= (size_t)(memory_end - p);
 }
 
 static inline void mem_set_sysvar16_ptr(uint32_t ptr)
@@ -126,41 +129,69 @@ static inline void mem_set_var4_packed(unsigned no, uint8_t val)
 
 static inline uint16_t mem_get_var16(unsigned i)
 {
+	if (unlikely(!memory_ptr.var16 || (size_t)i > sizeof(struct memory) / 2
+			|| !mem_ptr_valid(memory_ptr.var16 + (size_t)i * 2, 2)))
+		return 0;
 	return le_get16(memory_ptr.var16, i*2);
 }
 
 static inline void mem_set_var16(unsigned i, uint16_t v)
 {
+	if (unlikely(!memory_ptr.var16 || (size_t)i > sizeof(struct memory) / 2
+			|| !mem_ptr_valid(memory_ptr.var16 + (size_t)i * 2, 2)))
+		return;
 	le_put16(memory_ptr.var16, i*2, v);
 }
 
 static inline uint16_t mem_get_sysvar16(unsigned i)
 {
+	if (unlikely(i == 0xff || !memory_ptr.system_var16
+			|| (size_t)i > sizeof(struct memory) / 2
+			|| !mem_ptr_valid(memory_ptr.system_var16 + (size_t)i * 2, 2)))
+		return 0;
 	return le_get16(memory_ptr.system_var16, i*2);
 }
 
 static inline void mem_set_sysvar16(unsigned i, uint16_t v)
 {
+	if (unlikely(i == 0xff || !memory_ptr.system_var16
+			|| (size_t)i > sizeof(struct memory) / 2
+			|| !mem_ptr_valid(memory_ptr.system_var16 + (size_t)i * 2, 2)))
+		return;
 	le_put16(memory_ptr.system_var16, i*2, v);
 }
 
 static inline uint32_t mem_get_var32(unsigned i)
 {
+	if (unlikely(!memory_ptr.var32 || (size_t)i > sizeof(struct memory) / 4
+			|| !mem_ptr_valid(memory_ptr.var32 + (size_t)i * 4, 4)))
+		return 0;
 	return le_get32(memory_ptr.var32, i*4);
 }
 
 static inline void mem_set_var32(unsigned i, uint32_t v)
 {
+	if (unlikely(!memory_ptr.var32 || (size_t)i > sizeof(struct memory) / 4
+			|| !mem_ptr_valid(memory_ptr.var32 + (size_t)i * 4, 4)))
+		return;
 	le_put32(memory_ptr.var32, i*4, v);
 }
 
 static inline uint32_t mem_get_sysvar32(unsigned i)
 {
+	if (unlikely(i == 0xff || !memory_ptr.system_var32
+			|| (size_t)i > sizeof(struct memory) / 4
+			|| !mem_ptr_valid(memory_ptr.system_var32 + (size_t)i * 4, 4)))
+		return 0;
 	return le_get32(memory_ptr.system_var32, i*4);
 }
 
 static inline void mem_set_sysvar32(unsigned i, uint32_t v)
 {
+	if (unlikely(i == 0xff || !memory_ptr.system_var32
+			|| (size_t)i > sizeof(struct memory) / 4
+			|| !mem_ptr_valid(memory_ptr.system_var32 + (size_t)i * 4, 4)))
+		return;
 	le_put32(memory_ptr.system_var32, i*4, v);
 }
 

@@ -170,6 +170,7 @@ void asset_fini(void)
 	free(asset_voice2_name);   asset_voice2_name = NULL;
 	free(asset_voicesub_name); asset_voicesub_name = NULL;
 	free(asset_data_name);     asset_data_name = NULL;
+	asset_effect_is_bgm = true;
 }
 
 static bool set_archive(const char *name, unsigned flags, enum asset_type t,
@@ -215,25 +216,23 @@ bool asset_set_voice4_archive(const char *name)
 
 struct archive_data *asset_fs_load(const char *_name)
 {
-	// convert to *nix path
-	char *name = xstrdup(_name);
-	for (char *p = name; *p; p++) {
-		if (*p == '\\')
-			*p = '/';
-	}
-
-	// get case-insensitive path
-	char *path = path_get_icase(name);
+	if (!_name || !_name[0])
+		return NULL;
+	// get case-insensitive path (normalizing '\\', Windows drive prefixes, etc.)
+	char *path = resolve_archive_path(_name);
 	// XXX: hack for YU-NO Eng TL: load .ogg file if .wav not found
-	const char *ext = file_extension(name);
+	const char *ext = file_extension(_name);
 	if (!path && ext && !strcasecmp(ext, "wav")) {
-		char *wext = (char*)ext;
-		wext[0] = 'o';
-		wext[1] = 'g';
-		wext[2] = 'g';
-		path = path_get_icase(name);
+		char *alt = xstrdup(_name);
+		char *wext = (char*)file_extension(alt);
+		if (wext && strlen(wext) == 3) {
+			wext[0] = 'o';
+			wext[1] = 'g';
+			wext[2] = 'g';
+			path = resolve_archive_path(alt);
+		}
+		free(alt);
 	}
-	free(name);
 	if (!path)
 		return NULL;
 
@@ -284,7 +283,7 @@ struct archive_data *asset_mes_load(const char *name)
 
 struct cached_cg {
 	TAILQ_ENTRY(cached_cg) entry;
-	unsigned key;
+	uint64_t key;
 	char *name;
 	struct cg *cg;
 };
@@ -352,8 +351,13 @@ struct archive_data *_asset_cg_load(const char *name)
 
 static uint64_t cg_name_hash(const char *s)
 {
-	uint16_t h = (uint64_t)*s;
-	if (h) for (++s ; *s; ++s) h = (h << 5) - h + (khint_t)*s;
+	uint64_t h = 0;
+	if (!s)
+		return 0;
+	for (; *s; ++s) {
+		unsigned char c = (unsigned char)toupper((unsigned char)*s);
+		h = (h << 5) - h + c;
+	}
 	return h;
 }
 
@@ -503,8 +507,8 @@ struct archive_data *asset_voicesub_load(const char *name)
 	struct archive_data *file = archive_get_audio(arc[ASSET_VOICESUB], name);
 	if (!file)
 		return asset_fs_load(name);
-	free(asset_voice_name);
-	asset_voice_name = xstrdup(name);
+	free(asset_voicesub_name);
+	asset_voicesub_name = xstrdup(name);
 	return file;
 }
 

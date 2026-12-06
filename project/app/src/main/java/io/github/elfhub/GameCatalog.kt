@@ -214,7 +214,6 @@ object GameCatalog {
                 "maro no kanja wa gatenkei 3",
                 "maro no kanja wa gatenkei3",
                 "maro3",
-                "kanketsuhen",
                 "麻呂の患者はガテン系3",
                 "麻呂の患者はガテン系 3",
                 "麻呂の患者はガテン系3 完結編",
@@ -266,11 +265,8 @@ object GameCatalog {
                 "kawa2",
                 "heyuanqijiayizu 2",
                 "河原崎家の一族2",
-                "河原崎家の一族 2",
                 "河原崎家一族2",
-                "河原崎家一族 2",
-                "河原崎家的一族2",
-                "河原崎家的一族 2"
+                "河原崎家的一族2"
             ),
             accentColor = 0xFF8F3241.toInt()
         ),
@@ -431,6 +427,8 @@ object GameCatalog {
             tags = listOf("脱衣麻将", "全明星", "全动画", "Cosplay"),
             matchKeywords = listOf(
                 "elf all stars datsuijan 3",
+                "elf all stars 脱衣雀3",
+                "elf allstar's 脱衣雀3",
                 "datsuijan 3",
                 "datsuijan3",
                 "エルフオールスターズ脱衣雀3",
@@ -531,17 +529,13 @@ object GameCatalog {
             summaryZh = "开创恋爱模拟游戏先河的里程碑之作。主角在学生时代最后的暑假打工攒钱并穿梭小镇与众多女孩邂逅。AI5WIN兼容Windows原版与Original版。",
             tags = listOf("恋爱模拟", "地图探索", "经典鼻祖", "纯爱", "汉化"),
             matchKeywords = listOf(
-                "doukyuusei: bangin' summer",
-                "doukyuusei remake",
                 "doukyuusei",
                 "doukyusei",
                 "classmates",
                 "nanpa 1",
                 "同級生オリジナル版",
-                "同級生リメイク",
                 "同級生 windows版",
                 "同級生",
-                "同级生remake",
                 "同级生1original",
                 "同级生original",
                 "同级生"
@@ -710,7 +704,8 @@ object GameCatalog {
                 "kawarazaki-ke no ichizoku",
                 "kawarazakike",
                 "河原崎家の一族",
-                "河原崎家的一族"
+                "河原崎家的一族",
+                "河原崎家一族"
             ),
             accentColor = 0xFFA56C3A.toInt()
         ),
@@ -843,6 +838,8 @@ object GameCatalog {
             matchKeywords = listOf(
                 "masaru: ashita no yukinojou 2",
                 "ashita no yukinojou 2",
+                "ashitano yukinojou 2",
+                "tomorrow's yukinojou 2",
                 "yukinojou 2",
                 "yukinojou2",
                 "勝 あしたの雪之丞2",
@@ -894,6 +891,7 @@ object GameCatalog {
             summaryZh = "全明星脱衣麻将第二弹，对战阵容扩充至36位以上角色，搭载约100段全动画脱衣影片与25000句语音，诚意十足。",
             tags = listOf("脱衣麻将", "全明星", "全动画", "续作"),
             matchKeywords = listOf(
+                "elf all stars datsuijan 2",
                 "elf all stars 脱衣雀2",
                 "elf allstar's 脱衣雀2",
                 "datsuijan 2",
@@ -946,13 +944,10 @@ object GameCatalog {
                 "words worth classic",
                 "words_worth_classic",
                 "words worth 99",
-                "words worth 1999",
-                "words worth 1993",
                 "words worth win95",
                 "wordsworth win95",
                 "wordsworth99",
-                "ワーズ・ワース win95",
-                "ワーズ・ワース 1993"
+                "ワーズ・ワース win95"
             ),
             accentColor = 0xFFAC152A.toInt()
         ),
@@ -1061,7 +1056,7 @@ object GameCatalog {
             engine = ElfEngine.AI5WIN,
             ai5GameId = "elle",
             width = 640,
-            height = 480,
+            height = 400,
             coverResName = "cover_elle",
             summaryZh = "2030年核战后的近未来穹顶都市。作为顶级SS级狙击手的主人公奉命协助女狙击手艾尔·迈尔斯，对抗企图破坏地球复兴计划的秘密组织。",
             tags = listOf("赛博科幻", "末世", "狙击特工", "早期经典"),
@@ -1147,7 +1142,7 @@ object GameCatalog {
     private val SHIFT_JIS: Charset = runCatching { Charset.forName("Shift_JIS") }.getOrDefault(Charsets.ISO_8859_1)
     private val GBK: Charset = runCatching { Charset.forName("GBK") }.getOrDefault(Charsets.UTF_8)
 
-    /** Exact AI5WIN.ini [CONFIG] TITLE= mappings mirrored from nunuhara/ai5-sdl2 main.c. */
+    /** Exact AI5WIN.ini [CONFIG] TITLE= mappings mirrored from nunuhara/ai5-sdl2 main.c (lowercased keys). */
     private val AI5_INI_TITLE_TO_ENTRY_ID: Map<String, String> = mapOf(
         "～この世の果てで恋を唄う少女～" to "yuno",
         "この世の果てで恋を唄う少女YU-NO" to "yuno",
@@ -1166,6 +1161,26 @@ object GameCatalog {
         "リフレインブルー" to "refrain_blue",
         "蓝色乐章" to "refrain_blue",
         "藍色樂章" to "refrain_blue"
+    ).mapKeys { it.key.lowercase(Locale.ROOT) }
+
+    /** S-box from libai5/src/arc/open.c for deterministic Doukyuusei 2 DL archive detection. */
+    private val DOUKYUUSEI2_DL_SBOX: IntArray = intArrayOf(
+        0x63, 0x93, 0x0B, 0xCD, 0x51, 0x8A, 0x60, 0xC5, 0xB0, 0xF0, 0x26, 0xF6, 0xA5, 0x3D, 0x34, 0x9E,
+        0x84, 0xFB, 0x1D, 0xDA, 0x62, 0xD1, 0xDC, 0xE1, 0x24, 0x7C, 0xA3, 0x95, 0x48, 0xA1, 0x3B, 0xD9,
+        0x41, 0x1C, 0xEA, 0x90, 0xA9, 0xCE, 0x01, 0xF1, 0x45, 0xFF, 0x92, 0x1F, 0x61, 0x50, 0x2F, 0xF5,
+        0x8C, 0x85, 0x87, 0x71, 0x66, 0x8E, 0x17, 0x59, 0x9C, 0x91, 0x79, 0xEB, 0xF2, 0x68, 0x69, 0x7F,
+        0x52, 0x42, 0xB7, 0xED, 0x4F, 0x14, 0x35, 0x94, 0xAD, 0x4B, 0xCA, 0x4C, 0xA2, 0xD3, 0xD5, 0x09,
+        0x64, 0x19, 0x5D, 0x27, 0x76, 0x31, 0x22, 0xD4, 0xBB, 0xA6, 0x0F, 0x0D, 0x56, 0xDD, 0x80, 0x13,
+        0xBF, 0x72, 0x5B, 0xA4, 0x70, 0xF3, 0x4E, 0x53, 0xB9, 0xC0, 0x5C, 0xFE, 0x55, 0xA8, 0xE3, 0x07,
+        0x0E, 0x00, 0x7E, 0xEF, 0x44, 0x20, 0x9F, 0xBE, 0x3C, 0x0A, 0x2E, 0xC7, 0x28, 0xB8, 0xE0, 0x33,
+        0x3E, 0xD8, 0x7D, 0x32, 0x11, 0x6F, 0xB2, 0x67, 0x2C, 0x40, 0x1A, 0xE6, 0x8F, 0xB6, 0x49, 0x1B,
+        0x46, 0x6C, 0xE2, 0xDB, 0x75, 0x77, 0x6E, 0x2D, 0x89, 0xE8, 0x96, 0xA7, 0x97, 0x99, 0xE9, 0x47,
+        0x81, 0xD6, 0xFA, 0x36, 0xC3, 0xDE, 0x6D, 0xE4, 0x5E, 0x58, 0x02, 0xE5, 0x18, 0xCF, 0xCC, 0x65,
+        0xAB, 0x04, 0xF7, 0x54, 0x78, 0x30, 0x5A, 0xB3, 0xA0, 0x0C, 0x06, 0xD0, 0xFC, 0xC6, 0x03, 0xD7,
+        0x74, 0x3A, 0xBD, 0xB5, 0xC8, 0xB1, 0x6B, 0x6A, 0x2B, 0x43, 0xC1, 0x8D, 0x12, 0x15, 0x8B, 0x88,
+        0xC4, 0xBA, 0xCB, 0xDF, 0x3F, 0x38, 0x73, 0xF4, 0x98, 0x23, 0x9D, 0x10, 0xD2, 0xAF, 0xEC, 0x7B,
+        0x1E, 0xF8, 0xB4, 0xC2, 0xF9, 0x82, 0x29, 0xEE, 0x9B, 0x2A, 0x5F, 0xBC, 0x4D, 0x16, 0xFD, 0x9A,
+        0x4A, 0xC9, 0xE7, 0x57, 0x21, 0x83, 0x05, 0x25, 0xAE, 0x39, 0x7A, 0x08, 0xAC, 0x86, 0x37, 0xAA
     )
 
     private val AI6_EXACT_FILENAMES = setOf(
@@ -1213,14 +1228,9 @@ object GameCatalog {
         "bgm.awf",
         "se.awf",
         "voice.awf",
-        "bg.arc",
-        "bgm.arc",
         "priv.arc",
         "event.arc",
         "every.arc",
-        "pic.arc",
-        "seq.arc",
-        "sysse.arc",
         "voicemen.arc",
         "voicegirls.arc",
         "voiceother.arc",
@@ -1229,14 +1239,25 @@ object GameCatalog {
         "voice3.arc"
     )
 
+    /** Generic archive names shared by some AI6WIN releases; check AI6 INI/archive headers first. */
+    private val AI5_GENERIC_ARC_NAMES = setOf(
+        "bg.arc",
+        "bgm.arc",
+        "pic.arc",
+        "seq.arc",
+        "sysse.arc"
+    )
+
     private val CHINESE_EXACT_FILENAMES = setOf(
         "xermaoarchive.bin",
         "ai6win_cn.ini",
         "ai6win_chs.ini",
+        "ai6win_sc.ini",
         "ai6win_cht.ini",
         "ai6win_zh.ini",
         "ai6win_cn.exe",
         "ai6win_chs.exe",
+        "ai6win_sc.exe",
         "ai6win_cht.exe",
         "ai5win_cn.ini",
         "ai5win_chs.ini",
@@ -1246,9 +1267,12 @@ object GameCatalog {
         "ai5cn.ini",
         "mes_cn.arc",
         "mes_chs.arc",
+        "mes_sc.arc",
         "data_cn.arc",
         "data_chs.arc",
+        "data_sc.arc",
         "layer_cn.arc",
+        "layer_sc.arc",
         "patch_cn.arc",
         "chs.arc",
         "cn.arc",
@@ -1306,19 +1330,62 @@ object GameCatalog {
         return FRANCHISE_FAMILIES.any { a in it && b in it }
     }
 
+    fun looksLikeElfFileNames(fileNames: Collection<String>): Boolean {
+        val low = fileNames.map { it.lowercase(Locale.ROOT) }.toSet()
+        if (low.any {
+                it in AI6_EXACT_FILENAMES ||
+                    it in AI5_EXACT_FILENAMES ||
+                    it in AI5_GENERIC_ARC_NAMES ||
+                    it.startsWith("ai6win") ||
+                    it.startsWith("ai5win") ||
+                    it.startsWith("ai5eng") ||
+                    it == "mes.arc" ||
+                    it == "mes_cn.arc" ||
+                    it == "mes_chs.arc" ||
+                    it == "mes_sc.arc" ||
+                    it == "data.arc" ||
+                    it == "start.mes" ||
+                    it == "main.mes" ||
+                    it.endsWith(".gpx") ||
+                    it.endsWith(".gp8") ||
+                    it.endsWith(".gcc") ||
+                    it.endsWith(".g24") ||
+                    it.endsWith(".akb") ||
+                    it.endsWith(".awd") ||
+                    it.endsWith(".awf")
+            }
+        ) {
+            return true
+        }
+        return "music.arc" in low && "effect.arc" in low
+    }
+
     fun hasExplicitEngineFiles(gameDir: File, engine: ElfEngine?): Boolean {
         if (engine == null || !gameDir.isDirectory) return false
-        val namesLower = gameDir.listFiles()?.filter { it.isFile }?.map { it.name.lowercase(Locale.ROOT) }?.toSet().orEmpty()
+        val files = gameDir.listFiles()?.filter { it.isFile }.orEmpty()
+        val namesLower = files.map { it.name.lowercase(Locale.ROOT) }.toSet()
         return when (engine) {
-            ElfEngine.AI6WIN -> namesLower.any { it in AI6_EXACT_FILENAMES || it.startsWith("ai6win") }
-            ElfEngine.AI5WIN -> namesLower.any { it in AI5_EXACT_FILENAMES || it.startsWith("ai5win") || it.startsWith("ai5eng") }
+            ElfEngine.AI6WIN -> namesLower.any { it in AI6_EXACT_FILENAMES || it.startsWith("ai6win") } ||
+                files.any {
+                    val l = it.name.lowercase(Locale.ROOT)
+                    l.endsWith(".ini") && l != "id.ini" && l != "desktop.ini" && looksLikeAi6Ini(it)
+                } ||
+                files.any {
+                    val l = it.name.lowercase(Locale.ROOT)
+                    (l == "mes.arc" || l == "mes_cn.arc" || l == "mes_chs.arc" || l == "mes_sc.arc" ||
+                        l == "data.arc" || l in AI5_GENERIC_ARC_NAMES) &&
+                        looksLikeAi6Archive(it) == true
+                }
+            ElfEngine.AI5WIN -> namesLower.any {
+                it in AI5_EXACT_FILENAMES || it.startsWith("ai5win") || it.startsWith("ai5eng")
+            }
         }
     }
 
     /**
      * Detects whether [gameDir] itself is an AI6WIN or AI5WIN Elf game root by inspecting
-     * executables, INI configuration files, archive layout (`layer.arc` vs `BG.ARC`/`BGM.ARC`),
-     * and the binary archive index header of `mes.arc` when present.
+     * executables, INI configuration files, binary archive index headers (`looksLikeAi6Ini` /
+     * `looksLikeAi6Archive` before generic archive names), and loose script/CG formats.
      * Returns `null` when [gameDir] does not directly contain Elf engine files (allowing
      * callers such as `GameList.findElfGameRoot` to recurse cleanly into subfolders).
      */
@@ -1340,7 +1407,8 @@ object GameCatalog {
             return ElfEngine.AI5WIN
         }
 
-        // Check custom-named INI files for AI6WIN `[Script]` + `StartUp=` / `Encode=` markers.
+        // Check custom-named INI files for AI6WIN `[Script]` + `StartUp=` / `Encode=` markers
+        // BEFORE checking generic archive names (bgm.arc/bg.arc/pic.arc/seq.arc/sysse.arc).
         for (ini in files) {
             val lower = ini.name.lowercase(Locale.ROOT)
             if (lower.endsWith(".ini") && lower != "id.ini" && lower != "desktop.ini") {
@@ -1348,17 +1416,32 @@ object GameCatalog {
             }
         }
 
-        // Distinguish AI6WIN vs AI5WIN archive table structure directly from mes*.arc / data.arc header.
-        val scriptArc = files.firstOrNull {
+        // Distinguish AI6WIN vs AI5WIN archive table structure directly from mes*.arc / data.arc / generic .arc headers.
+        val mesArc = files.firstOrNull {
             val l = it.name.lowercase(Locale.ROOT)
             l == "mes.arc" || l == "mes_cn.arc" || l == "mes_chs.arc" || l == "mes_sc.arc"
-        } ?: files.firstOrNull { it.name.equals("data.arc", ignoreCase = true) }
-        if (scriptArc != null) {
-            when (looksLikeAi6Archive(scriptArc)) {
-                true -> return ElfEngine.AI6WIN
-                false -> return ElfEngine.AI5WIN
-                null -> Unit
+        }
+        val dataArc = files.firstOrNull { it.name.equals("data.arc", ignoreCase = true) }
+        val probeArcs = buildList {
+            if (mesArc != null) add(mesArc)
+            if (dataArc != null) add(dataArc)
+            files.filter { it.name.lowercase(Locale.ROOT) in AI5_GENERIC_ARC_NAMES }.forEach { add(it) }
+        }
+        for (arc in probeArcs) {
+            if (looksLikeAi6Archive(arc) == true) {
+                return ElfEngine.AI6WIN
             }
+        }
+
+        if (mesArc != null) {
+            // mes*.arc is Elf-specific; if it is not AI6WIN, treat as AI5WIN.
+            if (looksLikeAi6Archive(mesArc) == false) {
+                return ElfEngine.AI5WIN
+            }
+        }
+
+        if (dataArc != null && looksLikeAi5Archive(dataArc)) {
+            return ElfEngine.AI5WIN
         }
 
         if ("music.arc" in namesLower && "effect.arc" in namesLower) {
@@ -1373,9 +1456,15 @@ object GameCatalog {
             return ElfEngine.AI6WIN
         }
 
+        if (namesLower.any { it in AI5_GENERIC_ARC_NAMES }) {
+            return ElfEngine.AI5WIN
+        }
+
         if (files.any {
                 val lower = it.name.lowercase(Locale.ROOT)
-                lower == "start.mes" || lower == "main.mes" || lower.endsWith(".gpx") || lower.endsWith(".gp8") || lower.endsWith(".gcc")
+                lower == "start.mes" || lower == "main.mes" ||
+                    lower.endsWith(".gpx") || lower.endsWith(".gp8") ||
+                    lower.endsWith(".gcc") || lower.endsWith(".g24") || lower.endsWith(".akb")
             }
         ) {
             return ElfEngine.AI5WIN
@@ -1405,19 +1494,20 @@ object GameCatalog {
         val stem = stripArchiveExtension(raw)
         val corpus = normalizeForMatch(stem)
         if (corpus.isEmpty()) return null
-        return scoreCorpus(corpus, emptyList(), detectedEngine)
+        return scoreCorpus(corpus, corpus, emptyList(), detectedEngine)
     }
 
     /**
      * Resolves the exact `nunuhara/ai5-sdl2` `--game` ID for an AI5WIN directory, including
-     * special edition variants (`yuno-eng`, `doukyuusei2-dl`, `kisaku-anim`).
+     * special edition variants (`yuno-eng`, `doukyuusei2-dl`, `shangrlia2`, `kisaku-anim`)
+     * even after import renames the parent folder to the canonical catalog slug.
      */
     fun detectAi5GameId(gameDir: File): String? {
         val scanDir = resolveEffectiveGameDir(gameDir)
         val files = scanDir.listFiles()?.filter { it.isFile }.orEmpty()
         val namesLower = files.map { it.name.lowercase(Locale.ROOT) }.toSet()
 
-        if ("ai5eng.ini" in namesLower) return "yuno-eng"
+        if ("ai5eng.ini" in namesLower || "ai5eng.exe" in namesLower) return "yuno-eng"
         if ("syuusaku.ini" in namesLower || "shuusaku.ini" in namesLower ||
             "syuusaku.exe" in namesLower || "shuusaku.exe" in namesLower
         ) {
@@ -1430,22 +1520,94 @@ object GameCatalog {
             return "refrain_blue"
         }
 
-        val matched = matchDirectory(gameDir) ?: return null
-        if (matched.engine != ElfEngine.AI5WIN) return null
+        val iniTitles = extractIniTitles(files)
+        for (rawTitle in iniTitles) {
+            val trimmed = rawTitle.trim()
+            val norm = normalizeForMatch(trimmed)
+            if (trimmed.equals("YU-NO - The Girl that Chants Love at the Edge of the World", ignoreCase = true) ||
+                norm.contains("yuno eng") || norm.contains("ai5eng")
+            ) {
+                return "yuno-eng"
+            }
+            if (trimmed.contains("ｼｬﾝｸﾞﾘﾗ2") || trimmed.contains("ｼｬﾝｸﾞﾘﾗ２") ||
+                trimmed.contains("シャングリラ2") || trimmed.contains("シャングリラ２") ||
+                norm.contains("shangrlia2") || norm.contains("shangrlia 2")
+            ) {
+                return "shangrlia2"
+            }
+            if ((trimmed.contains("鬼作") && (trimmed.contains("アニメ") || trimmed.contains("完全版"))) ||
+                norm.contains("kisaku anim")
+            ) {
+                return "kisaku-anim"
+            }
+            if ((trimmed.contains("同級生2") || trimmed.contains("同級生２") ||
+                    trimmed.contains("同级生2") || trimmed.contains("同级生２") ||
+                    norm.contains("doukyuusei2") || norm.contains("doukyusei2") ||
+                    norm.contains("doukyuusei 2") || norm.contains("doukyusei 2")) &&
+                (trimmed.contains("DL", ignoreCase = true) || trimmed.contains("ＤＬ") ||
+                    trimmed.contains("ダウンロード") || trimmed.contains("復刻") ||
+                    trimmed.contains("DMM", ignoreCase = true))
+            ) {
+                return "doukyuusei2-dl"
+            }
+        }
 
-        val dirNorm = normalizeForMatch(gameDir.name)
+        val dirNamesNorm = buildList {
+            if (!gameDir.name.startsWith(".import_")) add(normalizeForMatch(gameDir.name))
+            if (scanDir != gameDir && !scanDir.name.startsWith(".import_")) add(normalizeForMatch(scanDir.name))
+        }.joinToString(" | ")
+
+        val matched = matchDirectory(gameDir)
+        if (matched == null) {
+            if (hasDoukyuusei2DlArchive(files)) return "doukyuusei2-dl"
+            if (dirNamesNorm.contains("shangrlia2") || dirNamesNorm.contains("shangrlia 2") ||
+                namesLower.any { it.contains("shangrlia2") }
+            ) {
+                return "shangrlia2"
+            }
+            return null
+        }
+
         return when (matched.id) {
-            "doukyuusei2" -> if (dirNorm.contains("dl") || dirNorm.contains("dmm") || dirNorm.contains("復刻")) {
+            "yuno" -> if ("ai5eng.exe" in namesLower || "ai5eng.ini" in namesLower ||
+                dirNamesNorm.contains("yuno eng") || dirNamesNorm.contains("ai5eng")
+            ) {
+                "yuno-eng"
+            } else {
+                matched.ai5GameId
+            }
+            "shangrlia" -> if (dirNamesNorm.contains("shangrlia2") || dirNamesNorm.contains("shangrlia 2") ||
+                dirNamesNorm.contains("ｼｬﾝｸﾞﾘﾗ2") || dirNamesNorm.contains("シャングリラ2") ||
+                namesLower.any { it.contains("shangrlia2") }
+            ) {
+                "shangrlia2"
+            } else {
+                matched.ai5GameId
+            }
+            "doukyuusei2" -> if (dirNamesNorm.contains("dl") || dirNamesNorm.contains("dmm") ||
+                dirNamesNorm.contains("復刻") || hasDoukyuusei2DlArchive(files)
+            ) {
                 "doukyuusei2-dl"
             } else {
                 matched.ai5GameId
             }
-            "kisaku" -> if (dirNorm.contains("anim") || dirNorm.contains("アニメーション") || dirNorm.contains("完全版")) {
-                "kisaku-anim"
-            } else {
-                matched.ai5GameId
+            "kisaku" -> {
+                val hasAiwinDat = "mes.dat" in namesLower || "pic.dat" in namesLower || "seq.dat" in namesLower
+                val hasKisakuAnimArc = files.any {
+                    it.name.lowercase(Locale.ROOT).endsWith(".arc") && looksLikeKisakuAnimArchive(it)
+                }
+                val has24BitExt = namesLower.any {
+                    it.endsWith(".g24") || it.endsWith(".akb") || it.endsWith(".gcc")
+                }
+                if (dirNamesNorm.contains("anim") || dirNamesNorm.contains("アニメーション") ||
+                    dirNamesNorm.contains("完全版") || hasKisakuAnimArc || (!hasAiwinDat && has24BitExt)
+                ) {
+                    "kisaku-anim"
+                } else {
+                    matched.ai5GameId
+                }
             }
-            else -> matched.ai5GameId
+            else -> matched.ai5GameId ?: matched.id
         }
     }
 
@@ -1515,7 +1677,9 @@ object GameCatalog {
             stem.endsWith("_cn") ||
                 stem.endsWith("_chs") ||
                 stem.endsWith("_cht") ||
-                stem.endsWith("_sc") ||
+                stem == "mes_sc" ||
+                stem == "data_sc" ||
+                stem == "layer_sc" ||
                 stem.endsWith("_tc") ||
                 stem.endsWith("_zh") ||
                 stem.endsWith("-cn") ||
@@ -1554,20 +1718,39 @@ object GameCatalog {
         return cur.ifBlank { raw.trim() }
     }
 
-    private fun hasBinikuGaidenIndicator(normalizedText: String): Boolean {
+    private fun hasBinikuContext(normalizedText: String): Boolean {
+        if (normalizedText.isEmpty()) return false
+        return containsAsciiKeyword(normalizedText, "biniku") ||
+            normalizedText.contains("媚肉") ||
+            normalizedText.contains("meirou")
+    }
+
+    private fun hasStrongBinikuGaidenIndicator(normalizedText: String): Boolean {
         if (normalizedText.isEmpty()) return false
         return normalizedText.contains("番外") ||
             containsAsciiKeyword(normalizedText, "gaiden") ||
             containsAsciiKeyword(normalizedText, "bangai") ||
-            normalizedText.contains("律子") ||
-            normalizedText.contains("由纪") ||
-            normalizedText.contains("由紀") ||
+            normalizedText.contains("律子の溜息") ||
+            normalizedText.contains("律子之叹") ||
+            normalizedText.contains("律子之嘆") ||
+            normalizedText.contains("由紀の香り") ||
+            normalizedText.contains("由纪之香") ||
+            normalizedText.contains("由紀之香") ||
             normalizedText.contains("ネイキッド") ||
             containsAsciiKeyword(normalizedText, "ritsuko") ||
             containsAsciiKeyword(normalizedText, "tameiki") ||
+            containsAsciiKeyword(normalizedText, "yuki no kaori") ||
             normalizedText.contains("外传") ||
-            normalizedText.contains("外傳") ||
-            FD_WORD_REGEX.containsMatchIn(normalizedText)
+            normalizedText.contains("外傳")
+    }
+
+    private fun hasBinikuGaidenIndicator(titleOrDirText: String, fullText: String = titleOrDirText): Boolean {
+        if (hasStrongBinikuGaidenIndicator(titleOrDirText) || hasStrongBinikuGaidenIndicator(fullText)) {
+            return true
+        }
+        // Only treat `fd` as a biniku_gaiden indicator when it appears in the game dir / title / hint
+        // paired with Biniku context (never from bare `fd` or `由纪` inside unrelated files/readmes).
+        return hasBinikuContext(titleOrDirText) && FD_WORD_REGEX.containsMatchIn(titleOrDirText)
     }
 
     private fun matchDirectoryInternal(
@@ -1578,12 +1761,16 @@ object GameCatalog {
         val scanDir = resolveEffectiveGameDir(gameDir)
         val topFiles = scanDir.listFiles()?.filter { it.isFile }.orEmpty()
 
-        // 1. Exact INI TITLE=/NAME= check (highest precision — includes id.ini [CDINFO] NAME=).
+        // 1. Exact INI TITLE=/NAME= check (case-insensitive, respecting detectedEngine).
         val iniTitles = extractIniTitles(topFiles)
         for (rawTitle in iniTitles) {
-            val trimmed = rawTitle.trim()
-            AI5_INI_TITLE_TO_ENTRY_ID[trimmed]?.let { id ->
-                byId[id]?.let { return it }
+            val key = rawTitle.trim().lowercase(Locale.ROOT)
+            AI5_INI_TITLE_TO_ENTRY_ID[key]?.let { id ->
+                byId[id]?.let { entry ->
+                    if (detectedEngine == null || detectedEngine == entry.engine) {
+                        return entry
+                    }
+                }
             }
         }
 
@@ -1597,7 +1784,7 @@ object GameCatalog {
             iniTitles.forEach { add(normalizeForMatch(it)) }
             addAll(normalizedHints)
         }.joinToString(" | ")
-        val gaidenIndicated = hasBinikuGaidenIndicator(preCheckText)
+        val gaidenIndicated = hasBinikuGaidenIndicator(preCheckText, preCheckText)
 
         // Exact structural fingerprints (unique per-game configs / unique base VSDs).
         val fileNamesLower = topFiles.map { it.name.lowercase(Locale.ROOT) }.toSet()
@@ -1606,7 +1793,7 @@ object GameCatalog {
         ) {
             return byId["shuusaku"]
         }
-        if ("ai5eng.ini" in fileNamesLower) return byId["yuno"]
+        if ("ai5eng.ini" in fileNamesLower || "ai5eng.exe" in fileNamesLower) return byId["yuno"]
         if ("event.arc" in fileNamesLower && "every.arc" in fileNamesLower) {
             return byId["kakyuusei"]
         }
@@ -1646,6 +1833,7 @@ object GameCatalog {
             corpusParts += normalizeForMatch(scanDir.name)
         }
         corpusParts.addAll(normalizedHints)
+        val titleAndDirCorpus = corpusParts.filter { it.isNotEmpty() }.joinToString(" | ")
         topFiles.forEach { file ->
             val lower = file.name.lowercase(Locale.ROOT)
             if (lower.endsWith(".exe") || lower.endsWith(".ini") ||
@@ -1665,28 +1853,27 @@ object GameCatalog {
         val normalizedTitleCorpus = authoritativeTitles.map { normalizeForMatch(it) }.filter { it.isNotEmpty() }
         val fullCorpus = corpusParts.filter { it.isNotEmpty() }.joinToString(" | ")
         if (fullCorpus.isEmpty()) return null
-        return scoreCorpus(fullCorpus, normalizedTitleCorpus, detectedEngine)
+        return scoreCorpus(fullCorpus, titleAndDirCorpus, normalizedTitleCorpus, detectedEngine)
     }
 
     private fun scoreCorpus(
         fullCorpus: String,
+        titleAndDirCorpus: String,
         normalizedTitleCorpus: List<String>,
         detectedEngine: ElfEngine?
     ): ElfCatalogEntry? {
         val compactCorpus = fullCorpus.replace(" ", "")
-        val hasBinikuContext = containsAsciiKeyword(fullCorpus, "biniku") ||
-            fullCorpus.contains("媚肉") ||
-            fullCorpus.contains("meirou")
-        val hasGaidenIndicator = hasBinikuGaidenIndicator(fullCorpus)
+        val hasBiniku = hasBinikuContext(fullCorpus)
+        val hasGaidenIndicator = hasBinikuGaidenIndicator(titleAndDirCorpus, fullCorpus)
         val hasWordsWorthContext = containsAsciiKeyword(fullCorpus, "words worth") ||
             containsAsciiKeyword(fullCorpus, "wordsworth") ||
             fullCorpus.contains("ワーズ・ワース") ||
             fullCorpus.contains("ワーズワース")
-        val hasClassicEditionHint = containsAsciiKeyword(fullCorpus, "classic") ||
-            containsAsciiKeyword(fullCorpus, "win95") ||
-            containsAsciiKeyword(fullCorpus, "1993") ||
-            containsAsciiKeyword(fullCorpus, "1999") ||
-            containsAsciiKeyword(fullCorpus, "99")
+        val hasClassicEditionHint = containsAsciiKeyword(titleAndDirCorpus, "classic") ||
+            containsAsciiKeyword(titleAndDirCorpus, "win95") ||
+            containsAsciiKeyword(titleAndDirCorpus, "wordsworth99") ||
+            containsAsciiKeyword(titleAndDirCorpus, "words worth 99") ||
+            titleAndDirCorpus.contains("经典原版")
 
         var bestEntry: ElfCatalogEntry? = null
         var bestScore = 0
@@ -1706,18 +1893,22 @@ object GameCatalog {
             }
 
             // Score all curated keywords plus normalized catalog slug ID.
-            val candidates = buildList {
-                add(entry.id)
-                add(entry.titleJa)
-                add(entry.titleZh)
-                addAll(entry.matchKeywords)
+            val candidates = LinkedHashSet<String>().apply {
+                add(normalizeForMatch(entry.id))
+                add(normalizeForMatch(entry.titleJa))
+                add(normalizeForMatch(entry.titleZh))
+                entry.matchKeywords.forEach { add(normalizeForMatch(it)) }
             }
-            for (rawKw in candidates) {
-                val kw = normalizeForMatch(rawKw)
+            for (kw in candidates) {
                 if (kw.length < 2) continue
                 if (containsKeyword(fullCorpus, compactCorpus, kw)) {
                     matchedAny = true
-                    val kwScore = kw.length * 12 + if (kw.any { it.isDigit() }) 24 else 0
+                    var kwScore = kw.length * 12 + if (kw.any { it.isDigit() }) 36 else 0
+                    // Penalize base-title keywords when every occurrence in the corpus is
+                    // immediately followed by a sequel digit (2/3), so sequels win cleanly.
+                    if (!kw.last().isDigit() && isFollowedOnlyBySequelDigit(fullCorpus, compactCorpus, kw)) {
+                        kwScore = maxOf(1, kwScore / 8)
+                    }
                     if (kwScore > score) {
                         score = kwScore
                     }
@@ -1727,7 +1918,7 @@ object GameCatalog {
             // Fan-disc / spin-off disambiguation: biniku_gaiden frequently inherits base biniku's
             // AI6WIN.exe & id.ini title; when gaiden indicators appear in corpus/hints, ensure
             // biniku_gaiden decisively outranks base biniku's exact EXE title score.
-            if (entry.id == "biniku_gaiden" && hasGaidenIndicator && (matchedAny || hasBinikuContext)) {
+            if (entry.id == "biniku_gaiden" && hasGaidenIndicator && (matchedAny || hasBiniku)) {
                 matchedAny = true
                 score = maxOf(score, 1200)
             }
@@ -1750,6 +1941,60 @@ object GameCatalog {
         }
 
         return if (bestScore > 0) bestEntry else null
+    }
+
+    private fun isSequelDigitAt(text: String, afterIdx: Int): Boolean {
+        var p = afterIdx
+        while (p < text.length && text[p] == ' ') p++
+        if (p >= text.length) return false
+        val ch = text[p]
+        if (ch != '2' && ch != '3') return false
+        val next = p + 1
+        return next >= text.length || !text[next].isDigit()
+    }
+
+    private fun isFollowedOnlyBySequelDigit(corpus: String, compactCorpus: String, kw: String): Boolean {
+        val isPureAscii = kw.all { it.code < 128 }
+        if (isPureAscii) {
+            var start = 0
+            var foundAny = false
+            while (true) {
+                val idx = corpus.indexOf(kw, start)
+                if (idx < 0) break
+                val beforeOk = idx == 0 || !isAsciiWordChar(corpus[idx - 1])
+                val afterIdx = idx + kw.length
+                val afterOk = afterIdx >= corpus.length || !isAsciiWordChar(corpus[afterIdx])
+                if (beforeOk && afterOk) {
+                    foundAny = true
+                    if (!isSequelDigitAt(corpus, afterIdx)) return false
+                }
+                start = idx + 1
+            }
+            return foundAny
+        }
+
+        var foundAny = false
+        var start = 0
+        while (true) {
+            val idx = corpus.indexOf(kw, start)
+            if (idx < 0) break
+            foundAny = true
+            if (!isSequelDigitAt(corpus, idx + kw.length)) return false
+            start = idx + 1
+        }
+        if (foundAny) return true
+
+        val compactKw = kw.replace(" ", "")
+        if (compactKw.length < 2) return false
+        start = 0
+        while (true) {
+            val idx = compactCorpus.indexOf(compactKw, start)
+            if (idx < 0) break
+            foundAny = true
+            if (!isSequelDigitAt(compactCorpus, idx + compactKw.length)) return false
+            start = idx + 1
+        }
+        return foundAny
     }
 
     private fun isAsciiWordChar(ch: Char): Boolean =
@@ -1824,16 +2069,23 @@ object GameCatalog {
         val titles = LinkedHashSet<String>()
         for (ini in iniFiles) {
             for (text in readTextCandidates(ini)) {
+                var currentSection = ""
                 text.lineSequence().forEach { rawLine ->
                     val line = rawLine.trim()
-                    if (line.isEmpty() || line.startsWith(";") || line.startsWith("#") || line.startsWith("[")) {
+                    if (line.isEmpty() || line.startsWith(";") || line.startsWith("#")) {
+                        return@forEach
+                    }
+                    if (line.startsWith("[") && line.endsWith("]")) {
+                        currentSection = line.substring(1, line.length - 1).trim().lowercase(Locale.ROOT)
                         return@forEach
                     }
                     val eq = line.indexOf('=')
                     if (eq <= 0) return@forEach
                     val key = line.substring(0, eq).trim().lowercase(Locale.ROOT)
+                    val isAllowedName = key == "name" &&
+                        (currentSection == "cdinfo" || currentSection == "config" || currentSection == "game")
                     if (key == "title" || key == "gametitle" || key == "windowtitle" ||
-                        key == "gamename" || key == "name"
+                        key == "gamename" || isAllowedName
                     ) {
                         val value = line.substring(eq + 1).trim().trim('"')
                         if (value.isNotEmpty()) titles += value
@@ -1931,9 +2183,32 @@ object GameCatalog {
         return -1
     }
 
+    private fun looksLikeUtf16Le(bytes: ByteArray): Boolean {
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) return true
+        if (bytes.size < 4 || (bytes.size and 1) != 0) return false
+        val pairs = minOf(bytes.size / 2, 128)
+        var zeroHigh = 0
+        var zeroLow = 0
+        for (i in 0 until pairs) {
+            val lo = bytes[i * 2].toInt() and 0xFF
+            val hi = bytes[i * 2 + 1].toInt() and 0xFF
+            if (hi == 0 && lo in 0x09..0x7E) zeroHigh++
+            if (lo == 0 && hi in 0x09..0x7E) zeroLow++
+        }
+        return zeroHigh >= maxOf(4, pairs / 3) && zeroLow == 0
+    }
+
     private fun readTextCandidates(file: File): List<String> {
         val bytes = runCatching { file.readBytes() }.getOrNull() ?: return emptyList()
         val out = LinkedHashSet<String>()
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            out += String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+            return out.toList()
+        }
+        if (looksLikeUtf16Le(bytes)) {
+            out += String(bytes, Charsets.UTF_16LE)
+            return out.toList()
+        }
         out += String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
         out += String(bytes, SHIFT_JIS)
         out += String(bytes, GBK)
@@ -1953,6 +2228,7 @@ object GameCatalog {
             val lower = file.name.lowercase(Locale.ROOT)
             lower in AI6_EXACT_FILENAMES ||
                 lower in AI5_EXACT_FILENAMES ||
+                lower in AI5_GENERIC_ARC_NAMES ||
                 lower == "mes.arc" ||
                 lower == "mes_cn.arc" ||
                 lower == "mes_chs.arc" ||
@@ -1968,10 +2244,13 @@ object GameCatalog {
         if (len <= 0L || len > 128 * 1024L) return false
         return runCatching {
             val raw = file.readBytes()
-            val text = if (raw.size >= 2 && raw[0] == 0xFF.toByte() && raw[1] == 0xFE.toByte()) {
-                String(raw, 2, raw.size - 2, Charsets.UTF_16LE)
-            } else {
-                String(raw, Charsets.ISO_8859_1)
+            val text = when {
+                raw.size >= 2 && raw[0] == 0xFF.toByte() && raw[1] == 0xFE.toByte() ->
+                    String(raw, 2, raw.size - 2, Charsets.UTF_16LE)
+                looksLikeUtf16Le(raw) ->
+                    String(raw, Charsets.UTF_16LE)
+                else ->
+                    String(raw, Charsets.ISO_8859_1)
             }.lowercase(Locale.ROOT)
             text.contains("[script]") && (text.contains("startup") || text.contains("encode") || text.contains("[layer]"))
         }.getOrDefault(false)
@@ -1982,7 +2261,7 @@ object GameCatalog {
         if (len < 12L || len > 16 * 1024 * 1024L) return false
         return runCatching {
             RandomAccessFile(file, "r").use { raf ->
-                val sampleSize = minOf(len.toInt(), 512)
+                val sampleSize = minOf(len, 512L).toInt()
                 val buf = ByteArray(sampleSize)
                 raf.readFully(buf)
                 val ckptCnt = readLe32(buf, 0)
@@ -2016,12 +2295,60 @@ object GameCatalog {
         }.getOrDefault(false)
     }
 
+    private fun isValidAi6FixedEntry(
+        hdr: ByteArray,
+        entryOff: Int,
+        obfMode: Int,
+        le: Boolean,
+        hdrEnd: Long,
+        fileLen: Long
+    ): Boolean {
+        if (entryOff + 272 > hdr.size) return false
+        var n = 0
+        while (n < 260 && hdr[entryOff + n].toInt() != 0) n++
+        if (n <= 0 || !isValidAi6EntryName(hdr, entryOff, n, obfMode)) return false
+        val packed = if (le) readLe32(hdr, entryOff + 260) else readBe32(hdr, entryOff + 260)
+        val offset = if (le) readLe32(hdr, entryOff + 268) else readBe32(hdr, entryOff + 268)
+        return if (packed > 0L) {
+            offset >= hdrEnd && offset <= fileLen && packed <= fileLen - offset
+        } else {
+            offset <= fileLen
+        }
+    }
+
+    private fun isValidAi6VarEntry(
+        vhdr: ByteArray,
+        entryOff: Int,
+        idxEnd: Long,
+        obfMode: Int,
+        le: Boolean,
+        fileLen: Long
+    ): Int {
+        if (entryOff + 14 > vhdr.size) return -1
+        val n = vhdr[entryOff].toInt() and 0xFF
+        val entryBytes = 1 + n + 12
+        if (n !in 1..255 || entryOff + entryBytes > vhdr.size || (entryOff.toLong() + entryBytes.toLong()) > idxEnd) {
+            return -1
+        }
+        var an = 0
+        while (an < n && vhdr[entryOff + 1 + an].toInt() != 0) an++
+        if (an <= 0 || !isValidAi6EntryName(vhdr, entryOff + 1, an, obfMode)) return -1
+        val mOff = entryOff + 1 + n
+        val packed = if (le) readLe32(vhdr, mOff) else readBe32(vhdr, mOff)
+        val offset = if (le) readLe32(vhdr, mOff + 8) else readBe32(vhdr, mOff + 8)
+        val boundsOk = if (packed > 0L) {
+            offset >= idxEnd && offset <= fileLen && packed <= fileLen - offset
+        } else {
+            offset <= fileLen
+        }
+        return if (boundsOk) entryOff + entryBytes else -1
+    }
+
     /**
      * Inspects the binary header of an `.arc` file using ElfHub's AI6WIN archive formats
      * (`ai6_arc.c`): 272-byte fixed records (obfuscated `sub (n-k+1)`, `sub (n-k)`, or plain;
      * BE32 or LE32) and Silky variable-length index tables.
-     * Matches `AI6WIN.exe` by stopping at the FIRST NUL byte in `name[260]` and allowing
-     * Shift-JIS / GBK multibyte filenames.
+     * Validates >= 2 entries when `count >= 2` (or when index holds >= 2 variable entries).
      */
     private fun looksLikeAi6Archive(file: File): Boolean? {
         val fileLen = file.length()
@@ -2029,26 +2356,18 @@ object GameCatalog {
         return runCatching {
             RandomAccessFile(file, "r").use { raf ->
                 if (fileLen >= 276L) {
-                    val hdr = ByteArray(276)
+                    val fixedRead = minOf(fileLen, 4L + 272L * 2L).toInt()
+                    val hdr = ByteArray(fixedRead)
                     raf.readFully(hdr)
                     val countU = readLe32(hdr, 0)
                     val hdrEnd = 4L + countU * 272L
                     if (countU in 1L..1_000_000L && hdrEnd <= fileLen) {
-                        // Scan forward to FIRST NUL byte (matches AI6WIN.exe CArcFile::Open strlen).
-                        var n = 0
-                        while (n < 260 && hdr[4 + n].toInt() != 0) n++
-                        if (n > 0) {
-                            for (obfMode in intArrayOf(1, 2, 0)) {
-                                if (!isValidAi6EntryName(hdr, 4, n, obfMode)) continue
-                                for (le in booleanArrayOf(false, true)) {
-                                    val packed = if (le) readLe32(hdr, 4 + 260) else readBe32(hdr, 4 + 260)
-                                    val offset = if (le) readLe32(hdr, 4 + 268) else readBe32(hdr, 4 + 268)
-                                    val boundsOk = if (packed > 0L) {
-                                        offset >= hdrEnd && offset <= fileLen && packed <= fileLen - offset
-                                    } else {
-                                        offset <= fileLen
-                                    }
-                                    if (boundsOk) return@use true
+                        val needSecond = countU >= 2L
+                        for (obfMode in intArrayOf(1, 2, 0)) {
+                            for (le in booleanArrayOf(false, true)) {
+                                if (!isValidAi6FixedEntry(hdr, 4, obfMode, le, hdrEnd, fileLen)) continue
+                                if (!needSecond || isValidAi6FixedEntry(hdr, 4 + 272, obfMode, le, hdrEnd, fileLen)) {
+                                    return@use true
                                 }
                             }
                         }
@@ -2057,29 +2376,19 @@ object GameCatalog {
 
                 // Fallback probe: Silky / older AI6WIN variable-length index table
                 raf.seek(0L)
-                val vhdr = ByteArray(minOf(fileLen.toInt(), 320))
+                val vhdr = ByteArray(minOf(fileLen, 640L).toInt())
                 raf.readFully(vhdr)
                 val idxSize = readLe32(vhdr, 0)
                 val hdrEnd = 4L + idxSize
                 if (idxSize in 14L..(32L * 1024L * 1024L) && hdrEnd <= fileLen && vhdr.size >= 18) {
-                    val n = vhdr[4].toInt() and 0xFF
-                    if (n in 1..255 && 5 + n + 12 <= vhdr.size && (n.toLong() + 13L) <= idxSize) {
-                        var an = 0
-                        while (an < n && vhdr[5 + an].toInt() != 0) an++
-                        if (an > 0) {
-                            for (obfMode in intArrayOf(2, 1, 0)) {
-                                if (!isValidAi6EntryName(vhdr, 5, an, obfMode)) continue
-                                for (le in booleanArrayOf(false, true)) {
-                                    val mOff = 5 + n
-                                    val packed = if (le) readLe32(vhdr, mOff) else readBe32(vhdr, mOff)
-                                    val offset = if (le) readLe32(vhdr, mOff + 8) else readBe32(vhdr, mOff + 8)
-                                    val boundsOk = if (packed > 0L) {
-                                        offset >= hdrEnd && offset <= fileLen && packed <= fileLen - offset
-                                    } else {
-                                        offset <= fileLen
-                                    }
-                                    if (boundsOk) return@use true
-                                }
+                    for (obfMode in intArrayOf(2, 1, 0)) {
+                        for (le in booleanArrayOf(false, true)) {
+                            val nextOff = isValidAi6VarEntry(vhdr, 4, hdrEnd, obfMode, le, fileLen)
+                            if (nextOff < 0) continue
+                            if (nextOff.toLong() >= hdrEnd ||
+                                isValidAi6VarEntry(vhdr, nextOff, hdrEnd, obfMode, le, fileLen) >= 0
+                            ) {
+                                return@use true
                             }
                         }
                     }
@@ -2087,6 +2396,168 @@ object GameCatalog {
                 false
             }
         }.getOrNull()
+    }
+
+    /**
+     * Checks whether [file] uses Kisaku Animation Complete's 272-byte BE32 `sub (n-k+1)` archive format.
+     */
+    private fun looksLikeKisakuAnimArchive(file: File): Boolean {
+        val fileLen = file.length()
+        if (fileLen < 276L) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val readLen = minOf(fileLen, 4L + 272L * 2L).toInt()
+                val hdr = ByteArray(readLen)
+                raf.readFully(hdr)
+                val countU = readLe32(hdr, 0)
+                val hdrEnd = 4L + countU * 272L
+                if (countU !in 1L..1_000_000L || hdrEnd > fileLen) return@use false
+                if (!isValidAi6FixedEntry(hdr, 4, obfMode = 1, le = false, hdrEnd = hdrEnd, fileLen = fileLen)) {
+                    return@use false
+                }
+                countU < 2L || isValidAi6FixedEntry(hdr, 4 + 272, obfMode = 1, le = false, hdrEnd = hdrEnd, fileLen = fileLen)
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Checks whether [file] uses Doukyuusei 2 DL's 39-byte S-box archive index format.
+     */
+    private fun looksLikeDoukyuusei2DlArchive(file: File): Boolean {
+        val fileLen = file.length()
+        if (fileLen < 43L) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val readLen = minOf(fileLen, 4L + 39L * 2L).toInt()
+                val buf = ByteArray(readLen)
+                raf.readFully(buf)
+                val countU = readLe32(buf, 0)
+                val hdrEnd = 4L + countU * 39L
+                if (countU !in 1L..100_000L || hdrEnd > fileLen) return@use false
+
+                fun checkEntry(off: Int): Boolean {
+                    if (off + 39 > buf.size) return false
+                    val dec = ByteArray(39)
+                    for (i in 0 until 39) {
+                        val sboxIdx = (41 - (buf[off + i].toInt() and 0xFF)) and 0xFF
+                        dec[i] = DOUKYUUSEI2_DL_SBOX[sboxIdx].toByte()
+                    }
+                    if (dec[38].toInt() != 0) return false
+                    val entryOff = readLe32(dec, 0)
+                    val entrySize = readLe32(dec, 4)
+                    if (entrySize > 0L && (entryOff < hdrEnd || entryOff > fileLen || entrySize > fileLen - entryOff)) {
+                        return false
+                    }
+                    if (entrySize == 0L && entryOff > fileLen) return false
+                    var nlen = 0
+                    while (nlen < 30 && dec[8 + nlen].toInt() != 0) nlen++
+                    if (nlen <= 0) return false
+                    return isValidAi6EntryName(dec, 8, nlen, obfMode = 0)
+                }
+
+                if (!checkEntry(4)) return@use false
+                countU < 2L || checkEntry(4 + 39)
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun hasDoukyuusei2DlArchive(files: List<File>): Boolean {
+        val arcs = files.filter { it.name.lowercase(Locale.ROOT).endsWith(".arc") }
+            .sortedBy {
+                when (it.name.lowercase(Locale.ROOT)) {
+                    "mes.arc" -> 0
+                    "data.arc" -> 1
+                    "bg.arc" -> 2
+                    else -> 3
+                }
+            }
+            .take(6)
+        return arcs.any { looksLikeDoukyuusei2DlArchive(it) }
+    }
+
+    /**
+     * Verifies whether an `.arc` file matches a known AI5WIN archive table structure
+     * (Doukyuusei 2 DL S-box or standard XOR-obfuscated fixed-record index) so a random
+     * non-Elf `data.arc` is never misclassified as AI5WIN.
+     */
+    private fun looksLikeAi5Archive(file: File): Boolean {
+        if (looksLikeDoukyuusei2DlArchive(file)) return true
+        val fileLen = file.length()
+        if (fileLen < 24L) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val readLen = minOf(fileLen, 4L + 0x318L).toInt()
+                val buf = ByteArray(readLen)
+                raf.readFully(buf)
+                val countU = readLe32(buf, 0)
+                if (countU !in 1L..200_000L) return@use false
+                val avail = readLen - 4
+                val nameLengths = intArrayOf(0x0C, 0x10, 0x14, 0x1E, 0x20, 0x100)
+                for (nameLen in nameLengths) {
+                    val esz = nameLen + 8
+                    val hdrEnd = 4L + countU * esz.toLong()
+                    if (hdrEnd > fileLen) continue
+                    if (countU >= 2L && avail >= esz * 2) {
+                        val nameKey = buf[4 + nameLen - 1].toInt() and 0xFF
+                        var nameOk = true
+                        var hasChar = false
+                        for (j in 0 until nameLen) {
+                            val dec = (buf[4 + j].toInt() and 0xFF) xor nameKey
+                            if (dec == 0) break
+                            if (dec < 0x20 || dec == 0x7F) {
+                                nameOk = false
+                                break
+                            }
+                            hasChar = true
+                        }
+                        if (!nameOk || !hasChar) continue
+                        val a0 = readLe32(buf, 4 + nameLen)
+                        val b0 = readLe32(buf, 4 + nameLen + 4)
+                        val a1 = readLe32(buf, 4 + esz + nameLen)
+                        val b1 = readLe32(buf, 4 + esz + nameLen + 4)
+                        // Try offset = b (size = a) and offset = a (size = b) using off0 == hdrEnd.
+                        for (offsetFirst in booleanArrayOf(false, true)) {
+                            val rawOff0 = if (offsetFirst) a0 else b0
+                            val rawSz0 = if (offsetFirst) b0 else a0
+                            val rawOff1 = if (offsetFirst) a1 else b1
+                            val rawSz1 = if (offsetFirst) b1 else a1
+                            val offKey = rawOff0 xor hdrEnd
+                            val off1 = rawOff1 xor offKey
+                            if (off1 < hdrEnd || off1 > fileLen) continue
+                            val sz0 = off1 - hdrEnd
+                            val szKey = rawSz0 xor sz0
+                            val sz1 = rawSz1 xor szKey
+                            if (off1 + sz1 <= fileLen) {
+                                if (countU == 2L && off1 + sz1 == fileLen) return@use true
+                                if (countU >= 3L && avail >= esz * 3) {
+                                    val rawOff2 = if (offsetFirst) readLe32(buf, 4 + esz * 2 + nameLen) else readLe32(buf, 4 + esz * 2 + nameLen + 4)
+                                    val off2 = rawOff2 xor offKey
+                                    if (off2 == off1 + sz1 && off2 <= fileLen) return@use true
+                                }
+                            }
+                        }
+                    } else if (countU == 1L && avail >= esz) {
+                        if (buf[4 + nameLen - 1].toInt() != 0) continue
+                        var nameOk = buf[4].toInt() != 0
+                        for (j in 0 until nameLen) {
+                            val c = buf[4 + j].toInt() and 0xFF
+                            if (c == 0) break
+                            if (c < 0x20 || c == 0x7F) {
+                                nameOk = false
+                                break
+                            }
+                        }
+                        if (!nameOk) continue
+                        val a = readLe32(buf, 4 + nameLen)
+                        val b = readLe32(buf, 4 + nameLen + 4)
+                        if ((b == hdrEnd && b + a == fileLen) || (a == hdrEnd && a + b == fileLen)) {
+                            return@use true
+                        }
+                    }
+                }
+                false
+            }
+        }.getOrDefault(false)
     }
 
     private fun isValidAi6EntryName(buf: ByteArray, off: Int, len: Int, obfMode: Int): Boolean {

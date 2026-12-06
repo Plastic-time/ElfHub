@@ -65,31 +65,77 @@ void ai6_3dmap_unload(Ai63dMap *m) {
     ai6_3dmap_init(m);
 }
 
+typedef struct {
+    Ai6Archive *layer_arc;
+    Ai6ZipOverlay *zip;
+} TexBaseCtx;
+
+static int tex_base_resolver(void *ctx, const char *base_name, uint8_t **out_data, size_t *out_size) {
+    TexBaseCtx *tc = (TexBaseCtx *)ctx;
+    if (!tc || !base_name || !base_name[0]) return -1;
+    if (ai6_arc_read_name(tc->layer_arc, tc->zip, base_name, out_data, out_size) == 0) return 0;
+    const char *dot = strrchr(base_name, '.');
+    size_t stem_len = dot ? (size_t)(dot - base_name) : strlen(base_name);
+    char alt[160];
+    if (stem_len > sizeof(alt) - 6u) stem_len = sizeof(alt) - 6u;
+    memcpy(alt, base_name, stem_len);
+    static const char *k_exts[] = { ".rmt", ".akb", ".bmp", ".png", ".g32", ".g24", ".g16" };
+    for (size_t i = 0; i < sizeof(k_exts) / sizeof(k_exts[0]); i++) {
+        snprintf(alt + stem_len, sizeof(alt) - stem_len, "%s", k_exts[i]);
+        if (ai6_arc_read_name(tc->layer_arc, tc->zip, alt, out_data, out_size) == 0) return 0;
+    }
+    return -1;
+}
+
 static int load_texture_rmt(Ai63dMap *m, Ai6Archive *layer_arc, Ai6ZipOverlay *zip, const char *tex_name) {
     if (!tex_name || !tex_name[0]) return -1;
     const char *bn = strip_path(tex_name);
-    char rmt_name[128];
-    const char *dot = strrchr(bn, '.');
-    size_t stem_len = dot ? (size_t)(dot - bn) : strlen(bn);
-    if (stem_len > sizeof(rmt_name) - 5u) stem_len = sizeof(rmt_name) - 5u;
-    memcpy(rmt_name, bn, stem_len);
-    memcpy(rmt_name + stem_len, ".rmt", 5u);
 
     for (int i = 0; i < m->tex_count; i++) {
-        if (strcasecmp(m->textures[i].name, rmt_name) == 0) return i;
+        if (strcasecmp(m->textures[i].name, bn) == 0) return i;
+    }
+
+    const char *dot = strrchr(bn, '.');
+    size_t stem_len = dot ? (size_t)(dot - bn) : strlen(bn);
+    char cand[128];
+    if (stem_len > sizeof(cand) - 6u) stem_len = sizeof(cand) - 6u;
+
+    /* Check cache for .rmt alias as well */
+    memcpy(cand, bn, stem_len);
+    memcpy(cand + stem_len, ".rmt", 5u);
+    for (int i = 0; i < m->tex_count; i++) {
+        if (strcasecmp(m->textures[i].name, cand) == 0) return i;
     }
     if (m->tex_count >= AI6_3DM_MAX_TEX) return -1;
 
     uint8_t *raw = NULL;
     size_t sz = 0;
-    if (ai6_arc_read_name(layer_arc, zip, rmt_name, &raw, &sz) != 0) return -1;
+    const char *matched_name = bn;
+
+    /* Try original filename/extension first before probing .rmt/.akb/.bmp/.png/.g32/.g24/.g16 */
+    int found = (ai6_arc_read_name(layer_arc, zip, bn, &raw, &sz) == 0);
+    if (!found) {
+        static const char *k_exts[] = { ".rmt", ".akb", ".bmp", ".png", ".g32", ".g24", ".g16" };
+        for (size_t i = 0; i < sizeof(k_exts) / sizeof(k_exts[0]); i++) {
+            memcpy(cand, bn, stem_len);
+            snprintf(cand + stem_len, sizeof(cand) - stem_len, "%s", k_exts[i]);
+            if (ai6_arc_read_name(layer_arc, zip, cand, &raw, &sz) == 0) {
+                matched_name = cand;
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) return -1;
+
+    TexBaseCtx tctx = { layer_arc, zip };
     Ai6Image img;
-    int rc = ai6_rmt_decode(raw, sz, &img);
+    int rc = ai6_rmt_decode_ex(raw, sz, tex_base_resolver, &tctx, 0, &img);
     free(raw);
     if (rc != 0) return -1;
 
     int id = m->tex_count++;
-    snprintf(m->textures[id].name, sizeof(m->textures[id].name), "%.63s", rmt_name);
+    snprintf(m->textures[id].name, sizeof(m->textures[id].name), "%.63s", matched_name);
     m->textures[id].img = img;
     return id;
 }
@@ -187,11 +233,16 @@ int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
         Ai63dEvent *ev = &m->events[m->event_count++];
         memset(ev, 0, sizeof(*ev));
         ev->event_id = le32(p + 0);
-        ev->x0 = (int)floorf(lef32(p + 4));
-        ev->z0 = (int)floorf(lef32(p + 12));
-        ev->x1 = (int)floorf(lef32(p + 16));
-        ev->z1 = (int)floorf(lef32(p + 24));
-        ev->y_val = lef32(p + 28);
+        float fx0 = lef32(p + 4);
+        float fz0 = lef32(p + 12);
+        float fx1 = lef32(p + 16);
+        float fz1 = lef32(p + 24);
+        float fyv = lef32(p + 28);
+        ev->x0 = (isfinite(fx0) && fx0 >= -1000000.0f && fx0 <= 1000000.0f) ? (int)floorf(fx0) : 0;
+        ev->z0 = (isfinite(fz0) && fz0 >= -1000000.0f && fz0 <= 1000000.0f) ? (int)floorf(fz0) : 0;
+        ev->x1 = (isfinite(fx1) && fx1 >= -1000000.0f && fx1 <= 1000000.0f) ? (int)floorf(fx1) : 0;
+        ev->z1 = (isfinite(fz1) && fz1 >= -1000000.0f && fz1 <= 1000000.0f) ? (int)floorf(fz1) : 0;
+        ev->y_val = isfinite(fyv) ? fyv : 0.0f;
         ev->dir_flag = p[0x20];
         ev->enabled = 1;
         memcpy(ev->label, p + 0x24, 63);
@@ -578,12 +629,18 @@ static void render_mesh(const Ai63dMap *m, const Ai63dObj *obj, Ai6Image *dst,
 
 static void draw_rect_alpha(Ai6Image *dst, int x, int y, int w, int h,
                             uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    for (int py = y; py < y + h; py++) {
-        if (py < 0 || py >= dst->h) continue;
-        for (int px = x; px < x + w; px++) {
-            if (px < 0 || px >= dst->w) continue;
-            uint8_t *dp = dst->bgra + ((size_t)py * (size_t)dst->w + (size_t)px) * 4u;
-            unsigned inv = 255u - a;
+    if (!dst || !dst->bgra || w <= 0 || h <= 0 || a == 0) return;
+    int64_t x0 = (x < 0) ? 0 : (int64_t)x;
+    int64_t y0 = (y < 0) ? 0 : (int64_t)y;
+    int64_t x1 = (int64_t)x + (int64_t)w;
+    int64_t y1 = (int64_t)y + (int64_t)h;
+    if (x1 > (int64_t)dst->w) x1 = (int64_t)dst->w;
+    if (y1 > (int64_t)dst->h) y1 = (int64_t)dst->h;
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int py = (int)y0; py < (int)y1; py++) {
+        uint8_t *dp = dst->bgra + ((size_t)py * (size_t)dst->w + (size_t)x0) * 4u;
+        unsigned inv = 255u - a;
+        for (int px = (int)x0; px < (int)x1; px++, dp += 4) {
             dp[0] = (uint8_t)((b * a + dp[0] * inv + 127u) / 255u);
             dp[1] = (uint8_t)((g * a + dp[1] * inv + 127u) / 255u);
             dp[2] = (uint8_t)((r * a + dp[2] * inv + 127u) / 255u);
@@ -633,34 +690,45 @@ void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc
     }
 
     /* Draw translucent minimap + directional HUD in top-right corner */
-    if (m->show_minimap && m->walk_grid) {
+    if (m->show_minimap && m->walk_grid && m->grid_w > 0 && m->grid_h > 0 &&
+        m->grid_w <= 2048 && m->grid_h <= 2048) {
         int cell = 3;
-        int mw = m->grid_w * cell;
-        int mh = m->grid_h * cell;
-        if (mw > 180) { cell = 2; mw = m->grid_w * cell; mh = m->grid_h * cell; }
-        int mx = dst->w - mw - 18;
-        int my = 18;
-        draw_rect_alpha(dst, mx - 6, my - 6, mw + 12, mh + 12, 10, 12, 18, 170);
-        for (int z = 0; z < m->grid_h; z++) {
-            for (int x = 0; x < m->grid_w; x++) {
-                if (!m->walk_grid[z * m->grid_w + x]) continue;
-                int px = mx + x * cell;
-                int py = my + (m->grid_h - 1 - z) * cell;
-                draw_rect_alpha(dst, px, py, cell, cell, 95, 118, 145, 200);
+        if (m->grid_w > 60 || m->grid_h > 60) cell = 2;
+        if (m->grid_w > 90 || m->grid_h > 90) cell = 1;
+        int64_t mw64 = (int64_t)m->grid_w * (int64_t)cell;
+        int64_t mh64 = (int64_t)m->grid_h * (int64_t)cell;
+        int max_mw = (dst->w > 60) ? (dst->w / 2) : dst->w;
+        int max_mh = (dst->h > 60) ? (dst->h / 2) : dst->h;
+        if (mw64 > 0 && mh64 > 0 && mw64 <= max_mw && mh64 <= max_mh) {
+            int mw = (int)mw64;
+            int mh = (int)mh64;
+            int mx = dst->w - mw - 18;
+            int my = 18;
+            draw_rect_alpha(dst, mx - 6, my - 6, mw + 12, mh + 12, 10, 12, 18, 170);
+            for (int z = 0; z < m->grid_h; z++) {
+                for (int x = 0; x < m->grid_w; x++) {
+                    if (!m->walk_grid[(size_t)z * (size_t)m->grid_w + (size_t)x]) continue;
+                    int px = mx + x * cell;
+                    int py = my + (m->grid_h - 1 - z) * cell;
+                    draw_rect_alpha(dst, px, py, cell, cell, 95, 118, 145, 200);
+                }
+            }
+            /* Event markers */
+            for (int i = 0; i < m->event_count; i++) {
+                const Ai63dEvent *e = &m->events[i];
+                if (!e->enabled) continue;
+                if (e->x0 < 0 || e->x0 >= m->grid_w || e->z0 < 0 || e->z0 >= m->grid_h) continue;
+                int px = mx + e->x0 * cell;
+                int py = my + (m->grid_h - 1 - e->z0) * cell;
+                draw_rect_alpha(dst, px, py, cell + 1, cell + 1, 255, 196, 64, 230);
+            }
+            /* Player dot */
+            if (m->tile_x >= 0 && m->tile_x < m->grid_w && m->tile_z >= 0 && m->tile_z < m->grid_h) {
+                int ppx = mx + m->tile_x * cell;
+                int ppy = my + (m->grid_h - 1 - m->tile_z) * cell;
+                draw_rect_alpha(dst, ppx - 1, ppy - 1, cell + 2, cell + 2, 240, 75, 120, 255);
             }
         }
-        /* Event markers */
-        for (int i = 0; i < m->event_count; i++) {
-            const Ai63dEvent *e = &m->events[i];
-            if (!e->enabled) continue;
-            int px = mx + e->x0 * cell;
-            int py = my + (m->grid_h - 1 - e->z0) * cell;
-            draw_rect_alpha(dst, px, py, cell + 1, cell + 1, 255, 196, 64, 230);
-        }
-        /* Player dot */
-        int ppx = mx + m->tile_x * cell;
-        int ppy = my + (m->grid_h - 1 - m->tile_z) * cell;
-        draw_rect_alpha(dst, ppx - 1, ppy - 1, cell + 2, cell + 2, 240, 75, 120, 255);
     }
 
     /* Subtle touch-navigation arrows & current room hint */

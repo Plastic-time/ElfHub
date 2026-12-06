@@ -72,6 +72,9 @@ extern struct aiw_menu_entry aiw_menu_entries[AIW_MAX_MENUS][AIW_MAX_MENU_ENTRIE
 extern unsigned aiw_menu_nr_entries[AIW_MAX_MENUS];
 
 void vm_init(void);
+void vm_reset(void);
+void vm_reset_for_restart(void);
+void vm_install_nonomura_ops(struct game *g);
 void vm_exec(void);
 void vm_exec_aiw(void);
 void vm_peek(void);
@@ -169,6 +172,19 @@ void vm_stmt_call_old_log(void);
 void vm_stmt_util(void);
 void vm_stmt_line(void);
 void vm_stmt_line_old_log(void);
+
+// Nonomura-specific expression and statement handlers
+void vm_expr_nonomura_arg_const(void);
+void vm_expr_nonomura_arg_expr(void);
+void vm_stmt_nonomura_set_arg_const(void);
+void vm_stmt_nonomura_set_arg_expr(void);
+void vm_stmt_nonomura_menuexec(void);
+void vm_stmt_nonomura_skip_u32(void);
+void vm_stmt_nonomura_skip_expr(void);
+void vm_stmt_nonomura_noop(void);
+void vm_stmt_nonomura_skip_params(void);
+void vm_stmt_nonomura_defsub(void);
+void vm_stmt_nonomura_callsub(void);
 
 #define DEFAULT_EXPR_OP \
 	[0x80] = vm_expr_var16, \

@@ -80,6 +80,7 @@ void backlog_prepare_old(void)
 	backlog[backlog_head].ptr = 0;
 	backlog[backlog_head].present = true;
 	backlog[backlog_head].has_voice = false;
+	backlog_data(backlog_head)[0] = 0;
 	backlog_empty = false;
 	vm_flag_on(FLAG_LOG_TEXT);
 }
@@ -98,6 +99,7 @@ void backlog_prepare(void)
 	backlog[backlog_head].ptr = 0;
 	backlog[backlog_head].present = false;
 	backlog[backlog_head].has_voice = false;
+	backlog_data(backlog_head)[0] = 0;
 	vm_flag_on(FLAG_LOG_TEXT);
 }
 
@@ -172,8 +174,11 @@ void backlog_set_has_voice(void)
 void backlog_push_byte(uint8_t b)
 {
 	struct backlog_entry *e = &backlog[backlog_head];
-	if (e->ptr + 1 >= MEMORY_BACKLOG_DATA_SIZE)
-		VM_ERROR("Backlog buffer overflow");
+	if (e->ptr + 1 >= MEMORY_BACKLOG_DATA_SIZE) {
+		WARNING("Backlog buffer overflow (entry %u); truncating entry", backlog_head);
+		backlog_data(backlog_head)[MEMORY_BACKLOG_DATA_SIZE - 1] = 0;
+		return;
+	}
 
 	uint8_t *data = backlog_data(backlog_head);
 	data[e->ptr++] = b;

@@ -16,6 +16,7 @@
 
 atomic_bool g_ai5_quit_requested = false;
 atomic_bool g_ai5_skip_active = false;
+atomic_bool g_app_backgrounded = false;
 
 jmp_buf g_ai5_exit_jmp;
 bool g_ai5_exit_jmp_active = false;
@@ -29,6 +30,7 @@ void ai5_android_reset_state(void)
 {
 	atomic_store(&g_ai5_quit_requested, false);
 	atomic_store(&g_ai5_skip_active, false);
+	atomic_store(&g_app_backgrounded, false);
 	atomic_store(&g_touch_active, false);
 	atomic_store(&g_touch_x, 0);
 	atomic_store(&g_touch_y, 0);

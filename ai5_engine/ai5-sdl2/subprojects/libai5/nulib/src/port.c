@@ -99,8 +99,11 @@ void port_printf(struct port *port, const char *fmt, ...)
 
 	if (port->type == PORT_TYPE_BUFFER) {
 		char tmp[4096];
-		int n = vsnprintf(tmp, 4096, fmt, ap);
-		buffer_write_bytes(&port->buffer, (uint8_t*)tmp, n);
+		int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+		if (n > 0) {
+			size_t len = (size_t)n >= sizeof(tmp) ? sizeof(tmp) - 1 : (size_t)n;
+			buffer_write_bytes(&port->buffer, (uint8_t*)tmp, len);
+		}
 	} else if (port->type == PORT_TYPE_FILE) {
 		vfprintf(port->file, fmt, ap);
 	}

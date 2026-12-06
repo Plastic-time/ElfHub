@@ -38,11 +38,22 @@ static bool sprite_list_end(struct buffer *in)
 
 struct ccd_sprite ccd_load_sprite(unsigned no, uint8_t *data)
 {
-	uint16_t sp_off = le_get16(data, 0) + 14 * no;
-	struct ccd_sprite sp;
+	struct ccd_sprite sp = { .state = 0xff };
+	if (!data)
+		return sp;
+	uint16_t sprites_off = le_get16(data, 0);
+	uint16_t scripts_off = le_get16(data, 2);
+	uint32_t sp_off = (uint32_t)sprites_off + 14u * no;
+	if (scripts_off > sprites_off && sp_off >= scripts_off)
+		return sp;
 	sp.state = data[sp_off];
 	if (sp.state == 0xff)
 		return sp;
+	if (scripts_off > sprites_off && sp_off + 14u > scripts_off) {
+		WARNING("Truncated CCD sprite entry %u", no);
+		sp.state = 0xff;
+		return sp;
+	}
 	sp.no = data[sp_off + 1];
 	sp.w = data[sp_off + 2];
 	sp.h = data[sp_off + 3];
@@ -77,9 +88,11 @@ static void parse_sprites(struct ccd *ccd, struct buffer *in)
 
 static void parse_scripts(struct ccd *ccd, struct buffer *in)
 {
+	if (buffer_remaining(in) < 2)
+		return;
 	uint16_t script_start = buffer_peek_u16(in);
 
-	while (!buffer_end(in) && in->index < script_start) {
+	while (buffer_remaining(in) >= 2 && in->index < script_start) {
 		uint8_t *script;
 		uint16_t script_off = buffer_read_u16(in);
 		script_start = min(script_start, script_off);
@@ -119,8 +132,16 @@ static bool spawn_list_end(struct buffer *in)
 
 struct ccd_spawn ccd_load_spawn(unsigned no, uint8_t *data)
 {
-	uint16_t off = le_get16(data, 4) + 4 * no;
-	struct ccd_spawn spawn;
+	struct ccd_spawn spawn = {0};
+	if (!data)
+		return spawn;
+	uint16_t spawns_off = le_get16(data, 4);
+	uint16_t tiles_off = le_get16(data, 6);
+	uint32_t off = (uint32_t)spawns_off + 4u * no;
+	if (tiles_off > spawns_off && off + 4u > tiles_off) {
+		WARNING("CCD spawn index %u out of bounds", no);
+		return spawn;
+	}
 	spawn.screen_x = data[off];
 	spawn.screen_y = data[off + 1];
 	spawn.sprite_x = data[off + 2];
@@ -142,6 +163,8 @@ static void parse_spawns(struct ccd *ccd, struct buffer *in)
 
 struct ccd *ccd_parse(uint8_t *data, size_t size)
 {
+	if (!data || size < 8)
+		return NULL;
 	struct buffer in;
 	buffer_init(&in, data, size);
 
@@ -151,13 +174,14 @@ struct ccd *ccd_parse(uint8_t *data, size_t size)
 	uint16_t tiles_offset = buffer_read_u16(&in);
 
 	if (sprite_offset != 8)
-		WARNING("Junk before sprite list? (offset=0x%04x", sprite_offset);
+		WARNING("Junk before sprite list? (offset=0x%04x)", sprite_offset);
 
 	if (script_offset >= size || sprite_offset >= size || spawn_offset >= size
 			|| tiles_offset >= size) {
 		WARNING("CCD section is beyond EOF "
 				"(offsets=0x%04x;0x%04x;0x%04x;0x%04x)",
 				sprite_offset, script_offset, spawn_offset, tiles_offset);
+		return NULL;
 	}
 	if (script_offset <= sprite_offset || spawn_offset <= script_offset
 			|| tiles_offset <= spawn_offset) {

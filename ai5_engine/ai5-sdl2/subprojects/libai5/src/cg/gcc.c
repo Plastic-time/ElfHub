@@ -49,21 +49,31 @@
 
 struct gcc_bitbuffer {
 	uint8_t *buf;
-	int index;
+	size_t size;
+	size_t index;
 	int current;
 	int mask;
+	bool eof;
 };
 
-void gcc_bitbuffer_seek_byte(struct gcc_bitbuffer *b, int idx)
+void gcc_bitbuffer_seek_byte(struct gcc_bitbuffer *b, size_t idx)
 {
 	b->index = idx;
 	b->mask = 0x80;
+	b->current = 0;
+	b->eof = (idx > b->size);
 }
 
 bool gcc_bitbuffer_read_bit(struct gcc_bitbuffer *b)
 {
 	b->mask <<= 1;
 	if (0x100 == b->mask) {
+		if (b->index >= b->size) {
+			b->eof = true;
+			b->current = 0;
+			b->mask = 1;
+			return false;
+		}
 		b->current = b->buf[b->index++];
 		b->mask = 1;
 	}
@@ -72,6 +82,8 @@ bool gcc_bitbuffer_read_bit(struct gcc_bitbuffer *b)
 
 static void decode_chunk(struct buffer *out, uint8_t *chunk, int chunk_size)
 {
+	if (chunk_size <= 0 || chunk_size > 0xffff)
+		return;
 	static uint16_t chunk_next_index[0x10000];
 
 	// get count of bytes in chunk
@@ -97,8 +109,13 @@ static void decode_chunk(struct buffer *out, uint8_t *chunk, int chunk_size)
 	}
 
 	// decode chunk
-	int chunk_i = chunk_next_index[le_get16(chunk, 0)];
+	uint16_t start_idx = le_get16(chunk, 0);
+	if (start_idx >= (uint16_t)chunk_size)
+		return;
+	int chunk_i = chunk_next_index[start_idx];
 	for (int i = 0; i < chunk_size; i++) {
+		if (chunk_i < 0 || chunk_i >= chunk_size)
+			break;
 		buffer_write_u8(out, chunk[2 + chunk_i]);
 		chunk_i = chunk_next_index[chunk_i];
 	}
@@ -108,13 +125,19 @@ static int read_count(struct gcc_bitbuffer *b)
 {
 	int result = 1;
 	int bit_count = 0;
-	while (!gcc_bitbuffer_read_bit(b)) {
+	while (!b->eof && bit_count < 30 && !gcc_bitbuffer_read_bit(b)) {
 		bit_count++;
+	}
+	if (b->eof || bit_count >= 30) {
+		b->eof = true;
+		return 0;
 	}
 	for (; bit_count > 0; bit_count--) {
 		result <<= 1;
 		if (gcc_bitbuffer_read_bit(b))
 			result |= 1;
+		if (b->eof)
+			return 0;
 	}
 	return result;
 }
@@ -122,15 +145,22 @@ static int read_count(struct gcc_bitbuffer *b)
 static void read_compressed_chunk(struct gcc_bitbuffer *control, struct buffer *in,
 		struct buffer *out, uint8_t *chunk, int chunk_size)
 {
+	if (chunk_size <= 0 || chunk_size > 0xffff)
+		return;
 	uint8_t buf_a[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
 	uint8_t buf_b[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
 
+	int chunk_limit = chunk_size + 2;
+	if (chunk_limit > 0x10001)
+		chunk_limit = 0x10001;
 	int chunk_i = 0;
 	int8_t prev_b = -1;
-	while (chunk_i < chunk_size + 2) {
+	while (chunk_i < chunk_limit && !control->eof) {
 		int b;
 		uint8_t buf_b_i;
 		if (!gcc_bitbuffer_read_bit(control)) {
+			if (control->eof)
+				break;
 			if (gcc_bitbuffer_read_bit(control)) {
 				buf_b_i = read_count(control) & 0xf;
 				b = buf_b[buf_b_i];
@@ -143,15 +173,19 @@ static void read_compressed_chunk(struct gcc_bitbuffer *control, struct buffer *
 					else
 						b = (prev_b + n) & 0xff;
 				} else {
-					b = buffer_read_u8(in);
+					b = buffer_end(in) ? 0 : buffer_read_u8(in);
 				}
 				chunk[chunk_i++] = b;
 				for (buf_b_i = 0; buf_b_i < 0xf && buf_b[buf_b_i] != b; buf_b_i++)
 					; // nothing
 			}
 		} else {
+			if (control->eof)
+				break;
 			int buf_a_i;
 			int count = read_count(control);
+			if (count <= 0 || control->eof)
+				break;
 			if (gcc_bitbuffer_read_bit(control)) {
 				buf_a_i = 0;
 				b = buf_a[0];
@@ -166,7 +200,7 @@ static void read_compressed_chunk(struct gcc_bitbuffer *control, struct buffer *
 					else
 						b = (prev_b + n) & 0xff;
 				} else {
-					b = buffer_read_u8(in);
+					b = buffer_end(in) ? 0 : buffer_read_u8(in);
 				}
 				for (buf_a_i = 0; buf_a_i < 0xf && buf_a[buf_a_i] != b; buf_a_i++)
 					; // nothing
@@ -176,7 +210,7 @@ static void read_compressed_chunk(struct gcc_bitbuffer *control, struct buffer *
 					buf_a[i] = buf_a[i - 1];
 				buf_a[0] = b;
 			}
-			for (int n = 0; n < count; n++)
+			for (int n = 0; n < count && chunk_i < chunk_limit; n++)
 				chunk[chunk_i++] = b;
 
 			for (buf_b_i = 0; buf_b_i < 0xf && buf_b[buf_b_i] != b; buf_b_i++)
@@ -197,54 +231,70 @@ static void read_raw_chunk(struct gcc_bitbuffer *control, struct buffer *in,
 		struct buffer *out, int chunk_size)
 {
 	int n = 0;
-	while (n < chunk_size) {
+	while (n < chunk_size && !control->eof && buffer_remaining(in) >= 3) {
 		if (!gcc_bitbuffer_read_bit(control)) {
+			if (control->eof)
+				break;
 			// single pixel
 			buffer_write_u8(out, buffer_read_u8(in));
 			buffer_write_u8(out, buffer_read_u8(in));
 			buffer_write_u8(out, buffer_read_u8(in));
 			n += 3;
 		} else {
+			if (control->eof)
+				break;
 			// RLE
 			int count = read_count(control);
+			if (count <= 0 || control->eof)
+				break;
 			uint8_t b = buffer_read_u8(in);
 			uint8_t g = buffer_read_u8(in);
 			uint8_t r = buffer_read_u8(in);
-			for (int i = 0; i < count; ++i) {
+			for (int i = 0; i < count && n < chunk_size; ++i) {
 				buffer_write_u8(out, b);
 				buffer_write_u8(out, g);
 				buffer_write_u8(out, r);
+				n += 3;
 			}
-			n += 3 * count;
 		}
 	}
 }
 
 static uint8_t *alt_unpack(struct buffer *data, int offset, size_t total)
 {
+	if (offset < 0 || (size_t)offset >= data->size || data->size < 0x14)
+		return NULL;
+	uint64_t in_off = (uint64_t)offset + (uint64_t)le_get32(data->buf, 0x10);
+	if (in_off > data->size)
+		return NULL;
+
 	uint8_t chunk[0x10001] = {0};
 
 	// control bitstream
-	struct gcc_bitbuffer control = { .buf = data->buf };
-	gcc_bitbuffer_seek_byte(&control, offset);
+	struct gcc_bitbuffer control = { .buf = data->buf, .size = data->size };
+	gcc_bitbuffer_seek_byte(&control, (size_t)offset);
 
 	// source data stream
 	struct buffer in = *data;
-	buffer_seek(&in, offset + le_get32(data->buf, 0x10));
+	buffer_seek(&in, (size_t)in_off);
 
 	// output data stream
 	struct buffer out;
 	buffer_init(&out, xcalloc(1, total), total);
 
-	int dst = 0;
-	while (dst < total) {
-		int chunk_size = min(total - dst, 0xffff);
+	size_t dst = 0;
+	while (dst < total && !control.eof) {
+		int chunk_size = (int)min(total - dst, (size_t)0xffff);
 		if (gcc_bitbuffer_read_bit(&control)) {
+			if (control.eof)
+				break;
 			read_compressed_chunk(&control, &in, &out, chunk, chunk_size);
 		} else {
+			if (control.eof)
+				break;
 			read_raw_chunk(&control, &in, &out, chunk_size);
 		}
-		dst += chunk_size;
+		dst += (size_t)chunk_size;
 		if (dst != out.index)
 			NOTICE("???");
 	}
@@ -253,44 +303,66 @@ static uint8_t *alt_unpack(struct buffer *data, int offset, size_t total)
 
 static uint8_t *lzss_unpack(struct buffer *data, int offset, size_t total)
 {
+	if (offset < 0 || (size_t)offset >= data->size)
+		return NULL;
 	size_t unpacked_size = total;
 	uint8_t *unpacked = lzss_decompress_with_limit(data->buf + offset,
-			data->size - offset, &unpacked_size);
+			data->size - (size_t)offset, &unpacked_size);
+	if (!unpacked)
+		return NULL;
 	if (unpacked_size != total) {
-		WARNING("unexpected unpacked size: %u (expected %u)",
-				(unsigned)unpacked_size, (unsigned)total);
-		if (unpacked_size < total)
+		WARNING("unexpected unpacked size: %zu (expected %zu)",
+				unpacked_size, total);
+		if (unpacked_size < total) {
 			unpacked = xrealloc(unpacked, total);
+			memset(unpacked + unpacked_size, 0, total - unpacked_size);
+		}
 	}
 	return unpacked;
 }
 
 uint8_t *unpack_alpha(struct buffer *data, unsigned *w, unsigned *h)
 {
-	// control bitstream
-	struct gcc_bitbuffer control = { .buf = data->buf };
-	int control_offset = 0x20 + le_get32(data->buf, 0x0c);
-	gcc_bitbuffer_seek_byte(&control, control_offset);
+	if (data->size < 0x20)
+		return NULL;
+	uint64_t control_offset = 0x20ULL + (uint64_t)le_get32(data->buf, 0x0c);
+	uint64_t in_offset = control_offset + (uint64_t)le_get32(data->buf, 0x1c);
+	if (control_offset >= data->size || in_offset > data->size)
+		return NULL;
 
 	unsigned alpha_w = le_get16(data->buf, 0x18);
 	unsigned alpha_h = le_get16(data->buf, 0x1a);
-	unsigned total = alpha_w * alpha_h;
+	uint64_t total64 = (uint64_t)alpha_w * (uint64_t)alpha_h;
+	if (alpha_w == 0 || alpha_h == 0 || alpha_w > 8192 || alpha_h > 8192
+			|| total64 > 64ULL * 1024 * 1024)
+		return NULL;
+	unsigned total = (unsigned)total64;
+
+	// control bitstream
+	struct gcc_bitbuffer control = { .buf = data->buf, .size = data->size };
+	gcc_bitbuffer_seek_byte(&control, (size_t)control_offset);
 
 	uint8_t *alpha = xcalloc(1, total);
 
 	struct buffer in = *data;
-	buffer_seek(&in, control_offset + le_get32(data->buf, 0x1c));
+	buffer_seek(&in, (size_t)in_offset);
 
 	unsigned dst = 0;
-	while (dst < total) {
+	while (dst < total && !control.eof && !buffer_end(&in)) {
 		if (gcc_bitbuffer_read_bit(&control)) {
+			if (control.eof)
+				break;
 			// RLE
 			int count = read_count(&control);
+			if (count <= 0 || control.eof || buffer_end(&in))
+				break;
 			uint8_t v = buffer_read_u8(&in);
-			for (int i = 0; i < count; ++ i) {
+			for (int i = 0; i < count && dst < total; ++i) {
 				alpha[dst++] = v;
 			}
 		} else {
+			if (control.eof)
+				break;
 			// single pixel
 			alpha[dst++] = buffer_read_u8(&in);
 		}
@@ -302,13 +374,25 @@ uint8_t *unpack_alpha(struct buffer *data, unsigned *w, unsigned *h)
 
 struct cg *gcc_decode(uint8_t *data, size_t size)
 {
-	if (size < 12)
+	if (!data || size < 20)
 		return NULL;
+	uint32_t magic = le_get32(data, 0);
+	if ((magic == 0x6d343247 || magic == 0x6d343252) && size < 32)
+		return NULL;
+
+	uint16_t w = le_get16(data, 8);
+	uint16_t h = le_get16(data, 10);
+	uint64_t rgba_bytes = (uint64_t)w * (uint64_t)h * 4ULL;
+	if (w == 0 || h == 0 || w > 8192 || h > 8192 || rgba_bytes > 64ULL * 1024 * 1024) {
+		WARNING("Invalid GCC dimensions: %ux%u", (unsigned)w, (unsigned)h);
+		return NULL;
+	}
+
 	struct cg *cg = xcalloc(1, sizeof(struct cg));
 	cg->metrics.x = le_get16(data, 4);
 	cg->metrics.y = le_get16(data, 6);
-	cg->metrics.w = le_get16(data, 8);
-	cg->metrics.h = le_get16(data, 10);
+	cg->metrics.w = w;
+	cg->metrics.h = h;
 	if (data[3] == 'm') {
 		cg->metrics.bpp = 32;
 		cg->metrics.has_alpha = true;
@@ -320,23 +404,24 @@ struct cg *gcc_decode(uint8_t *data, size_t size)
 	struct buffer data_buf;
 	buffer_init(&data_buf, data, size);
 
-	uint8_t *color;
+	size_t rgb_bytes = (size_t)w * (size_t)h * 3;
+	uint8_t *color = NULL;
 	uint8_t *alpha = NULL;
 	unsigned alpha_w = 0;
 	unsigned alpha_h = 0;
-	switch (le_get32(data, 0)) {
+	switch (magic) {
 	case 0x6e343247: // G24n
-		color = lzss_unpack(&data_buf, 0x14, cg->metrics.w * cg->metrics.h * 3);
+		color = lzss_unpack(&data_buf, 0x14, rgb_bytes);
 		break;
 	case 0x6d343247: // G24m
-		color = lzss_unpack(&data_buf, 0x20, cg->metrics.w * cg->metrics.h * 3);
+		color = lzss_unpack(&data_buf, 0x20, rgb_bytes);
 		alpha = unpack_alpha(&data_buf, &alpha_w, &alpha_h);
 		break;
 	case 0x6e343252: // R24n
-		color = alt_unpack(&data_buf, 0x14, cg->metrics.w * cg->metrics.h * 3);
+		color = alt_unpack(&data_buf, 0x14, rgb_bytes);
 		break;
 	case 0x6d343252: // R24m
-		color = alt_unpack(&data_buf, 0x20, cg->metrics.w * cg->metrics.h * 3);
+		color = alt_unpack(&data_buf, 0x20, rgb_bytes);
 		alpha = unpack_alpha(&data_buf, &alpha_w, &alpha_h);
 		break;
 	default:
@@ -345,7 +430,13 @@ struct cg *gcc_decode(uint8_t *data, size_t size)
 		return NULL;
 	}
 
-	cg->pixels = xmalloc(cg->metrics.w * cg->metrics.h * 4);
+	if (!color) {
+		free(alpha);
+		free(cg);
+		return NULL;
+	}
+
+	cg->pixels = xmalloc((size_t)rgba_bytes);
 
 	for (int row = 0; row < cg->metrics.h; row++) {
 		int dst_row = cg->metrics.h - (row + 1);

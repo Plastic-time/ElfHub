@@ -67,7 +67,7 @@ static struct char_select characters[] = {
 	},
 	[CHAR_ASAMI] = {
 		.pos = { 11,  253, 154, 209 },
-		.enabled_flag = 123,
+		.enabled_flag = 124,
 		.complete_flag = 14
 	},
 	[CHAR_MOEKO] = {
@@ -103,8 +103,10 @@ static int char_hovered;
 
 static int char_select_handle_input(void)
 {
-	if (input_down(INPUT_CANCEL))
+	if (input_down(INPUT_CANCEL)) {
+		input_wait_until_up(INPUT_CANCEL);
 		return 0;
+	}
 
 	SDL_Point mouse;
 	cursor_get_pos((unsigned*)&mouse.x, (unsigned*)&mouse.y);
@@ -349,8 +351,10 @@ static int scene_hovered;
 
 static int scene_select_handle_input(struct scene *scenes, bool scene_enabled[20])
 {
-	if (input_down(INPUT_CANCEL))
+	if (input_down(INPUT_CANCEL)) {
+		input_wait_until_up(INPUT_CANCEL);
 		return 0;
+	}
 
 	SDL_Point mouse;
 	cursor_get_pos((unsigned*)&mouse.x, (unsigned*)&mouse.y);
@@ -398,6 +402,10 @@ static void _load_image(const char *name, unsigned i)
 
 unsigned shuusaku_scene_viewer_scene_select(enum sched_character ch, bool need_bg)
 {
+	if ((unsigned)ch >= NR_CHAR) {
+		WARNING("Invalid character index in scene viewer: %u", (unsigned)ch);
+		return 0;
+	}
 	scene_hovered = -1;
 
 	// load background CG if needed

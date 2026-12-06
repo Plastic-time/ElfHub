@@ -1085,9 +1085,16 @@ void cursor_set_pos(unsigned x, unsigned y)
 	CURSOR_LOG("cursor_set_pos(%u,%u)", x, y);
 	if (config.no_warp_mouse)
 		return;
-	int wx, wy;
-	SDL_RenderLogicalToWindow(gfx.renderer, x, y, &wx, &wy);
-	SDL_WarpMouseInWindow(gfx.window, wx, wy);
+	if (gfx_view.w > 0 && x >= gfx_view.w)
+		x = gfx_view.w - 1;
+	if (gfx_view.h > 0 && y >= gfx_view.h)
+		y = gfx_view.h - 1;
+	ai5_touch_set_pos(x, y);
+	if (gfx.renderer && gfx.window) {
+		int wx, wy;
+		SDL_RenderLogicalToWindow(gfx.renderer, x, y, &wx, &wy);
+		SDL_WarpMouseInWindow(gfx.window, wx, wy);
+	}
 }
 
 void cursor_get_pos(unsigned *x_out, unsigned *y_out)

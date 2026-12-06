@@ -14,6 +14,7 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -36,17 +37,48 @@ static void close_save(FILE *f)
 		WARNING("fclose: %s", strerror(errno));
 }
 
+static char *normalize_save_name(const char *raw)
+{
+	if (!raw)
+		return xstrdup("");
+	size_t len = strlen(raw);
+	char *norm = xmalloc(len + 1);
+	for (size_t i = 0; i < len; i++)
+		norm[i] = (raw[i] == '\\') ? '/' : raw[i];
+	norm[len] = '\0';
+
+	const char *p = norm;
+	if (isalpha((unsigned char)p[0]) && p[1] == ':')
+		p += 2;
+	while (*p == '/')
+		p++;
+	while (p[0] == '.' && p[1] == '/')
+		p += 2;
+	char *out = xstrdup(p);
+	free(norm);
+	return out;
+}
+
 // XXX: Save files should be shipped with the game, but if not we create them.
 static void create_save(const char *save_path)
 {
+	if (strchr(save_path, '/')) {
+		char *dir = path_dirname(save_path);
+		if (dir && dir[0] && strcmp(dir, ".") != 0) {
+			if (mkdir_p(dir) < 0)
+				WARNING("mkdir_p(\"%s\"): %s", dir, strerror(errno));
+		}
+		free(dir);
+	}
 	FILE *f = file_open_utf8(save_path, "wb");
 	if (!f) {
 		WARNING("fopen(\"%s\"): %s", save_path, strerror(errno));
 		return;
 	}
 	uint8_t buf[MEMORY_MEM16_MAX_SIZE];
-	memset(buf, 0, game->mem16_size);
-	if (fwrite(buf, game->mem16_size, 1, f) != 1)
+	size_t sz = min((size_t)game->mem16_size, sizeof(buf));
+	memset(buf, 0, sz);
+	if (sz > 0 && fwrite(buf, sz, 1, f) != 1)
 		WARNING("fwrite: %s", strerror(errno));
 	close_save(f);
 }
@@ -62,8 +94,13 @@ static char *find_game_dir_save(const char *save_name)
 	return p;
 }
 
-static FILE *open_save(const char *save_name, const char *mode)
+static FILE *open_save(const char *raw_save_name, const char *mode)
 {
+	char *save_name = normalize_save_name(raw_save_name);
+	if (!save_name[0]) {
+		free(save_name);
+		return NULL;
+	}
 	char *path = NULL;
 	if (config.save_dir && config.save_dir[0]) {
 		if (mkdir_p(config.save_dir) < 0)
@@ -71,6 +108,14 @@ static FILE *open_save(const char *save_name, const char *mode)
 		char *joined = path_join(config.save_dir, save_name);
 		path = path_get_icase(joined);
 		if (!path) {
+			if (strchr(joined, '/')) {
+				char *dir = path_dirname(joined);
+				if (dir && dir[0] && strcmp(dir, ".") != 0) {
+					if (mkdir_p(dir) < 0)
+						WARNING("mkdir_p(\"%s\"): %s", dir, strerror(errno));
+				}
+				free(dir);
+			}
 			/* Seed from game directory (or save/ subdir) if initial save file exists there */
 			char *game_save = find_game_dir_save(save_name);
 			if (game_save) {
@@ -92,13 +137,19 @@ static FILE *open_save(const char *save_name, const char *mode)
 			WARNING("Save file \"%s\" doesn't exist", save_name);
 		}
 	}
+	free(save_name);
 	FILE *f = file_open_utf8(path, mode);
 	free(path);
 	return f;
 }
 
-bool savedata_get_mtime(const char *save_name, struct tm *out_tm)
+bool savedata_get_mtime(const char *raw_save_name, struct tm *out_tm)
 {
+	char *save_name = normalize_save_name(raw_save_name);
+	if (!save_name[0]) {
+		free(save_name);
+		return false;
+	}
 	char *path = NULL;
 	if (config.save_dir && config.save_dir[0]) {
 		char *joined = path_join(config.save_dir, save_name);
@@ -107,6 +158,7 @@ bool savedata_get_mtime(const char *save_name, struct tm *out_tm)
 	}
 	if (!path)
 		path = find_game_dir_save(save_name);
+	free(save_name);
 	if (!path)
 		return false;
 
@@ -132,22 +184,39 @@ bool savedata_get_mtime(const char *save_name, struct tm *out_tm)
 	return ok;
 }
 
-void savedata_read(const char *save_name, uint8_t *buf, uint32_t off, size_t size)
+bool savedata_read(const char *save_name, uint8_t *buf, uint32_t off, size_t size)
 {
+	if (!buf)
+		return false;
+	if (size == 0)
+		return true;
 	FILE *f = open_save(save_name, "rb");
 	if (!f) {
 		WARNING("Failed to open save file \"%s\": %s", save_name, strerror(errno));
-		return;
+		memset(buf + off, 0, size);
+		return false;
 	}
-	if (off && fseek(f, off, SEEK_SET) < 0)
+	if (off && fseek(f, off, SEEK_SET) < 0) {
 		WARNING("fseek: %s", strerror(errno));
-	if (fread(buf + off, size, 1, f) != 1)
-		WARNING("fread: %s", strerror(errno));
+		memset(buf + off, 0, size);
+		close_save(f);
+		return false;
+	}
+	size_t n = fread(buf + off, 1, size, f);
+	if (n < size) {
+		WARNING("fread(\"%s\"): short read (%zu / %zu)", save_name, n, size);
+		memset(buf + off + n, 0, size - n);
+		close_save(f);
+		return false;
+	}
 	close_save(f);
+	return true;
 }
 
 void savedata_write(const char *save_name, const uint8_t *buf, uint32_t off, size_t size)
 {
+	if (!buf || size == 0)
+		return;
 	// XXX: we open r+b (O_RDWR) because it's the only write mode that doesn't
 	//      truncate or append
 	FILE *f = open_save(save_name, "r+b");
@@ -155,8 +224,11 @@ void savedata_write(const char *save_name, const uint8_t *buf, uint32_t off, siz
 		WARNING("Failed to open save file \"%s\": %s", save_name, strerror(errno));
 		return;
 	}
-	if (off && fseek(f, off, SEEK_SET) < 0)
+	if (off && fseek(f, off, SEEK_SET) < 0) {
 		WARNING("fseek: %s", strerror(errno));
+		close_save(f);
+		return;
+	}
 	if (fwrite(buf + off, size, 1, f) != 1)
 		WARNING("fwrite: %s", strerror(errno));
 	close_save(f);
@@ -164,7 +236,21 @@ void savedata_write(const char *save_name, const uint8_t *buf, uint32_t off, siz
 
 void savedata_resume_load(const char *save_name)
 {
-	savedata_read(save_name, memory_raw, 0, game->mem16_size);
+	size_t sz = min((size_t)game->mem16_size, (size_t)MEMORY_MEM16_MAX_SIZE);
+	uint8_t tmp[MEMORY_MEM16_MAX_SIZE];
+	if (!savedata_read(save_name, tmp, 0, sz)) {
+		WARNING("Resume load failed for \"%s\"", save_name);
+		return;
+	}
+	size_t max_name = game_is_aiwin() ? 32 : 128;
+	if (max_name > sz)
+		max_name = sz;
+	if (max_name == 0 || tmp[0] == '\0') {
+		WARNING("Save file \"%s\" has empty MES name; ignoring resume load", save_name);
+		return;
+	}
+	tmp[max_name - 1] = '\0';
+	memcpy(memory_raw, tmp, sz);
 	game->mem_restore();
 	vm_load_mes(mem_mes_name());
 	vm_flag_on(FLAG_RETURN);
@@ -177,6 +263,10 @@ void savedata_resume_save(const char *save_name)
 
 void savedata_load(const char *save_name, unsigned start)
 {
+	if (start >= game->mem16_size) {
+		WARNING("savedata_load: start %u >= mem16_size %u", start, game->mem16_size);
+		return;
+	}
 	// load except mes name
 	savedata_read(save_name, memory_raw, start, game->mem16_size - start);
 	game->mem_restore();
@@ -184,28 +274,40 @@ void savedata_load(const char *save_name, unsigned start)
 
 void savedata_save(const char *save_name, unsigned start)
 {
+	if (start >= game->mem16_size) {
+		WARNING("savedata_save: start %u >= mem16_size %u", start, game->mem16_size);
+		return;
+	}
 	// save except mes name
 	savedata_write(save_name, memory_raw, start, game->mem16_size - start);
 }
 
 void savedata_load_var4(const char *save_name)
 {
+	if (!memory_ptr.var4)
+		return;
 	savedata_read(save_name, memory_raw, memory_ptr.var4 - memory_raw, game->var4_size);
 }
 
 void savedata_load_var4_restore(const char *save_name)
 {
+	if (!memory_ptr.var4)
+		return;
 	savedata_read(save_name, memory_raw, memory_ptr.var4 - memory_raw, game->var4_size);
 	game->mem_restore();
 }
 
 void savedata_save_var4(const char *save_name)
 {
+	if (!memory_ptr.var4)
+		return;
 	savedata_write(save_name, memory_raw, memory_ptr.var4 - memory_raw, game->var4_size);
 }
 
 void savedata_save_union_var4(const char *save_name)
 {
+	if (!memory_ptr.var4 || game->var4_size > MEMORY_VAR4_MAX_SIZE)
+		return;
 	uint8_t buf[MEMORY_VAR4_MAX_SIZE];
 	const size_t var4_off = memory_ptr.var4 - memory_raw;
 	FILE *f = open_save(save_name, "r+b");
@@ -217,10 +319,9 @@ void savedata_save_union_var4(const char *save_name)
 		WARNING("fseek: %s", strerror(errno));
 		goto end;
 	}
-	if (fread(buf, game->var4_size, 1, f) != 1) {
-		WARNING("fread: %s", strerror(errno));
-		goto end;
-	}
+	size_t n = fread(buf, 1, game->var4_size, f);
+	if (n < game->var4_size)
+		memset(buf + n, 0, game->var4_size - n);
 
 	uint8_t *var4 = memory_ptr.var4;
 	for (unsigned i = 0; i < game->var4_size; i++) {
@@ -239,37 +340,51 @@ end:
 
 void savedata_load_var4_slice(const char *save_name, unsigned from, unsigned to)
 {
-	if (from > to)
+	if (!memory_ptr.var4 || from > to || from >= game->var4_size)
 		return;
+	if (to >= game->var4_size)
+		to = game->var4_size - 1;
 	savedata_read(save_name, memory_raw, (memory_ptr.var4 - memory_raw) + from,
 			(to + 1) - from);
 }
 
 void savedata_save_var4_slice(const char *save_name, unsigned from, unsigned to)
 {
-	if (from > to)
+	if (!memory_ptr.var4 || from > to || from >= game->var4_size)
 		return;
+	if (to >= game->var4_size)
+		to = game->var4_size - 1;
 	savedata_write(save_name, memory_raw, (memory_ptr.var4 - memory_raw) + from,
 			(to + 1) - from);
 }
 
 void savedata_copy(const char *src_save, const char *dst_save)
 {
+	size_t sz = min((size_t)game->mem16_size, (size_t)MEMORY_MEM16_MAX_SIZE);
 	uint8_t buf[MEMORY_MEM16_MAX_SIZE];
-	savedata_read(src_save, buf, 0, game->mem16_size);
-	savedata_write(dst_save, buf, 0, game->mem16_size);
+	savedata_read(src_save, buf, 0, sz);
+	savedata_write(dst_save, buf, 0, sz);
 }
 
 void savedata_set_mes_name(const char *save_name, const char *mes_name)
 {
+	if (!mes_name)
+		return;
 	savedata_write(save_name, (const uint8_t*)mes_name, 0, strlen(mes_name) + 1);
 }
 
 void savedata_load_variables(const char *save_name, const char *vars)
 {
+	if (!memory_ptr.var16 || !vars)
+		return;
 	unsigned var16_off = memory_ptr.var16 - memory_raw;
+	if (var16_off + 26 * 2 > MEMORY_MEM16_MAX_SIZE) {
+		WARNING("savedata_load_variables: var16 offset %u out of bounds", var16_off);
+		return;
+	}
 	uint8_t save[MEMORY_MEM16_MAX_SIZE];
-	savedata_read(save_name, save, var16_off, 26 * 2);
+	if (!savedata_read(save_name, save, var16_off, 26 * 2))
+		return;
 
 	for (const char *str = vars; *str; str++) {
 		if (*str < 'A' || *str > 'Z') {

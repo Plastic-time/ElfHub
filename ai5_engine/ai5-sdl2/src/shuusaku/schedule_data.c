@@ -295,12 +295,17 @@ void shuusaku_init_away_events(struct sched_away_event *away_events[NR_LOC])
 {
 	// expand away-event defs into arrays indexed by absolute time
 	for (int loc = 0; loc < NR_LOC; loc++) {
+		free(away_events[loc]);
+		away_events[loc] = NULL;
 		if (!_away_events[loc])
 			continue;
 		away_events[loc] = xcalloc(NR_INTERVALS, sizeof(struct sched_away_event) * 4);
 		for (int i = 0; _away_events[loc][i].flag_no > 0; i++) {
 			struct sched_away_event *ev = &_away_events[loc][i];
-			assert(ev->t < NR_INTERVALS);
+			if (ev->t >= NR_INTERVALS) {
+				WARNING("Away event time out of range: %u", ev->t);
+				continue;
+			}
 
 			// 
 			int j;
@@ -527,7 +532,7 @@ struct sched_cam_event *cam_events[NR_LOC] = {
 
 struct sched_cam_event *shuusaku_get_cam_event(enum sched_location loc, unsigned t)
 {
-	if (!cam_events[loc])
+	if ((unsigned)loc >= NR_LOC || !cam_events[loc])
 		return NULL;
 	for (int i = 0; cam_events[loc][i].t; i++) {
 		if (cam_events[loc][i].t == t)

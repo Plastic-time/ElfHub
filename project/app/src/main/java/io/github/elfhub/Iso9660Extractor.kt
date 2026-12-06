@@ -20,8 +20,18 @@ object Iso9660Extractor {
     private const val SECTOR_DATA_SIZE = 2048
     private const val STREAM_BUF_SECTORS = 256 // 512 KiB per read batch
     private const val MIN_FREE_HEADROOM_BYTES = 16L * 1024L * 1024L
+    private const val MAX_DIR_DEPTH = 32
+    private const val MAX_ENTRIES = 100_000
+    private const val MAX_DIR_EXTENT_BYTES = 32L * 1024L * 1024L
 
     private data class SectorLayout(val stride: Int, val dataOffset: Int)
+
+    private data class DirWalkTask(
+        val prefix: String,
+        val lba: Long,
+        val size: Long,
+        val depth: Int
+    )
 
     private data class DirEntry(
         val name: String,
@@ -39,6 +49,7 @@ object Iso9660Extractor {
 
     private val CANDIDATE_LAYOUTS = listOf(
         SectorLayout(2048, 0),
+        SectorLayout(2336, 8),
         SectorLayout(2352, 16),
         SectorLayout(2352, 24),
         SectorLayout(2448, 16),
@@ -88,12 +99,41 @@ object Iso9660Extractor {
     }
 
     fun isIsoOrMdfUri(context: Context, uri: Uri): Boolean {
-        return try {
+        val byChannel = try {
             context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 FileInputStream(pfd.fileDescriptor).use { fis ->
-                    isIsoOrMdfChannel(fis.channel)
+                    val ch = fis.channel
+                    if (ch.size() >= 16L * SECTOR_DATA_SIZE + 8L) {
+                        isIsoOrMdfChannel(ch)
+                    } else null
                 }
-            } == true
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (byChannel != null) return byChannel
+
+        // Sequential stream fallback for non-seekable SAF providers (pipes/network/MTP).
+        return try {
+            val maxProbeEnd = CANDIDATE_LAYOUTS.maxOf { 16 * it.stride + it.dataOffset + 8 }
+            val probe = ByteArray(maxProbeEnd)
+            var total = 0
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                while (total < maxProbeEnd) {
+                    val n = input.read(probe, total, maxProbeEnd - total)
+                    if (n < 0) break
+                    total += n
+                }
+            } ?: return false
+            CANDIDATE_LAYOUTS.any { cand ->
+                val pos = 16 * cand.stride + cand.dataOffset
+                pos + 8 <= total &&
+                    probe[pos + 1] == 'C'.code.toByte() &&
+                    probe[pos + 2] == 'D'.code.toByte() &&
+                    probe[pos + 3] == '0'.code.toByte() &&
+                    probe[pos + 4] == '0'.code.toByte() &&
+                    probe[pos + 5] == '1'.code.toByte()
+            }
         } catch (_: Throwable) {
             false
         }
@@ -352,32 +392,54 @@ object Iso9660Extractor {
         }
         val outCanonical = outDir.canonicalFile
 
+        val channelSize = ch.size()
         val tasks = mutableListOf<FileExtractTask>()
-        val dirQueue = ArrayDeque<Triple<String, Long, Long>>()
+        val dirQueue = ArrayDeque<DirWalkTask>()
         val visited = HashSet<Long>()
-        dirQueue.add(Triple("", desc.rootLba, desc.rootSize))
+        val seenDirs = HashSet<String>()
+        val seenFiles = HashSet<String>()
+        dirQueue.add(DirWalkTask("", desc.rootLba, desc.rootSize, 0))
         var totalBytes = 0L
+        var totalEntries = 0
 
         while (dirQueue.isNotEmpty()) {
             checkCancelled?.invoke()
-            val (prefix, dlba, dsize) = dirQueue.removeFirst()
+            val (prefix, dlba, dsize, depth) = dirQueue.removeFirst()
             if (!visited.add(dlba)) throw IOException("Cyclic or repeated ISO directory extent: $dlba")
+            if (dsize <= 0L || dsize > channelSize || dsize > MAX_DIR_EXTENT_BYTES) {
+                throw IOException("Invalid ISO directory extent size: $dsize")
+            }
             val rawDir = readExtentBytes(ch, desc.layout, dlba, dsize)
             val entries = parseDirectory(rawDir, desc.joliet)
             for (e in entries) {
                 checkCancelled?.invoke()
+                if (++totalEntries > MAX_ENTRIES) {
+                    throw IOException("ISO image exceeds maximum entry count ($MAX_ENTRIES)")
+                }
                 val rel = if (prefix.isEmpty()) e.name else "$prefix/${e.name}"
                 if (shouldSkip(rel)) continue
                 val dest = resolveSafeExtractTarget(outCanonical, rel, e.isDir)
+                val destKey = dest.path.lowercase(Locale.ROOT)
                 if (e.isDir) {
+                    if (dest.isFile || destKey in seenFiles) {
+                        throw IOException("File/directory path collision in disc image: $rel")
+                    }
+                    seenDirs.add(destKey)
                     if (!dest.exists() && !dest.mkdirs()) {
                         throw IOException("Cannot create directory: $rel")
                     }
                     if (e.extents.isNotEmpty()) {
+                        if (depth >= MAX_DIR_DEPTH) {
+                            throw IOException("ISO directory nesting exceeds maximum depth ($MAX_DIR_DEPTH)")
+                        }
                         val (clba, csize) = e.extents[0]
-                        dirQueue.add(Triple(rel, clba, csize))
+                        dirQueue.add(DirWalkTask(rel, clba, csize, depth + 1))
                     }
                 } else {
+                    if (dest.isDirectory || destKey in seenDirs) {
+                        throw IOException("File/directory path collision in disc image: $rel")
+                    }
+                    seenFiles.add(destKey)
                     var fileSize = 0L
                     for (ext in e.extents) {
                         fileSize = addBytesChecked(fileSize, ext.second)
@@ -407,9 +469,15 @@ object Iso9660Extractor {
         for (task in tasks) {
             checkCancelled?.invoke()
             task.target.parentFile?.let { p ->
+                if (p.exists() && !p.isDirectory) {
+                    throw IOException("File/directory collision at parent of ${task.relPath}")
+                }
                 if (!p.exists() && !p.mkdirs()) {
                     throw IOException("Cannot create parent directory for ${task.relPath}")
                 }
+            }
+            if (task.target.isDirectory) {
+                throw IOException("File/directory collision at ${task.relPath}")
             }
             try {
                 task.target.outputStream().buffered(256 * 1024).use { out ->
@@ -473,6 +541,7 @@ object Iso9660Extractor {
                 pos = ((pos / SECTOR_DATA_SIZE) + 1) * SECTOR_DATA_SIZE
                 continue
             }
+            if (recLen < 33) break
             if (pos + recLen > buf.size) break
             val lba = le32u(buf, pos + 2)
             val dataLen = le32u(buf, pos + 10)
@@ -515,11 +584,12 @@ object Iso9660Extractor {
             ArchiveExtractor.decodeBestCjkText(bytes, preferGbkOnTie = false)
         }
         val semi = raw.lastIndexOf(';')
-        return if (semi > 0 && raw.substring(semi + 1).all { it in '0'..'9' }) {
+        val stripped = if (semi > 0 && raw.substring(semi + 1).all { it in '0'..'9' }) {
             raw.substring(0, semi)
         } else {
             raw
         }
+        return if (!joliet) stripped.trimEnd('.') else stripped
     }
 
     private fun sanitizeName(name: String): String? {

@@ -14,6 +14,8 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <stdio.h>
+
 #include "nulib.h"
 #include "ai5/anim.h"
 
@@ -41,10 +43,15 @@
 #define VAR32_OFF    (SYSVAR16_OFF + 24 * 2)
 #define SYSVAR32_OFF (VAR32_OFF + 26 * 4)
 #define HEAP_OFF     (SYSVAR32_OFF + 61 * 4)
+#define HEAP_SIZE    (MEM16_SIZE - HEAP_OFF)
 _Static_assert(HEAP_OFF == 0x1244);
+_Static_assert(HEAP_SIZE == 3516);
 
 #define SCREEN_W 640
 #define SCREEN_H 480
+
+static char beyond_prepared_voice[STRING_PARAM_SIZE] = {0};
+static bool beyond_have_prepared_voice = false;
 
 static void beyond_mem_restore(void)
 {
@@ -64,6 +71,7 @@ static void beyond_mem_restore(void)
 	mem_set_sysvar16(mes_sysvar16_flags, flags | 4);
 	mem_set_sysvar16(0, HEAP_OFF);
 	mem_set_sysvar32(10, 0);
+	beyond_have_prepared_voice = false;
 }
 
 static void beyond_mem_init(void)
@@ -99,14 +107,30 @@ static void beyond_cursor(struct param_list *params)
 	case 1: cursor_hide(); break;
 	case 2: sys_cursor_save_pos(params); break;
 	case 3: cursor_set_pos(vm_expr_param(params, 1), vm_expr_param(params, 2)); break;
-	//case 4: break; // TODO
-	//case 5: break; // TODO
-	//case 6: break; // TODO
-	//case 7: break; // TODO
-	//case 8: break; // TODO
+	case 4:
+		if (params->nr_params > 1) {
+			unsigned no = vm_expr_param(params, 1);
+			if (no == 0)
+				cursor_unload();
+			else if (no < 256)
+				cursor_load(no - 1, 1, NULL);
+			else
+				WARNING("Invalid cursor number: %u", no);
+		}
+		break;
+	case 5: cursor_set_direction(CURSOR_DIR_NONE); break;
+	case 6:
+		mem_set_var32(18, cursor_get_direction());
+		cursor_set_direction(CURSOR_DIR_NONE);
+		break;
+	case 7:
+	case 8:
+		WARNING("System.Cursor.function[%u] not implemented",
+				vm_expr_param(params, 0));
+		break;
 	case 9: mem_set_var32(18, 0); break; // TODO: ???
-	default: VM_ERROR("System.Cursor.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Cursor.function[%u] not implemented",
+				 vm_expr_param(params, 0));
 	}
 }
 
@@ -114,9 +138,15 @@ static unsigned vm_anim_param(struct param_list *params, unsigned i)
 {
 	unsigned a = vm_expr_param(params, i);
 	unsigned b = vm_expr_param(params, i+1);
+	if (a >= ANIM_MAX_STREAMS / 10 || b >= 10) {
+		WARNING("Invalid animation stream index: %u:%u", a, b);
+		return 0;
+	}
 	unsigned stream = a * 10 + b;
-	if (a >= ANIM_MAX_STREAMS)
-		VM_ERROR("Invalid animation stream index: %u:%u", a, b);
+	if (stream >= ANIM_MAX_STREAMS) {
+		WARNING("Invalid animation stream index: %u:%u", a, b);
+		return 0;
+	}
 	return stream;
 }
 
@@ -139,17 +169,18 @@ static void beyond_anim(struct param_list *params)
 	//case 11:
 	case 12: mem_set_var16(18, !anim_stream_running(vm_anim_param(params, 1))); break;
 	case 13: mem_set_var16(18, anim_running()); break;
-	default: VM_ERROR("System.Anim.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Anim.function[%u] not implemented",
+				 vm_expr_param(params, 0));
 	}
 }
 
 static void beyond_resume_load(const char *save_name)
 {
-	uint8_t buf[VAR4_OFF + VAR4_SIZE];
+	uint8_t buf[VAR4_OFF + VAR4_SIZE] = {0};
 	uint8_t *var4 = buf + VAR4_OFF;
 	uint8_t *mem_var4 = memory_raw + VAR4_OFF;
 	savedata_read(save_name, memory_raw, 0, MEM16_SIZE);
+	memory_raw[MES_NAME_SIZE - 1] = '\0';
 	savedata_read("FLAG00", buf, VAR4_OFF, VAR4_SIZE);
 
 	memcpy(mem_var4 +  200, var4 +  200, 800);
@@ -175,7 +206,7 @@ static void beyond_save_extra_var32(const char *save_name)
 
 static void beyond_load_heap(const char *save_name, int start, int count)
 {
-	if (count <= 0 || start < 0 || start + count > 3516) {
+	if (count <= 0 || start < 0 || start > HEAP_SIZE || count > HEAP_SIZE - start) {
 		WARNING("Invalid heap load: %d+%d", start, count);
 		return;
 	}
@@ -184,7 +215,7 @@ static void beyond_load_heap(const char *save_name, int start, int count)
 
 static void beyond_save_heap(const char *save_name, int start, int count)
 {
-	if (count <= 0 || start < 0 || start + count > 3516) {
+	if (count <= 0 || start < 0 || start > HEAP_SIZE || count > HEAP_SIZE - start) {
 		WARNING("Invalid heap save: %d+%d", start, count);
 		return;
 	}
@@ -205,8 +236,8 @@ static void beyond_savedata(struct param_list *params)
 				vm_expr_param(params, 3)); break;
 	case 8: beyond_save_heap(sys_save_name(params), vm_expr_param(params, 2),
 				vm_expr_param(params, 3)); break;
-	default: VM_ERROR("System.SaveData.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.SaveData.function[%u] not implemented",
+				 vm_expr_param(params, 0));
 	}
 }
 
@@ -235,6 +266,8 @@ static void beyond_audio(struct param_list *params)
 				break;
 			if (input_down(INPUT_ACTIVATE) || input_down(INPUT_CTRL))
 				break;
+			vm_peek();
+			vm_delay(16);
 		}
 		audio_stop(AUDIO_CH_BGM);
 		break;
@@ -259,10 +292,14 @@ static void beyond_audio(struct param_list *params)
 		while (audio_is_playing(AUDIO_CH_SE(ch))) {
 			if (input_down(INPUT_ACTIVATE) || input_down(INPUT_CTRL))
 				break;
+			vm_peek();
+			vm_delay(16);
 		}
 		break;
+	}
 	case 8: {
-		int vol = clamp(-5000, 0, vm_expr_param(params, 1));
+		int vol = clamp(AUDIO_VOLUME_MIN, AUDIO_VOLUME_MAX,
+				(int32_t)vm_expr_param(params, 1));
 		audio_set_volume(AUDIO_CH_BGM, vol);
 		break;
 	}
@@ -274,15 +311,91 @@ static void beyond_audio(struct param_list *params)
 	case 10:
 		mem_set_var16(18, audio_is_playing(AUDIO_CH_BGM));
 		break;
+	default: WARNING("System.Audio.function[%u] not implemented",
+				 vm_expr_param(params, 0));
 	}
-	default: VM_ERROR("System.Audio.function[%u] not implemented",
-				 params->params[0].val);
+}
+
+static void beyond_voice_wait(void)
+{
+	while (audio_is_playing(AUDIO_CH_VOICE0)) {
+		if (input_down(INPUT_ACTIVATE) || input_down(INPUT_CTRL))
+			break;
+		vm_peek();
+		vm_delay(16);
 	}
 }
 
 static void beyond_voice(struct param_list *params)
 {
 	switch (vm_expr_param(params, 0)) {
+	case 0:
+		if (vm_flag_is_on(FLAG_VOICE_ENABLE))
+			audio_voice_play(vm_string_param(params, 1), 0);
+		break;
+	case 1:
+		audio_stop(AUDIO_CH_VOICE0);
+		break;
+	case 2:
+		if (vm_flag_is_on(FLAG_VOICE_ENABLE)) {
+			audio_voice_play(vm_string_param(params, 1), 0);
+			beyond_voice_wait();
+		}
+		break;
+	case 3: {
+		bool playing = audio_is_playing(AUDIO_CH_VOICE0);
+		mem_set_var16(18, playing);
+		mem_set_var32(18, playing);
+		break;
+	}
+	case 4: {
+		int vol = clamp(AUDIO_VOLUME_MIN, AUDIO_VOLUME_MAX,
+				(int32_t)vm_expr_param(params, 1));
+		audio_set_volume(AUDIO_CH_VOICE0, vol);
+		break;
+	}
+	case 5: {
+		int vol = clamp(0, 4, config.volume.voice);
+		audio_set_volume(AUDIO_CH_VOICE0, (vol - 4) * 1000);
+		break;
+	}
+	case 6:
+		if (vm_flag_is_on(FLAG_LOG))
+			backlog_set_has_voice();
+		snprintf(beyond_prepared_voice, sizeof(beyond_prepared_voice), "%s",
+				vm_string_param(params, 1));
+		beyond_have_prepared_voice = true;
+		break;
+	case 7:
+		if (vm_flag_is_on(FLAG_LOG))
+			backlog_set_has_voice();
+		if (beyond_have_prepared_voice) {
+			if (vm_flag_is_on(FLAG_VOICE_ENABLE))
+				audio_voice_play(beyond_prepared_voice, 0);
+			beyond_have_prepared_voice = false;
+			mem_set_var16(18, 1);
+			mem_set_var32(18, 1);
+		} else {
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
+		}
+		break;
+	case 8:
+		if (vm_flag_is_on(FLAG_LOG))
+			backlog_set_has_voice();
+		if (beyond_have_prepared_voice) {
+			if (vm_flag_is_on(FLAG_VOICE_ENABLE)) {
+				audio_voice_play(beyond_prepared_voice, 0);
+				beyond_voice_wait();
+			}
+			beyond_have_prepared_voice = false;
+			mem_set_var16(18, 1);
+			mem_set_var32(18, 1);
+		} else {
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
+		}
+		break;
 	default: WARNING("System.Voice.function[%u] not implemented",
 				 vm_expr_param(params, 0));
 	}
@@ -291,6 +404,18 @@ static void beyond_voice(struct param_list *params)
 static void beyond_display(struct param_list *params)
 {
 	switch (vm_expr_param(params, 0)) {
+	case 0:
+		if (params->nr_params > 1)
+			gfx_display_hide(vm_expr_param(params, 1));
+		else
+			gfx_display_unhide();
+		break;
+	case 1:
+		if (params->nr_params > 1)
+			gfx_display_fade_out(vm_expr_param(params, 1), 250);
+		else
+			gfx_display_fade_in(250);
+		break;
 	default: WARNING("System.Display.function[%u] not implemented",
 				 vm_expr_param(params, 0));
 	}
@@ -309,9 +434,22 @@ static void beyond_graphics_blend_masked(struct param_list *params)
 	int dst_x = vm_expr_param(params, 9);
 	int dst_y = vm_expr_param(params, 10);
 	unsigned dst_i = vm_expr_param(params, 11);
-	uint8_t *mask = memory_raw + vm_expr_param(params, 12);
+	uint32_t mask_off = vm_expr_param(params, 12);
+	if (mask_off > sizeof(struct memory) - 4) {
+		WARNING("Invalid mask offset in System.Graphics.blend_masked: 0x%x", mask_off);
+		return;
+	}
+	uint8_t *mask = memory_raw + mask_off;
+	uint16_t mw = le_get16(mask, 0);
+	uint16_t mh = le_get16(mask, 2);
+	size_t mask_bytes = (size_t)mw * (size_t)mh;
+	if (mw == 0 || mh == 0 || mask_bytes > sizeof(struct memory) - mask_off - 4) {
+		WARNING("Mask out of bounds in System.Graphics.blend_masked: off=0x%x (%ux%u)",
+				mask_off, mw, mh);
+		return;
+	}
 	gfx_blend_with_mask_color_to(a_x, a_y, w, h, a_i, b_x, b_y, b_i, dst_x, dst_y, dst_i,
-			le_get16(mask, 0), le_get16(mask, 2), mask + 4);
+			mw, mh, mask + 4);
 }
 
 static void beyond_graphics_crossfade(struct param_list *params)
@@ -350,8 +488,8 @@ static void beyond_graphics(struct param_list *params)
 	case 6: sys_graphics_compose(params); break;
 	case 10: beyond_graphics_blend_masked(params); break;
 	case 11: beyond_graphics_crossfade(params); break;
-	default: VM_ERROR("System.Graphics.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Graphics.function[%u] not implemented",
+				 vm_expr_param(params, 0));
 	}
 }
 
@@ -364,8 +502,8 @@ static void beyond_backlog(struct param_list *params)
 	case 3: mem_set_var32(18, backlog_count()); break;
 	case 4: mem_set_var32(18, backlog_get_pointer(vm_expr_param(params, 1))); break;
 	case 5: mem_set_var16(18, backlog_has_voice(vm_expr_param(params, 1))); break;
-	default: VM_ERROR("System.Backlog.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Backlog.function[%u] not implemented",
+				 vm_expr_param(params, 0));
 	}
 }
 
@@ -373,7 +511,7 @@ static void beyond_overlay(struct param_list *params)
 {
 	switch (vm_expr_param(params, 0)) {
 	default: WARNING("System.Overlay.function[%u] not implemented",
-				 params->params[0].val);
+				 vm_expr_param(params, 0));
 	}
 }
 
@@ -383,20 +521,23 @@ static void util_6(struct param_list *params)
 	switch (vm_expr_param(params, 1)) {
 	case 1:
 		mem_set_var4(4000, 1);
-		strcpy(heap + 100, vm_string_param(params, 2));
+		snprintf(heap + 100, 16, "%s", vm_string_param(params, 2));
 		break;
 	case 2:
 		mem_set_var4(4005, 1);
-		strcpy(heap + 116, vm_string_param(params, 2));
-		strcpy(heap + 132, vm_string_param(params, 3));
+		snprintf(heap + 116, 16, "%s", vm_string_param(params, 2));
+		snprintf(heap + 132, 16, "%s", vm_string_param(params, 3));
 		break;
 	case 4:
 		mem_set_var4(4003, 1);
-		strcpy(heap + 180, vm_string_param(params, 2));
+		snprintf(heap + 180, 16, "%s", vm_string_param(params, 2));
 		break;
 	case 5:
 		mem_set_var4(4004, 1);
-		strcpy(heap + 196, vm_string_param(params, 2));
+		snprintf(heap + 196, 16, "%s", vm_string_param(params, 2));
+		break;
+	default:
+		WARNING("Util.function[6].sub[%u] not implemented", vm_expr_param(params, 1));
 		break;
 	}
 }
@@ -489,7 +630,7 @@ struct game game_beyond = {
 		[20] = util_noop,
 		[21] = sys_strlen,
 		[22] = beyond_overlay,
-		[23] = NULL, // IME
+		[23] = util_warn_unimplemented, // IME
 	},
 	.util = {
 		[6]  = util_6,
@@ -497,6 +638,7 @@ struct game game_beyond = {
 		[12] = beyond_get_ini_values,
 	},
 	.flags = {
+		[FLAG_ANIM_ENABLE]  = 0x0004,
 		[FLAG_MENU_RETURN]  = 0x0008,
 		[FLAG_RETURN]       = 0x0010,
 		[FLAG_LOG_ENABLE]   = 0x0020,

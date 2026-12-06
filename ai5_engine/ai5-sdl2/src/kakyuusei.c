@@ -50,8 +50,19 @@
 #define HEAP_OFF     (SYSVAR32_OFF + 210 * 4)
 _Static_assert(HEAP_OFF == 0x14a0);
 
+static bool mahoko_spin_active = false;
+static int mahoko_spin_y = 0;
+static int mahoko_spin_speed = 1;
+static vm_timer_t mahoko_spin_timer = 0;
+static bool mahoko_spin_msgbox_visible = true;
+static enum { WAITING_NONE, WAITING_ACTIVATE, WAITING_CANCEL } mahoko_spin_wait = WAITING_NONE;
+
 static void kakyuusei_mem_restore(void)
 {
+	mahoko_spin_active = false;
+	mahoko_spin_speed = 1;
+	anim_frame_t = 16;
+
 	mem_set_sysvar16_ptr(SYSVAR16_OFF);
 	mem_set_sysvar32(mes_sysvar32_file_data, offsetof(struct memory, file_data));
 	mem_set_sysvar32(mes_sysvar32_menu_entry_addresses,
@@ -108,8 +119,8 @@ static void kakyuusei_cursor(struct param_list *params)
 	case 3: sys_cursor_save_pos(params); break;
 	case 4: cursor_set_pos(vm_expr_param(params, 1), vm_expr_param(params, 2)); break;
 	case 5: cursor_load(vm_expr_param(params, 1) * 2, 2, NULL); break;
-	default: VM_ERROR("System.Cursor.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Cursor.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -125,8 +136,8 @@ static void kakyuusei_anim(struct param_list *params)
 	case 6: anim_halt_all(); break;
 	case 7: anim_reset_all(); break;
 	case 8: anim_wait_all(); break;
-	default: VM_ERROR("System.Anim.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Anim.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -214,12 +225,12 @@ static void kakyuusei_resume_load(const char *save_name)
 {
 	savedata_resume_load(save_name);
 	// load player name
-	savedata_read("FLAG08", memory_raw, HEAP_OFF + 2880, 16);
+	savedata_read("FLAG08", memory_raw, HEAP_OFF + 2880, 32);
 }
 
 static void kakyuusei_save(const char *save_name)
 {
-	uint8_t save[MEM16_SIZE];
+	uint8_t save[MEM16_SIZE] = {0};
 	uint8_t *var4 = save + VAR4_OFF;
 	uint8_t *mem_var4 = memory_raw + VAR4_OFF;
 	savedata_read(save_name, save, 0, MEM16_SIZE);
@@ -240,8 +251,8 @@ static void kakyuusei_savedata(struct param_list *params)
 	case 2: savedata_load(sys_save_name(params), VAR4_OFF); break;
 	case 3: kakyuusei_save(sys_save_name(params)); break;
 	case 4: savedata_load_variables(sys_save_name(params), vm_string_param(params, 2)); break;
-	default: VM_ERROR("System.SaveData.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.SaveData.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -254,8 +265,8 @@ static void kakyuusei_audio(struct param_list *params)
 	case 3: audio_se_play(vm_string_param(params, 1), vm_expr_param(params, 2)); break;
 	case 4: audio_se_fade(AUDIO_VOLUME_MIN, 3000, true, false, vm_expr_param(params, 1)); break;
 	case 5: audio_se_stop(vm_expr_param(params, 1)); break;
-	default: VM_ERROR("System.Audio.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Audio.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -267,8 +278,8 @@ static void kakyuusei_voice(struct param_list *params)
 	case 0: audio_voice_play(vm_string_param(params, 1), 0); break;
 	case 1: audio_voice_stop(0); break;
 	case 2: mem_set_var16(18, audio_is_playing(AUDIO_CH_VOICE0)); break;
-	default: VM_ERROR("System.Voice.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Voice.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -301,11 +312,16 @@ static void kakyuusei_palette(struct param_list *params)
 		gfx_palette_copy(memory.palette, 0, 256);
 		break;
 	case 5: {
-		int start = vm_expr_param(params, 1);
-		int n = vm_expr_param(params, 2);
+		int start = (int)vm_expr_param(params, 1);
+		int n = (int)vm_expr_param(params, 2);
 		PALETTE_LOG("Palette.set(%d, %d)", start, n);
+		if (start < 0 || n < 0 || start > 256 || n > 256 - start) {
+			WARNING("Invalid palette range in System.Palette[5]: %d+%d", start, n);
+			break;
+		}
 		_gfx_palette_set(memory.palette, 0, 236);
-		gfx_update_palette(start, n);
+		if (n > 0)
+			gfx_update_palette(start, n);
 		break;
 	}
 	case 7:
@@ -320,8 +336,8 @@ static void kakyuusei_palette(struct param_list *params)
 		gfx_palette_crossfade(memory.palette, 0, 236, vm_expr_param(params, 1) * 50);
 		gfx_palette_copy(memory.palette, 0, 256);
 		break;
-	default: VM_ERROR("System.Palette.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Palette.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 	if (vm_flag_is_on(FLAG_LOAD_PALETTE)) {
 		PALETTE_LOG("(Palette restored)");
@@ -355,8 +371,8 @@ static void kakyuusei_graphics(struct param_list *params)
 	case 2: sys_graphics_fill_bg(params); break;
 	case 5: kakyuusei_pixel_crossfade(params, false); break;
 	case 7: kakyuusei_pixel_crossfade(params, true); break;
-	default: VM_ERROR("System.Graphics.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Graphics.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -419,8 +435,8 @@ static void kakyuusei_map(struct param_list *params)
 	case 17: map_get_pathing(); break;
 	case 20: map_rewind_sprite_pos(vm_expr_param(params, 1), vm_expr_param(params, 2)); break;
 	case 21: map_skip_pathing(vm_expr_param(params, 1)); break;
-	default: VM_ERROR("System.Map.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Map.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -436,8 +452,8 @@ static void kakyuusei_backlog(struct param_list *params)
 		break;
 	}
 	case 4: mem_set_var32(18, backlog_get_pointer(vm_expr_param(params, 1))); break;
-	default: VM_ERROR("System.Backlog.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Backlog.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -446,12 +462,16 @@ static void kakyuusei_backlog(struct param_list *params)
  */
 static void kakyuusei_save_palette(struct param_list *params)
 {
-	int start = vm_expr_param(params, 1);
-	int n = vm_expr_param(params, 2);
+	int start = (int)vm_expr_param(params, 1);
+	int n = (int)vm_expr_param(params, 2);
 	PALETTE_LOG("Palette.save(%d, %d)", start, n);
-	if (start + n < 0 || start + n > 256)
-		VM_ERROR("Invalid palette range: %d+%d", start, n);
-	memcpy(extra_palette_256 + start*4, memory.palette + start*4, n * 4);
+	if (start < 0 || n < 0 || start > 256 || n > 256 - start) {
+		WARNING("Invalid palette range: %d+%d", start, n);
+		return;
+	}
+	if (n == 0)
+		return;
+	memcpy(extra_palette_256 + start*4, memory.palette + start*4, (size_t)n * 4);
 }
 
 /*
@@ -486,9 +506,11 @@ static void kakyuusei_wait_until_activate_is_up(struct param_list *params)
 {
 	while (input_down(INPUT_ACTIVATE)) {
 		vm_peek();
+		vm_delay(16);
 	}
 	while (input_down(INPUT_CANCEL)) {
 		vm_peek();
+		vm_delay(16);
 	}
 }
 
@@ -502,7 +524,11 @@ static void kakyuusei_timer_init(struct param_list *params)
 static void kakyuusei_timer_set(struct param_list *params)
 {
 	vm_timer_t now = vm_timer_create();
-	ticks = ((ticks + 800) - now) / 200;
+	uint32_t elapsed = now - ticks;
+	if (elapsed >= 800)
+		ticks = 0;
+	else
+		ticks = (800 - elapsed) / 200;
 }
 
 static void kakyuusei_timer_wait(struct param_list *params)
@@ -511,7 +537,15 @@ static void kakyuusei_timer_wait(struct param_list *params)
 		WARNING("Util.timer_wait called with t > 20s");
 		ticks = 20000;
 	}
-	vm_delay(ticks);
+	uint32_t dur = ticks;
+	uint32_t start = vm_get_ticks();
+	while ((uint32_t)(vm_get_ticks() - start) < dur) {
+		vm_peek();
+		uint32_t elapsed = vm_get_ticks() - start;
+		if (elapsed >= dur)
+			break;
+		vm_delay((int)min(dur - elapsed, 16u));
+	}
 }
 
 static int move_speed = 2;
@@ -523,6 +557,7 @@ static void kakyuusei_move_tick(struct param_list *params)
 {
 	vm_timer_t timer = vm_timer_create();
 	for (int i = 0; i < move_speed; i++) {
+		vm_peek();
 		if (input_down(INPUT_SHIFT))
 			return;
 		vm_timer_tick(&timer, 30);
@@ -572,8 +607,9 @@ static void kakyuusei_load_player_name(struct param_list *params)
  */
 static void kakyuusei_backlog_add_number(struct param_list *params)
 {
+	bool halfwidth = (mem_get_sysvar16(mes_sysvar16_display_number_flags) & 0x100) != 0;
 	const char *str = sys_number_to_string(vm_expr_param(params, 1));
-	backlog_push_byte(1);
+	backlog_push_byte(halfwidth ? 2 : 1);
 	while (*str) {
 		backlog_push_byte(*str);
 		str++;
@@ -608,7 +644,7 @@ static void kakyuusei_scroll(struct param_list *params)
 	} else if (flags & 8) {
 		// scroll with arrow keys
 		SDL_Point cur = { 0, 0 };
-		SDL_Point limit = { w - 640, h - 400 };
+		SDL_Point limit = { max(0, w - 640), max(0, h - 400) };
 		vm_timer_t timer = vm_timer_create();
 		while (true) {
 			bool dirty = false;
@@ -628,7 +664,7 @@ static void kakyuusei_scroll(struct param_list *params)
 				cur.y = max(0, cur.y - MOVE_DELTA);
 				dirty = true;
 			}
-			if (input_down(INPUT_DOWN)) {
+			if (input_down(INPUT_DOWN) && cur.y < limit.y) {
 				cur.y = min(limit.y, cur.y + MOVE_DELTA);
 				dirty = true;
 			}
@@ -740,13 +776,6 @@ static void kakyuusei_quake(struct param_list *params)
 	vm_timer_tick(&timer, quake_t);
 }
 
-static bool mahoko_spin_active = false;
-static int mahoko_spin_y = 0;
-static int mahoko_spin_speed = 1;
-vm_timer_t mahoko_spin_timer = 0;
-static bool mahoko_spin_msgbox_visible = true;
-enum { WAITING_NONE, WAITING_ACTIVATE, WAITING_CANCEL } mahoko_spin_wait = WAITING_NONE;
-
 /*
  * Spinning background effect used in the Mahoko amusement park date.
  * Runs asynchronously.
@@ -826,6 +855,7 @@ static void kakyuusei_mahoko_spin_start(struct param_list *params)
 	anim_frame_t = 50;
 	mahoko_spin_active = true;
 	mahoko_spin_y = 234;
+	mahoko_spin_speed = 1;
 	mahoko_spin_msgbox_visible = true;
 	mahoko_spin_wait = WAITING_NONE;
 	// draw opaque portion in center
@@ -875,15 +905,18 @@ static void kakyuusei_palette_blend_color(struct param_list *params)
 
 	start = clamp(0, 256, start);
 	end = clamp(0, 256, end);
+	r = clamp(0, 255, r);
+	g = clamp(0, 255, g);
+	b = clamp(0, 255, b);
 	a = clamp(0, 100, a);
 
 	for (int i = start; i < end; i++) {
 		int src_r = extra_palette_256[i*4+2];
 		int src_g = extra_palette_256[i*4+1];
 		int src_b = extra_palette_256[i*4+0];
-		extra_palette_256[i*4+2] = (src_r * a + (100 - a) * r) / 100;
-		extra_palette_256[i*4+1] = (src_g * a + (100 - a) * g) / 100;
-		extra_palette_256[i*4+0] = (src_b * a + (100 - a) * b) / 100;
+		extra_palette_256[i*4+2] = (uint8_t)((src_r * a + (100 - a) * r) / 100);
+		extra_palette_256[i*4+1] = (uint8_t)((src_g * a + (100 - a) * g) / 100);
+		extra_palette_256[i*4+0] = (uint8_t)((src_b * a + (100 - a) * b) / 100);
 	}
 }
 
@@ -892,22 +925,31 @@ static void kakyuusei_palette_blend_color(struct param_list *params)
  */
 static void kakyuusei_force_wait(struct param_list *params)
 {
-	vm_timer_t timer = vm_timer_create();
-	vm_timer_t target_t = timer + vm_expr_param(params, 1);
-	while (timer < target_t) {
+	uint32_t dur = vm_expr_param(params, 1);
+	uint32_t start = vm_get_ticks();
+	vm_timer_t timer = start;
+	while ((uint32_t)(vm_get_ticks() - start) < dur) {
 		vm_peek();
-		vm_timer_tick(&timer, min(target_t - timer, 15));
+		uint32_t elapsed = vm_get_ticks() - start;
+		if (elapsed >= dur)
+			break;
+		vm_timer_tick(&timer, min(dur - elapsed, 15u));
 	}
 }
 
 /*
- * Blit an indexed texture to an RGBA surface (with background mask).
+ * Blit an indexed surface to an RGBA surface (with background mask).
  */
 static void blit_indexed_to_direct(SDL_Surface *src, SDL_Rect *src_r, SDL_Surface *dst,
 		SDL_Rect *dst_r, int mask)
 {
-	assert(src->format->format == SDL_PIXELFORMAT_INDEX8);
-	assert(dst->format->format == SDL_PIXELFORMAT_RGBA32);
+	if (!src || !dst || !src->format || !dst->format)
+		return;
+	if (src->format->format != SDL_PIXELFORMAT_INDEX8 ||
+			dst->format->format != SDL_PIXELFORMAT_RGBA32) {
+		WARNING("blit_indexed_to_direct: unexpected surface format");
+		return;
+	}
 
 	SDL_Rect _src_r = { 0, 0, src->w, src->h };
 	SDL_Rect _dst_r = { 0, 0, dst->w, dst->h };
@@ -915,15 +957,24 @@ static void blit_indexed_to_direct(SDL_Surface *src, SDL_Rect *src_r, SDL_Surfac
 		src_r = &_src_r;
 	if (!dst_r)
 		dst_r = &_dst_r;
+	if (src_r->x < 0 || src_r->y < 0 || dst_r->x < 0 || dst_r->y < 0 ||
+			dst_r->w <= 0 || dst_r->h <= 0)
+		return;
 
-	for (int row = 0; row < dst_r->h; row++) {
-		if (dst_r->y + row >= dst->h)
-			break;
-		if (src_r->y + row >= src->h)
-			break;
-		uint8_t *dst_p = dst->pixels + (dst_r->y + row) * dst->pitch + dst_r->x * 4;
-		uint8_t *src_p = src->pixels + (src_r->y + row) * src->pitch + src_r->x;
-		for (int col = 0; col < dst_r->w; col++, src_p++, dst_p += 4) {
+	int max_w = min(dst_r->w, min(src->w - src_r->x, dst->w - dst_r->x));
+	int max_h = min(dst_r->h, min(src->h - src_r->y, dst->h - dst_r->y));
+	if (max_w <= 0 || max_h <= 0)
+		return;
+
+	if (SDL_MUSTLOCK(src))
+		SDL_CALL(SDL_LockSurface, src);
+	if (dst != src && SDL_MUSTLOCK(dst))
+		SDL_CALL(SDL_LockSurface, dst);
+
+	for (int row = 0; row < max_h; row++) {
+		uint8_t *dst_p = (uint8_t*)dst->pixels + (size_t)(dst_r->y + row) * dst->pitch + (size_t)dst_r->x * 4;
+		const uint8_t *src_p = (const uint8_t*)src->pixels + (size_t)(src_r->y + row) * src->pitch + (size_t)src_r->x;
+		for (int col = 0; col < max_w; col++, src_p++, dst_p += 4) {
 			if (*src_p == mask) {
 				dst_p[0] = 0;
 				dst_p[1] = 0;
@@ -938,50 +989,52 @@ static void blit_indexed_to_direct(SDL_Surface *src, SDL_Rect *src_r, SDL_Surfac
 			}
 		}
 	}
+
+	if (dst != src && SDL_MUSTLOCK(dst))
+		SDL_UnlockSurface(dst);
+	if (SDL_MUSTLOCK(src))
+		SDL_UnlockSurface(src);
 }
 
 /*
- * Convert credits texture to RGBA.
+ * Convert credits surface to CPU RGBA surface (avoids >2048px GPU textures on mobile GLES).
  */
-static SDL_Texture *get_credits_texture(void)
+static SDL_Surface *get_credits_surface(void)
 {
 	SDL_Surface *src = gfx_get_surface(1);
-	SDL_Surface *dst;
-	SDL_CTOR(SDL_CreateRGBSurfaceWithFormat, dst, 0, 320, 864 * 4,
+	if (!src)
+		return NULL;
+	SDL_Surface *dst = SDL_CreateRGBSurfaceWithFormat(0, 320, 864 * 4,
 			32, SDL_PIXELFORMAT_RGBA32);
+	if (!dst) {
+		WARNING("SDL_CreateRGBSurfaceWithFormat(credits): %s", SDL_GetError());
+		return NULL;
+	}
 
 	for (int col = 0; col < 4; col++) {
 		SDL_Rect src_r = { 320 * col, 0, 320, 864 };
 		SDL_Rect dst_r = { 0, 864 * col, 320, 864 };
 		blit_indexed_to_direct(src, &src_r, dst, &dst_r, 0);
 	}
-
-	SDL_Texture *t;
-	SDL_CTOR(SDL_CreateTexture, t, gfx.renderer, SDL_PIXELFORMAT_RGBA32,
-			SDL_TEXTUREACCESS_STATIC, 320, 864 * 4);
-	SDL_CALL(SDL_SetTextureBlendMode, t, SDL_BLENDMODE_BLEND);
-	SDL_CALL(SDL_UpdateTexture, t, NULL, dst->pixels, dst->pitch);
-	SDL_FreeSurface(dst);
-	return t;
+	return dst;
 }
 
 /*
- * Convert background texture to RGBA.
+ * Convert background surface to CPU RGBA surface.
  */
-static SDL_Texture *get_bg_texture(void)
+static SDL_Surface *get_bg_surface(void)
 {
 	SDL_Surface *src = gfx_get_surface(2);
-	SDL_Surface *dst;
-	SDL_CTOR(SDL_CreateRGBSurfaceWithFormat, dst, 0, 640, 400,
+	if (!src)
+		return NULL;
+	SDL_Surface *dst = SDL_CreateRGBSurfaceWithFormat(0, 640, 400,
 			32, SDL_PIXELFORMAT_RGBA32);
+	if (!dst) {
+		WARNING("SDL_CreateRGBSurfaceWithFormat(bg): %s", SDL_GetError());
+		return NULL;
+	}
 	blit_indexed_to_direct(src, NULL, dst, NULL, -1);
-
-	SDL_Texture *t;
-	SDL_CTOR(SDL_CreateTexture, t, gfx.renderer, SDL_PIXELFORMAT_RGBA32,
-			SDL_TEXTUREACCESS_STATIC, 640, 400);
-	SDL_CALL(SDL_UpdateTexture, t, NULL, dst->pixels, dst->pitch);
-	SDL_FreeSurface(dst);
-	return t;
+	return dst;
 }
 
 /*
@@ -989,44 +1042,87 @@ static SDL_Texture *get_bg_texture(void)
  */
 static void kakyuusei_ending(struct param_list *params)
 {
-	// XXX: we do this with RGBA textures to simplify blending
-	SDL_Texture *bg = get_bg_texture();
-	SDL_Texture *credits = get_credits_texture();
+	SDL_Surface *bg = get_bg_surface();
+	SDL_Surface *credits = get_credits_surface();
+	SDL_Surface *frame = SDL_CreateRGBSurfaceWithFormat(0, 640, 400,
+			32, SDL_PIXELFORMAT_RGBA32);
+	SDL_Texture *frame_tex = gfx.renderer ? SDL_CreateTexture(gfx.renderer,
+			SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, 640, 400) : NULL;
+
+	if (!bg || !credits || !frame || !frame_tex) {
+		WARNING("kakyuusei_ending: failed to allocate rendering resources");
+		if (frame_tex) SDL_DestroyTexture(frame_tex);
+		if (frame) SDL_FreeSurface(frame);
+		if (credits) SDL_FreeSurface(credits);
+		if (bg) SDL_FreeSurface(bg);
+		gfx_copy_masked(320 * 3, 279, 320, 400, 1, 0, 0, 0, 0);
+		return;
+	}
+
+	gfx_display_freeze();
 
 	int src_top_y = 0;
 	int dst_top_y = 399;
 	vm_timer_t timer = vm_timer_create();
 	while (src_top_y < 2872) {
-		SDL_CALL(SDL_RenderClear, gfx.renderer);
-		SDL_CALL(SDL_RenderCopy, gfx.renderer, bg, NULL, NULL);
+		if (input_down(INPUT_CANCEL) || input_down(INPUT_CTRL)) {
+			input_wait_until_up(INPUT_CANCEL);
+			break;
+		}
 
-		// top fade
-		for (int dst_y = dst_top_y; dst_y < 64; dst_y++) {
-			SDL_Rect src_r = { 0, src_top_y + (dst_y - dst_top_y), 320, 1 };
-			SDL_Rect dst_r = { 0, dst_y, 320, 1 };
-			SDL_CALL(SDL_SetTextureAlphaMod, credits, dst_y * 4);
-			SDL_CALL(SDL_RenderCopy, gfx.renderer, credits, &src_r, &dst_r);
+		if (SDL_MUSTLOCK(bg)) SDL_CALL(SDL_LockSurface, bg);
+		if (SDL_MUSTLOCK(credits)) SDL_CALL(SDL_LockSurface, credits);
+		if (SDL_MUSTLOCK(frame)) SDL_CALL(SDL_LockSurface, frame);
+
+		for (int row = 0; row < 400; row++) {
+			memcpy((uint8_t*)frame->pixels + (size_t)row * frame->pitch,
+					(const uint8_t*)bg->pixels + (size_t)row * bg->pitch,
+					640 * 4);
 		}
-		// solid portion
-		if (dst_top_y < 337) {
-			int src_y = src_top_y + max(0, 64 - dst_top_y);
-			int dst_y = max(64, dst_top_y);
-			int h = 337 - dst_y;
-			SDL_Rect src_r = { 0, src_y, 320, h };
-			SDL_Rect dst_r = { 0, dst_y, 320, h };
-			SDL_CALL(SDL_SetTextureAlphaMod, credits, 255);
-			SDL_CALL(SDL_RenderCopy, gfx.renderer, credits, &src_r, &dst_r);
-		}
-		// bottom fade
-		for (int dst_y = max(dst_top_y, 337); dst_y < 400; dst_y++) {
+
+		for (int dst_y = max(0, dst_top_y); dst_y < 400; dst_y++) {
 			int src_y = src_top_y + (dst_y - dst_top_y);
-			SDL_Rect src_r = { 0, src_y, 320, 1 };
-			SDL_Rect dst_r = { 0, dst_y, 320, 1 };
-			SDL_CALL(SDL_SetTextureAlphaMod, credits, (400 - dst_y) * 4);
-			SDL_CALL(SDL_RenderCopy, gfx.renderer, credits, &src_r, &dst_r);
+			if (src_y < 0 || src_y >= credits->h)
+				continue;
+			unsigned alpha;
+			if (dst_y < 64)
+				alpha = (unsigned)(dst_y * 4);
+			else if (dst_y >= 337)
+				alpha = (unsigned)((400 - dst_y) * 4);
+			else
+				alpha = 255;
+			if (alpha > 255)
+				alpha = 255;
+			unsigned inv = 255 - alpha;
+
+			const uint8_t *sp = (const uint8_t*)credits->pixels + (size_t)src_y * credits->pitch;
+			uint8_t *dp = (uint8_t*)frame->pixels + (size_t)dst_y * frame->pitch;
+			for (int col = 0; col < 320; col++, sp += 4, dp += 4) {
+				if (sp[3] == 0)
+					continue;
+				if (alpha == 255) {
+					dp[0] = sp[0];
+					dp[1] = sp[1];
+					dp[2] = sp[2];
+					dp[3] = 255;
+				} else {
+					dp[0] = (uint8_t)((sp[0] * alpha + dp[0] * inv) / 255);
+					dp[1] = (uint8_t)((sp[1] * alpha + dp[1] * inv) / 255);
+					dp[2] = (uint8_t)((sp[2] * alpha + dp[2] * inv) / 255);
+					dp[3] = 255;
+				}
+			}
 		}
 
-		SDL_RenderPresent(gfx.renderer);
+		if (SDL_MUSTLOCK(frame)) SDL_UnlockSurface(frame);
+		if (SDL_MUSTLOCK(credits)) SDL_UnlockSurface(credits);
+		if (SDL_MUSTLOCK(bg)) SDL_UnlockSurface(bg);
+
+		if (SDL_UpdateTexture(frame_tex, NULL, frame->pixels, frame->pitch) == 0 &&
+				SDL_RenderClear(gfx.renderer) == 0 &&
+				SDL_RenderCopy(gfx.renderer, frame_tex, NULL, NULL) == 0) {
+			SDL_RenderPresent(gfx.renderer);
+		}
 		vm_peek();
 		vm_timer_tick(&timer, 60);
 		if (dst_top_y > 0) {
@@ -1036,11 +1132,16 @@ static void kakyuusei_ending(struct param_list *params)
 		}
 	}
 
-	SDL_DestroyTexture(bg);
-	SDL_DestroyTexture(credits);
+	gfx_display_unfreeze();
+
+	SDL_DestroyTexture(frame_tex);
+	SDL_FreeSurface(frame);
+	SDL_FreeSurface(bg);
+	SDL_FreeSurface(credits);
 
 	// copy final frame to screen surface
 	gfx_copy_masked(320 * 3, 279, 320, 400, 1, 0, 0, 0, 0);
+	gfx_screen_dirty();
 }
 
 static void kakyuusei_bgm_is_playing(struct param_list *params)
@@ -1080,6 +1181,9 @@ static void kakyuusei_init(void)
 {
 	map_version = MAP_VERSION_OLD;
 	text_shadow = TEXT_SHADOW_A;
+	mahoko_spin_active = false;
+	mahoko_spin_speed = 1;
+	anim_frame_t = 16;
 }
 
 static void kakyuusei_update(void)
@@ -1146,6 +1250,7 @@ struct game game_kakyuusei = {
 		[16] = &sys_get_time,
 		[17] = &kakyuusei_map,
 		[18] = &kakyuusei_backlog,
+		[19] = util_warn_unimplemented,
 	},
 	.util = {
 		[94] = kakyuusei_save_palette,

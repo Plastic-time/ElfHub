@@ -87,6 +87,8 @@ object OnlineInstaller {
     @Volatile
     private var memCatalog: Map<String, OnlineCatalogEntry>? = null
     private val catalogRefreshing = AtomicBoolean(false)
+    private val catalogRefreshLock = Any()
+    private val pendingCatalogCallbacks = ArrayList<() -> Unit>()
     private val catalogExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ElfOnlineCatalog").apply { isDaemon = true }
     }
@@ -228,8 +230,15 @@ object OnlineInstaller {
         if (!force && memCatalog != null && lastTs > 0L && now - lastTs < CATALOG_TTL_MS) {
             return
         }
-        if (!catalogRefreshing.compareAndSet(false, true)) return
+        val shouldStart = synchronized(catalogRefreshLock) {
+            if (onUpdated != null) {
+                pendingCatalogCallbacks.add(onUpdated)
+            }
+            catalogRefreshing.compareAndSet(false, true)
+        }
+        if (!shouldStart) return
         catalogExecutor.execute {
+            var succeeded = false
             try {
                 val (raw, parsed) = fetchCatalog()
                 memCatalog = parsed
@@ -240,10 +249,20 @@ object OnlineInstaller {
                         AppSettings.setCachedBaseGameSize(appCtx, "$CDN_ROOT/$slug", sz)
                     }
                 }
-                onUpdated?.invoke()
+                succeeded = true
             } catch (_: Throwable) {
             } finally {
-                catalogRefreshing.set(false)
+                val callbacks = synchronized(catalogRefreshLock) {
+                    catalogRefreshing.set(false)
+                    val copy = pendingCatalogCallbacks.toList()
+                    pendingCatalogCallbacks.clear()
+                    copy
+                }
+                if (succeeded) {
+                    for (cb in callbacks) {
+                        runCatching { cb.invoke() }
+                    }
+                }
             }
         }
     }
@@ -425,7 +444,10 @@ object OnlineInstaller {
         } else 0L
 
         val stat = StatFs(gamesDir.absolutePath)
-        val needed = (baseTotalBytes - existingStagedBytes).coerceAtLeast(0L) + 128L * 1024L * 1024L
+        // Account for 2 * zipBytes for extract=true entries (downloaded archive + extracted payload).
+        val extractZipBytes = baseFiles.filter { it.extract }.sumOf { it.size.coerceAtLeast(0L) }
+        val requiredTotal = baseTotalBytes + extractZipBytes
+        val needed = (requiredTotal - existingStagedBytes).coerceAtLeast(0L) + 128L * 1024L * 1024L
         if (stat.availableBytes < needed) {
             val lctx = AppSettings.wrapThemeContext(context)
             throw IOException(
@@ -503,7 +525,7 @@ object OnlineInstaller {
 
         // Phase 1: Download & SHA-256 verify all entries concurrently.
         try {
-            val futures = baseFiles.map { entry ->
+            val futures = baseFiles.mapIndexed { entryIdx, entry ->
                 pool.submit {
                     try {
                         if (stopWorkers.get()) return@submit
@@ -511,6 +533,7 @@ object OnlineInstaller {
                         val alreadyDone = downloadAndVerifyEntry(
                             cdnBase = cdnBase,
                             staging = staging,
+                            entryIndex = entryIdx,
                             entry = entry,
                             checkAbort = {
                                 if (stopWorkers.get()) throw InstallCancelledException()
@@ -581,12 +604,12 @@ object OnlineInstaller {
 
         // Phase 2: Extract verified zip bundles sequentially in manifest order.
         try {
-            for (entry in baseFiles) {
+            for ((entryIdx, entry) in baseFiles.withIndex()) {
                 if (!entry.extract) continue
                 checkAbort()
-                val extractMarker = File(staging, ".extracted_${entry.sha256.take(16)}.ok")
+                val extractMarker = File(staging, ".extracted_${entryIdx}_${entry.sha256.take(16)}.ok")
                 if (extractMarker.isFile) continue
-                val pendingZip = File(staging, ".pending_${entry.sha256.take(16)}.zip")
+                val pendingZip = File(staging, ".pending_${entryIdx}_${entry.sha256.take(16)}.zip")
                 if (!pendingZip.isFile) {
                     throw IOException("Missing verified archive for extraction: ${entry.path}")
                 }
@@ -650,14 +673,15 @@ object OnlineInstaller {
     private fun downloadAndVerifyEntry(
         cdnBase: String,
         staging: File,
+        entryIndex: Int,
         entry: OnlineManifestEntry,
         checkAbort: () -> Unit,
         activeConnections: MutableSet<HttpURLConnection>?,
         onFileProgress: (bytesInFile: Long, deltaBytes: Long, phase: String) -> Unit
     ): Boolean {
         val target = safeChild(staging, entry.path)
-        val extractMarker = File(staging, ".extracted_${entry.sha256.take(16)}.ok")
-        val pendingZip = File(staging, ".pending_${entry.sha256.take(16)}.zip")
+        val extractMarker = File(staging, ".extracted_${entryIndex}_${entry.sha256.take(16)}.ok")
+        val pendingZip = File(staging, ".pending_${entryIndex}_${entry.sha256.take(16)}.zip")
 
         if (entry.extract && extractMarker.isFile) {
             onFileProgress(entry.size, 0L, "skip")
@@ -833,45 +857,103 @@ object OnlineInstaller {
 
     private fun extractZipSafe(zipFile: File, destDir: File, checkAbort: () -> Unit) {
         destDir.mkdirs()
-        val canonRoot = destDir.canonicalPath + File.separator
-        val resolver = ArchiveExtractor.CaseInsensitivePathResolver(destDir)
-        val buf = ByteArray(64 * 1024)
-        ZipInputStream(BufferedInputStream(FileInputStream(zipFile), 64 * 1024)).use { zis ->
-            while (true) {
-                checkAbort()
-                val entry = zis.nextEntry ?: break
-                val name = entry.name.replace('\\', '/').trimStart('/')
-                val segments = name.trimEnd('/').split('/')
-                if (name.isEmpty() || segments.any { it == ".." || it == "." }) {
-                    zis.closeEntry()
-                    continue
-                }
-                val rawCheck = File(destDir, name)
-                if (!rawCheck.canonicalPath.startsWith(canonRoot) && rawCheck.canonicalFile != resolver.canonRoot) {
-                    throw IOException("Zip slip detected: ${entry.name}")
-                }
-                if (entry.isDirectory) {
-                    val outDir = resolver.resolveDir(name, createDirs = true)
-                        ?: throw IOException("Zip slip detected: ${entry.name}")
-                    outDir.mkdirs()
-                } else {
-                    val outFile = resolver.resolveFile(
-                        rawRelPath = name,
-                        createParentDirs = true
-                    ) ?: throw IOException("Zip slip detected: ${entry.name}")
-                    outFile.parentFile?.mkdirs()
-                    FileOutputStream(outFile).use { fos ->
-                        while (true) {
-                            checkAbort()
-                            val n = zis.read(buf)
-                            if (n < 0) break
-                            fos.write(buf, 0, n)
-                        }
+        var capturedAbort: Throwable? = null
+        val extractedByNative = try {
+            val res = ArchiveExtractor.extractFileToDirectory(
+                archiveFile = zipFile,
+                destDir = destDir,
+                isCancelled = {
+                    try {
+                        checkAbort()
+                        false
+                    } catch (t: Throwable) {
+                        capturedAbort = t
+                        true
                     }
                 }
-                zis.closeEntry()
+            )
+            capturedAbort?.let { throw it }
+            if (res.passwordProtected) {
+                throw IOException("Archive is password-protected")
+            }
+            true
+        } catch (e: InstallPausedException) {
+            throw e
+        } catch (e: InstallCancelledException) {
+            capturedAbort?.let { throw it }
+            throw e
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+        if (extractedByNative) return
+
+        val canonRoot = destDir.canonicalPath + File.separator
+        val buf = ByteArray(64 * 1024)
+        val charsets = listOfNotNull(
+            Charsets.UTF_8,
+            runCatching { java.nio.charset.Charset.forName("Shift_JIS") }.getOrNull(),
+            runCatching { java.nio.charset.Charset.forName("GBK") }.getOrNull()
+        )
+        var lastCharsetErr: Exception? = null
+        for (cs in charsets) {
+            val resolver = ArchiveExtractor.CaseInsensitivePathResolver(destDir)
+            var writtenTotal = 0L
+            var lastSpaceCheck = 0L
+            try {
+                ZipInputStream(BufferedInputStream(FileInputStream(zipFile), 64 * 1024), cs).use { zis ->
+                    while (true) {
+                        checkAbort()
+                        val entry = zis.nextEntry ?: break
+                        val normRaw = entry.name.replace('\\', '/').trimStart('/')
+                        val rawSegments = normRaw.trimEnd('/').split('/')
+                        if (rawSegments.any { it == ".." }) {
+                            throw IOException("Zip slip detected: ${entry.name}")
+                        }
+                        val cleanSegments = rawSegments.filter { it.isNotEmpty() && it != "." }
+                        if (cleanSegments.isEmpty()) {
+                            zis.closeEntry()
+                            continue
+                        }
+                        val cleanRel = cleanSegments.joinToString("/")
+                        val rawCheck = File(destDir, cleanRel)
+                        if (!rawCheck.canonicalPath.startsWith(canonRoot) && rawCheck.canonicalFile != resolver.canonRoot) {
+                            throw IOException("Zip slip detected: ${entry.name}")
+                        }
+                        if (entry.isDirectory) {
+                            val outDir = resolver.resolveDir(cleanRel, createDirs = true)
+                                ?: throw IOException("Zip slip detected: ${entry.name}")
+                            outDir.mkdirs()
+                        } else {
+                            val outFile = resolver.resolveFile(
+                                rawRelPath = cleanRel,
+                                createParentDirs = true
+                            ) ?: throw IOException("Zip slip detected: ${entry.name}")
+                            outFile.parentFile?.mkdirs()
+                            FileOutputStream(outFile).use { fos ->
+                                while (true) {
+                                    checkAbort()
+                                    val n = zis.read(buf)
+                                    if (n < 0) break
+                                    fos.write(buf, 0, n)
+                                    writtenTotal += n
+                                    if (writtenTotal - lastSpaceCheck >= 8L * 1024L * 1024L) {
+                                        lastSpaceCheck = writtenTotal
+                                        if (StatFs(destDir.absolutePath).availableBytes < 16L * 1024L * 1024L) {
+                                            throw IOException("Insufficient storage space during extraction")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                    }
+                }
+                return
+            } catch (e: IllegalArgumentException) {
+                lastCharsetErr = e
             }
         }
+        throw lastCharsetErr ?: IOException("Unable to decode ZIP archive entries")
     }
 
     private fun openConnection(url: String, readTimeoutMs: Int): HttpURLConnection {

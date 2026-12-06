@@ -7,6 +7,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int w_u16(FILE *fp, uint16_t v) {
+    uint8_t b[2] = { (uint8_t)v, (uint8_t)(v >> 8) };
+    return (fwrite(b, 1, 2, fp) == 2) ? 0 : -1;
+}
+
+static int r_u16(FILE *fp, uint16_t *out) {
+    uint8_t b[2];
+    if (fread(b, 1, 2, fp) != 2) return -1;
+    *out = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+    return 0;
+}
+
 static int w_u32(FILE *fp, uint32_t v) {
     uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
     return (fwrite(b, 1, 4, fp) == 4) ? 0 : -1;
@@ -17,6 +29,24 @@ static int r_u32(FILE *fp, uint32_t *out) {
     if (fread(b, 1, 4, fp) != 4) return -1;
     *out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
     return 0;
+}
+
+static int format_flag_path(const char *save_dir, int slot, char *out, size_t cap) {
+    if (!save_dir || !save_dir[0] || !out || cap == 0) return -1;
+    if (slot == AI6_SAVE_QUICKSAVE_SLOT) {
+        return ((size_t)snprintf(out, cap, "%s/QFLAG", save_dir) < cap) ? 0 : -1;
+    }
+    if (slot < 0) return -1;
+    return ((size_t)snprintf(out, cap, "%s/FLAG%03d", save_dir, slot) < cap) ? 0 : -1;
+}
+
+static int format_thumb_path(const char *save_dir, int slot, char *out, size_t cap) {
+    if (!save_dir || !save_dir[0] || !out || cap == 0) return -1;
+    if (slot == AI6_SAVE_QUICKSAVE_SLOT) {
+        return ((size_t)snprintf(out, cap, "%s/QThm", save_dir) < cap) ? 0 : -1;
+    }
+    if (slot < 0) return -1;
+    return ((size_t)snprintf(out, cap, "%s/Thm%03d", save_dir, slot) < cap) ? 0 : -1;
 }
 
 static void ensure_dir(const char *path) {
@@ -84,20 +114,78 @@ static int read_globals(FILE *fp, Ai6Value *arr, unsigned max_cap, int apply, ui
     return 0;
 }
 
-int ai6_save_slot_exists(const char *save_dir, int slot) {
-    if (!save_dir || !save_dir[0] || slot < 0) return 0;
-    char p[768];
-    snprintf(p, sizeof(p), "%s/FLAG%03d", save_dir, slot);
-    struct stat st;
-    return (stat(p, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+static uint32_t effective_gword_count(const Ai6Vm *vm) {
+    uint32_t cnt = vm->gword_count;
+    if (cnt > AI6_VM_WORDS_CAP) cnt = AI6_VM_WORDS_CAP;
+    for (uint32_t i = AI6_VM_WORDS_CAP; i > cnt; i--) {
+        if (vm->gwords[i - 1u] != 0) { cnt = i; break; }
+    }
+    return cnt;
 }
 
-int ai6_save_write_flag(const char *save_dir, int slot, const Ai6Vm *vm,
-                        const char *script_name, uint32_t ckpt_id) {
-    if (!save_dir || !save_dir[0] || slot < 0 || !vm) return -1;
-    ensure_dir(save_dir);
+static uint32_t effective_gdword_count(const Ai6Vm *vm) {
+    uint32_t cnt = vm->gdword_count;
+    if (cnt > AI6_VM_WORDS_CAP) cnt = AI6_VM_WORDS_CAP;
+    for (uint32_t i = AI6_VM_WORDS_CAP; i > cnt; i--) {
+        if (vm->gdwords[i - 1u] != 0) { cnt = i; break; }
+    }
+    return cnt;
+}
+
+int ai6_save_is_valid_script_name(const char *sname) {
+    if (!sname || !sname[0]) return 0;
+    if (strcasecmp(sname, "flagini.mes") == 0) return 0;
+    if (strcasecmp(sname, "liblary.lib") == 0) return 0;
+    if (strcasecmp(sname, "library.lib") == 0) return 0;
+    if (strcasecmp(sname, "start.mes") == 0) return 0;
+    if (strcasecmp(sname, "main.mes") == 0) return 0;
+    size_t len = strlen(sname);
+    if (len >= 4 && strcasecmp(sname + len - 4, ".lib") == 0) return 0;
+    return 1;
+}
+
+int ai6_save_peek_slot(const char *save_dir, int slot,
+                       char *out_script, size_t script_cap, uint32_t *out_ckpt) {
+    if (out_script && script_cap > 0) out_script[0] = 0;
+    if (out_ckpt) *out_ckpt = 0;
+    char p[768];
+    if (format_flag_path(save_dir, slot, p, sizeof(p)) != 0) return 0;
+    struct stat st;
+    if (stat(p, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 264) return 0;
+    FILE *fp = fopen(p, "rb");
+    if (!fp) return 0;
+    char name_buf[260];
+    if (fread(name_buf, 1, 260, fp) != 260) { fclose(fp); return 0; }
+    name_buf[259] = 0;
+    if (!ai6_save_is_valid_script_name(name_buf)) { fclose(fp); return 0; }
+    if (out_script && script_cap > 0) snprintf(out_script, script_cap, "%s", name_buf);
+    if (out_ckpt) {
+        uint32_t g0_cnt = 0;
+        if (r_u32(fp, &g0_cnt) == 0 && g0_cnt > 48u && g0_cnt <= 4096u) {
+            for (uint32_t i = 0; i <= 48u; i++) {
+                uint32_t type = 0, num = 0, sl = 0;
+                if (r_u32(fp, &type) != 0 || r_u32(fp, &num) != 0 || r_u32(fp, &sl) != 0) break;
+                if (sl > 65536u) break;
+                if (sl > 0 && fseek(fp, (long)sl, SEEK_CUR) != 0) break;
+                if (i == 48u && type == 0) *out_ckpt = num;
+            }
+        }
+    }
+    fclose(fp);
+    return 1;
+}
+
+int ai6_save_slot_exists(const char *save_dir, int slot) {
+    return ai6_save_peek_slot(save_dir, slot, NULL, 0, NULL);
+}
+
+int ai6_save_write_flag_ex(const char *save_dir, int slot, const Ai6Vm *vm,
+                           const char *script_name, uint32_t ckpt_id,
+                           const char *bg_name, const char *bgm_name) {
+    if (!vm) return -1;
     char p[768], tmp_p[800];
-    snprintf(p, sizeof(p), "%s/FLAG%03d", save_dir, slot);
+    if (format_flag_path(save_dir, slot, p, sizeof(p)) != 0) return -1;
+    ensure_dir(save_dir);
     snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", p);
     FILE *fp = fopen(tmp_p, "wb");
     if (!fp) return -1;
@@ -120,7 +208,10 @@ int ai6_save_write_flag(const char *save_dir, int slot, const Ai6Vm *vm,
 
     uint32_t wc = vm->word_count ? vm->word_count : 300u;
     if (wc > AI6_VM_WORDS_CAP) wc = AI6_VM_WORDS_CAP;
-    if (ok && (w_u32(fp, wc) != 0 || fwrite(vm->words, 2, wc, fp) != wc)) ok = 0;
+    if (ok && w_u32(fp, wc) != 0) ok = 0;
+    for (uint32_t i = 0; ok && i < wc; i++) {
+        if (w_u16(fp, vm->words[i]) != 0) ok = 0;
+    }
 
     uint32_t g1_cnt = vm->global_count[1] ? vm->global_count[1] : 100u;
     if (g1_cnt > AI6_VM_GLOBALS_CAP) g1_cnt = AI6_VM_GLOBALS_CAP;
@@ -129,6 +220,40 @@ int ai6_save_write_flag(const char *save_dir, int slot, const Ai6Vm *vm,
     uint32_t gbc = vm->gbyte_count ? vm->gbyte_count : 6000u;
     if (gbc > AI6_VM_GBYTES_CAP) gbc = AI6_VM_GBYTES_CAP;
     if (ok && (w_u32(fp, gbc) != 0 || fwrite(vm->gbytes, 1, gbc, fp) != gbc)) ok = 0;
+
+    /* Backward-compatible AI6E v2 trailer: gwords, gdwords, last_bg_rmt, last_bgm, script call stack */
+    uint32_t gwc  = effective_gword_count(vm);
+    uint32_t gdwc = effective_gdword_count(vm);
+    const char *bg_s  = bg_name  ? bg_name  : "";
+    const char *bgm_s = bgm_name ? bgm_name : "";
+    uint32_t bg_len  = (uint32_t)strlen(bg_s);
+    uint32_t bgm_len = (uint32_t)strlen(bgm_s);
+    if (bg_len > 256u) bg_len = 256u;
+    if (bgm_len > 256u) bgm_len = 256u;
+
+    if (ok && (fwrite("AI6E", 1, 4, fp) != 4 || w_u32(fp, 2u) != 0)) ok = 0;
+    if (ok && w_u32(fp, gwc) != 0) ok = 0;
+    for (uint32_t i = 0; ok && i < gwc; i++) {
+        if (w_u16(fp, vm->gwords[i]) != 0) ok = 0;
+    }
+    if (ok && w_u32(fp, gdwc) != 0) ok = 0;
+    for (uint32_t i = 0; ok && i < gdwc; i++) {
+        if (w_u32(fp, vm->gdwords[i]) != 0) ok = 0;
+    }
+    if (ok && (w_u32(fp, bg_len) != 0 || (bg_len > 0 && fwrite(bg_s, 1, bg_len, fp) != bg_len))) ok = 0;
+    if (ok && (w_u32(fp, bgm_len) != 0 || (bgm_len > 0 && fwrite(bgm_s, 1, bgm_len, fp) != bgm_len))) ok = 0;
+
+    uint32_t sc_cnt = (slot != 0 && vm->script_depth <= AI6_VM_MAX_SCRIPTS) ? vm->script_depth : 0u;
+    if (ok && w_u32(fp, sc_cnt) != 0) ok = 0;
+    for (uint32_t i = 0; ok && i < sc_cnt; i++) {
+        int mid = vm->scripts[i].module;
+        const char *mname = (mid >= 0 && (unsigned)mid < vm->module_count) ? vm->modules[mid].name : "";
+        uint32_t mn_len = (uint32_t)strlen(mname);
+        if (mn_len > 127u) mn_len = 127u;
+        uint32_t ret_ip = (uint32_t)vm->scripts[i].ip;
+        if (w_u32(fp, mn_len) != 0 || (mn_len > 0 && fwrite(mname, 1, mn_len, fp) != mn_len) ||
+            w_u32(fp, ret_ip) != 0) ok = 0;
+    }
 
     if (ok && (fflush(fp) != 0 || ferror(fp))) ok = 0;
     if (fclose(fp) != 0) ok = 0;
@@ -143,11 +268,23 @@ int ai6_save_write_flag(const char *save_dir, int slot, const Ai6Vm *vm,
     return 0;
 }
 
-int ai6_save_read_flag(const char *save_dir, int slot, Ai6Vm *vm,
-                       char *out_script_name, size_t script_cap, int load_global_only) {
-    if (!save_dir || !save_dir[0] || slot < 0 || !vm) return -1;
+int ai6_save_write_flag(const char *save_dir, int slot, const Ai6Vm *vm,
+                        const char *script_name, uint32_t ckpt_id) {
+    return ai6_save_write_flag_ex(save_dir, slot, vm, script_name, ckpt_id, NULL, NULL);
+}
+
+int ai6_save_read_flag_v2(const char *save_dir, int slot, Ai6Vm *vm,
+                          char *out_script_name, size_t script_cap,
+                          char *out_bg_name, size_t bg_cap,
+                          char *out_bgm_name, size_t bgm_cap,
+                          Ai6SavedScriptFrame *out_stack, unsigned max_stack,
+                          unsigned *out_stack_count, int load_global_only) {
+    if (out_bg_name && bg_cap > 0) out_bg_name[0] = 0;
+    if (out_bgm_name && bgm_cap > 0) out_bgm_name[0] = 0;
+    if (out_stack_count) *out_stack_count = 0;
+    if (!vm) return -1;
     char p[768];
-    snprintf(p, sizeof(p), "%s/FLAG%03d", save_dir, slot);
+    if (format_flag_path(save_dir, slot, p, sizeof(p)) != 0) return -1;
     FILE *fp = fopen(p, "rb");
     if (!fp) return -1;
 
@@ -173,7 +310,9 @@ int ai6_save_read_flag(const char *save_dir, int slot, Ai6Vm *vm,
     uint32_t wc = 0;
     if (r_u32(fp, &wc) != 0 || wc > AI6_VM_WORDS_CAP) goto fail;
     if (!load_global_only) {
-        if (wc > 0 && fread(tmp->words, 2, wc, fp) != wc) goto fail;
+        for (uint32_t i = 0; i < wc; i++) {
+            if (r_u16(fp, &tmp->words[i]) != 0) goto fail;
+        }
         tmp->word_count = wc;
     } else {
         if (fseek(fp, (long)(wc * 2u), SEEK_CUR) != 0) goto fail;
@@ -191,9 +330,63 @@ int ai6_save_read_flag(const char *save_dir, int slot, Ai6Vm *vm,
         has_gbytes = 1;
     }
 
+    /* Optional backward-compatible AI6E trailer (v1 or v2) */
+    int has_trailer = 0;
+    char tr_bg[257] = "";
+    char tr_bgm[257] = "";
+    Ai6SavedScriptFrame tr_stack[AI6_VM_MAX_SCRIPTS];
+    unsigned tr_stack_cnt = 0;
+    char magic[4];
+    if (has_gbytes && fread(magic, 1, 4, fp) == 4 && memcmp(magic, "AI6E", 4) == 0) {
+        uint32_t ver = 0, gwc = 0, gdwc = 0, bgl = 0, bgml = 0;
+        if (r_u32(fp, &ver) == 0 && (ver == 1u || ver == 2u) &&
+            r_u32(fp, &gwc) == 0 && gwc <= AI6_VM_WORDS_CAP) {
+            int ok_tr = 1;
+            for (uint32_t i = 0; ok_tr && i < gwc; i++) {
+                if (r_u16(fp, &tmp->gwords[i]) != 0) ok_tr = 0;
+            }
+            if (ok_tr && (r_u32(fp, &gdwc) != 0 || gdwc > AI6_VM_WORDS_CAP)) ok_tr = 0;
+            for (uint32_t i = 0; ok_tr && i < gdwc; i++) {
+                if (r_u32(fp, &tmp->gdwords[i]) != 0) ok_tr = 0;
+            }
+            if (ok_tr && (r_u32(fp, &bgl) != 0 || bgl > 256u)) ok_tr = 0;
+            if (ok_tr && bgl > 0) {
+                if (fread(tr_bg, 1, bgl, fp) != bgl) ok_tr = 0;
+                else tr_bg[bgl] = 0;
+            }
+            if (ok_tr && (r_u32(fp, &bgml) != 0 || bgml > 256u)) ok_tr = 0;
+            if (ok_tr && bgml > 0) {
+                if (fread(tr_bgm, 1, bgml, fp) != bgml) ok_tr = 0;
+                else tr_bgm[bgml] = 0;
+            }
+            if (ok_tr && ver >= 2u) {
+                uint32_t sc_cnt = 0;
+                if (r_u32(fp, &sc_cnt) != 0 || sc_cnt > AI6_VM_MAX_SCRIPTS) {
+                    ok_tr = 0;
+                } else {
+                    for (uint32_t i = 0; ok_tr && i < sc_cnt; i++) {
+                        uint32_t mnl = 0, rip = 0;
+                        if (r_u32(fp, &mnl) != 0 || mnl > 127u) { ok_tr = 0; break; }
+                        memset(&tr_stack[i], 0, sizeof(tr_stack[i]));
+                        if (mnl > 0 && fread(tr_stack[i].name, 1, mnl, fp) != mnl) { ok_tr = 0; break; }
+                        tr_stack[i].name[mnl] = 0;
+                        if (r_u32(fp, &rip) != 0) { ok_tr = 0; break; }
+                        tr_stack[i].ip = rip;
+                    }
+                    if (ok_tr) tr_stack_cnt = sc_cnt;
+                }
+            }
+            if (ok_tr) {
+                tmp->gword_count = gwc;
+                tmp->gdword_count = gdwc;
+                has_trailer = 1;
+            }
+        }
+    }
+
     fclose(fp);
 
-    /* Commit validated data into live VM */
+    /* Commit validated data into live VM (zeroing all tail regions cleanly) */
     if (out_script_name && script_cap > 0) snprintf(out_script_name, script_cap, "%s", name_buf);
     if (!load_global_only) {
         uint32_t n0 = g0_cnt < AI6_VM_GLOBALS_CAP ? g0_cnt : AI6_VM_GLOBALS_CAP;
@@ -203,12 +396,21 @@ int ai6_save_read_flag(const char *save_dir, int slot, Ai6Vm *vm,
             tmp->globals[0][i].str = NULL;
             tmp->globals[0][i].number = 0;
         }
-        if (n0 > vm->global_count[0]) vm->global_count[0] = n0;
+        for (uint32_t i = n0; i < AI6_VM_GLOBALS_CAP; i++) {
+            ai6_val_free(&vm->globals[0][i]);
+        }
+        vm->global_count[0] = n0;
 
         if (tmp->byte_count > 0) memcpy(vm->bytes, tmp->bytes, tmp->byte_count);
+        if (tmp->byte_count < AI6_VM_BYTES_CAP) {
+            memset(vm->bytes + tmp->byte_count, 0, AI6_VM_BYTES_CAP - tmp->byte_count);
+        }
         vm->byte_count = tmp->byte_count;
 
         if (tmp->word_count > 0) memcpy(vm->words, tmp->words, (size_t)tmp->word_count * 2u);
+        if (tmp->word_count < AI6_VM_WORDS_CAP) {
+            memset(vm->words + tmp->word_count, 0, (size_t)(AI6_VM_WORDS_CAP - tmp->word_count) * 2u);
+        }
         vm->word_count = tmp->word_count;
 
         uint32_t n1 = g1_cnt < AI6_VM_GLOBALS_CAP ? g1_cnt : AI6_VM_GLOBALS_CAP;
@@ -218,11 +420,38 @@ int ai6_save_read_flag(const char *save_dir, int slot, Ai6Vm *vm,
             tmp->globals[1][i].str = NULL;
             tmp->globals[1][i].number = 0;
         }
-        if (n1 > vm->global_count[1]) vm->global_count[1] = n1;
+        for (uint32_t i = n1; i < AI6_VM_GLOBALS_CAP; i++) {
+            ai6_val_free(&vm->globals[1][i]);
+        }
+        vm->global_count[1] = n1;
     }
     if (has_gbytes) {
         if (tmp->gbyte_count > 0) memcpy(vm->gbytes, tmp->gbytes, tmp->gbyte_count);
+        if (tmp->gbyte_count < AI6_VM_GBYTES_CAP) {
+            memset(vm->gbytes + tmp->gbyte_count, 0, AI6_VM_GBYTES_CAP - tmp->gbyte_count);
+        }
         vm->gbyte_count = tmp->gbyte_count;
+    }
+    if (has_trailer) {
+        if (tmp->gword_count > 0) memcpy(vm->gwords, tmp->gwords, (size_t)tmp->gword_count * 2u);
+        if (tmp->gword_count < AI6_VM_WORDS_CAP) {
+            memset(vm->gwords + tmp->gword_count, 0, (size_t)(AI6_VM_WORDS_CAP - tmp->gword_count) * 2u);
+        }
+        vm->gword_count = tmp->gword_count;
+
+        if (tmp->gdword_count > 0) memcpy(vm->gdwords, tmp->gdwords, (size_t)tmp->gdword_count * 4u);
+        if (tmp->gdword_count < AI6_VM_WORDS_CAP) {
+            memset(vm->gdwords + tmp->gdword_count, 0, (size_t)(AI6_VM_WORDS_CAP - tmp->gdword_count) * 4u);
+        }
+        vm->gdword_count = tmp->gdword_count;
+
+        if (out_bg_name && bg_cap > 0) snprintf(out_bg_name, bg_cap, "%s", tr_bg);
+        if (out_bgm_name && bgm_cap > 0) snprintf(out_bgm_name, bgm_cap, "%s", tr_bgm);
+        if (out_stack && max_stack > 0 && tr_stack_cnt > 0) {
+            unsigned copy_cnt = tr_stack_cnt < max_stack ? tr_stack_cnt : max_stack;
+            memcpy(out_stack, tr_stack, (size_t)copy_cnt * sizeof(Ai6SavedScriptFrame));
+            if (out_stack_count) *out_stack_count = copy_cnt;
+        }
     }
 
     ai6_vm_destroy(tmp);
@@ -232,6 +461,22 @@ fail:
     fclose(fp);
     ai6_vm_destroy(tmp);
     return -1;
+}
+
+int ai6_save_read_flag_ex(const char *save_dir, int slot, Ai6Vm *vm,
+                          char *out_script_name, size_t script_cap,
+                          char *out_bg_name, size_t bg_cap,
+                          char *out_bgm_name, size_t bgm_cap,
+                          int load_global_only) {
+    return ai6_save_read_flag_v2(save_dir, slot, vm, out_script_name, script_cap,
+                                 out_bg_name, bg_cap, out_bgm_name, bgm_cap,
+                                 NULL, 0, NULL, load_global_only);
+}
+
+int ai6_save_read_flag(const char *save_dir, int slot, Ai6Vm *vm,
+                       char *out_script_name, size_t script_cap, int load_global_only) {
+    return ai6_save_read_flag_ex(save_dir, slot, vm, out_script_name, script_cap,
+                                 NULL, 0, NULL, 0, load_global_only);
 }
 
 int ai6_save_load_global(const char *save_dir, Ai6Vm *vm) {
@@ -249,21 +494,37 @@ int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm) {
     tmp->byte_count = vm->byte_count;
     tmp->word_count = vm->word_count;
     tmp->gbyte_count = vm->gbyte_count;
+    tmp->gword_count = vm->gword_count;
+    tmp->gdword_count = vm->gdword_count;
     tmp->global_count[0] = vm->global_count[0];
     tmp->global_count[1] = vm->global_count[1];
     if (ai6_save_read_flag(save_dir, 0, tmp, NULL, 0, 0) == 0) {
         unsigned bc = vm->byte_count < AI6_VM_BYTES_CAP ? vm->byte_count : AI6_VM_BYTES_CAP;
+        if (bc > tmp->byte_count) tmp->byte_count = bc;
         for (unsigned i = 0; i < bc; i++) {
             if (vm->bytes[i] > tmp->bytes[i]) tmp->bytes[i] = vm->bytes[i];
         }
         unsigned gbc = vm->gbyte_count < AI6_VM_GBYTES_CAP ? vm->gbyte_count : AI6_VM_GBYTES_CAP;
+        if (gbc > tmp->gbyte_count) tmp->gbyte_count = gbc;
         for (unsigned i = 0; i < gbc; i++) {
             if (vm->gbytes[i] > tmp->gbytes[i]) tmp->gbytes[i] = vm->gbytes[i];
+        }
+        uint32_t gwc = effective_gword_count(vm);
+        if (gwc > tmp->gword_count) tmp->gword_count = gwc;
+        for (uint32_t i = 0; i < gwc; i++) {
+            if (vm->gwords[i] != 0) tmp->gwords[i] = vm->gwords[i];
+        }
+        uint32_t gdwc = effective_gdword_count(vm);
+        if (gdwc > tmp->gdword_count) tmp->gdword_count = gdwc;
+        for (uint32_t i = 0; i < gdwc; i++) {
+            if (vm->gdwords[i] != 0) tmp->gdwords[i] = vm->gdwords[i];
         }
     } else {
         memcpy(tmp->bytes, vm->bytes, sizeof(tmp->bytes));
         memcpy(tmp->words, vm->words, sizeof(tmp->words));
         memcpy(tmp->gbytes, vm->gbytes, sizeof(tmp->gbytes));
+        memcpy(tmp->gwords, vm->gwords, sizeof(tmp->gwords));
+        memcpy(tmp->gdwords, vm->gdwords, sizeof(tmp->gdwords));
         for (int g = 0; g < 2; g++) {
             for (unsigned i = 0; i < AI6_VM_GLOBALS_CAP; i++) {
                 ai6_val_free(&tmp->globals[g][i]);
@@ -301,11 +562,10 @@ int ai6_save_read_range(const char *save_dir, int slot, Ai6Vm *vm, int kind, int
 
 /* Thumbnail: 200x150 BGRA stored atomically as raw 12-byte header + BGRA */
 int ai6_save_write_thumb(const char *save_dir, int slot, const Ai6Image *screen) {
-    if (!save_dir || !save_dir[0] || slot < 0 || !screen || !screen->bgra ||
-        screen->w <= 0 || screen->h <= 0) return -1;
-    ensure_dir(save_dir);
+    if (!screen || !screen->bgra || screen->w <= 0 || screen->h <= 0) return -1;
     char p[768], tmp_p[800];
-    snprintf(p, sizeof(p), "%s/Thm%03d", save_dir, slot);
+    if (format_thumb_path(save_dir, slot, p, sizeof(p)) != 0) return -1;
+    ensure_dir(save_dir);
     snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", p);
     FILE *fp = fopen(tmp_p, "wb");
     if (!fp) return -1;
@@ -344,16 +604,16 @@ int ai6_save_write_thumb(const char *save_dir, int slot, const Ai6Image *screen)
 }
 
 int ai6_save_read_thumb(const char *save_dir, int slot, Ai6Image *out_img) {
-    if (!save_dir || !save_dir[0] || slot < 0 || !out_img) return -1;
+    if (!out_img) return -1;
     char p[768];
-    snprintf(p, sizeof(p), "%s/Thm%03d", save_dir, slot);
+    if (format_thumb_path(save_dir, slot, p, sizeof(p)) != 0) return -1;
     FILE *fp = fopen(p, "rb");
     if (!fp) return -1;
-    char magic[4];
+    uint8_t magic[4];
     if (fread(magic, 1, 4, fp) != 4) { fclose(fp); return -1; }
     if (memcmp(magic, "THM2", 4) == 0) {
         uint32_t tw = 0, th = 0;
-        if (r_u32(fp, &tw) != 0 || r_u32(fp, &th) != 0 || tw == 0 || th == 0 || tw > 800 || th > 600) {
+        if (r_u32(fp, &tw) != 0 || r_u32(fp, &th) != 0 || tw == 0 || th == 0 || tw > 2048 || th > 2048) {
             fclose(fp);
             return -1;
         }
@@ -363,45 +623,28 @@ int ai6_save_read_thumb(const char *save_dir, int slot, Ai6Image *out_img) {
         fclose(fp);
         return 0;
     }
-    /* PC original Thm%03d is 338688 bytes = 24/32-bit BMP; handle gracefully */
-    if (fseek(fp, 0, SEEK_END) == 0) {
+    /* Arbitrary valid BMP thumbnail (le32 w/h, bfOffBits, 8/16/24/32-bit, up to 2048x2048) */
+    if (magic[0] == 'B' && magic[1] == 'M' && fseek(fp, 0, SEEK_END) == 0) {
         long sz = ftell(fp);
-        if (sz == 338688) {
-            fseek(fp, 0, SEEK_SET);
-            uint8_t bh[54];
-            if (fread(bh, 1, 54, fp) == 54 && bh[0] == 'B' && bh[1] == 'M') {
-                int bw = (int)((uint32_t)bh[18] | ((uint32_t)bh[19] << 8));
-                int bh_h = (int)((uint32_t)bh[22] | ((uint32_t)bh[23] << 8));
-                int bpp = (int)((uint32_t)bh[28] | ((uint32_t)bh[29] << 8));
-                if (bw > 0 && bw <= 800 && bh_h > 0 && bh_h <= 600 && (bpp == 24 || bpp == 32)) {
-                    if (ai6_image_alloc(out_img, bw, bh_h) == 0) {
-                        size_t stride = (size_t)((bw * (bpp / 8) + 3) & ~3);
-                        uint8_t *line = (uint8_t *)malloc(stride);
-                        if (!line) {
+        if (sz >= 54 && sz <= 32 * 1024 * 1024 && fseek(fp, 0, SEEK_SET) == 0) {
+            uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+            if (buf) {
+                int rc = -1;
+                if (fread(buf, 1, (size_t)sz, fp) == (size_t)sz) {
+                    Ai6Image img;
+                    if (ai6_rmt_decode(buf, (size_t)sz, &img) == 0) {
+                        if (img.w > 0 && img.w <= 2048 && img.h > 0 && img.h <= 2048) {
                             ai6_image_free(out_img);
-                            fclose(fp);
-                            return -1;
+                            *out_img = img;
+                            rc = 0;
+                        } else {
+                            ai6_image_free(&img);
                         }
-                        for (int y = 0; y < bh_h; y++) {
-                            if (fread(line, 1, stride, fp) != stride) {
-                                free(line);
-                                ai6_image_free(out_img);
-                                fclose(fp);
-                                return -1;
-                            }
-                            uint8_t *dp = out_img->bgra + (size_t)(bh_h - 1 - y) * (size_t)bw * 4u;
-                            for (int x = 0; x < bw; x++) {
-                                dp[x * 4 + 0] = line[x * (bpp / 8) + 0];
-                                dp[x * 4 + 1] = line[x * (bpp / 8) + 1];
-                                dp[x * 4 + 2] = line[x * (bpp / 8) + 2];
-                                dp[x * 4 + 3] = 255;
-                            }
-                        }
-                        free(line);
-                        fclose(fp);
-                        return 0;
                     }
                 }
+                free(buf);
+                fclose(fp);
+                return rc;
             }
         }
     }

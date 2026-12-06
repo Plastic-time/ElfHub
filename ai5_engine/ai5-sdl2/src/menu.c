@@ -37,6 +37,18 @@ static unsigned saved_menu_no_to_index_table[MEMORY_MENU_ENTRY_MAX] = {0};
 static uint32_t saved_menu_entry_addresses[MEMORY_MENU_ENTRY_MAX] = {0};
 static uint32_t saved_menu_entry_numbers[MEMORY_MENU_ENTRY_MAX] = {0};
 
+void menu_reset(void)
+{
+	menu_initialized = false;
+	menu_index = 0;
+	memset(menu_no_to_index_table, 0, sizeof(menu_no_to_index_table));
+	saved_menu_valid = false;
+	saved_menu_index = 0;
+	memset(saved_menu_no_to_index_table, 0, sizeof(saved_menu_no_to_index_table));
+	memset(saved_menu_entry_addresses, 0, sizeof(saved_menu_entry_addresses));
+	memset(saved_menu_entry_numbers, 0, sizeof(saved_menu_entry_numbers));
+}
+
 void menu_save_state(void)
 {
 	saved_menu_valid = true;

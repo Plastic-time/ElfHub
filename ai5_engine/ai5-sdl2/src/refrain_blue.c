@@ -30,6 +30,7 @@
 #include "ai5/mes.h"
 
 #include "ai5.h"
+#include "ai5_encoding.h"
 #include "anim.h"
 #include "asset.h"
 #include "audio.h"
@@ -293,14 +294,14 @@ static bool pe_va_to_raw(uint32_t img_base, const struct pe_sect *sects, unsigne
 			uint32_t off = rva - sects[i].va;
 			if (off >= sects[i].rsize)
 				return false;
-			size_t raw = (size_t)sects[i].raw + off;
-			if (raw >= file_size)
+			uint64_t raw = (uint64_t)sects[i].raw + off;
+			if (raw >= (uint64_t)file_size)
 				return false;
-			size_t sect_end = (size_t)sects[i].raw + sects[i].rsize;
-			if (sect_end > file_size)
-				sect_end = file_size;
-			*out_raw = raw;
-			*out_avail = sect_end - raw;
+			uint64_t sect_end = (uint64_t)sects[i].raw + sects[i].rsize;
+			if (sect_end > (uint64_t)file_size)
+				sect_end = (uint64_t)file_size;
+			*out_raw = (size_t)raw;
+			*out_avail = (size_t)(sect_end - raw);
 			return true;
 		}
 	}
@@ -365,18 +366,18 @@ static bool rb_try_load_pe_fonts(const char *exe_path)
 	/* 1. Check refrain-blue-tool v0.2.2 ".chs" section */
 	for (unsigned i = 0; i < nsect; i++) {
 		if (!strcmp(sects[i].name, ".chs")) {
-			size_t lut_raw = (size_t)sects[i].raw + 0x3000;
-			size_t fnt_raw = (size_t)sects[i].raw + 0x23000;
-			size_t sect_end = (size_t)sects[i].raw + sects[i].rsize;
-			if (sect_end > pe_size)
-				sect_end = pe_size;
+			uint64_t lut_raw = (uint64_t)sects[i].raw + 0x3000;
+			uint64_t fnt_raw = (uint64_t)sects[i].raw + 0x23000;
+			uint64_t sect_end = (uint64_t)sects[i].raw + sects[i].rsize;
+			if (sect_end > (uint64_t)pe_size)
+				sect_end = (uint64_t)pe_size;
 			if (lut_raw + 0x20000 <= sect_end && fnt_raw < sect_end) {
 				rb_chs_lookup = xmalloc(65536 * sizeof(uint16_t));
 				for (unsigned c = 0; c < 65536; c++)
-					rb_chs_lookup[c] = le_get16(pe, lut_raw + c * 2);
-				rb_chs_fnt_size = sect_end - fnt_raw;
+					rb_chs_lookup[c] = le_get16(pe, (size_t)(lut_raw + c * 2));
+				rb_chs_fnt_size = (size_t)(sect_end - fnt_raw);
 				rb_chs_fnt = xmalloc(rb_chs_fnt_size);
-				memcpy(rb_chs_fnt, pe + fnt_raw, rb_chs_fnt_size);
+				memcpy(rb_chs_fnt, pe + (size_t)fnt_raw, rb_chs_fnt_size);
 				rb_chs_valid = true;
 				loaded = true;
 				NOTICE("Refrain Blue: loaded PE .chs font from \"%s\" (%zu glyph bytes)",
@@ -525,7 +526,8 @@ static void rb_blit_4bpp_glyph(SDL_Surface *surf, int x, int y, int gw, int gh,
 {
 	if (!surf || !surf->pixels || !glyph || gw <= 0 || gh <= 0)
 		return;
-	size_t need_bytes = ((size_t)gw * (size_t)gh) / 2;
+	size_t row_bytes = ((size_t)gw + 1) / 2;
+	size_t need_bytes = row_bytes * (size_t)gh;
 	if (need_bytes > glyph_avail)
 		return;
 
@@ -646,7 +648,10 @@ static bool rb_draw_main_glyph(unsigned surface, int x, int y, uint16_t code)
 	if (glyph_idx < 0 || !fnt_base)
 		return false;
 
-	size_t stride = ((size_t)gw * (size_t)gh) / 2;
+	size_t row_bytes = ((size_t)gw + 1) / 2;
+	size_t stride = row_bytes * (size_t)gh;
+	if (stride == 0 || (size_t)glyph_idx > fnt_avail / stride)
+		return false;
 	size_t glyph_off = (size_t)glyph_idx * stride;
 	if (glyph_off + stride > fnt_avail)
 		return false;
@@ -685,18 +690,23 @@ static void rb_draw_ruby_str(const char *str, int x, int y)
 		rb_default_font_pal(fallback_pal);
 	}
 
-	size_t stride = ((size_t)rw * (size_t)rh) / 2;
+	size_t row_bytes = ((size_t)rw + 1) / 2;
+	size_t stride = row_bytes * (size_t)rh;
+	if (stride == 0)
+		return;
 	const uint8_t *p = (const uint8_t*)str;
 	while (p[0] && p[1]) {
 		uint16_t code = ((uint16_t)p[0] << 8) | p[1];
 		int idx = rb_linear_tbl_lookup(memory.file_data + tbl_off,
 				MEMORY_FILE_DATA_SIZE - tbl_off, code);
 		if (idx >= 0) {
-			size_t goff = (size_t)idx * stride;
 			size_t avail = MEMORY_FILE_DATA_SIZE - fnt_off;
-			if (goff + stride <= avail) {
-				rb_blit_4bpp_glyph(surf, x, y, rw, rh,
-						memory.file_data + fnt_off + goff, avail - goff, pal);
+			if ((size_t)idx <= avail / stride) {
+				size_t goff = (size_t)idx * stride;
+				if (goff + stride <= avail) {
+					rb_blit_4bpp_glyph(surf, x, y, rw, rh,
+							memory.file_data + fnt_off + goff, avail - goff, pal);
+				}
 			}
 		}
 		x += rw;
@@ -722,7 +732,8 @@ static void rb_draw_ruby_str(const char *str, int x, int y)
 
 static void rb_exec_zenkaku(bool prefixed)
 {
-	bool do_log = vm_flag_is_on(FLAG_LOG_ENABLE) && vm_flag_is_on(FLAG_LOG_TEXT);
+	bool strlen_mode = vm_flag_is_on(FLAG_STRLEN);
+	bool do_log = !strlen_mode && vm_flag_is_on(FLAG_LOG_ENABLE) && vm_flag_is_on(FLAG_LOG_TEXT);
 	if (do_log) {
 		backlog_prepare();
 		vm_flag_on(FLAG_LOG);
@@ -744,39 +755,77 @@ static void rb_exec_zenkaku(bool prefixed)
 	if (!line_adv) line_adv = mem_get_sysvar16(RB_SV16_FONT_H);
 	if (!line_adv) line_adv = 34;
 
-	bool have_bitmap_font = rb_chs_valid || rb_fonts[0].pe_valid || rb_fonts[0].data_tbl_valid
-			|| rb_fonts[1].pe_valid || rb_fonts[1].data_tbl_valid
-			|| rb_fonts[2].pe_valid || rb_fonts[2].data_tbl_valid;
-
+	enum ai5_encoding enc = ai5_encoding_effective();
 	char hook_buf[VM_TXT_BUF_SIZE];
 	int hook_len = 0;
 	int wrapped = 0;
 
 	while (vm_peek_byte() != 0) {
-		if (wrapped == 1) {
+		if (!strlen_mode && wrapped == 1) {
 			if (!vm_flag_is_on(FLAG_LOG_ENABLE))
 				rb_backlog_line_count++;
 			wrapped = 0;
 		}
 		uint8_t b0 = vm_read_byte();
-		if (vm_peek_byte() == 0)
-			break;
-		uint8_t b1 = vm_read_byte();
-		if (hook_len + 2 < VM_TXT_BUF_SIZE) {
-			hook_buf[hook_len++] = (char)b0;
-			hook_buf[hook_len++] = (char)b1;
-		}
+		uint16_t step_x = char_adv;
 
-		uint16_t code = ((uint16_t)b0 << 8) | b1;
-		if (!rb_draw_main_glyph(dst_surf, cur_x, cur_y, code) && !have_bitmap_font) {
-			char pair[3] = { (char)b0, (char)b1, '\0' };
+		if (enc == AI5_ENC_UTF8) {
+			char mb[5] = { (char)b0, 0, 0, 0, 0 };
+			int mlen = 1;
+			int extra = 0;
+			if ((b0 & 0xE0) == 0xC0) extra = 1;
+			else if ((b0 & 0xF0) == 0xE0) extra = 2;
+			else if ((b0 & 0xF8) == 0xF0) extra = 3;
+			for (int k = 0; k < extra && vm_peek_byte() != 0; k++)
+				mb[mlen++] = (char)vm_read_byte();
+			mb[mlen] = '\0';
+			if (!strlen_mode && hook_len + mlen < VM_TXT_BUF_SIZE) {
+				memcpy(hook_buf + hook_len, mb, (size_t)mlen);
+				hook_len += mlen;
+			}
 			int uc = 0;
-			sjis_char2unicode(pair, &uc);
+			ai5_char2unicode_enc(mb, &uc, AI5_ENC_UTF8);
+			bool is_half = (uc >= 0 && uc < 0x80) || (uc >= 0xFF61 && uc <= 0xFF9F);
+			if (strlen_mode) {
+				mem_set_var32(18, mem_get_var32(18) + (is_half ? 1u : 2u));
+				continue;
+			}
 			if (uc)
 				gfx_text_draw_glyph(cur_x, cur_y, dst_surf, (uint32_t)uc);
+			step_x = is_half ? (uint16_t)max(char_adv / 2, 1) : char_adv;
+		} else if (b0 < 0x80) {
+			/* Single-byte ASCII inside CN patches */
+			if (!strlen_mode && hook_len + 1 < VM_TXT_BUF_SIZE)
+				hook_buf[hook_len++] = (char)b0;
+			if (strlen_mode) {
+				mem_set_var32(18, mem_get_var32(18) + 1u);
+				continue;
+			}
+			gfx_text_draw_glyph(cur_x, cur_y, dst_surf, (uint32_t)b0);
+			step_x = (uint16_t)max(char_adv / 2, 1);
+		} else {
+			if (vm_peek_byte() == 0)
+				break;
+			uint8_t b1 = vm_read_byte();
+			if (!strlen_mode && hook_len + 2 < VM_TXT_BUF_SIZE) {
+				hook_buf[hook_len++] = (char)b0;
+				hook_buf[hook_len++] = (char)b1;
+			}
+			if (strlen_mode) {
+				mem_set_var32(18, mem_get_var32(18) + 2u);
+				continue;
+			}
+			uint16_t code = ((uint16_t)b0 << 8) | b1;
+			if (!rb_draw_main_glyph(dst_surf, cur_x, cur_y, code)) {
+				char pair[3] = { (char)b0, (char)b1, '\0' };
+				int uc = 0;
+				sjis_char2unicode(pair, &uc);
+				if (uc)
+					gfx_text_draw_glyph(cur_x, cur_y, dst_surf, (uint32_t)uc);
+			}
 		}
 
-		cur_x += char_adv;
+		cur_x += step_x;
 		if (cur_x + char_adv > end_x) {
 			cur_y += line_adv;
 			cur_x = start_x;
@@ -789,6 +838,9 @@ static void rb_exec_zenkaku(bool prefixed)
 	}
 	/* Consume terminating 0x00 */
 	(void)vm_read_byte();
+
+	if (strlen_mode)
+		return;
 
 	if (do_log)
 		vm_flag_off(FLAG_LOG);
@@ -834,7 +886,8 @@ static void rb_stmt_zenkaku_unprefixed(void)
 
 static void rb_exec_hankaku(bool prefixed)
 {
-	bool do_log = vm_flag_is_on(FLAG_LOG_ENABLE) && vm_flag_is_on(FLAG_LOG_TEXT);
+	bool strlen_mode = vm_flag_is_on(FLAG_STRLEN);
+	bool do_log = !strlen_mode && vm_flag_is_on(FLAG_LOG_ENABLE) && vm_flag_is_on(FLAG_LOG_TEXT);
 	if (do_log) {
 		backlog_prepare();
 		vm_flag_on(FLAG_LOG);
@@ -859,6 +912,10 @@ static void rb_exec_hankaku(bool prefixed)
 
 	while (vm_peek_byte() != 0) {
 		uint8_t c = vm_read_byte();
+		if (strlen_mode) {
+			mem_set_var32(18, mem_get_var32(18) + 1u);
+			continue;
+		}
 		if (hook_len + 1 < VM_TXT_BUF_SIZE)
 			hook_buf[hook_len++] = (char)c;
 		gfx_text_draw_glyph(cur_x, cur_y, dst_surf, c);
@@ -873,6 +930,9 @@ static void rb_exec_hankaku(bool prefixed)
 		}
 	}
 	(void)vm_read_byte();
+
+	if (strlen_mode)
+		return;
 
 	if (do_log)
 		vm_flag_off(FLAG_LOG);
@@ -1114,10 +1174,11 @@ static unsigned rb_anim_param(struct param_list *params, unsigned i)
 {
 	unsigned a = vm_expr_param(params, i);
 	unsigned b = vm_expr_param(params, i + 1);
-	unsigned stream = a * 10 + b;
-	if (stream >= ANIM_MAX_STREAMS)
-		VM_ERROR("Invalid animation stream index: %u:%u", a, b);
-	return stream;
+	if (a >= ANIM_MAX_STREAMS / 10 || b >= 10) {
+		WARNING("Invalid animation stream index: %u:%u", a, b);
+		return 0;
+	}
+	return a * 10 + b;
 }
 
 static void rb_sys_anim(struct param_list *params)
@@ -1150,14 +1211,16 @@ static void rb_sys_anim(struct param_list *params)
 
 static void rb_resume_load(struct param_list *params)
 {
-	const char *save_name = _sys_save_name(vm_expr_param(params, 1));
+	char save_name[16], sys_name[16];
+	snprintf(save_name, sizeof(save_name), "%s", _sys_save_name(vm_expr_param(params, 1)));
 	unsigned sys_no = (params->nr_params > 2) ? vm_expr_param(params, 2) : 0;
-	const char *sys_name = _sys_save_name(sys_no);
+	snprintf(sys_name, sizeof(sys_name), "%s", _sys_save_name(sys_no));
 
-	uint8_t tmp[MEM16_SIZE];
+	uint8_t tmp[MEM16_SIZE] = {0};
 	memcpy(tmp, memory_raw, MEM16_SIZE);
 
 	savedata_read(save_name, memory_raw, 0, MEM16_SIZE);
+	memory_raw[MES_NAME_SIZE - 1] = '\0';
 	savedata_read(sys_name, tmp, 0, MEM16_SIZE);
 
 	uint8_t *dst_v4 = memory_raw + VAR4_OFF;
@@ -1251,9 +1314,11 @@ static void rb_sys_audio(struct param_list *params)
 	case 7:
 		audio_se_fade(AUDIO_VOLUME_MIN, 1700, true, true, vm_expr_param(params, 1));
 		break;
-	case 8:
-		audio_set_volume(AUDIO_CH_BGM, (int)vm_expr_param(params, 1));
+	case 8: {
+		int vol = (int)(int32_t)vm_expr_param(params, 1);
+		audio_set_volume(AUDIO_CH_BGM, clamp(AUDIO_VOLUME_MIN, AUDIO_VOLUME_MAX, vol));
 		break;
+	}
 	case 9:
 		rb_play_bgm_track(vm_expr_param(params, 1));
 		break;
@@ -1295,9 +1360,10 @@ static bool rb_voice_category_enabled(const char *name)
 {
 	if (!name || !name[0])
 		return false;
-	if (name[0] == 'i')
+	int c = tolower((unsigned char)name[0]);
+	if (c == 'i')
 		return rb_men_voice_on;
-	if (name[0] == 'z')
+	if (c == 'z')
 		return rb_other_voice_on;
 	return rb_girls_voice_on;
 }
@@ -1517,7 +1583,7 @@ static void rb_mask_blend(int sx, int sy, int w, int h, unsigned si,
 		int dx, int dy, unsigned di)
 {
 	uint32_t mask_off = mem_get_var32(4);
-	if (mask_off + 4 > MEMORY_FILE_DATA_SIZE)
+	if (mask_off > MEMORY_FILE_DATA_SIZE - 4)
 		return;
 	const uint8_t *hdr = memory.file_data + mask_off;
 	int mw = le_get16(hdr, 0);
@@ -1653,20 +1719,21 @@ static void rb_wave_blit(unsigned src_i, unsigned dst_i, unsigned phase)
 				? (rb_wave_table[idx] / 3) : 0;
 
 		if (shift_px == 0) {
-			memcpy(dp, sp, (size_t)w * 3);
+			if (dp != sp)
+				memcpy(dp, sp, (size_t)w * 3);
 		} else if (shift_px > 0) {
 			if (shift_px >= w) {
 				memset(dp, 0, (size_t)w * 3);
 			} else {
+				memmove(dp + (size_t)shift_px * 3, sp, (size_t)(w - shift_px) * 3);
 				memset(dp, 0, (size_t)shift_px * 3);
-				memcpy(dp + (size_t)shift_px * 3, sp, (size_t)(w - shift_px) * 3);
 			}
 		} else {
 			int abs_s = -shift_px;
 			if (abs_s >= w) {
 				memset(dp, 0, (size_t)w * 3);
 			} else {
-				memcpy(dp, sp + (size_t)abs_s * 3, (size_t)(w - abs_s) * 3);
+				memmove(dp, sp + (size_t)abs_s * 3, (size_t)(w - abs_s) * 3);
 				memset(dp + (size_t)(w - abs_s) * 3, 0, (size_t)abs_s * 3);
 			}
 		}
@@ -1812,7 +1879,7 @@ static void rb_animated_darken(int sx, int sy, int w, int h, unsigned si, unsign
 		alpha -= 24;
 		vm_timer_tick(&timer, 15);
 	}
-	gfx_copy(sx, sy, w, h, si, 0, 0, 0);
+	rb_scale_brightness(sx, sy, w, h, si, 0, 0, 0, 0);
 	gfx_update();
 }
 
@@ -2106,10 +2173,18 @@ static void rb_util_0(struct param_list *params)
 	if (sy < 0) sy = 0;
 	SDL_Rect sr = { 0, sy, min(640, s1->w), min(480, s1->h - sy) };
 	SDL_Rect dr = { 0, 0, sr.w, sr.h };
-	SDL_CALL(SDL_BlitSurface, s1, &sr, gfx.display, &dr);
-	SDL_CALL(SDL_UpdateTexture, gfx.texture, NULL, gfx.display->pixels, gfx.display->pitch);
-	SDL_CALL(SDL_RenderClear, gfx.renderer);
-	SDL_CALL(SDL_RenderCopy, gfx.renderer, gfx.texture, NULL, NULL);
+	if (SDL_BlitSurface(s1, &sr, gfx.display, &dr) < 0) {
+		WARNING("SDL_BlitSurface: %s", SDL_GetError());
+		return;
+	}
+	if (SDL_UpdateTexture(gfx.texture, NULL, gfx.display->pixels, gfx.display->pitch) < 0) {
+		WARNING("SDL_UpdateTexture: %s", SDL_GetError());
+		return;
+	}
+	if (SDL_RenderClear(gfx.renderer) < 0 || SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) < 0) {
+		WARNING("SDL_RenderCopy: %s", SDL_GetError());
+		return;
+	}
 	SDL_RenderPresent(gfx.renderer);
 }
 
@@ -2194,7 +2269,12 @@ static void rb_util_9(struct param_list *params)
 /* Util[10]: restore MES IP = var32[7] + 1 */
 static void rb_util_10(struct param_list *params)
 {
-	vm.ip.ptr = mem_get_var32(7) + 1;
+	uint32_t saved = mem_get_var32(7);
+	if (saved >= MEMORY_FILE_DATA_SIZE - 1) {
+		WARNING("Refrain Blue: Util[10] invalid saved IP %u", saved);
+		return;
+	}
+	vm.ip.ptr = saved + 1;
 }
 
 /* Util[11]: 16-step zoom-in of surface[1] to screen, then copy surface[3] -> surface[0] */

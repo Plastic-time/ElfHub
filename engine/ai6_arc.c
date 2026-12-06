@@ -61,7 +61,16 @@ int ai6_find_file_ci(const char *dir, const char *name, char *out_path, size_t o
         norm[nl++] = (*p == '\\') ? '/' : *p;
     }
     norm[nl] = 0;
-    if (nl == 0) return -1;
+    if (nl == 0 || *p != '\0') return -1;
+
+    /* Security P1-1: reject any ".." path segment BEFORE direct stat shortcut */
+    for (const char *s = norm; *s; ) {
+        const char *sl = strchr(s, '/');
+        size_t seg_len = sl ? (size_t)(sl - s) : strlen(s);
+        if (seg_len == 2 && s[0] == '.' && s[1] == '.') return -1;
+        if (!sl) break;
+        s = sl + 1;
+    }
 
     /* Try direct regular-file match first */
     if ((size_t)snprintf(out_path, out_cap, "%s/%s", dir, norm) < out_cap && is_reg_file(out_path)) {
@@ -159,6 +168,25 @@ static int is_valid_arc_name(const char *s, size_t n, int strict_win_chars) {
     int has_nonspace = 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
+        /* P0-8: Skip Shift-JIS / GBK trail bytes before checking forbidden ASCII chars */
+        if ((c >= 0x81 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFE)) {
+            if (i + 1 >= n) return 0;
+            unsigned char t = (unsigned char)s[i + 1];
+            if (t < 0x40 || t > 0xFE || t == 0x7F) return 0;
+            has_nonspace = 1;
+            i++;
+            continue;
+        }
+        if (c >= 0xA1 && c <= 0xDF) {
+            /* Either SJIS halfwidth katakana or GBK lead byte (trail byte may be 0x7C '|') */
+            if (i + 1 < n && (unsigned char)s[i + 1] == 0x7C) {
+                has_nonspace = 1;
+                i++;
+                continue;
+            }
+            has_nonspace = 1;
+            continue;
+        }
         if (c < 0x20 || c == 0x7F) return 0;
         if (strict_win_chars && (c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' || c == '*')) {
             return 0;
@@ -311,6 +339,183 @@ static int try_open_silky_varlen(Ai6Archive *arc, uint64_t file_len, int obf_mod
     return 0;
 }
 
+/* Variant 4: XOR-obfuscated 272-byte fixed-entry AI6WIN table
+ * xor_mode: 0 = auto key from b[259] (whole field XORed), 1 = const 0xFF (NUL-term),
+ *           2 = pos XOR (n - k + 1), 3 = pos XOR (n - k) */
+static int try_open_fixed_272_xor(Ai6Archive *arc, uint64_t file_len, int xor_mode,
+                                  int little_endian, int require_dot) {
+    if (fseeko(arc->fp, 0, SEEK_SET) != 0) return -1;
+    uint8_t b[272];
+    if (fread(b, 1, 4, arc->fp) != 4) return -1;
+    uint32_t count = le32(b);
+    if (count == 0 || count > 1000000u) return -1;
+    uint64_t hdr_end = 4ULL + (uint64_t)count * 272ULL;
+    if (hdr_end > file_len) return -1;
+
+    Ai6ArcEntry *entries = (Ai6ArcEntry *)calloc(count, sizeof(Ai6ArcEntry));
+    if (!entries) return -1;
+
+    uint32_t dot_count = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (fread(b, 1, 272, arc->fp) != 272) { free(entries); return -1; }
+        Ai6ArcEntry *e = &entries[i];
+        size_t n = 0;
+        if (xor_mode == 0) {
+            uint8_t key = b[259];
+            if (key == 0) { free(entries); return -1; }
+            while (n < 260 && b[n] != key) n++;
+            if (n == 0) { free(entries); return -1; }
+            for (size_t k = 0; k < n; k++) e->name[k] = (char)(uint8_t)(b[k] ^ key);
+        } else {
+            while (n < 260 && b[n] != 0) n++;
+            if (n == 0) { free(entries); return -1; }
+            if (xor_mode == 1) {
+                for (size_t k = 0; k < n; k++) e->name[k] = (char)(uint8_t)(b[k] ^ 0xFFu);
+            } else if (xor_mode == 2) {
+                for (size_t k = 0; k < n; k++) e->name[k] = (char)(uint8_t)(b[k] ^ (uint8_t)(n - k + 1));
+            } else {
+                for (size_t k = 0; k < n; k++) e->name[k] = (char)(uint8_t)(b[k] ^ (uint8_t)(n - k));
+            }
+        }
+        e->name[n] = 0;
+        if (!is_valid_arc_name(e->name, n, require_dot)) { free(entries); return -1; }
+        if (memchr(e->name, '.', n) != NULL) dot_count++;
+
+        e->packed = little_endian ? le32(b + 260) : be32(b + 260);
+        e->size   = little_endian ? le32(b + 264) : be32(b + 264);
+        e->offset = little_endian ? (uint64_t)le32(b + 268) : (uint64_t)be32(b + 268);
+        if (e->packed > 0) {
+            if (e->offset < hdr_end || e->offset > file_len || (uint64_t)e->packed > file_len - e->offset) {
+                free(entries);
+                return -1;
+            }
+        } else if (e->offset > file_len) {
+            free(entries);
+            return -1;
+        }
+    }
+    if (require_dot && dot_count * 2u < count) {
+        free(entries);
+        return -1;
+    }
+
+    arc->count = count;
+    arc->entries = entries;
+    return 0;
+}
+
+/* Variant 5: UTF-16LE Silky/AI6WIN variable-length index table
+ * (u32 le idx_size + [u8 byte_len (even), utf16le[byte_len], packed, size, offset]*)
+ * obf_mode: 0 = plain UTF-16LE, 1 = u16 sub (chars - k), 2 = u16 sub (chars - k + 1),
+ *           3 = byte sub (byte_len - j) */
+static int try_open_silky_varlen_utf16(Ai6Archive *arc, uint64_t file_len, int obf_mode,
+                                       int little_endian, int require_dot) {
+    if (fseeko(arc->fp, 0, SEEK_SET) != 0) return -1;
+    uint8_t hdr[4];
+    if (fread(hdr, 1, 4, arc->fp) != 4) return -1;
+    uint32_t idx_size = le32(hdr);
+    if (idx_size < 14u || idx_size > 32u * 1024u * 1024u) return -1;
+    uint64_t hdr_end = 4ULL + (uint64_t)idx_size;
+    if (hdr_end > file_len) return -1;
+
+    uint8_t *buf = (uint8_t *)malloc(idx_size);
+    if (!buf) return -1;
+    if (fread(buf, 1, idx_size, arc->fp) != idx_size) { free(buf); return -1; }
+
+    size_t pos = 0;
+    uint32_t count = 0;
+    while (pos < idx_size) {
+        uint8_t n = buf[pos++];
+        if (n < 2u || (n & 1u) != 0 || (size_t)n + 12u > idx_size - pos) { free(buf); return -1; }
+        pos += (size_t)n + 12u;
+        count++;
+        if (count > 1000000u) { free(buf); return -1; }
+    }
+    if (count == 0 || pos != idx_size) { free(buf); return -1; }
+
+    Ai6ArcEntry *entries = (Ai6ArcEntry *)calloc(count, sizeof(Ai6ArcEntry));
+    if (!entries) { free(buf); return -1; }
+
+    pos = 0;
+    uint32_t dot_count = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t n = buf[pos++];
+        const uint8_t *nb = buf + pos;
+        pos += n;
+        const uint8_t *mb = buf + pos;
+        pos += 12u;
+
+        Ai6ArcEntry *e = &entries[i];
+        size_t chars = (size_t)n / 2u;
+        size_t out_len = 0;
+        int has_nonspace = 0;
+        int has_dot = 0;
+        for (size_t k = 0; k < chars; k++) {
+            uint16_t ch;
+            if (obf_mode == 3) {
+                uint8_t lo = (uint8_t)(nb[k * 2u] - (uint8_t)(n - k * 2u));
+                uint8_t hi = (uint8_t)(nb[k * 2u + 1u] - (uint8_t)(n - (k * 2u + 1u)));
+                ch = (uint16_t)lo | ((uint16_t)hi << 8);
+            } else {
+                ch = le16(nb + k * 2u);
+                if (obf_mode == 1) ch = (uint16_t)(ch - (uint16_t)(chars - k));
+                else if (obf_mode == 2) ch = (uint16_t)(ch - (uint16_t)(chars - k + 1u));
+            }
+            if (ch == 0) break;
+            if (ch < 0x20u || ch == 0x7Fu || (ch >= 0xD800u && ch <= 0xDFFFu)) {
+                free(entries); free(buf); return -1;
+            }
+            if (require_dot && (ch == '<' || ch == '>' || ch == ':' || ch == '"' ||
+                                ch == '|' || ch == '?' || ch == '*')) {
+                free(entries); free(buf); return -1;
+            }
+            if (ch != ' ') has_nonspace = 1;
+            if (ch == '.') has_dot = 1;
+            if (ch < 0x80u) {
+                if (out_len + 1u >= sizeof(e->name)) { free(entries); free(buf); return -1; }
+                e->name[out_len++] = (char)ch;
+            } else if (ch < 0x800u) {
+                if (out_len + 2u >= sizeof(e->name)) { free(entries); free(buf); return -1; }
+                e->name[out_len++] = (char)(0xC0u | (ch >> 6));
+                e->name[out_len++] = (char)(0x80u | (ch & 0x3Fu));
+            } else {
+                if (out_len + 3u >= sizeof(e->name)) { free(entries); free(buf); return -1; }
+                e->name[out_len++] = (char)(0xE0u | (ch >> 12));
+                e->name[out_len++] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+                e->name[out_len++] = (char)(0x80u | (ch & 0x3Fu));
+            }
+        }
+        e->name[out_len] = 0;
+        if (out_len == 0 || !has_nonspace) { free(entries); free(buf); return -1; }
+        if (has_dot) dot_count++;
+
+        e->packed = little_endian ? le32(mb + 0) : be32(mb + 0);
+        e->size   = little_endian ? le32(mb + 4) : be32(mb + 4);
+        e->offset = little_endian ? (uint64_t)le32(mb + 8) : (uint64_t)be32(mb + 8);
+        if (e->packed > 0) {
+            if (e->offset < hdr_end || e->offset > file_len || (uint64_t)e->packed > file_len - e->offset) {
+                free(entries);
+                free(buf);
+                return -1;
+            }
+        } else if (e->offset > file_len) {
+            free(entries);
+            free(buf);
+            return -1;
+        }
+    }
+    if (require_dot && dot_count * 2u < count) {
+        free(entries);
+        free(buf);
+        return -1;
+    }
+
+    free(buf);
+    arc->count = count;
+    arc->entries = entries;
+    return 0;
+}
+
 int ai6_arc_open(Ai6Archive *arc, const char *path) {
     memset(arc, 0, sizeof(*arc));
     arc->encode_mode = -1;
@@ -337,7 +542,7 @@ int ai6_arc_open(Ai6Archive *arc, const char *path) {
 
     /* Probe primary standard 272-byte AI6WIN table first, then fallback variants.
      * Pass 1 requires extension dots & valid Windows filename chars to disambiguate
-     * AI6WIN (n-k+1) vs Silky (n-k) vs plain; Pass 2 relaxes the dot requirement. */
+     * AI6WIN (n-k+1) vs Silky (n-k) vs plain vs XOR vs UTF-16LE; Pass 2 relaxes dots. */
     for (int require_dot = 1; require_dot >= 0; require_dot--) {
         if (try_open_fixed_272(arc, file_len, 1, 0, require_dot) == 0) return 0;
         if (try_open_fixed_272(arc, file_len, 1, 1, require_dot) == 0) return 0;
@@ -345,12 +550,20 @@ int ai6_arc_open(Ai6Archive *arc, const char *path) {
         if (try_open_fixed_272(arc, file_len, 2, 1, require_dot) == 0) return 0;
         if (try_open_fixed_272(arc, file_len, 0, 0, require_dot) == 0) return 0;
         if (try_open_fixed_272(arc, file_len, 0, 1, require_dot) == 0) return 0;
+        for (int xm = 0; xm < 4; xm++) {
+            if (try_open_fixed_272_xor(arc, file_len, xm, 0, require_dot) == 0) return 0;
+            if (try_open_fixed_272_xor(arc, file_len, xm, 1, require_dot) == 0) return 0;
+        }
         if (try_open_silky_varlen(arc, file_len, 0, 0, require_dot) == 0) return 0;
         if (try_open_silky_varlen(arc, file_len, 1, 0, require_dot) == 0) return 0;
         if (try_open_silky_varlen(arc, file_len, 2, 0, require_dot) == 0) return 0;
         if (try_open_silky_varlen(arc, file_len, 0, 1, require_dot) == 0) return 0;
         if (try_open_silky_varlen(arc, file_len, 1, 1, require_dot) == 0) return 0;
         if (try_open_silky_varlen(arc, file_len, 2, 1, require_dot) == 0) return 0;
+        for (int um = 0; um < 4; um++) {
+            if (try_open_silky_varlen_utf16(arc, file_len, um, 0, require_dot) == 0) return 0;
+            if (try_open_silky_varlen_utf16(arc, file_len, um, 1, require_dot) == 0) return 0;
+        }
     }
 
 fail:
@@ -398,14 +611,9 @@ int ai6_arc_read_index(Ai6Archive *arc, uint32_t index, uint8_t **out_data, size
     size_t in_size = 0;
     if (ai6_arc_read_index_raw(arc, index, &in, &in_size) != 0) return -1;
 
-    /* Encode=0: always return raw stored bytes (matches AI6WIN.exe CArcFile::Read) */
-    if (arc->encode_mode == 0 || e->packed == 0 || e->size == 0) {
-        *out_data = in;
-        *out_size = in_size;
-        return 0;
-    }
-    /* Auto mode (layer/music/effect/voice): raw when packed == size */
-    if (arc->encode_mode < 0 && e->packed == e->size) {
+    /* P0-5: Encode=0 or uncompressed entry (packed == size): return raw stored bytes directly
+     * so uncompressed data.arc/mes.arc entries in Encode=1 archives are never corrupted by LZSS. */
+    if (arc->encode_mode == 0 || e->packed == 0 || e->size == 0 || e->packed == e->size) {
         *out_data = in;
         *out_size = in_size;
         return 0;
@@ -415,7 +623,7 @@ int ai6_arc_read_index(Ai6Archive *arc, uint32_t index, uint8_t **out_data, size
     if (!out) { free(in); return -1; }
     size_t written = 0;
     int rc = ai6_lzss_decompress_ex(in, in_size, out, (size_t)e->size, &written);
-    if (rc == 0 && (written == (size_t)e->size || (written > 0 && e->packed != e->size))) {
+    if (rc == 0 && written > 0) {
         out[written] = 0;
         free(in);
         *out_data = out;
@@ -423,13 +631,37 @@ int ai6_arc_read_index(Ai6Archive *arc, uint32_t index, uint8_t **out_data, size
         return 0;
     }
     free(out);
-    /* In Encode=1 mode with packed == size, fall back to raw if the entry was stored uncompressed */
-    if (e->packed == e->size) {
-        *out_data = in;
-        *out_size = in_size;
+    free(in);
+    return -1;
+}
+
+int ai6_arc_read_loose(const char *dir, const char *stem, const char *name,
+                       uint8_t **out_data, size_t *out_size) {
+    *out_data = NULL;
+    *out_size = 0;
+    if (!dir || !dir[0] || !name || !name[0]) return -1;
+    const char *bn = base_name(name);
+    char sub[640], found[768];
+    if (stem && stem[0]) {
+        if ((size_t)snprintf(sub, sizeof(sub), "%s/%s", dir, stem) < sizeof(sub)) {
+            if (ai6_find_file_ci(sub, name, found, sizeof(found)) == 0 &&
+                read_whole_file(found, out_data, out_size) == 0) {
+                return 0;
+            }
+            if (bn != name && ai6_find_file_ci(sub, bn, found, sizeof(found)) == 0 &&
+                read_whole_file(found, out_data, out_size) == 0) {
+                return 0;
+            }
+        }
+    }
+    if (ai6_find_file_ci(dir, name, found, sizeof(found)) == 0 &&
+        read_whole_file(found, out_data, out_size) == 0) {
         return 0;
     }
-    free(in);
+    if (bn != name && ai6_find_file_ci(dir, bn, found, sizeof(found)) == 0 &&
+        read_whole_file(found, out_data, out_size) == 0) {
+        return 0;
+    }
     return -1;
 }
 
@@ -440,33 +672,16 @@ int ai6_arc_read_name(Ai6Archive *arc, Ai6ZipOverlay *zip_overlay, const char *n
     if (!name || !name[0]) return -1;
     const char *bn = base_name(name);
 
-    /* 1. Check ZIP overlay (e.g. xermaoarchive.bin) first */
-    if (zip_overlay && zip_overlay->fp) {
-        if (ai6_zip_read_name(zip_overlay, bn, out_data, out_size) == 0) return 0;
+    /* 1. Check loose-file overrides FIRST (ahead of ZIP overlay and base archive) */
+    if (arc && arc->dir[0]) {
+        if (ai6_arc_read_loose(arc->dir, arc->stem, name, out_data, out_size) == 0) {
+            return 0;
+        }
     }
 
-    /* 2. Check loose-file overrides beside the archive (or inside game_dir/<stem>) */
-    if (arc && arc->dir[0]) {
-        char sub[640], found[768];
-        if (arc->stem[0]) {
-            snprintf(sub, sizeof(sub), "%s/%s", arc->dir, arc->stem);
-            if (ai6_find_file_ci(sub, name, found, sizeof(found)) == 0 &&
-                read_whole_file(found, out_data, out_size) == 0) {
-                return 0;
-            }
-            if (bn != name && ai6_find_file_ci(sub, bn, found, sizeof(found)) == 0 &&
-                read_whole_file(found, out_data, out_size) == 0) {
-                return 0;
-            }
-        }
-        if (ai6_find_file_ci(arc->dir, name, found, sizeof(found)) == 0 &&
-            read_whole_file(found, out_data, out_size) == 0) {
-            return 0;
-        }
-        if (bn != name && ai6_find_file_ci(arc->dir, bn, found, sizeof(found)) == 0 &&
-            read_whole_file(found, out_data, out_size) == 0) {
-            return 0;
-        }
+    /* 2. Check ZIP overlay (e.g. xermaoarchive.bin) second */
+    if (zip_overlay && zip_overlay->fp) {
+        if (ai6_zip_read_name(zip_overlay, bn, out_data, out_size) == 0) return 0;
     }
 
     /* 3. Fallback to archive entry */
@@ -627,5 +842,26 @@ int ai6_zip_read_name(Ai6ZipOverlay *zip, const char *name, uint8_t **out_data, 
     out[produced] = 0;
     *out_data = out;
     *out_size = produced;
+    return 0;
+}
+
+static int ends_with_ci(const char *s, const char *suffix) {
+    size_t sl = strlen(s), sufl = strlen(suffix);
+    if (sl < sufl) return 0;
+    return eq_ci(s + (sl - sufl), suffix);
+}
+
+int ai6_zip_has_game_assets(const Ai6ZipOverlay *zip) {
+    if (!zip || !zip->entries || zip->count == 0) return 0;
+    static const char *k_exts[] = {
+        ".mes", ".rmt", ".akb", ".area", ".ax",
+        ".g16", ".g24", ".g32", ".mov", ".3dm"
+    };
+    for (uint32_t i = 0; i < zip->count; i++) {
+        const char *en = zip->entries[i].name;
+        for (size_t k = 0; k < sizeof(k_exts) / sizeof(k_exts[0]); k++) {
+            if (ends_with_ci(en, k_exts[k])) return 1;
+        }
+    }
     return 0;
 }

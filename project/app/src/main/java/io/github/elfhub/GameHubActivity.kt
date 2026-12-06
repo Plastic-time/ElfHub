@@ -549,13 +549,21 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
         val effEngine = g.effectiveEngine(this)
         val effEncoding = g.effectiveEncoding(this)
         val title = g.entry.localizedTitle(this)
+        val ai5Id = if (effEngine == ElfEngine.AI5WIN) {
+            GameCatalog.detectAi5GameId(root)
+                ?: g.entry.ai5GameId
+                ?: GameCatalog.findById(g.entry.id)?.id
+                ?: ""
+        } else {
+            ""
+        }
         return Intent(this, ElfGameActivity::class.java).apply {
             putExtra(ElfGameActivity.EXTRA_GAME_ID, g.entry.id)
             putExtra(ElfGameActivity.EXTRA_GAME_DIR, root.absolutePath)
             putExtra(ElfGameActivity.EXTRA_SAVE_DIR, saveDir.absolutePath)
             putExtra(ElfGameActivity.EXTRA_ENGINE, effEngine.id)
             putExtra(ElfGameActivity.EXTRA_ENCODING, effEncoding)
-            putExtra(ElfGameActivity.EXTRA_AI5_GAME_ID, GameCatalog.detectAi5GameId(root) ?: g.entry.ai5GameId.orEmpty())
+            putExtra(ElfGameActivity.EXTRA_AI5_GAME_ID, ai5Id)
             putExtra(ElfGameActivity.EXTRA_GAME_TITLE, title)
         }
     }

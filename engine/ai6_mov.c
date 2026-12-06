@@ -108,6 +108,12 @@ void ai6_movie_init(Ai6MoviePlayer *mp) {
     mp->fps = 60000.0 / 1001.0;
 }
 
+void ai6_movie_set_reader(Ai6MoviePlayer *mp, Ai6MovieFileReader reader, void *ctx) {
+    if (!mp) return;
+    mp->reader = reader;
+    mp->reader_ctx = ctx;
+}
+
 void ai6_movie_stop(Ai6MoviePlayer *mp) {
     if (!mp) return;
     if (mp->plm) { plm_destroy(mp->plm); mp->plm = NULL; }
@@ -149,18 +155,9 @@ static int find_vsd_file(const char *game_dir, const char *vsd_name, char *out_p
     return -1;
 }
 
-static int open_vsd_file(Ai6MoviePlayer *mp, const char *game_dir, const char *vsd_name) {
-    if (mp->plm && strcasecmp(mp->loaded_vsd, vsd_name) == 0) {
-        return 0; /* already loaded */
-    }
-    if (mp->plm) { plm_destroy(mp->plm); mp->plm = NULL; }
-    free(mp->vsd_mpg);
-    mp->vsd_mpg = NULL;
-    mp->vsd_mpg_size = 0;
-    mp->loaded_vsd[0] = 0;
-
-    char path[768];
-    if (find_vsd_file(game_dir, vsd_name, path, sizeof(path)) != 0) return -1;
+static int read_vsd_from_file(const char *path, uint8_t **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
     FILE *fp = fopen(path, "rb");
     if (!fp) return -1;
     if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
@@ -169,10 +166,18 @@ static int open_vsd_file(Ai6MoviePlayer *mp, const char *game_dir, const char *v
     uint64_t flen = (uint64_t)flen_off;
 
     uint8_t hdr[8];
-    if (fread(hdr, 1, 8, fp) != 8 || memcmp(hdr, "VSD1", 4) != 0) { fclose(fp); return -1; }
-    uint32_t pre_len = le32(hdr + 4);
-    uint64_t data_off = 8ULL + (uint64_t)pre_len;
-    if (data_off >= flen) { fclose(fp); return -1; }
+    if (fread(hdr, 1, 8, fp) != 8) { fclose(fp); return -1; }
+    uint64_t data_off = 0;
+    if (memcmp(hdr, "VSD1", 4) == 0) {
+        uint32_t pre_len = le32(hdr + 4);
+        data_off = 8ULL + (uint64_t)pre_len;
+        if (data_off >= flen) { fclose(fp); return -1; }
+    } else if (hdr[0] == 0x00 && hdr[1] == 0x00 && hdr[2] == 0x01 && (hdr[3] == 0xBA || hdr[3] == 0xB3)) {
+        data_off = 0;
+    } else {
+        fclose(fp);
+        return -1;
+    }
 
     uint64_t mpg_u64 = flen - data_off;
     if (mpg_u64 == 0 || mpg_u64 > AI6_MOV_MAX_VSD_BYTES) { fclose(fp); return -1; }
@@ -185,6 +190,60 @@ static int open_vsd_file(Ai6MoviePlayer *mp, const char *game_dir, const char *v
         return -1;
     }
     fclose(fp);
+    *out_buf = buf;
+    *out_len = mpg_len;
+    return 0;
+}
+
+static int extract_mpeg_from_buffer(uint8_t *raw, size_t raw_size, uint8_t **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
+    if (!raw || raw_size < 16 || raw_size > AI6_MOV_MAX_VSD_BYTES) {
+        free(raw);
+        return -1;
+    }
+    if (memcmp(raw, "VSD1", 4) == 0) {
+        uint32_t pre_len = le32(raw + 4);
+        uint64_t data_off = 8ULL + (uint64_t)pre_len;
+        if (data_off >= (uint64_t)raw_size) { free(raw); return -1; }
+        size_t mpg_len = raw_size - (size_t)data_off;
+        memmove(raw, raw + (size_t)data_off, mpg_len);
+        *out_buf = raw;
+        *out_len = mpg_len;
+        return 0;
+    }
+    if (raw[0] == 0x00 && raw[1] == 0x00 && raw[2] == 0x01 && (raw[3] == 0xBA || raw[3] == 0xB3)) {
+        *out_buf = raw;
+        *out_len = raw_size;
+        return 0;
+    }
+    free(raw);
+    return -1;
+}
+
+static int open_vsd_file(Ai6MoviePlayer *mp, const char *game_dir, const char *vsd_name) {
+    if (mp->plm && strcasecmp(mp->loaded_vsd, vsd_name) == 0) {
+        return 0; /* already loaded */
+    }
+    if (mp->plm) { plm_destroy(mp->plm); mp->plm = NULL; }
+    free(mp->vsd_mpg);
+    mp->vsd_mpg = NULL;
+    mp->vsd_mpg_size = 0;
+    mp->loaded_vsd[0] = 0;
+
+    uint8_t *buf = NULL;
+    size_t mpg_len = 0;
+    char path[768];
+    if (find_vsd_file(game_dir, vsd_name, path, sizeof(path)) == 0) {
+        if (read_vsd_from_file(path, &buf, &mpg_len) != 0) return -1;
+    } else if (mp->reader) {
+        uint8_t *raw = NULL;
+        size_t raw_sz = 0;
+        if (mp->reader(mp->reader_ctx, vsd_name, &raw, &raw_sz) != 0) return -1;
+        if (extract_mpeg_from_buffer(raw, raw_sz, &buf, &mpg_len) != 0) return -1;
+    } else {
+        return -1;
+    }
 
     plm_t *plm = plm_create_with_memory(buf, mpg_len, 0);
     if (!plm) { free(buf); return -1; }

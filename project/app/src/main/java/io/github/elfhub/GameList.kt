@@ -3,6 +3,7 @@ package io.github.elfhub
 import android.content.Context
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.Locale
 
 data class InstalledGame(
@@ -37,13 +38,52 @@ object GameList {
 
     private val NON_ROOT_SUBDIRS = setOf(
         "save", "savedata", "directx", "redist", "__macosx",
-        "movie", "bgm", "se", "voice", ".elfhub_backup", ".git"
+        "movie", "bgm", "se", "voice", ".elfhub_backup", ".git",
+        "patch", "crack", "nodvd", "omake", "bonus", "extras", "manual"
     )
 
-    fun findElfGameRoot(dir: File, maxDepth: Int = 3): Pair<File, ElfEngine>? {
-        if (!dir.isDirectory) return null
-        GameCatalog.detectEngine(dir)?.let { return dir to it }
-        if (maxDepth <= 0) return null
+    private val GAME_ASSET_EXTENSIONS = setOf(
+        "arc", "dat", "mes", "awd", "awf", "bin", "vsd", "gpx", "gp8", "gcc", "g24", "akb"
+    )
+
+    private data class RootCandidate(
+        val root: File,
+        val engine: ElfEngine,
+        val hasGameAssets: Boolean,
+        val assetBytes: Long,
+        val assetCount: Int,
+        val hasExplicit: Boolean
+    )
+
+    private fun scoreRootCandidate(root: File, engine: ElfEngine): RootCandidate {
+        val files = root.listFiles()?.filter { it.isFile }.orEmpty()
+        var assetBytes = 0L
+        var assetCount = 0
+        for (f in files) {
+            val ext = f.name.lowercase(Locale.ROOT).substringAfterLast('.', "")
+            if (ext in GAME_ASSET_EXTENSIONS) {
+                assetCount++
+                assetBytes += f.length().coerceAtLeast(0L)
+            }
+        }
+        return RootCandidate(
+            root = root,
+            engine = engine,
+            hasGameAssets = assetCount > 0,
+            assetBytes = assetBytes,
+            assetCount = assetCount,
+            hasExplicit = GameCatalog.hasExplicitEngineFiles(root, engine)
+        )
+    }
+
+    private fun collectElfGameRoots(dir: File, maxDepth: Int, out: MutableList<RootCandidate>) {
+        if (!dir.isDirectory) return
+        val detected = GameCatalog.detectEngine(dir)
+        if (detected != null) {
+            out += scoreRootCandidate(dir, detected)
+            return
+        }
+        if (maxDepth <= 0) return
         val children = dir.listFiles()
             ?.filter { child ->
                 child.isDirectory &&
@@ -51,11 +91,41 @@ object GameList {
                     child.name.lowercase(Locale.ROOT) !in NON_ROOT_SUBDIRS
             }
             ?.sortedBy { it.name }
-            ?: return null
+            ?: return
         for (child in children) {
-            findElfGameRoot(child, maxDepth - 1)?.let { return it }
+            collectElfGameRoots(child, maxDepth - 1, out)
         }
-        return null
+    }
+
+    fun findElfGameRoot(dir: File, maxDepth: Int = 3): Pair<File, ElfEngine>? {
+        if (!dir.isDirectory) return null
+        GameCatalog.detectEngine(dir)?.let { return dir to it }
+        if (maxDepth <= 0) return null
+        val candidates = ArrayList<RootCandidate>()
+        collectElfGameRoots(dir, maxDepth, candidates)
+        val best = candidates.minWithOrNull(
+            compareByDescending<RootCandidate> { it.hasGameAssets }
+                .thenByDescending { it.assetBytes }
+                .thenByDescending { it.hasExplicit }
+                .thenByDescending { it.assetCount }
+                .thenBy { it.root.path }
+        ) ?: return null
+        return best.root to best.engine
+    }
+
+    private fun buildCustomGameId(folderName: String): String {
+        val slug = folderName.lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+            .take(24)
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(folderName.toByteArray(Charsets.UTF_8))
+        val hash8 = buildString(8) {
+            for (i in 0 until 4) {
+                append(String.format(Locale.ROOT, "%02x", digest[i]))
+            }
+        }
+        return if (slug.isNotEmpty()) "custom_${slug}_$hash8" else "custom_$hash8"
     }
 
     fun scanAll(
@@ -80,7 +150,7 @@ object GameList {
                 if (catalogMatch != null) {
                     detectedById.putIfAbsent(catalogMatch.id, root to detectedEngine)
                 } else {
-                    val customId = "custom_" + folder.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_]"), "_")
+                    val customId = buildCustomGameId(folder.name)
                     if (seenCustomIds.add(customId)) {
                         val customEntry = ElfCatalogEntry(
                             id = customId,

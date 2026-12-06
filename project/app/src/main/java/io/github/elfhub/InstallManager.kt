@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.StatFs
 import android.os.SystemClock
 import android.provider.DocumentsContract
+import android.util.Log
 import android.view.View
 import android.widget.Button
 import android.widget.ProgressBar
@@ -50,6 +51,7 @@ object InstallManager {
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<(InstallState) -> Unit>()
+    private val installLock = AtomicBoolean(false)
 
     @Volatile
     var state: InstallState = InstallState.Idle
@@ -75,7 +77,7 @@ object InstallManager {
         listeners.remove(listener)
     }
 
-    fun isInstalling(): Boolean = state is InstallState.Installing
+    fun isInstalling(): Boolean = installLock.get() || state is InstallState.Installing
 
     fun isInstallingForGame(gameId: String): Boolean {
         val st = state as? InstallState.Installing ?: return false
@@ -114,10 +116,11 @@ object InstallManager {
     }
 
     fun startOnlineInstall(context: Context, gameId: String) {
-        if (state is InstallState.Installing) return
+        if (!installLock.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
         val lctx = AppSettings.wrapThemeContext(appCtx)
         if (ElfRuntimeUtils.isGameProcessRunning(appCtx) && AppSettings.getRunningGameId(appCtx) == gameId) {
+            installLock.set(false)
             mainHandler.post {
                 Toast.makeText(
                     lctx,
@@ -223,14 +226,34 @@ object InstallManager {
                 activeCancelled = null
                 InstallForegroundService.pauseCallback = null
                 InstallForegroundService.cancelCallback = null
+                installLock.set(false)
             }
         }
     }
 
     fun startLocalArchiveImport(context: Context, uri: Uri, targetGameId: String?) {
-        if (state is InstallState.Installing) return
+        if (!installLock.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
         val lctx = AppSettings.wrapThemeContext(appCtx)
+        if (!targetGameId.isNullOrBlank() &&
+            ElfRuntimeUtils.isGameProcessRunning(appCtx) &&
+            AppSettings.getRunningGameId(appCtx) == targetGameId
+        ) {
+            installLock.set(false)
+            mainHandler.post {
+                Toast.makeText(
+                    lctx,
+                    GamepadBridge.tr(
+                        lctx,
+                        "该游戏正在后台运行，请先退出游戏后再重新导入",
+                        "このゲームは実行中です。再インポート前にゲームを終了してください",
+                        "This game is currently running. Please exit the game before re-importing."
+                    ),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
         val title = if (!targetGameId.isNullOrBlank()) {
             val entry = ElfRuntimeUtils.entryFor(lctx, targetGameId)
             "${lctx.getString(R.string.notif_title_local_game)} · ${entry.localizedTitle(lctx)}"
@@ -342,21 +365,27 @@ object InstallManager {
                 }
                 if (cancelled.get()) throw InstallCancelledException()
 
-                // If archive contained a nested ISO/MDF/BIN disc image without direct game files, extract it automatically
+                // If archive contained nested ISO/MDF/BIN disc image(s) without direct game files, extract all sequentially
                 var found = GameList.findElfGameRoot(staging, 3)
                 if (found == null) {
-                    val nestedDisc = staging.walkTopDown().maxDepth(3).firstOrNull { f ->
-                        f.isFile && Iso9660Extractor.isDiscImageName(f.name) && Iso9660Extractor.isIsoOrMdfFile(f)
-                    }
-                    if (nestedDisc != null) {
+                    val nestedDiscs = staging.walkTopDown().maxDepth(3)
+                        .filter { f ->
+                            f.isFile && Iso9660Extractor.isDiscImageName(f.name) && Iso9660Extractor.isIsoOrMdfFile(f)
+                        }
+                        .sortedBy { it.name.lowercase(Locale.ROOT) }
+                        .toList()
+                    if (nestedDiscs.isNotEmpty()) {
                         val discOut = File(staging, "_disc_extracted").apply { mkdirs() }
-                        Iso9660Extractor.extractFileToDirectory(
-                            isoFile = nestedDisc,
-                            outDir = discOut,
-                            checkCancelled = { if (cancelled.get()) throw InstallCancelledException() },
-                            onProgress = emitExtractProgress
-                        )
-                        nestedDisc.delete()
+                        for (nestedDisc in nestedDiscs) {
+                            if (cancelled.get()) throw InstallCancelledException()
+                            Iso9660Extractor.extractFileToDirectory(
+                                isoFile = nestedDisc,
+                                outDir = discOut,
+                                checkCancelled = { if (cancelled.get()) throw InstallCancelledException() },
+                                onProgress = emitExtractProgress
+                            )
+                            nestedDisc.delete()
+                        }
                         found = GameList.findElfGameRoot(discOut, 3)
                     }
                 }
@@ -413,6 +442,7 @@ object InstallManager {
                 }
                 activeCancelled = null
                 InstallForegroundService.cancelCallback = null
+                installLock.set(false)
             }
         }
     }
@@ -445,30 +475,15 @@ object InstallManager {
         return low in SKIP_FILE_NAMES || low.endsWith(".tmp")
     }
 
-    private fun looksLikeElfGameFileSet(fileNames: Collection<String>): Boolean {
-        val low = fileNames.map { it.lowercase(Locale.ROOT) }.toSet()
-        if ("ai6win.exe" in low || "ai6win_cn.exe" in low || "ai6win_chs.exe" in low ||
-            "ai5win.exe" in low || "ai5eng.exe" in low || "syuusaku.exe" in low || "shuusaku.exe" in low ||
-            "ai6win.ini" in low || "ai6win_cn.ini" in low || "ai6win_chs.ini" in low ||
-            "ai5win.ini" in low || "ai5eng.ini" in low || "syuusaku.ini" in low ||
-            "shuusaku.ini" in low || "aiwin.ini" in low ||
-            "xermaoarchive.bin" in low ||
-            "mes.arc" in low || "data.arc" in low || "layer.arc" in low ||
-            "bg.arc" in low || "bgm.arc" in low || "pic.arc" in low ||
-            "event.arc" in low || "every.arc" in low ||
-            "voicemen.arc" in low || "voicegirls.arc" in low ||
-            "mes.dat" in low || "pic.dat" in low || "seq.dat" in low ||
-            "bgm.awd" in low || "voice.awd" in low || "sysse.awd" in low ||
-            "start.mes" in low || "main.mes" in low
-        ) {
-            return true
-        }
-        if ("music.arc" in low && "effect.arc" in low) return true
-        return low.any {
-            it.startsWith("ai6win") || it.startsWith("ai5win") || it.startsWith("ai5eng") ||
-                it.endsWith(".gpx") || it.endsWith(".gp8") || it.endsWith(".gcc") ||
-                it.endsWith(".awd") || it.endsWith(".awf")
-        }
+    private fun looksLikeElfGameFileSet(fileNames: Collection<String>): Boolean =
+        GameCatalog.looksLikeElfFileNames(fileNames)
+
+    private fun isCompatibleTargetId(matchedId: String, targetId: String): Boolean {
+        val a = matchedId.trim().lowercase(Locale.ROOT)
+        val b = targetId.trim().lowercase(Locale.ROOT)
+        if (a == b) return true
+        return (a == "words_worth" && b == "words_worth_classic") ||
+            (a == "words_worth_classic" && b == "words_worth")
     }
 
     private fun resolveImportTarget(
@@ -490,14 +505,15 @@ object InstallManager {
         }
         if (!targetGameId.isNullOrBlank()) {
             if (ElfRuntimeUtils.isBuiltInGameId(targetGameId)) {
-                val hintMatchesTarget = hints.any { h ->
-                    val c = GameCatalog.matchHintName(h, detectedEngine)
-                    c != null && (c.id == targetGameId || GameCatalog.isSameFranchise(c.id, targetGameId))
+                val hintMatchedIds = hints.mapNotNull { GameCatalog.matchHintName(it, detectedEngine)?.id }
+                val exactHintMatches = hintMatchedIds.any { isCompatibleTargetId(it, targetGameId) }
+                val dirMatches = matched == null || isCompatibleTargetId(matched.id, targetGameId)
+                val binikuGaidenOverride = targetGameId.equals("biniku_gaiden", ignoreCase = true) &&
+                    matched?.id == "biniku" && exactHintMatches
+                if (!dirMatches && !binikuGaidenOverride) {
+                    throw IOException(lctx.getString(R.string.import_wrong_game))
                 }
-                val dirMatchesTargetOrFranchise = matched == null ||
-                    matched.id == targetGameId ||
-                    GameCatalog.isSameFranchise(matched.id, targetGameId)
-                if (!hintMatchesTarget && !dirMatchesTargetOrFranchise) {
+                if (matched == null && hintMatchedIds.isNotEmpty() && !exactHintMatches) {
                     throw IOException(lctx.getString(R.string.import_wrong_game))
                 }
             }
@@ -637,9 +653,28 @@ object InstallManager {
     }
 
     fun startLocalFolderImport(context: Context, treeUri: Uri, targetGameId: String?) {
-        if (state is InstallState.Installing) return
+        if (!installLock.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
         val lctx = AppSettings.wrapThemeContext(appCtx)
+        if (!targetGameId.isNullOrBlank() &&
+            ElfRuntimeUtils.isGameProcessRunning(appCtx) &&
+            AppSettings.getRunningGameId(appCtx) == targetGameId
+        ) {
+            installLock.set(false)
+            mainHandler.post {
+                Toast.makeText(
+                    lctx,
+                    GamepadBridge.tr(
+                        lctx,
+                        "该游戏正在后台运行，请先退出游戏后再重新导入",
+                        "このゲームは実行中です。再インポート前にゲームを終了してください",
+                        "This game is currently running. Please exit the game before re-importing."
+                    ),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
         val sessionTitle = if (!targetGameId.isNullOrBlank()) {
             val entry = ElfRuntimeUtils.entryFor(lctx, targetGameId)
             "${lctx.getString(R.string.notif_title_local_game)} · ${entry.localizedTitle(lctx)}"
@@ -804,7 +839,10 @@ object InstallManager {
                         }
                     }
                     if (item.size > 0L && fileCopied != item.size) {
-                        throw IOException("Incomplete copy for ${item.displayName} ($fileCopied / ${item.size} bytes)")
+                        Log.w(
+                            "InstallManager",
+                            "SAF COLUMN_SIZE mismatch for ${item.displayName}: copied=$fileCopied reported=${item.size} (clean EOF)"
+                        )
                     }
                 }
 
@@ -858,6 +896,7 @@ object InstallManager {
                 activeCancelled = null
                 InstallForegroundService.pauseCallback = null
                 InstallForegroundService.cancelCallback = null
+                installLock.set(false)
             }
         }
     }

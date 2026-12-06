@@ -158,6 +158,22 @@ static uint8_t *get_pixel_p(SDL_Surface *s, int x, int y)
 	return &((uint8_t*)s->pixels)[pixel_off(s, x, y)];
 }
 
+static inline void lock_surface_pair(SDL_Surface *a, SDL_Surface *b)
+{
+	if (a && SDL_MUSTLOCK(a))
+		SDL_CALL(SDL_LockSurface, a);
+	if (b && b != a && SDL_MUSTLOCK(b))
+		SDL_CALL(SDL_LockSurface, b);
+}
+
+static inline void unlock_surface_pair(SDL_Surface *a, SDL_Surface *b)
+{
+	if (b && b != a && SDL_MUSTLOCK(b))
+		SDL_UnlockSurface(b);
+	if (a && SDL_MUSTLOCK(a))
+		SDL_UnlockSurface(a);
+}
+
 void gfx_fade_down(int x, int y, int w, int h, unsigned dst_i, int src_i)
 {
 	GFX_LOG("gfx_fade_down %d -> %u{%d,%d} @ (%d,%d)", src_i, dst_i, x, y, w, h);
@@ -167,14 +183,15 @@ void gfx_fade_down(int x, int y, int w, int h, unsigned dst_i, int src_i)
 	SDL_Surface *s = gfx_get_surface(dst_i);
 	SDL_Surface *src_s = src_i < 0 ? NULL : gfx_get_surface(src_i);
 	SDL_Rect r = { x, y, w, h };
-	if (!gfx_fill_clip(s, &r)) {
+	if (!gfx_fill_clip(s, &r) || (src_s && !gfx_fill_clip(src_s, &r))) {
 		WARNING("Invalid fade");
 		return;
 	}
 
 	uint32_t frame_timer = vm_timer_create();
-	uint8_t *base = s->pixels + r.y * s->pitch + r.x;
 	for (int i = 0; i < FADE_SIZE + r.h + FADE_PATTERN_SIZE * 2; i += FADE_PATTERN_SIZE * 2) {
+		lock_surface_pair(s, src_s);
+		uint8_t *base = (uint8_t*)s->pixels + r.y * s->pitch + r.x;
 		int row = 0;
 		int fade_start = FADE_SIZE - i;
 
@@ -204,6 +221,7 @@ void gfx_fade_down(int x, int y, int w, int h, unsigned dst_i, int src_i)
 				}
 			}
 		}
+		unlock_surface_pair(s, src_s);
 
 		// update
 		transition_update(&frame_timer, dst_i, 10);
@@ -219,14 +237,15 @@ void gfx_fade_right(int x, int y, int w, int h, unsigned dst_i, int src_i)
 	SDL_Surface *s = gfx_get_surface(dst_i);
 	SDL_Surface *src_s = src_i < 0 ? NULL : gfx_get_surface(src_i);
 	SDL_Rect r = { x, y, w, h };
-	if (!gfx_fill_clip(s, &r)) {
+	if (!gfx_fill_clip(s, &r) || (src_s && !gfx_fill_clip(src_s, &r))) {
 		WARNING("Invalid fade");
 		return;
 	}
 
 	uint32_t frame_timer = vm_timer_create();
-	uint8_t *base = s->pixels + r.y * s->pitch + r.x;
 	for (int i = 0; i < FADE_SIZE + r.w + FADE_PATTERN_SIZE * 2; i += FADE_PATTERN_SIZE * 2) {
+		lock_surface_pair(s, src_s);
+		uint8_t *base = (uint8_t*)s->pixels + r.y * s->pitch + r.x;
 		for (int row = 0; row < r.h; row++) {
 			int col = 0;
 			uint8_t *dst = base + row * s->pitch;
@@ -260,6 +279,7 @@ void gfx_fade_right(int x, int y, int w, int h, unsigned dst_i, int src_i)
 				}
 			}
 		}
+		unlock_surface_pair(s, src_s);
 
 		// update
 		transition_update(&frame_timer, dst_i, 10);
@@ -279,22 +299,24 @@ void gfx_pixelate(int x, int y, int w, int h, unsigned dst_i, unsigned mag)
 		return;
 	}
 
-	unsigned band_size = min(w, 2 << mag);
+	unsigned band_size = (mag >= 30) ? (unsigned)r.w : min((unsigned)r.w, 2u << mag);
 	if (band_size < 2) {
 		WARNING("Invalid magnitude");
 		return;
 	}
 
-	uint8_t *base = s->pixels + r.y * s->pitch + r.x;
+	lock_surface_pair(s, NULL);
+	uint8_t *base = (uint8_t*)s->pixels + r.y * s->pitch + r.x;
 	for (int row = 0; row < r.h; row++) {
 		uint8_t *p = base + row * s->pitch;
 		for (int col = 0; col < r.w; col += band_size, p += band_size) {
 			// FIXME: this sampling method doesn't give the same result as the
 			//        original implementation.
-			uint8_t c = p[min(band_size/2, (r.w - 1) - col)];
-			memset(p, c, min(band_size, r.w - col));
+			uint8_t c = p[min(band_size/2, (unsigned)((r.w - 1) - col))];
+			memset(p, c, min(band_size, (unsigned)(r.w - col)));
 		}
 	}
+	unlock_surface_pair(s, NULL);
 	gfx_whole_surface_dirty(dst_i);
 }
 
@@ -323,15 +345,19 @@ void gfx_blink_fade(int x, int y, int w, int h, unsigned dst_i)
 	}
 
 	vm_timer_t timer = vm_timer_create();
-	uint8_t *base = s->pixels + r.y * s->pitch + r.x;
+	lock_surface_pair(s, NULL);
+	uint8_t *base = (uint8_t*)s->pixels + r.y * s->pitch + r.x;
 	for (int row = 0; row < r.h; row++) {
 		uint8_t *dst = base + row * s->pitch;
 		memset(dst, 7, r.w);
 	}
+	unlock_surface_pair(s, NULL);
 	transition_update(&timer, dst_i, 4);
 
 	unsigned logical_h = ((unsigned)r.h + 3u) & ~3u;
 	for (int row = 0; row < logical_h / 2; row += 4) {
+		lock_surface_pair(s, NULL);
+		base = (uint8_t*)s->pixels + r.y * s->pitch + r.x;
 		unsigned row_top = row;
 		unsigned row_bot = (logical_h - row) - 4;
 		uint8_t *top = base + row_top * s->pitch;
@@ -342,6 +368,7 @@ void gfx_blink_fade(int x, int y, int w, int h, unsigned dst_i)
 			if (row_bot + (unsigned)i < (unsigned)r.h)
 				memset(bot + i * s->pitch, 0, r.w);
 		}
+		unlock_surface_pair(s, NULL);
 		transition_update(&timer, dst_i, 4);
 	}
 }
@@ -361,16 +388,21 @@ void gfx_fade_progressive(int x, int y, int w, int h, unsigned dst_i)
 
 	vm_timer_t timer = vm_timer_create();
 	unsigned logical_h = ((unsigned)r.h + 3u) & ~3u;
-	uint8_t *base = s->pixels + r.y * s->pitch + r.x;
 	for (int row = 0; row <= logical_h; row += 4) {
+		lock_surface_pair(s, NULL);
+		uint8_t *base = (uint8_t*)s->pixels + r.y * s->pitch + r.x;
 		fade_row(base, row, r.w, r.h, s->pitch);
 		fade_row(base, (logical_h - row) + 2, r.w, r.h, s->pitch);
+		unlock_surface_pair(s, NULL);
 		transition_update(&timer, dst_i, 4);
 	}
 
 	for (int row = 0; row <= logical_h; row += 4) {
+		lock_surface_pair(s, NULL);
+		uint8_t *base = (uint8_t*)s->pixels + r.y * s->pitch + r.x;
 		fade_row(base, row + 1, r.w, r.h, s->pitch);
 		fade_row(base, (logical_h - row) + 3, r.w, r.h, s->pitch);
+		unlock_surface_pair(s, NULL);
 		transition_update(&timer, dst_i, 4);
 	}
 }
@@ -404,21 +436,27 @@ void gfx_copy_progressive(int src_x, int src_y, int w, int h, unsigned src_i, in
 	vm_timer_t timer = vm_timer_create();
 	unsigned bytes_pp = src->format->BytesPerPixel;
 	unsigned logical_h = ((unsigned)src_r.h + 3u) & ~3u;
-	uint8_t *src_base = src->pixels + src_r.y * src->pitch + src_r.x * bytes_pp;
-	uint8_t *dst_base = dst->pixels + dst_p.y * dst->pitch + dst_p.x * bytes_pp;
 	for (int row = 0; row <= logical_h; row += 4) {
+		lock_surface_pair(src, dst);
+		uint8_t *src_base = (uint8_t*)src->pixels + src_r.y * src->pitch + src_r.x * bytes_pp;
+		uint8_t *dst_base = (uint8_t*)dst->pixels + dst_p.y * dst->pitch + dst_p.x * bytes_pp;
 		unsigned row_top = row;
 		unsigned row_bot = (logical_h - row) + 2;
 		copy_row(src_base, dst_base, row_top, src_r.w, src_r.h, src->pitch, dst->pitch, bytes_pp);
 		copy_row(src_base, dst_base, row_bot, src_r.w, src_r.h, src->pitch, dst->pitch, bytes_pp);
+		unlock_surface_pair(src, dst);
 		transition_update(&timer, dst_i, 4);
 	}
 
 	for (int row = 0; row <= logical_h; row += 4) {
+		lock_surface_pair(src, dst);
+		uint8_t *src_base = (uint8_t*)src->pixels + src_r.y * src->pitch + src_r.x * bytes_pp;
+		uint8_t *dst_base = (uint8_t*)dst->pixels + dst_p.y * dst->pitch + dst_p.x * bytes_pp;
 		unsigned row_top = row + 1;
 		unsigned row_bot = (logical_h - row) + 3;
 		copy_row(src_base, dst_base, row_top, src_r.w, src_r.h, src->pitch, dst->pitch, bytes_pp);
 		copy_row(src_base, dst_base, row_bot, src_r.w, src_r.h, src->pitch, dst->pitch, bytes_pp);
+		unlock_surface_pair(src, dst);
 		transition_update(&timer, dst_i, 4);
 	}
 }
@@ -446,10 +484,11 @@ void gfx_pixel_crossfade(int src_x, int src_y, int w, int h, unsigned src_i, int
 
 	vm_timer_t timer = vm_timer_create();
 	unsigned bytes_pp = src->format->BytesPerPixel;
-	uint8_t *src_base = src->pixels + src_r.y * src->pitch + src_r.x * bytes_pp;
-	uint8_t *dst_base = dst->pixels + dst_p.y * dst->pitch + dst_p.x * bytes_pp;
 	for (unsigned off_i = 0; off_i < ARRAY_SIZE(offsets); off_i++) {
 		const SDL_Point *off = &offsets[off_i];
+		lock_surface_pair(src, dst);
+		uint8_t *src_base = (uint8_t*)src->pixels + src_r.y * src->pitch + src_r.x * bytes_pp;
+		uint8_t *dst_base = (uint8_t*)dst->pixels + dst_p.y * dst->pitch + dst_p.x * bytes_pp;
 		for (int chunk_y = 0; chunk_y < src_r.h; chunk_y += 4) {
 			unsigned row = chunk_y + off->y;
 			if (row >= src_r.h)
@@ -463,6 +502,7 @@ void gfx_pixel_crossfade(int src_x, int src_y, int w, int h, unsigned src_i, int
 				memcpy(dst_p, src_p, bytes_pp);
 			}
 		}
+		unlock_surface_pair(src, dst);
 		if (update && !update((float)off_i/ARRAY_SIZE(offsets), data)) {
 			gfx_copy(src_x, src_y, w, h, src_i, dst_x, dst_y, dst_i);
 			break;
@@ -498,10 +538,11 @@ void gfx_pixel_crossfade_masked_indexed(int src_x, int src_y, int w, int h, unsi
 	}
 
 	vm_timer_t timer = vm_timer_create();
-	uint8_t *src_base = src->pixels + src_r.y * src->pitch + src_r.x;
-	uint8_t *dst_base = dst->pixels + dst_p.y * dst->pitch + dst_p.x;
 	for (unsigned off_i = 0; off_i < ARRAY_SIZE(offsets); off_i++) {
 		const SDL_Point *off = &offsets[off_i];
+		lock_surface_pair(src, dst);
+		uint8_t *src_base = (uint8_t*)src->pixels + src_r.y * src->pitch + src_r.x;
+		uint8_t *dst_base = (uint8_t*)dst->pixels + dst_p.y * dst->pitch + dst_p.x;
 		for (int chunk_y = 0; chunk_y < src_r.h; chunk_y += 4) {
 			unsigned row = chunk_y + off->y;
 			if (row >= src_r.h)
@@ -516,6 +557,7 @@ void gfx_pixel_crossfade_masked_indexed(int src_x, int src_y, int w, int h, unsi
 					*dst_p = *src_p;
 			}
 		}
+		unlock_surface_pair(src, dst);
 		transition_update(&timer, dst_i, 30);
 	}
 }
@@ -545,8 +587,6 @@ void gfx_pixel_crossfade_masked_indexed_8x8(int src_x, int src_y, int w, int h, 
 	}
 
 	vm_timer_t timer = vm_timer_create();
-	uint8_t *src_base = src->pixels + src_r.y * src->pitch + src_r.x;
-	uint8_t *dst_base = dst->pixels + dst_p.y * dst->pitch + dst_p.x;
 	for (unsigned off_i = 0; off_i < ARRAY_SIZE(offsets); off_i++) {
 		for (int i = 0; i < 4; i++) {
 			SDL_Point off = offsets[off_i];
@@ -558,6 +598,9 @@ void gfx_pixel_crossfade_masked_indexed_8x8(int src_x, int src_y, int w, int h, 
 			} else if (i == 3) {
 				off.y += 4;
 			}
+			lock_surface_pair(src, dst);
+			uint8_t *src_base = (uint8_t*)src->pixels + src_r.y * src->pitch + src_r.x;
+			uint8_t *dst_base = (uint8_t*)dst->pixels + dst_p.y * dst->pitch + dst_p.x;
 			for (int chunk_y = 0; chunk_y < src_r.h; chunk_y += 8) {
 				unsigned row = chunk_y + off.y;
 				if (row >= src_r.h)
@@ -572,6 +615,7 @@ void gfx_pixel_crossfade_masked_indexed_8x8(int src_x, int src_y, int w, int h, 
 						*dst_p = *src_p;
 				}
 			}
+			unlock_surface_pair(src, dst);
 			transition_update(&timer, dst_i, frame_ms);
 		}
 	}
@@ -605,10 +649,11 @@ void gfx_pixel_crossfade_masked(int src_x, int src_y, int w, int h, unsigned src
 
 	vm_timer_t timer = vm_timer_create();
 	unsigned bytes_pp = src->format->BytesPerPixel;
-	uint8_t *src_base = src->pixels + src_r.y * src->pitch + src_r.x * bytes_pp;
-	uint8_t *dst_base = dst->pixels + dst_p.y * dst->pitch + dst_p.x * bytes_pp;
 	for (unsigned off_i = 0; off_i < ARRAY_SIZE(offsets); off_i++) {
 		const SDL_Point *off = &offsets[off_i];
+		lock_surface_pair(src, dst);
+		uint8_t *src_base = (uint8_t*)src->pixels + src_r.y * src->pitch + src_r.x * bytes_pp;
+		uint8_t *dst_base = (uint8_t*)dst->pixels + dst_p.y * dst->pitch + dst_p.x * bytes_pp;
 		for (int chunk_y = 0; chunk_y < src_r.h; chunk_y += 4) {
 			unsigned row = chunk_y + off->y;
 			if (row >= src_r.h)
@@ -623,6 +668,7 @@ void gfx_pixel_crossfade_masked(int src_x, int src_y, int w, int h, unsigned src
 					memcpy(dst_p, src_p, bytes_pp);
 			}
 		}
+		unlock_surface_pair(src, dst);
 		transition_update(&timer, dst_i, 30);
 	}
 }

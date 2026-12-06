@@ -65,6 +65,16 @@ struct anim_stream {
 static struct anim_stream streams[ANIM_MAX_STREAMS] = {0};
 
 void(*anim_load_palette)(uint8_t*) = NULL;
+unsigned anim_frame_t = 16;
+static uint32_t anim_prev_frame_t = 0;
+
+void anim_reset(void)
+{
+	memset(streams, 0, sizeof(streams));
+	anim_load_palette = NULL;
+	anim_frame_t = 16;
+	anim_prev_frame_t = 0;
+}
 
 static void check_slot(unsigned i)
 {
@@ -85,12 +95,35 @@ static void _anim_init_stream(unsigned slot, unsigned stream, uint32_t off)
 {
 	struct anim_stream *anim = &streams[slot];
 	memset(anim, 0, sizeof(struct anim_stream));
-	anim->file_data = memory.file_data + off;
-	if (anim_type == ANIM_S4 || anim_type == ANIM_A8) {
-		anim->bytecode = anim->file_data + le_get16(anim->file_data, 1 + stream * 2);
-	} else {
-		anim->bytecode = anim->file_data + le_get32(anim->file_data, 2 + stream * 4);
+	if (off >= MEMORY_FILE_DATA_SIZE) {
+		WARNING("Animation data offset out of bounds: 0x%x", off);
+		return;
 	}
+	anim->file_data = memory.file_data + off;
+	uint32_t bc_off;
+	if (anim_type == ANIM_S4 || anim_type == ANIM_A8) {
+		uint32_t hdr_off = 1 + stream * 2;
+		if (!mem_ptr_valid(anim->file_data + hdr_off, 2)) {
+			WARNING("Animation S4/A8 header out of bounds (off=0x%x, stream=%u)", off, stream);
+			anim->file_data = NULL;
+			return;
+		}
+		bc_off = le_get16(anim->file_data, hdr_off);
+	} else {
+		uint32_t hdr_off = 2 + stream * 4;
+		if (!mem_ptr_valid(anim->file_data + hdr_off, 4)) {
+			WARNING("Animation A header out of bounds (off=0x%x, stream=%u)", off, stream);
+			anim->file_data = NULL;
+			return;
+		}
+		bc_off = le_get32(anim->file_data, hdr_off);
+	}
+	if ((uint64_t)off + (uint64_t)bc_off >= MEMORY_FILE_DATA_SIZE) {
+		WARNING("Animation bytecode offset out of bounds (off=0x%x, bc=0x%x)", off, bc_off);
+		anim->file_data = NULL;
+		return;
+	}
+	anim->bytecode = anim->file_data + bc_off;
 	anim->stream = stream;
 	anim->initialized = true;
 }
@@ -148,13 +181,18 @@ void anim_pause_sync(unsigned slot)
 {
 	ANIM_LOG("anim_pause_sync(%u)", slot);
 	check_slot(slot);
-	if (!streams[slot].initialized || streams[slot].state != ANIM_STATE_RUNNING)
+	if (!streams[slot].initialized || !streams[slot].bytecode || streams[slot].state != ANIM_STATE_RUNNING)
 		return;
 
 	streams[slot].state = ANIM_STATE_PAUSE_NEXT;
-	do {
+	while (streams[slot].state != ANIM_STATE_PAUSED && streams[slot].state != ANIM_STATE_HALTED) {
+		if (!vm_flag_is_on(FLAG_ANIM_ENABLE)) {
+			streams[slot].state = ANIM_STATE_PAUSED;
+			break;
+		}
 		vm_peek();
-	} while (streams[slot].state != ANIM_STATE_PAUSED);
+		vm_delay(16);
+	}
 }
 
 void anim_unpause(unsigned slot)
@@ -177,10 +215,17 @@ void anim_wait(unsigned slot)
 {
 	ANIM_LOG("anim_wait(%u)", slot);
 	check_slot(slot);
+	if (!streams[slot].initialized || !streams[slot].bytecode)
+		return;
 	streams[slot].state = ANIM_STATE_WAITING;
-	do {
+	while (streams[slot].state != ANIM_STATE_HALTED) {
+		if (!vm_flag_is_on(FLAG_ANIM_ENABLE)) {
+			streams[slot].state = ANIM_STATE_HALTED;
+			break;
+		}
 		vm_peek();
-	} while (streams[slot].state != ANIM_STATE_HALTED);
+		vm_delay(16);
+	}
 }
 
 void anim_stop_all(void)
@@ -233,12 +278,19 @@ void anim_wait_all(void)
 {
 	ANIM_LOG("anim_wait_all()");
 	while (anim_running()) {
+		if (!vm_flag_is_on(FLAG_ANIM_ENABLE)) {
+			anim_halt_all();
+			break;
+		}
 		vm_peek();
+		vm_delay(16);
 	}
 }
 
 bool anim_range_running(unsigned start, unsigned end)
 {
+	if (end > ANIM_MAX_STREAMS)
+		end = ANIM_MAX_STREAMS;
 	for (unsigned i = start; i < end; i++) {
 		if (streams[i].state != ANIM_STATE_HALTED && streams[i].state != ANIM_STATE_PAUSED)
 			return true;
@@ -253,14 +305,24 @@ bool anim_any_running(void)
 
 void anim_pause_range_sync(unsigned start, unsigned end)
 {
+	if (end > ANIM_MAX_STREAMS)
+		end = ANIM_MAX_STREAMS;
 	for (unsigned i = start; i < end; i++) {
 		if (streams[i].state == ANIM_STATE_RUNNING)
 			streams[i].state = ANIM_STATE_PAUSE_NEXT;
 	}
 	// wait for all animations to enter halted or paused state
-	do {
+	while (anim_range_running(start, end)) {
+		if (!vm_flag_is_on(FLAG_ANIM_ENABLE)) {
+			for (unsigned i = start; i < end; i++) {
+				if (streams[i].state == ANIM_STATE_PAUSE_NEXT || streams[i].state == ANIM_STATE_RUNNING)
+					streams[i].state = ANIM_STATE_PAUSED;
+			}
+			break;
+		}
 		vm_peek();
-	} while (anim_range_running(start, end));
+		vm_delay(16);
+	}
 }
 
 void anim_pause_all_sync(void)
@@ -271,7 +333,9 @@ void anim_pause_all_sync(void)
 
 void anim_unpause_range(unsigned start, unsigned end)
 {
-	for (int i = start; i < end; i++) {
+	if (end > ANIM_MAX_STREAMS)
+		end = ANIM_MAX_STREAMS;
+	for (unsigned i = start; i < end; i++) {
 		if (streams[i].state == ANIM_STATE_PAUSED)
 			streams[i].state = ANIM_STATE_RUNNING;
 	}
@@ -293,8 +357,23 @@ void anim_set_offset(unsigned slot, unsigned x, unsigned y)
 
 static uint16_t read_value(struct anim_stream *anim)
 {
-	if (anim_type == ANIM_S4 || anim_type == ANIM_A8)
+	if (!anim->bytecode) {
+		anim->state = ANIM_STATE_HALTED;
+		return 0xffff;
+	}
+	if (anim_type == ANIM_S4 || anim_type == ANIM_A8) {
+		if (!mem_ptr_valid(anim->bytecode + anim->ip, 1)) {
+			WARNING("Animation bytecode read out of bounds");
+			anim->state = ANIM_STATE_HALTED;
+			return 0xff;
+		}
 		return anim->bytecode[anim->ip++];
+	}
+	if (!mem_ptr_valid(anim->bytecode + anim->ip, 2)) {
+		WARNING("Animation bytecode read out of bounds");
+		anim->state = ANIM_STATE_HALTED;
+		return 0xffff;
+	}
 	uint16_t code = le_get16(anim->bytecode, anim->ip);
 	anim->ip += 2;
 	return code;
@@ -306,6 +385,8 @@ static bool anim_stream_draw(struct anim_stream *anim, uint8_t i)
 		WARNING("Invalid draw call index: %u", i);
 		return false;
 	}
+	if (!anim->file_data)
+		return false;
 
 	// compute offset
 	unsigned off;
@@ -315,6 +396,11 @@ static bool anim_stream_draw(struct anim_stream *anim, uint8_t i)
 		off = 1 + 10 * 2 + (i - 20) * anim_draw_call_size;
 	} else {
 		off = 2 + 100 * 4 + (i - 20) * anim_draw_call_size;
+	}
+	if (!mem_ptr_valid(anim->file_data + off, anim_draw_call_size)) {
+		WARNING("Animation draw call %u out of bounds (off=0x%x)", i, off);
+		anim->state = ANIM_STATE_HALTED;
+		return false;
 	}
 
 	// parse
@@ -414,6 +500,10 @@ static bool anim_stream_draw(struct anim_stream *anim, uint8_t i)
 
 static bool anim_stream_execute(struct anim_stream *anim)
 {
+	if (!anim->bytecode || !anim->file_data) {
+		anim->state = ANIM_STATE_HALTED;
+		return false;
+	}
 	if (anim->stall_count) {
 		anim->stall_count--;
 		return false;
@@ -471,9 +561,14 @@ static bool anim_stream_execute(struct anim_stream *anim)
 		// XXX: ANIM_OP_LOAD_PALETTE is a valid draw call index, so we only
 		//      execute it as an instruction if anim_load_palette is set.
 		if (op == ANIM_OP_LOAD_PALETTE && anim_load_palette) {
+			if (!mem_ptr_valid(anim->bytecode + anim->ip, 2)) {
+				anim->state = ANIM_STATE_HALTED;
+				return false;
+			}
 			uint16_t addr = le_get16(anim->bytecode, anim->ip);
 			STREAM_LOG("LOAD_PALETTE %u;", addr);
-			anim_load_palette(anim->file_data + addr);
+			if (mem_ptr_valid(anim->file_data + addr, 1))
+				anim_load_palette(anim->file_data + addr);
 			anim->ip += 2;
 		} else {
 			return anim_stream_draw(anim, op);
@@ -483,14 +578,11 @@ static bool anim_stream_execute(struct anim_stream *anim)
 	return false;
 }
 
-unsigned anim_frame_t = 16;
-
 void anim_execute(void)
 {
 	if (!vm_flag_is_on(FLAG_ANIM_ENABLE))
 		return;
 
-	static uint32_t anim_prev_frame_t = 0;
 	uint32_t t = vm_get_ticks();
 	if (t - anim_prev_frame_t < anim_frame_t)
 		return;
@@ -531,15 +623,34 @@ void anim_exec_copy_call(unsigned stream)
 		VM_ERROR("Invalid animation stream index: %u", stream);
 
 	// get draw call index
-	uint8_t *data = memory.file_data + mem_get_sysvar32(mes_sysvar32_data_offset);
-	uint8_t *bytecode = data + le_get32(data, 2 + stream * 4);
+	uint32_t data_off = mem_get_sysvar32(mes_sysvar32_data_offset);
+	if (data_off >= MEMORY_FILE_DATA_SIZE) {
+		WARNING("Animation data offset out of bounds: 0x%x", data_off);
+		return;
+	}
+	uint8_t *data = memory.file_data + data_off;
+	if (!mem_ptr_valid(data + 2 + stream * 4, 4)) {
+		WARNING("Animation stream table out of bounds");
+		return;
+	}
+	uint32_t bc_off = le_get32(data, 2 + stream * 4);
+	if ((uint64_t)data_off + (uint64_t)bc_off + 2 > MEMORY_FILE_DATA_SIZE) {
+		WARNING("Animation bytecode offset out of bounds");
+		return;
+	}
+	uint8_t *bytecode = data + bc_off;
 	uint16_t no = le_get16(bytecode, 0);
 	if (no < 20 || (no - 20) >= le_get16(data, 0)) {
 		WARNING("Invalid draw call index: %d", (int)no - 20);
 		return;
 	}
 
-	uint8_t *call = data + 2 + 100 * 4 + (no - 20) * anim_draw_call_size;
+	uint64_t call_off = 2ULL + 100ULL * 4ULL + (uint64_t)(no - 20) * anim_draw_call_size;
+	if ((uint64_t)data_off + call_off + 14 > MEMORY_FILE_DATA_SIZE) {
+		WARNING("Animation copy draw call out of bounds");
+		return;
+	}
+	uint8_t *call = data + call_off;
 	gfx_copy_masked(le_get16(call, 2), le_get16(call, 4), le_get16(call, 6),
 			le_get16(call, 8), 1, le_get16(call, 10), le_get16(call, 12),
 			mem_get_sysvar16(mes_sysvar16_dst_surface), get_mask_color());

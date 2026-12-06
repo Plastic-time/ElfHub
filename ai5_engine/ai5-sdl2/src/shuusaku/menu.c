@@ -52,7 +52,7 @@ struct menu_data {
 	struct menu_entry *entries;
 	unsigned nr_entries;
 	unsigned x;
-	unsigned y;
+	int y;
 	unsigned chunk_w;
 	unsigned page;
 	SDL_Rect buttons[6];
@@ -308,8 +308,10 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 	unsigned visible_entries = min(nr_entries, 4);
 
 	// convert center-y to top-y
-	menu.y -= MENU_BUTTON_H + (visible_entries * MENU_ENTRY_H) / 2;
-	mem_set_var16(113, menu.y);
+	menu.y -= (int)(MENU_BUTTON_H + (visible_entries * MENU_ENTRY_H) / 2);
+	if (menu.y < 0)
+		menu.y = 0;
+	mem_set_var16(113, (uint16_t)menu.y);
 
 	// copy area underneath menu
 	gfx_copy(menu.x, menu.y, (menu.chunk_w + 1) * 16, MENU_MAX_H, 0, 0, MENU_BG_Y, 5);
@@ -351,9 +353,14 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 				draw_menu(&menu);
 				menu_set_button_hotspots(&menu);
 				break;
-			default:
-				ret = menu.entries[menu.page*4 + selection - 1].index;
-				goto finish;
+			default: {
+				unsigned idx = menu.page * 4 + (unsigned)(selection - 1);
+				if (idx < menu.nr_entries) {
+					ret = menu.entries[idx].index;
+					goto finish;
+				}
+				break;
+			}
 			}
 		} else if (mode == 2 && input_down(INPUT_CANCEL)) {
 			input_wait_until_up(INPUT_CANCEL);
@@ -361,6 +368,7 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 			goto finish;
 		}
 		vm_peek();
+		vm_delay(16);
 	}
 
 finish:
@@ -413,21 +421,19 @@ static void init_roulette_menu_entry(unsigned frame_y, unsigned dst_y, unsigned 
 
 static void draw_roulette(int center_y, int menu_h)
 {
+	if (menu_h <= 0)
+		return;
 	// draw background
 	gfx_copy(16, MENU_BG_Y + 16, 496, 208, 5, 72, 135, 0);
-	int src_top = center_y - 104;
-	if (src_top < 0) {
-		// wrap back
-		int h = -src_top;
-		gfx_copy_masked(0, 520 + (menu_h - h), 496, h, 5, 72, 135, 0, MASK_COLOR);
-		gfx_copy_masked(0, 520, 496, 208 - h, 5, 72, 135 + h, 0, MASK_COLOR);
-	} else if (src_top + 208 > menu_h) {
-		// wrap forward
-		int h = menu_h - src_top;
-		gfx_copy_masked(0, 520 + src_top, 496, h, 5, 72, 135, 0, MASK_COLOR);
-		gfx_copy_masked(0, 520, 496, 208 - h, 5, 72, 135 + h, 0, MASK_COLOR);
-	} else {
-		gfx_copy_masked(0, 520 + src_top, 496, 208, 5, 72, 135, 0, MASK_COLOR);
+	int src_y = ((center_y - 104) % menu_h + menu_h) % menu_h;
+	int dst_y = 135;
+	int rem = 208;
+	while (rem > 0) {
+		int h = min(rem, menu_h - src_y);
+		gfx_copy_masked(0, 520 + src_y, 496, h, 5, 72, dst_y, 0, MASK_COLOR);
+		dst_y += h;
+		rem -= h;
+		src_y = 0;
 	}
 }
 
@@ -440,6 +446,15 @@ static void draw_roulette(int center_y, int menu_h)
  */
 static unsigned menuexec_roulette(struct menu_entry *entries, unsigned nr_entries)
 {
+	if (nr_entries == 0)
+		return 0;
+	const unsigned max_roulette_entries = (1200 - 520) / MENU_ENTRY_H;
+	if (nr_entries > max_roulette_entries) {
+		WARNING("Roulette entry count %u exceeds surface capacity, clamping to %u",
+				nr_entries, max_roulette_entries);
+		nr_entries = max_roulette_entries;
+	}
+
 	audio_se_play("me55a.wav", 0);
 
 	const uint16_t text_cursor_x = mem_get_sysvar16(mes_sysvar16_text_cursor_x);

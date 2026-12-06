@@ -61,7 +61,7 @@ static struct { int x, y; } point_offset_v[] = {
 	{  4, -6 }, {  3, -6 }, {  2, -6 }, {  1, -6 },
 	{  0, -6 }, { -1, -6 }, { -2, -6 }, { -3, -6 }, { -4, -6 },
 	// XXX: pattern changes
-	{  1, -7 }, {  0, -7 }, {  1, -7 }, { -2, -7 }, { -3, -7 }, { -4, -7 },
+	{  1, -7 }, {  0, -7 }, { -1, -7 }, { -2, -7 }, { -3, -7 }, { -4, -7 },
 };
 
 static uint8_t *pixel_offset(struct cg *cg, int col, int row)

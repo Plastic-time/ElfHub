@@ -17,6 +17,10 @@
 #define AI6_SCREEN_W 800
 #define AI6_SCREEN_H 600
 #define AI6_MAX_LAYERS 32
+#define AI6_MAX_PATCH_ARCS 4
+#define AI6_MAX_EXTRA_ARCS 16
+#define AI6_MAX_SPRITES 32
+#define AI6_MAX_INI_KV 128
 #define AI6_MAX_BACKLOG 64
 #define AI6_MAX_CHOICES 32
 #define AI6_ONEMES_BITS 50600
@@ -63,9 +67,29 @@ typedef struct {
 } Ai6Rect;
 
 typedef struct {
+    int active;
+    int visible;
+    int x, y;
+    int sx, sy, sw, sh;
+    uint8_t alpha;
+    Ai6Image img;
+} Ai6Sprite;
+
+typedef struct {
+    char section[64];
+    char key[64];
+    char value[256];
+    int is_int;
+    int32_t int_val;
+} Ai6IniKv;
+
+typedef struct {
     char game_dir[512];
     char save_dir[512];
+    char game_id[64];
     char startup_script[64];
+    int is_biniku;
+    int has_explicit_res;
     int screen_w;
     int screen_h;
     Ai6Encoding encoding;
@@ -74,6 +98,7 @@ typedef struct {
     int vm_err_streak;
     int fatal_error;
     int speed_mult; /* 1..4x */
+    int unhandled_sc_count;
 
     /* Archives */
     Ai6Archive mes_arc;
@@ -82,8 +107,16 @@ typedef struct {
     Ai6Archive music_arc;
     Ai6Archive effect_arc;
     Ai6Archive voice_arc;
+    Ai6Archive patch_arcs[AI6_MAX_PATCH_ARCS];
+    int        patch_arc_count;
+    Ai6Archive extra_arcs[AI6_MAX_EXTRA_ARCS];
+    int        extra_arc_count;
     Ai6ZipOverlay zip_overlay; /* xermaoarchive.bin */
     int has_zip_overlay;
+
+    /* Persistent SC 26 INI key-value store */
+    Ai6IniKv ini_store[AI6_MAX_INI_KV];
+    int      ini_store_count;
 
     /* Subsystems */
     Ai6Vm *vm;
@@ -93,11 +126,12 @@ typedef struct {
     Ai6AxPlayer ax;
     Ai63dMap map3d;
 
-    /* 2D Layers & Screen Compositor (800x600 BGRA) */
-    Ai6Image layers[AI6_MAX_LAYERS];
-    Ai6Image screen;      /* final presented 800x600 BGRA */
-    Ai6Image trans_from;  /* transition source snapshot */
-    Ai6Image trans_to;    /* transition destination snapshot */
+    /* 2D Layers, Sprites & Screen Compositor (screen_w x screen_h BGRA) */
+    Ai6Image  layers[AI6_MAX_LAYERS];
+    Ai6Sprite sprites[AI6_MAX_SPRITES];
+    Ai6Image  screen;      /* final presented BGRA */
+    Ai6Image  trans_from;  /* transition source snapshot */
+    Ai6Image  trans_to;    /* transition destination snapshot */
 
     /* Character standing portrait overlay (CScriptAnime: SYSCALL 31, sub 13) */
     Ai6Image char_base;       /* Base portrait .rmt loaded by acmd 8 (e.g. rituko.rmt) */
@@ -144,6 +178,8 @@ typedef struct {
     /* Read-message bitset */
     uint8_t onemes[AI6_ONEMES_BYTES];
     uint32_t last_ckpt_id;
+    int      last_ckpt_valid;
+    char     last_ckpt_script[128];
 
     /* Backlog (circular) */
     Ai6BacklogItem backlog[AI6_MAX_BACKLOG];
@@ -178,6 +214,7 @@ typedef struct {
     int sl_page;
     int sl_from_title;
     uint8_t sl_slot_exists[101];
+    char    sl_slot_label[101][48];
     int sl_cache_valid;
     int gallery_page;
     int gallery_view_group;
@@ -209,12 +246,18 @@ typedef struct {
 
     /* Diagnostics / Stats */
     char status_msg[256];
+    float status_timer;
     int frame_dirty;
 } Ai6Runtime;
 
 Ai6Runtime *ai6_runtime_create(const char *game_dir, const char *save_dir,
                                const char *font_path, Ai6Encoding enc, int headless);
+Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
+                                  const char *font_path, Ai6Encoding enc, int headless,
+                                  const char *game_id, int init_w, int init_h);
 void        ai6_runtime_destroy(Ai6Runtime *rt);
+int         ai6_runtime_resize_screen(Ai6Runtime *rt, int w, int h);
+void        ai6_write_crash_log(const char *msg);
 
 /* Advance simulation & render 800x600 screen. Returns 0 while running, 1 on quit, -1 on error. */
 int         ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms);
@@ -246,6 +289,8 @@ void        ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec);
 int         ai6_runtime_load_slot(Ai6Runtime *rt, int slot);
 int         ai6_runtime_save_slot(Ai6Runtime *rt, int slot);
 int         ai6_runtime_load_script(Ai6Runtime *rt, const char *name);
+int         ai6_runtime_load_image(Ai6Runtime *rt, const char *name, Ai6Image *out);
+int         ai6_runtime_read_data(Ai6Runtime *rt, const char *name, uint8_t **out_data, size_t *out_size);
 int         ai6_runtime_load_rmt_to_layer(Ai6Runtime *rt, int layer, const char *name);
 void        ai6_runtime_composite_char(Ai6Runtime *rt, Ai6Image *dst, int off_x, int off_y);
 

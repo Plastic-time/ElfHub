@@ -23,6 +23,7 @@
 #include "ai5/mes.h"
 
 #include "ai5.h"
+#include "ai5_encoding.h"
 #include "anim.h"
 #include "audio.h"
 #include "asset.h"
@@ -52,12 +53,14 @@
 _Static_assert(HEAP_OFF == 0xa48);
 
 static bool overlay_on = false;
+static struct cg *bad_end_cg[13] = {0};
 
 static void isaku_mem_restore(void)
 {
 	mem_set_sysvar16_ptr(SYSVAR16_OFF);
 	mem_set_sysvar32(mes_sysvar32_memory, offsetof(struct memory, mem16));
-	mem_set_sysvar32(mes_sysvar32_palette, offsetof(struct memory, palette));
+	if (mes_sysvar32_palette != MES_CODE_INVALID)
+		mem_set_sysvar32(mes_sysvar32_palette, offsetof(struct memory, palette));
 	mem_set_sysvar32(mes_sysvar32_file_data, offsetof(struct memory, file_data));
 	mem_set_sysvar32(mes_sysvar32_menu_entry_addresses,
 		offsetof(struct memory, menu_entry_addresses));
@@ -72,6 +75,14 @@ static void isaku_mem_restore(void)
 
 static void isaku_mem_init(void)
 {
+	for (int i = 0; i < 13; i++) {
+		if (bad_end_cg[i]) {
+			cg_free(bad_end_cg[i]);
+			bad_end_cg[i] = NULL;
+		}
+	}
+	overlay_on = false;
+
 	// set up pointer table for memory access
 	memory_ptr.mes_name = memory_raw;
 	memory_ptr.var4 = memory_raw + VAR4_OFF;
@@ -132,8 +143,8 @@ static void isaku_cursor(struct param_list *params)
 	case 6: mem_set_var16(18, 0); break;
 	case 7: mem_set_var32(18, uk); break;
 	case 8: uk = vm_expr_param(params, 1); break;
-	default: VM_ERROR("System.Cursor.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Cursor.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -141,10 +152,11 @@ static unsigned vm_anim_param(struct param_list *params, unsigned i)
 {
 	unsigned a = vm_expr_param(params, i);
 	unsigned b = vm_expr_param(params, i+1);
-	unsigned stream = a * 10 + b;
-	if (a >= ANIM_MAX_STREAMS)
-		VM_ERROR("Invalid animation stream index: %u:%u", a, b);
-	return stream;
+	if (a >= ANIM_MAX_STREAMS / 10 || b >= 10) {
+		WARNING("Invalid animation stream index: %u:%u", a, b);
+		return 0;
+	}
+	return a * 10 + b;
 }
 
 static void isaku_anim(struct param_list *params)
@@ -159,8 +171,8 @@ static void isaku_anim(struct param_list *params)
 	case 6: anim_halt_all(); break;
 	case 7: anim_reset_all(); break;
 	case 8: anim_exec_copy_call(vm_anim_param(params, 1)); break;
-	default: VM_ERROR("System.Anim.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Anim.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -179,8 +191,8 @@ static void isaku_savedata(struct param_list *params)
 	//case 4: unused
 	//case 5: unused
 	case 6: isaku_clear_var4(); break;
-	default: VM_ERROR("System.SaveData.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.SaveData.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -241,8 +253,8 @@ static void isaku_audio(struct param_list *params)
 	case 7: isaku_bgm_fade_out_sync(); break;
 	case 8: isaku_se_fade_out_sync(); break;
 	case 9: isaku_se_wait(); break;
-	default: VM_ERROR("System.Audio.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Audio.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -299,8 +311,8 @@ static void isaku_display(struct param_list *params)
 	case 0: isaku_display_freeze_unfreeze(params); break;
 	case 1: isaku_display_fade_out_fade_in(params); break;
 	case 2: isaku_display_fade_out_fade_in(params); break;
-	default: VM_ERROR("System.Display.function[%u] unimplemented",
-				 params->params[0].val);
+	default: WARNING("System.Display.function[%u] unimplemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -365,13 +377,27 @@ static void isaku_wait(struct param_list *params)
 static void isaku_dungeon(struct param_list *params)
 {
 	switch (vm_expr_param(params, 0)) {
-	case 0: dungeon_load(memory_raw + vm_expr_param(params, 1),
-				memory_raw + vm_expr_param(params, 5),
-				memory_raw + vm_expr_param(params, 6),
-				memory_raw + vm_expr_param(params, 7),
-				memory_raw + vm_expr_param(params, 8),
-				memory_raw + vm_expr_param(params, 9));
+	case 0: {
+		uint32_t off1 = vm_expr_param(params, 1);
+		uint32_t off5 = vm_expr_param(params, 5);
+		uint32_t off6 = vm_expr_param(params, 6);
+		uint32_t off7 = vm_expr_param(params, 7);
+		uint32_t off8 = vm_expr_param(params, 8);
+		uint32_t off9 = vm_expr_param(params, 9);
+		if (off1 >= sizeof(struct memory) || off5 >= sizeof(struct memory) ||
+				off6 >= sizeof(struct memory) || off7 >= sizeof(struct memory) ||
+				off8 >= sizeof(struct memory) || off9 >= sizeof(struct memory)) {
+			WARNING("Out-of-bounds offset in System.Dungeon[0]");
+			break;
+		}
+		dungeon_load(memory_raw + off1,
+				memory_raw + off5,
+				memory_raw + off6,
+				memory_raw + off7,
+				memory_raw + off8,
+				memory_raw + off9);
 		break;
+	}
 	case 1: dungeon_set_pos(vm_expr_param(params, 1), vm_expr_param(params, 2),
 				vm_expr_param(params, 3));
 		break;
@@ -384,8 +410,9 @@ static void isaku_dungeon(struct param_list *params)
 	case 8: WARNING("System.Dungeon.function[8] not implemented"); break;
 	case 9: cursor_load(vm_expr_param(params, 1) + 25, 1, NULL); break;
 	default:
-		VM_ERROR("System.Dungeon.function[%u] not implemented",
+		WARNING("System.Dungeon.function[%u] not implemented",
 				params->params[0].val);
+		break;
 	}
 
 	if (vm_expr_param(params, 0) != 9) {
@@ -462,8 +489,9 @@ static void isaku_item_window(struct param_list *params)
 	case 9: item_window_9(); break;
 	case 10: item_window_10(); break;
 	default:
-		VM_ERROR("System.ItemWindow.function[%u] not implemented",
+		WARNING("System.ItemWindow.function[%u] not implemented",
 				params->params[0].val);
+		break;
 	}
 }
 
@@ -534,8 +562,8 @@ static void isaku_menu(struct param_list *params, struct menu *menu)
 	case 1: menu->enabled = vm_expr_param(params, 1); break;
 	case 2: menu->requested = false; break;
 	case 3: mem_set_var16(18, menu->requested); break;
-	default: VM_ERROR("System.%s.function[%u] not implemented", menu->name,
-				 params->params[0].val);
+	default: WARNING("System.%s.function[%u] not implemented", menu->name,
+				 params->params[0].val); break;
 	}
 }
 
@@ -557,6 +585,14 @@ static void message_clear_wait(void)
 	while (message_cleared) {
 		if (input_down(INPUT_TAB)) {
 			input_wait_until_up(INPUT_TAB);
+			break;
+		}
+		if (input_down(INPUT_ACTIVATE)) {
+			input_wait_until_up(INPUT_ACTIVATE);
+			break;
+		}
+		if (input_down(INPUT_CANCEL)) {
+			input_wait_until_up(INPUT_CANCEL);
 			break;
 		}
 		vm_delay(16);
@@ -622,7 +658,12 @@ static void util_offset_screen(struct param_list *params)
 
 static void util_item_cursor(struct param_list *params)
 {
-	cursor_load(vm_expr_param(params, 1) - 100, 1, NULL);
+	unsigned no = vm_expr_param(params, 1);
+	if (no < 100) {
+		WARNING("Invalid item cursor number: %u", no);
+		return;
+	}
+	cursor_load(no - 100, 1, NULL);
 }
 
 static void util_load_heap(struct param_list *params)
@@ -655,10 +696,11 @@ static void util_scroll_left(struct param_list *params)
 
 static void util_delay(struct param_list *params)
 {
-	vm_timer_t t = vm_timer_create();
-	uint32_t stop_t = t + vm_expr_param(params, 1) * 16;
+	uint32_t dur = vm_expr_param(params, 1) * 16u;
+	uint32_t start = vm_get_ticks();
+	vm_timer_t t = start;
 	mem_set_var32(18, 0);
-	while (t < stop_t) {
+	while ((uint32_t)(vm_get_ticks() - start) < dur) {
 		if (input_down(INPUT_SHIFT))
 			return;
 		if (input_down(INPUT_CANCEL)) {
@@ -692,13 +734,15 @@ static void util_crossfade(struct param_list *params)
 		gfx_copy(0, 0, 640, 480, 3, 0, 0, 0);
 }
 
-static struct cg *bad_end_cg[13] = {0};
-
 static void util_bad_end_prepare(struct param_list *params)
 {
 	char name[20];
 	for (int i = 0; i < 13; i++) {
-		sprintf(name, "A30_%02d.G16", i + 1);
+		if (bad_end_cg[i]) {
+			cg_free(bad_end_cg[i]);
+			bad_end_cg[i] = NULL;
+		}
+		snprintf(name, sizeof(name), "A30_%02d.G16", i + 1);
 		if (!(bad_end_cg[i] = asset_cg_load(name)))
 			WARNING("Failed to load CG: %s", name);
 	}
@@ -711,6 +755,7 @@ static void util_bad_end_play(struct param_list *params)
 		if (bad_end_cg[i]) {
 			gfx_draw_cg(0, bad_end_cg[i]);
 			cg_free(bad_end_cg[i]);
+			bad_end_cg[i] = NULL;
 		}
 		vm_peek();
 		vm_timer_tick(&timer, 50);
@@ -741,10 +786,12 @@ static void util_credits_scroll(struct param_list *params)
 	//      AI5WIN.EXE does not.
 	SDL_Surface *src = gfx_get_surface(1);
 	SDL_Surface *dst = gfx_get_overlay(0);
+	if (!src || !dst)
+		return;
 
 	// set color key
 	SDL_Color mask_c = gfx_decode_bgr555(mem_get_sysvar16(mes_sysvar16_mask_color));
-	uint32_t mask = SDL_MapRGB(dst->format, mask_c.r, mask_c.g, mask_c.b);
+	uint32_t mask = SDL_MapRGB(src->format, mask_c.r, mask_c.g, mask_c.b);
 	SDL_CALL(SDL_SetColorKey, src, SDL_TRUE, mask);
 
 	gfx_overlay_enable(0);
@@ -752,7 +799,7 @@ static void util_credits_scroll(struct param_list *params)
 	int dst_y = r.y + r.h;
 	vm_timer_t timer = vm_timer_create();
 	for (int src_y = 0; src_y < 1600;) {
-		if (dst_y > 0)
+		if (dst_y > r.y)
 			dst_y--;
 
 		// draw to overlay
@@ -766,7 +813,7 @@ static void util_credits_scroll(struct param_list *params)
 
 		// top fade
 		for (int i = 0; i < 32; i++) {
-			uint8_t *dst_p = dst->pixels + (top_fade_start + i) * dst->pitch + r.x * 4;
+			uint8_t *dst_p = (uint8_t*)dst->pixels + (top_fade_start + i) * dst->pitch + r.x * 4;
 			for (int col = 0; col < r.w; col++, dst_p += 4) {
 				if (dst_p[3]) {
 					dst_p[3] = i * 8;
@@ -775,7 +822,7 @@ static void util_credits_scroll(struct param_list *params)
 		}
 		// bottom fade
 		for (int i = 0; i < 32; i++) {
-			uint8_t *dst_p = dst->pixels + (bot_fade_start + i) * dst->pitch + r.x * 4;
+			uint8_t *dst_p = (uint8_t*)dst->pixels + (bot_fade_start + i) * dst->pitch + r.x * 4;
 			for (int col = 0; col < r.w; col++, dst_p += 4) {
 				if (dst_p[3]) {
 					dst_p[3] = (31 - i) * 8;
@@ -793,7 +840,7 @@ static void util_credits_scroll(struct param_list *params)
 		// clear
 		SDL_CALL(SDL_FillRect, dst, &r, 0);
 
-		if (dst_y == 0)
+		if (dst_y == r.y)
 			src_y++;
 	}
 
@@ -936,10 +983,28 @@ static bool isaku_handle_event(SDL_Event *e)
 	return false;
 }
 
+static unsigned isaku_text_width(const char *text)
+{
+	if (ai5_encoding_effective() != AI5_ENC_UTF8)
+		return (unsigned)strlen(text);
+	unsigned width = 0;
+	const uint8_t *p = (const uint8_t *)text;
+	while (*p) {
+		int uc = 0;
+		const char *next = ai5_char2unicode_enc((const char *)p, &uc, AI5_ENC_UTF8);
+		if (next <= (const char *)p)
+			break;
+		bool is_half = (uc >= 0 && uc < 0x80) || (uc >= 0xFF61 && uc <= 0xFF9F);
+		width += is_half ? 1u : 2u;
+		p = (const uint8_t *)next;
+	}
+	return width;
+}
+
 static void isaku_draw_text(const char *text)
 {
 	if (vm_flag_is_on(FLAG_STRLEN))
-		mem_set_var32(18, mem_get_var32(18) + strlen(text));
+		mem_set_var32(18, mem_get_var32(18) + isaku_text_width(text));
 	else
 		vm_draw_text(text, 1);
 }

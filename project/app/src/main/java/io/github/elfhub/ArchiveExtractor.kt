@@ -76,6 +76,37 @@ object ArchiveExtractor {
         return totalPairs to extendedPairs
     }
 
+    private fun detectStrongCjkHint(raw: ByteArray): Boolean? {
+        if (raw.all { (it.toInt() and 0xFF) < 0x80 }) return null
+        val isUtf8 = try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(raw))
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (isUtf8) return null
+
+        val gbk = String(raw, GBK)
+        val sjis = String(raw, SJIS)
+        val gbkReplacement = gbk.count { it == '\uFFFD' }
+        val sjisReplacement = sjis.count { it == '\uFFFD' }
+        if (sjisReplacement < gbkReplacement) return false
+        if (gbkReplacement < sjisReplacement) return true
+        if (sjisReplacement == 0) {
+            val (totalGbkPairs, extGbkPairs) = countGbkPairs(raw)
+            val sjisKana = sjis.count { it in '\u3040'..'\u30FF' }
+            val gbkKana = gbk.count { it in '\u3040'..'\u30FF' }
+            val sjisHalfKana = sjis.count { it in '\uFF61'..'\uFF9F' }
+            if (sjisKana > gbkKana) return false
+            if (sjisHalfKana > 0 && extGbkPairs > 0) return false
+            if (totalGbkPairs > 0 && extGbkPairs == totalGbkPairs && sjisHalfKana == 0) return false
+        }
+        return null
+    }
+
     fun decodeBestCjkText(raw: ByteArray, preferGbkOnTie: Boolean = true): String {
         return try {
             Charsets.UTF_8.newDecoder()
@@ -102,7 +133,8 @@ object ArchiveExtractor {
         }
     }
 
-    fun decodePath(raw: ByteArray): String = decodeBestCjkText(raw, preferGbkOnTie = true)
+    fun decodePath(raw: ByteArray, preferGbkOnTie: Boolean = true): String =
+        decodeBestCjkText(raw, preferGbkOnTie = preferGbkOnTie)
 
     fun sanitizeRelPath(path: String): String? {
         val norm = path.replace('\\', '/').trimStart('/')
@@ -377,8 +409,33 @@ object ArchiveExtractor {
         }
     }
 
+    fun extractFileToDirectory(
+        archiveFile: File,
+        destDir: File,
+        onProgress: ((Long, Int) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
+    ): ExtractResult {
+        ensureLoaded()
+        if (isCancelled()) throw InstallCancelledException()
+        if (!archiveFile.isFile) throw IOException("Archive not found: ${archiveFile.name}")
+        destDir.mkdirs()
+        val requiredDest = archiveFile.length().coerceAtLeast(0L) + STAGE_SPACE_MARGIN_BYTES
+        if (StatFs(destDir.absolutePath).availableBytes < requiredDest) {
+            throw IOException("Insufficient storage space")
+        }
+        val pfd = android.os.ParcelFileDescriptor.open(
+            archiveFile,
+            android.os.ParcelFileDescriptor.MODE_READ_ONLY
+        )
+        return try {
+            extractSeekableFd(null, pfd.fd, destDir, onProgress, isCancelled)
+        } finally {
+            pfd.close()
+        }
+    }
+
     private fun extractSeekableFd(
-        lctx: Context,
+        lctx: Context?,
         fd: Int,
         destDir: File,
         onProgress: ((Long, Int) -> Unit)?,
@@ -387,12 +444,19 @@ object ArchiveExtractor {
         var count = 0
         var written = 0L
         var lastSpaceCheck = 0L
+        var stickyPreferGbk: Boolean? = null
+        val noSpaceMsg = lctx?.getString(R.string.import_no_space) ?: "Insufficient storage space"
         val resolver = CaseInsensitivePathResolver(destDir)
         val rc = try {
             nativeExtractFd(fd, object : NativeCallback {
                 override fun onEntry(rawPath: ByteArray, entrySize: Long): String? {
                     if (isCancelled()) throw InstallCancelledException()
-                    val decoded = decodePath(rawPath)
+                    when (detectStrongCjkHint(rawPath)) {
+                        false -> stickyPreferGbk = false
+                        true -> if (stickyPreferGbk == null) stickyPreferGbk = true
+                        null -> Unit
+                    }
+                    val decoded = decodePath(rawPath, preferGbkOnTie = stickyPreferGbk ?: true)
                     val rel = sanitizeRelPath(decoded) ?: return null
                     val outFile = resolver.resolveFile(
                         rawRelPath = rel,
@@ -409,7 +473,7 @@ object ArchiveExtractor {
                     if (totalBytesWritten - lastSpaceCheck >= STAGE_SPACE_CHECK_INTERVAL_BYTES) {
                         lastSpaceCheck = totalBytesWritten
                         if (StatFs(destDir.absolutePath).availableBytes < STAGE_SPACE_MARGIN_BYTES) {
-                            throw IOException(lctx.getString(R.string.import_no_space))
+                            throw IOException(noSpaceMsg)
                         }
                     }
                     onProgress?.invoke(totalBytesWritten, count)

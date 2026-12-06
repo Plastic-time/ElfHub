@@ -321,9 +321,12 @@ static int exec_binary(Ai6Vm *v, unsigned op) {
         return ai6_vm_push_int(v, op == 0x42 ? eq : !eq);
     }
     if (op == 0x34 && (a.str || b.str)) {
-        /* String concatenation */
-        const char *sa = a.str ? a.str : "";
-        const char *sb = b.str ? b.str : "";
+        /* String concatenation (format integer operands cleanly) */
+        char num_a[32], num_b[32];
+        const char *sa = a.str;
+        const char *sb = b.str;
+        if (!sa) { snprintf(num_a, sizeof(num_a), "%d", a.number); sa = num_a; }
+        if (!sb) { snprintf(num_b, sizeof(num_b), "%d", b.number); sb = num_b; }
         size_t la = strlen(sa), lb = strlen(sb);
         char *cat = (char *)malloc(la + lb + 1);
         if (!cat) { ai6_val_free(&a); ai6_val_free(&b); return vm_fail(v, "oom"); }
@@ -414,10 +417,24 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             break;
         case 0x1b: {
             uint8_t sub = m->code[v->ip++];
-            (void)sub;
-            /* Newline: reset cursor X = box X (g0[42]), advance Y (g0[47]) by line height (g0[31]) */
-            v->globals[0][46].number = v->globals[0][42].number;
-            v->globals[0][47].number += v->globals[0][31].number;
+            if (sub == 0) {
+                /* Newline: reset cursor X = box X (g0[42]), advance Y (g0[47]) by line height (g0[31]) */
+                int32_t box_x = v->globals[0][42].str ? 0 : v->globals[0][42].number;
+                int32_t cur_y = v->globals[0][47].str ? 0 : v->globals[0][47].number;
+                int32_t lh    = v->globals[0][31].str ? 0 : v->globals[0][31].number;
+                ai6_val_free(&v->globals[0][46]);
+                v->globals[0][46].number = box_x;
+                ai6_val_free(&v->globals[0][47]);
+                v->globals[0][47].number = (int32_t)((uint32_t)cur_y + (uint32_t)lh);
+            } else if (sub == 1) {
+                /* Reset text cursor to top-left of message box (g0[42], g0[43]) */
+                int32_t box_x = v->globals[0][42].str ? 0 : v->globals[0][42].number;
+                int32_t box_y = v->globals[0][43].str ? 0 : v->globals[0][43].number;
+                ai6_val_free(&v->globals[0][46]);
+                v->globals[0][46].number = box_x;
+                ai6_val_free(&v->globals[0][47]);
+                v->globals[0][47].number = box_y;
+            }
             break;
         }
         case 0x02: /* LOAD_BYTE */
@@ -483,6 +500,7 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
             if (idx >= 0 && (unsigned)idx < AI6_VM_BYTES_CAP) {
                 v->bytes[idx] = (uint8_t)val.number;
+                if ((unsigned)idx + 1u > v->byte_count) v->byte_count = (unsigned)idx + 1u;
             }
             ai6_val_free(&val);
             break;
@@ -490,14 +508,17 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
             if (idx >= 0 && (unsigned)idx < AI6_VM_WORDS_CAP) {
                 v->words[idx] = (uint16_t)val.number;
+                if ((unsigned)idx + 1u > v->word_count) v->word_count = (unsigned)idx + 1u;
             }
             ai6_val_free(&val);
             break;
         case 0x0e: case 0x0f: { /* STORE_G0 / STORE_G1 */
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
             if (idx >= 0 && (unsigned)idx < AI6_VM_GLOBALS_CAP) {
-                ai6_val_free(&v->globals[op - 0x0e][idx]);
-                v->globals[op - 0x0e][idx] = val;
+                unsigned gi = op - 0x0e;
+                ai6_val_free(&v->globals[gi][idx]);
+                v->globals[gi][idx] = val;
+                if ((unsigned)idx + 1u > v->global_count[gi]) v->global_count[gi] = (unsigned)idx + 1u;
             } else {
                 ai6_val_free(&val);
             }
@@ -518,6 +539,7 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
             if (idx >= 0 && (unsigned)idx < AI6_VM_GBYTES_CAP) {
                 v->gbytes[idx] = (uint8_t)val.number;
+                if ((unsigned)idx + 1u > v->gbyte_count) v->gbyte_count = (unsigned)idx + 1u;
             }
             ai6_val_free(&val);
             break;
@@ -525,6 +547,7 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
             if (idx >= 0 && (unsigned)idx < AI6_VM_WORDS_CAP) {
                 v->gwords[idx] = (uint16_t)val.number;
+                if ((unsigned)idx + 1u > v->gword_count) v->gword_count = (unsigned)idx + 1u;
             }
             ai6_val_free(&val);
             break;
@@ -532,6 +555,7 @@ Ai6VmStatus ai6_vm_run(Ai6Vm *v, unsigned budget) {
             if (ai6_vm_pop_int(v, &idx) != 0 || ai6_vm_pop(v, &val) != 0) break;
             if (idx >= 0 && (unsigned)idx < AI6_VM_WORDS_CAP) {
                 v->gdwords[idx] = (uint32_t)val.number;
+                if ((unsigned)idx + 1u > v->gdword_count) v->gdword_count = (unsigned)idx + 1u;
             }
             ai6_val_free(&val);
             break;

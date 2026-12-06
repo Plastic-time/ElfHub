@@ -105,6 +105,7 @@ struct cg *png_decode(uint8_t *data, size_t size)
 	int has_trns = 0;
 
 	/* Collect all IDAT payloads */
+	const size_t max_png_bytes = 64U * 1024U * 1024U;
 	uint8_t *idat = NULL;
 	size_t idat_size = 0;
 	size_t idat_cap = 0;
@@ -113,7 +114,7 @@ struct cg *png_decode(uint8_t *data, size_t size)
 	while (pos + 12 <= size) {
 		uint32_t clen = be32(data + pos);
 		const uint8_t *ctype = data + pos + 4;
-		if (pos + 12 + clen > size)
+		if ((size_t)clen > size - pos - 12)
 			break;
 		const uint8_t *cdata = data + pos + 8;
 
@@ -125,9 +126,21 @@ struct cg *png_decode(uint8_t *data, size_t size)
 			memcpy(trns, cdata, copy);
 			has_trns = 1;
 		} else if (memcmp(ctype, "IDAT", 4) == 0) {
-			if (idat_size + clen > idat_cap) {
-				size_t ncap = idat_cap ? idat_cap * 2 : 65536;
-				while (ncap < idat_size + clen) ncap *= 2;
+			if ((size_t)clen > max_png_bytes - idat_size) {
+				WARNING("PNG IDAT exceeds safety limit");
+				free(idat);
+				return NULL;
+			}
+			size_t need = idat_size + (size_t)clen;
+			if (need > idat_cap) {
+				size_t ncap = idat_cap ? idat_cap : 65536;
+				while (ncap < need) {
+					if (ncap > max_png_bytes / 2) {
+						ncap = need;
+						break;
+					}
+					ncap *= 2;
+				}
 				uint8_t *nb = (uint8_t *)realloc(idat, ncap);
 				if (!nb) { free(idat); return NULL; }
 				idat = nb;
@@ -138,7 +151,7 @@ struct cg *png_decode(uint8_t *data, size_t size)
 		} else if (memcmp(ctype, "IEND", 4) == 0) {
 			break;
 		}
-		pos += 12 + clen;
+		pos += 12 + (size_t)clen;
 	}
 
 	if (!idat || idat_size == 0) {
@@ -146,8 +159,16 @@ struct cg *png_decode(uint8_t *data, size_t size)
 		return NULL;
 	}
 
-	size_t stride = (size_t)w * (size_t)bpp;
-	size_t raw_size = (stride + 1) * (size_t)h;
+	uint64_t pixels_count = (uint64_t)w * (uint64_t)h;
+	uint64_t stride64 = (uint64_t)w * (uint64_t)bpp;
+	uint64_t raw_size64 = (stride64 + 1ULL) * (uint64_t)h;
+	if (pixels_count > (max_png_bytes / 4) || raw_size64 > max_png_bytes) {
+		WARNING("PNG dimensions too large: %ux%u", w, h);
+		free(idat);
+		return NULL;
+	}
+	size_t stride = (size_t)stride64;
+	size_t raw_size = (size_t)raw_size64;
 	uint8_t *raw = (uint8_t *)malloc(raw_size);
 	if (!raw) {
 		free(idat);
@@ -275,6 +296,8 @@ bool png_write(struct cg *cg, FILE *out)
 
 	uint32_t w = cg->metrics.w;
 	uint32_t h = cg->metrics.h;
+	if (w > 16384 || h > 16384 || (uint64_t)w * (uint64_t)h > 16ULL * 1024 * 1024)
+		return false;
 	size_t stride = (size_t)w * 4;
 	size_t raw_size = (stride + 1) * (size_t)h;
 	uint8_t *raw = (uint8_t *)malloc(raw_size);

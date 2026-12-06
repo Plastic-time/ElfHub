@@ -580,5 +580,8 @@ void gfx_text_fini(void)
 		}
 	}
 	memset(font_spec, 0, sizeof(font_spec));
+	text_antialias = false;
+	text_shadow = TEXT_SHADOW_NONE;
+	ui_ascent = 0;
 	TTF_Quit();
 }

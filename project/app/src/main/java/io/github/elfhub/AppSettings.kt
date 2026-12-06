@@ -493,11 +493,16 @@ object AppSettings {
         else -> ENCODING_AUTO
     }
 
-    fun getDefaultEncoding(context: Context): String =
-        normalizeEncoding(prefs(context).getString(KEY_DEFAULT_ENCODING, ENCODING_AUTO))
+    fun getDefaultEncoding(context: Context): String {
+        val fromFile = readGamePrefFile(context, KEY_DEFAULT_ENCODING)
+        if (fromFile != null) return normalizeEncoding(fromFile)
+        return normalizeEncoding(prefs(context).getString(KEY_DEFAULT_ENCODING, ENCODING_AUTO))
+    }
 
     fun setDefaultEncoding(context: Context, encoding: String) {
-        prefs(context).edit().putString(KEY_DEFAULT_ENCODING, normalizeEncoding(encoding)).apply()
+        val valid = normalizeEncoding(encoding)
+        writeGamePrefFile(context, KEY_DEFAULT_ENCODING, valid)
+        prefs(context).edit().putString(KEY_DEFAULT_ENCODING, valid).apply()
     }
 
     fun getGameEncodingOverride(context: Context, gameId: String): String {
@@ -828,6 +833,87 @@ object AppStorage {
         return movedCount
     }
 
+    private fun filesHaveIdenticalBytes(a: File, b: File): Boolean {
+        if (!a.isFile || !b.isFile) return false
+        if (a.length() != b.length()) return false
+        return try {
+            val bufA = ByteArray(64 * 1024)
+            val bufB = ByteArray(64 * 1024)
+            a.inputStream().use { inA ->
+                b.inputStream().use { inB ->
+                    var identical = true
+                    while (true) {
+                        val nA = inA.read(bufA)
+                        if (nA < 0) {
+                            identical = inB.read() < 0
+                            break
+                        }
+                        var off = 0
+                        while (off < nA) {
+                            val nB = inB.read(bufB, off, nA - off)
+                            if (nB < 0) {
+                                identical = false
+                                break
+                            }
+                            off += nB
+                        }
+                        if (!identical) break
+                        for (i in 0 until nA) {
+                            if (bufA[i] != bufB[i]) {
+                                identical = false
+                                break
+                            }
+                        }
+                        if (!identical) break
+                    }
+                    identical
+                }
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun copyFileAtomically(src: File, dst: File): Boolean {
+        val parent = dst.parentFile ?: return false
+        parent.mkdirs()
+        val tmp = File(parent, ".migrating_${dst.name}_${System.nanoTime()}.tmp")
+        val srcMtime = src.lastModified()
+        return try {
+            src.copyTo(tmp, overwrite = true)
+            if (tmp.length() != src.length()) {
+                tmp.delete()
+                return false
+            }
+            if (srcMtime > 0L) {
+                runCatching { tmp.setLastModified(srcMtime) }
+            }
+            val placed = tmp.renameTo(dst) || run {
+                tmp.copyTo(dst, overwrite = true)
+                if (srcMtime > 0L) runCatching { dst.setLastModified(srcMtime) }
+                tmp.length() == dst.length()
+            }
+            tmp.delete()
+            placed
+        } catch (_: Throwable) {
+            runCatching { tmp.delete() }
+            false
+        }
+    }
+
+    private fun uniqueConflictTarget(dst: File, srcMtime: Long): File {
+        val parent = dst.parentFile ?: File(".")
+        val first = File(parent, "${dst.name}.bak")
+        if (!first.exists()) return first
+        val stamped = File(parent, "${dst.name}.bak.$srcMtime")
+        if (!stamped.exists()) return stamped
+        for (i in 1..999) {
+            val cand = File(parent, "${dst.name}.bak.${srcMtime}_$i")
+            if (!cand.exists()) return cand
+        }
+        return File(parent, "${dst.name}.bak.${System.nanoTime()}")
+    }
+
     private fun moveEntrySafely(src: File, dst: File): Boolean {
         if (!src.exists()) return false
         if (src.isDirectory) {
@@ -845,27 +931,44 @@ object AppStorage {
             return allOk
         }
         if (dst.exists()) {
-            if (dst.isFile && dst.length() == src.length()) {
+            if (!dst.isFile) return false
+            if (runCatching { src.canonicalFile == dst.canonicalFile }.getOrDefault(false)) {
+                return true
+            }
+            // Only delete src when content is verified byte-for-byte identical (save slots have fixed size).
+            if (filesHaveIdenticalBytes(src, dst)) {
                 src.delete()
                 return true
             }
-            return false
+            // Content differs: never silently destroy newer progress or conflicting user files.
+            if (src.lastModified() > dst.lastModified()) {
+                val bak = File(dst.parentFile, "${dst.name}.bak")
+                if (!bak.exists() && !copyFileAtomically(dst, bak)) {
+                    return false
+                }
+                return if (copyFileAtomically(src, dst)) {
+                    src.delete()
+                    true
+                } else {
+                    false
+                }
+            } else {
+                val conflictTarget = uniqueConflictTarget(dst, src.lastModified())
+                if (src.renameTo(conflictTarget)) return true
+                return if (copyFileAtomically(src, conflictTarget)) {
+                    src.delete()
+                    true
+                } else {
+                    false
+                }
+            }
         }
         dst.parentFile?.mkdirs()
         if (src.renameTo(dst)) return true
-        val tmp = File(dst.parentFile, ".migrating_${dst.name}_${System.nanoTime()}.tmp")
-        return try {
-            src.copyTo(tmp, overwrite = true)
-            if (tmp.length() == src.length() && (tmp.renameTo(dst) || run { tmp.copyTo(dst, overwrite = true); true })) {
-                tmp.delete()
-                src.delete()
-                true
-            } else {
-                tmp.delete()
-                false
-            }
-        } catch (_: Throwable) {
-            tmp.delete()
+        return if (copyFileAtomically(src, dst)) {
+            src.delete()
+            true
+        } else {
             false
         }
     }

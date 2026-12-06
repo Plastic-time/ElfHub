@@ -24,16 +24,28 @@
 
 struct cg *gp8_decode(uint8_t *data, size_t size)
 {
+	if (!data || size < 8 + 256 * 4) {
+		WARNING("GP8 file too small: %zu bytes", size);
+		return NULL;
+	}
+	uint16_t x = le_get16(data, 0);
+	uint16_t y = le_get16(data, 2);
+	uint16_t w = le_get16(data, 4);
+	uint16_t h = le_get16(data, 6);
+	if (w == 0 || h == 0 || w > 4096 || h > 4096) {
+		WARNING("Invalid GP8 dimensions: %ux%u", (unsigned)w, (unsigned)h);
+		return NULL;
+	}
+
 	struct cg *cg = xcalloc(1, sizeof(struct cg));
-	cg->metrics.x = le_get16(data, 0);
-	cg->metrics.y = le_get16(data, 2);
-	cg->metrics.w = le_get16(data, 4);
-	cg->metrics.h = le_get16(data, 6);
+	cg->metrics.x = x;
+	cg->metrics.y = y;
+	cg->metrics.w = w;
+	cg->metrics.h = h;
 	cg->metrics.bpp = 8;
 
-	uint16_t stride = cg->metrics.w;
-	if (stride & 3)
-		stride = (stride & 0xfffc) + 4;
+	uint32_t stride = ((uint32_t)w + 3u) & ~3u;
+	size_t expected = (size_t)stride * (size_t)h;
 
 	cg->palette = xmalloc(256 * 4);
 	memcpy(cg->palette, data + 8, 256 * 4);
@@ -41,11 +53,11 @@ struct cg *gp8_decode(uint8_t *data, size_t size)
 	size_t pos = 8 + 256 * 4;
 	size_t px_size;
 	uint8_t *px = lzss_decompress(data + pos, size - pos, &px_size);
-	if (px_size != stride * cg->metrics.h) {
-		WARNING("Unexpected size for GP8 pixel data (expected %u; got %u)",
-				(unsigned)stride * cg->metrics.h,
-				(unsigned)px_size);
-		if (px_size < stride * cg->metrics.h) {
+	if (!px || px_size != expected) {
+		WARNING("Unexpected size for GP8 pixel data (expected %zu; got %zu)",
+				expected, px ? px_size : 0);
+		if (!px || px_size < expected) {
+			free(px);
 			free(cg->palette);
 			free(cg->pixels);
 			free(cg);
@@ -53,11 +65,11 @@ struct cg *gp8_decode(uint8_t *data, size_t size)
 		}
 	}
 
-	cg->pixels = xmalloc(cg->metrics.w * cg->metrics.h);
-	for (int i = 0; i < cg->metrics.h; i++) {
-		uint8_t *dst = cg->pixels + cg->metrics.w * i;
-		uint8_t *src = px + stride * (cg->metrics.h - (i + 1));
-		memcpy(dst, src, cg->metrics.w);
+	cg->pixels = xmalloc((size_t)w * (size_t)h);
+	for (uint32_t i = 0; i < h; i++) {
+		uint8_t *dst = cg->pixels + (size_t)w * i;
+		uint8_t *src = px + (size_t)stride * (h - (i + 1));
+		memcpy(dst, src, w);
 	}
 	free(px);
 

@@ -25,6 +25,7 @@
 #include "ai5/cg.h"
 
 #include "anim.h"
+#include "ai5_encoding.h"
 #include "asset.h"
 #include "audio.h"
 #include "backlog.h"
@@ -117,8 +118,8 @@ static void doukyuusei_cursor(struct param_list *params)
 	case 2: sys_cursor_save_pos(params); break;
 	case 3: cursor_set_pos(vm_expr_param(params, 1), vm_expr_param(params, 2)); break;
 	case 4: cursor_load((vm_expr_param(params, 1) + 0) * 2, 2, NULL); break;
-	default: VM_ERROR("System.Cursor.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Cursor.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -126,14 +127,19 @@ static unsigned vm_anim_param(struct param_list *params, unsigned i)
 {
 	unsigned a = vm_expr_param(params, i);
 	unsigned b = vm_expr_param(params, i+1);
-	unsigned stream = a * 10 + b;
-	if (a >= ANIM_MAX_STREAMS)
-		VM_ERROR("Invalid animation stream index: %u:%u", a, b);
-	return stream;
+	if (a >= ANIM_MAX_STREAMS / 10 || b >= 10) {
+		WARNING("Invalid animation stream index: %u:%u", a, b);
+		return 0;
+	}
+	return a * 10 + b;
 }
 
 static void doukyuusei_anim_halt_group(unsigned no)
 {
+	if (no >= ANIM_MAX_STREAMS / 10) {
+		WARNING("Invalid animation stream group: %u", no);
+		return;
+	}
 	for (unsigned i = 0; i < 10; i++) {
 		anim_halt(no * 10 + i);
 	}
@@ -156,8 +162,8 @@ static void doukyuusei_anim(struct param_list *params)
 	case 13: anim_wait(vm_anim_param(params, 1)); break;
 	case 11: anim_pause_all_sync(); break;
 	case 12: anim_unpause_all(); break;
-	default: VM_ERROR("System.Anim.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Anim.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -175,7 +181,7 @@ static void doukyuusei_savedata_save_extra_var32(const char *save_name)
 
 static void doukyuusei_savedata_load_special_flags(void)
 {
-	uint8_t save[VAR4_OFF + VAR4_SIZE];
+	uint8_t save[VAR4_OFF + VAR4_SIZE] = {0};
 	savedata_read(_sys_save_name(0), save, VAR4_OFF, VAR4_SIZE);
 
 	for (int i = VAR4_OFF + 2001; i < VAR4_OFF + 3500; i++) {
@@ -188,7 +194,7 @@ static void doukyuusei_savedata_load_special_flags(void)
 
 static void doukyuusei_savedata_save_special_flags(void)
 {
-	uint8_t save[VAR4_OFF + VAR4_SIZE];
+	uint8_t save[VAR4_OFF + VAR4_SIZE] = {0};
 	const char *save_name = _sys_save_name(0);
 	savedata_read(save_name, save, VAR4_OFF, VAR4_SIZE);
 
@@ -214,8 +220,8 @@ static void doukyuusei_savedata(struct param_list *params)
 	case 8: doukyuusei_savedata_load_special_flags(); break;
 	case 9: doukyuusei_savedata_save_special_flags(); break;
 	case 10: savedata_save_var4(sys_save_name(params)); break;
-	default: VM_ERROR("System.SaveData.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.SaveData.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -242,7 +248,10 @@ static void doukyuusei_audio_se_play_sync(const char *name, unsigned ch)
 	while (audio_is_playing(AUDIO_CH_SE(ch))) {
 		if (input_down(INPUT_SHIFT)) {
 			audio_se_stop(ch);
+			break;
 		}
+		vm_peek();
+		vm_delay(16);
 	}
 }
 
@@ -256,15 +265,15 @@ static void doukyuusei_audio(struct param_list *params)
 	case 4: doukyuusei_audio_se_stop(params); break;
 	case 5: audio_se_fade(AUDIO_VOLUME_MIN, 3000, true, false, vm_expr_param(params, 1)); break;
 	case 7: doukyuusei_audio_se_play_sync(vm_string_param(params, 1), vm_expr_param(params, 2)); break;
-	default: VM_ERROR("System.Audio.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Audio.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
 static void doukyuusei_voice_play(struct param_list *params)
 {
 	const char *name = vm_string_param(params, 1);
-	char c = toupper(*name);
+	char c = toupper((unsigned char)*name);
 
 	if (c < 'L') {
 		asset_set_voice_archive("BSIDE.ARC");
@@ -283,8 +292,8 @@ static void doukyuusei_voice(struct param_list *params)
 	case 1: audio_voice_stop(vm_expr_param(params, 1)); break;
 	//case 2: audio_voice_play_sync(vm_string_param(params, 1)); break;
 	case 3: mem_set_var32(18, audio_is_playing(AUDIO_CH_VOICE(0))); break;
-	default: VM_ERROR("System.Voice.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Voice.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -310,8 +319,8 @@ static void doukyuusei_display(struct param_list *params)
 			_gfx_display_fade_in(1000, skip_on_shift);
 		}
 		break;
-	default: VM_ERROR("System.Display.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Display.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -397,8 +406,8 @@ static void doukyuusei_graphics(struct param_list *params)
 	case 9: doukyuusei_graphics_pixel_crossfade_masked(params); break;
 	case 11: doukyuusei_graphics_darken(params); break;
 	case 14: doukyuusei_graphics_blend_to(params); break;
-	default: VM_ERROR("System.Graphics.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Graphics.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -459,8 +468,8 @@ static void doukyuusei_map(struct param_list *params)
 	case 24: map_load_palette(vm_string_param(params, 1), vm_expr_param(params, 2)); break;
 	case 25: map_load_bitmap(vm_string_param(params, 1), vm_expr_param(params, 2),
 				 vm_expr_param(params, 3), vm_expr_param(params, 4)); break;
-	default: VM_ERROR("System.Map.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Map.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -472,8 +481,8 @@ static void doukyuusei_backlog(struct param_list *params)
 	case 2: backlog_commit(); break;
 	case 3: mem_set_var32(18, backlog_count()); break;
 	case 4: mem_set_var32(18, backlog_get_pointer(vm_expr_param(params, 1))); break;
-	default: VM_ERROR("System.Backlog.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Backlog.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -496,14 +505,16 @@ static void doukyuusei_after_anim_draw(struct anim_draw_call *call)
 
 	int dst_x, dst_y, w, h;
 	anim_decompose_draw_call(call, &dst_x, &dst_y, &w, &h);
-	if (dst_y + h <= dst_top_y)
+	if (dst_y + h <= dst_top_y || dst_y >= dst_top_y + max_h)
 		return;
 
 	if (dst_y < dst_top_y) {
 		h -= dst_top_y - dst_y;
 		dst_y = dst_top_y;
 	}
-	h = min(h, max_h);
+	h = min(h, (dst_top_y + max_h) - dst_y);
+	if (h <= 0)
+		return;
 
 	// draw call clobbered message box: redraw it
 	int src_x = dst_x;
@@ -540,7 +551,7 @@ static void doukyuusei_sys_25(struct param_list *params)
 
 static void doukyuusei_sys_26(struct param_list *params)
 {
-	VM_ERROR("System.function[26] not implemented");
+	WARNING("System.function[26] not implemented");
 }
 
 /*
@@ -550,8 +561,9 @@ static void util_copy_var4(struct param_list *params)
 {
 	uint16_t dst = mem_get_var16(2);
 	unsigned count = vm_expr_param(params, 1);
-	if (dst + count >= VAR4_SIZE) {
-		VM_ERROR("Tried to write past end of var4 array: %u+%u", dst, count);
+	if (dst > VAR4_SIZE || count > VAR4_SIZE - dst) {
+		WARNING("Tried to write past end of var4 array: %u+%u", dst, count);
+		return;
 	}
 	for (unsigned i = 0; i < count; i++) {
 		uint16_t src = 0;
@@ -562,7 +574,8 @@ static void util_copy_var4(struct param_list *params)
 			src = vm_expr_param(params, i + 2);
 		}
 		if (src >= VAR4_SIZE) {
-			VM_ERROR("Tried to read past end of var4 array: %u", src);
+			WARNING("Tried to read past end of var4 array: %u", src);
+			return;
 		}
 		mem_set_var4(dst + i, mem_get_var4(src));
 	}
@@ -770,6 +783,10 @@ static void util_scroll(struct param_list *params)
 static void util_multi_strcmp(struct param_list *params)
 {
 	char *str = mem_get_cstring(HEAP_OFF);
+	if (!str) {
+		mem_set_var32(18, 0);
+		return;
+	}
 	for (unsigned i = 1; i < params->nr_params; i++) {
 		if (!strcmp(str, vm_string_param(params, i))) {
 			mem_set_var32(18, 1);
@@ -851,7 +868,7 @@ static void util_get_backspace2(struct param_list *params)
 static void util_save_var4(struct param_list *params)
 {
 	const char *save_name = _sys_save_name(0);
-	uint8_t save[VAR4_OFF + VAR4_SIZE];
+	uint8_t save[VAR4_OFF + VAR4_SIZE] = {0};
 	savedata_read(save_name, save, VAR4_OFF, VAR4_SIZE);
 
 	for (int i = VAR4_OFF; i < VAR4_OFF + 1900; i++) {
@@ -862,7 +879,7 @@ static void util_save_var4(struct param_list *params)
 		save[VAR4_OFF + 1834] = flag;
 	if ((flag = mem_get_var4(1721)))
 		save[VAR4_OFF + 1721] = flag;
-	if (mem_get_var4(1859))
+	if ((flag = mem_get_var4(1859)))
 		save[VAR4_OFF + 1859] = flag;
 	if ((flag = mem_get_var4(1789)))
 		save[VAR4_OFF + 1789] = flag;
@@ -986,7 +1003,11 @@ static SDL_Texture *load_movie_texture(const char *name)
 	}
 
 	// convert color key to alpha
-	uint8_t *end = cg->pixels + cg->metrics.w * cg->metrics.h * 4;
+	if (!cg->pixels || cg->metrics.w <= 0 || cg->metrics.h <= 0) {
+		cg_free(cg);
+		return NULL;
+	}
+	uint8_t *end = cg->pixels + (size_t)cg->metrics.w * (size_t)cg->metrics.h * 4;
 	for (uint8_t *p = cg->pixels; p < end; p += 4) {
 		if (p[0] == 0 && p[1] == 248 && p[2] == 0) {
 			//memset(p, 0, 4);
@@ -1007,10 +1028,16 @@ static SDL_Texture *load_movie_texture(const char *name)
 
 static void util_movie_load(struct param_list *params)
 {
+	movie_end();
+
 	if (movie.arc == NULL) {
 		// open "STREAM.DAT"
 		char *arc_path = path_get_icase("STREAM.DAT");
-		if (!arc_path || !(movie.arc = archive_open(arc_path, ARCHIVE_RAW))) {
+		if (arc_path) {
+			movie.arc = archive_open(arc_path, ARCHIVE_RAW);
+			free(arc_path);
+		}
+		if (!movie.arc) {
 			WARNING("Failed to open archive: STREAM.DAT");
 			goto error;
 		}
@@ -1218,20 +1245,16 @@ static void play_ending(void)
 			break;
 		if (r > 0) {
 			// draw credits/characters on top of video
-			if (credits_i + 1 < ARRAY_SIZE(credits)) {
-				if (pos - credits[credits_i + 1].t >= 0) {
-					credits_i++;
-					credits_src.y = credits[credits_i].src_y;
-					credits_dst.y = credits[credits_i].dst_y;
-					credits_src.h = credits[credits_i].h;
-					credits_dst.h = credits[credits_i].h;
-				}
+			while (credits_i + 1 < ARRAY_SIZE(credits) && pos - credits[credits_i + 1].t >= 0) {
+				credits_i++;
+				credits_src.y = credits[credits_i].src_y;
+				credits_dst.y = credits[credits_i].dst_y;
+				credits_src.h = credits[credits_i].h;
+				credits_dst.h = credits[credits_i].h;
 			}
-			if (chara_i + 1 < ARRAY_SIZE(chara)) {
-				if (pos - chara[chara_i + 1] >= 0) {
-					chara_i++;
-					chara_src.y += 200;
-				}
+			while (chara_i + 1 < ARRAY_SIZE(chara) && pos - chara[chara_i + 1] >= 0) {
+				chara_i++;
+				chara_src.y += 200;
 			}
 			if (credits_src.h) {
 				SDL_CALL(SDL_RenderCopy, gfx.renderer, movie.credits,
@@ -1284,13 +1307,19 @@ static void util_movie_play(struct param_list *params)
 	uint8_t *pixels = movie_get_pixels(movie.ctx, &stride);
 	if (pixels) {
 		SDL_Surface *s0 = gfx_get_surface(0);
-		for (int row = 0; row < 480; row++) {
-			uint8_t *src = pixels + row * stride;
-			uint8_t *dst = s0->pixels + row * s0->pitch;
-			uint8_t *end = dst + 640 * 3;
-			for (; dst < end; dst += 3, src += 4) {
-				memcpy(dst, src, 3);
+		if (s0 && s0->pixels && s0->w >= 640 && s0->h >= 480) {
+			if (SDL_MUSTLOCK(s0))
+				SDL_CALL(SDL_LockSurface, s0);
+			for (int row = 0; row < 480; row++) {
+				uint8_t *src = pixels + row * stride;
+				uint8_t *dst = (uint8_t*)s0->pixels + row * s0->pitch;
+				uint8_t *end = dst + 640 * 3;
+				for (; dst < end; dst += 3, src += 4) {
+					memcpy(dst, src, 3);
+				}
 			}
+			if (SDL_MUSTLOCK(s0))
+				SDL_UnlockSurface(s0);
 		}
 	} else {
 		WARNING("Failed to copy final video frame");
@@ -1301,8 +1330,10 @@ static void util_movie_play(struct param_list *params)
 
 #ifdef USE_SDL_MIXER
 	if (movie.audio) {
-		while (audio_is_playing(AUDIO_CH_SE0))
+		while (audio_is_playing(AUDIO_CH_SE0)) {
+			vm_peek();
 			vm_delay(16);
+		}
 	}
 #endif
 
@@ -1341,7 +1372,8 @@ static void util_end_wait(struct param_list *params)
 	vm_timer_t timer = start;
 
 	bool allow_skip = mem_get_var4(4047);
-	while (timer - start < ticks) {
+	while ((uint32_t)(timer - start) < ticks) {
+		vm_peek();
 		if (allow_skip && input_down(INPUT_CANCEL))
 			break;
 		vm_timer_tick(&timer, 16);
@@ -1356,10 +1388,28 @@ static void doukyuusei_init(void)
 	audio_set_volume(AUDIO_CH_VOICE0, -500);
 }
 
+static unsigned doukyuusei_text_width(const char *text)
+{
+	if (ai5_encoding_effective() != AI5_ENC_UTF8)
+		return (unsigned)strlen(text);
+	unsigned width = 0;
+	const uint8_t *p = (const uint8_t *)text;
+	while (*p) {
+		int uc = 0;
+		const char *next = ai5_char2unicode_enc((const char *)p, &uc, AI5_ENC_UTF8);
+		if (next <= (const char *)p)
+			break;
+		bool is_half = (uc >= 0 && uc < 0x80) || (uc >= 0xFF61 && uc <= 0xFF9F);
+		width += is_half ? 1u : 2u;
+		p = (const uint8_t *)next;
+	}
+	return width;
+}
+
 static void doukyuusei_draw_text(const char *text)
 {
 	if (vm_flag_is_on(FLAG_STRLEN)) {
-		mem_set_var32(11, mem_get_var32(11) + strlen(text));
+		mem_set_var32(11, mem_get_var32(11) + doukyuusei_text_width(text));
 	} else {
 		vm_draw_text(text, 1);
 	}
@@ -1441,13 +1491,13 @@ struct game game_doukyuusei = {
 		[20] = util_IME_disable,
 		[21] = util_IME_get_open,
 		[22] = util_IME_set_open,
-		[23] = NULL, // TODO IME? (NAME.MES)
-		[24] = NULL, // TODO IME? (NAME.MES)
+		[23] = util_warn_unimplemented, // TODO IME? (NAME.MES)
+		[24] = util_warn_unimplemented, // TODO IME? (NAME.MES)
 		[25] = util_IME_get_composition_started,
-		[26] = NULL, // TODO IME? (NAME.MES)
+		[26] = util_warn_unimplemented, // TODO IME? (NAME.MES)
 		[69] = util_get_backspace,
 		[70] = util_get_backspace2,
-		[71] = NULL, // TODO IME? (NAME.MES)
+		[71] = util_warn_unimplemented, // TODO IME? (NAME.MES)
 		[100] = util_save_var4,
 		[200] = util_misa_train_in,
 		[201] = util_misa_train_out,

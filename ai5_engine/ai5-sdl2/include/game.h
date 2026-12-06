@@ -131,6 +131,8 @@ struct game {
 	void (*sys[GAME_MAX_SYS])(struct param_list*);
 	// mapping of virtual flags to actual flag bits
 	uint32_t flags[GAME_NR_FLAGS];
+	// true for generic/fallback profiles (tolerant of unimplemented sys/util calls)
+	bool is_generic;
 };
 
 extern struct game game_ai_shimai;

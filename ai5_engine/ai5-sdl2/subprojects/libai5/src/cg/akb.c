@@ -26,42 +26,58 @@
 
 struct cg *akb_decode(uint8_t *data, size_t size)
 {
-	if (size < 32)
+	if (!data || size < 32)
 		return NULL;
 	if (strncmp((char*)data, "AKB ", 4))
 		return NULL;
 
-	struct cg *cg = xcalloc(1, sizeof(struct cg));
-	cg->metrics.x = le_get32(data, 16);
-	cg->metrics.y = le_get32(data, 20);
-	cg->metrics.w = le_get16(data, 24) - cg->metrics.x;
-	cg->metrics.h = le_get16(data, 28) - cg->metrics.y;
-	uint32_t flags = le_get32(data, 8);
-
-	if (cg->metrics.w == 0 || cg->metrics.h == 0) {
-		WARNING("CG dimension is 0: %dx%d", cg->metrics.w, cg->metrics.h);
-		free(cg);
+	uint32_t x1 = le_get32(data, 16);
+	uint32_t y1 = le_get32(data, 20);
+	uint32_t x2 = le_get16(data, 24);
+	uint32_t y2 = le_get16(data, 28);
+	if (x2 <= x1 || y2 <= y1) {
+		WARNING("Invalid AKB coordinates: (%u,%u)-(%u,%u)", x1, y1, x2, y2);
 		return NULL;
 	}
+	uint32_t w = x2 - x1;
+	uint32_t h = y2 - y1;
+	uint64_t rgba_bytes = (uint64_t)w * (uint64_t)h * 4ULL;
+	if (w > 8192 || h > 8192 || rgba_bytes == 0 || rgba_bytes > 64ULL * 1024 * 1024) {
+		WARNING("Invalid AKB dimensions: %ux%u", w, h);
+		return NULL;
+	}
+
+	struct cg *cg = xcalloc(1, sizeof(struct cg));
+	cg->metrics.x = x1;
+	cg->metrics.y = y1;
+	cg->metrics.w = w;
+	cg->metrics.h = h;
+	uint32_t flags = le_get32(data, 8);
+	cg->metrics.bpp = (flags & FLAG_NO_ALPHA) ? 24 : 32;
+	cg->metrics.has_alpha = !(flags & FLAG_NO_ALPHA);
 
 	// decompress
 	size_t decomp_size;
 	uint8_t *decomp = lzss_decompress(data + 32, size - 32, &decomp_size);
+	if (!decomp) {
+		free(cg);
+		return NULL;
+	}
 	if (flags & FLAG_NO_ALPHA) {
 		// RGB
-		if (decomp_size < cg->metrics.w * cg->metrics.h * 3) {
-			WARNING("Unexpected decompressed size: %u (expected %u)",
-					(unsigned)decomp_size,
-					(unsigned)cg->metrics.w * cg->metrics.h * 3);
+		size_t expected = (size_t)w * (size_t)h * 3;
+		if (decomp_size < expected) {
+			WARNING("Unexpected decompressed size: %zu (expected %zu)",
+					decomp_size, expected);
 			free(decomp);
 			free(cg);
 			return NULL;
 		}
-		cg->pixels = xmalloc(cg->metrics.w * cg->metrics.h * 4);
-		for (int src_row = 0, row = cg->metrics.h - 1; row >= 0; src_row++, row--) {
-			uint8_t *src = decomp + src_row * cg->metrics.w * 3;
-			uint8_t *dst = cg->pixels + row * cg->metrics.w * 4;
-			for (int col = 0; col < cg->metrics.w; col++, src += 3, dst += 4) {
+		cg->pixels = xmalloc((size_t)rgba_bytes);
+		for (int src_row = 0, row = (int)h - 1; row >= 0; src_row++, row--) {
+			uint8_t *src = decomp + (size_t)src_row * w * 3;
+			uint8_t *dst = cg->pixels + (size_t)row * w * 4;
+			for (uint32_t col = 0; col < w; col++, src += 3, dst += 4) {
 				dst[0] = src[2];
 				dst[1] = src[1];
 				dst[2] = src[0];
@@ -70,19 +86,18 @@ struct cg *akb_decode(uint8_t *data, size_t size)
 		}
 	} else {
 		// RGBA
-		if (decomp_size < cg->metrics.w * cg->metrics.h * 4) {
-			WARNING("Unexpected decoded size: %u (expected %u)",
-					(unsigned)decomp_size,
-					(unsigned)cg->metrics.w * cg->metrics.h * 4);
+		if (decomp_size < (size_t)rgba_bytes) {
+			WARNING("Unexpected decoded size: %zu (expected %zu)",
+					decomp_size, (size_t)rgba_bytes);
 			free(decomp);
 			free(cg);
 			return NULL;
 		}
-		cg->pixels = xmalloc(cg->metrics.w * cg->metrics.h * 4);
-		for (int src_row = 0, row = cg->metrics.h - 1; row >= 0; src_row++, row--) {
-			uint8_t *src = decomp + src_row * cg->metrics.w * 4;
-			uint8_t *dst = cg->pixels + row * cg->metrics.w * 4;
-			for (int col = 0; col < cg->metrics.w; col++, src += 4, dst += 4) {
+		cg->pixels = xmalloc((size_t)rgba_bytes);
+		for (int src_row = 0, row = (int)h - 1; row >= 0; src_row++, row--) {
+			uint8_t *src = decomp + (size_t)src_row * w * 4;
+			uint8_t *dst = cg->pixels + (size_t)row * w * 4;
+			for (uint32_t col = 0; col < w; col++, src += 4, dst += 4) {
 				dst[0] = src[2];
 				dst[1] = src[1];
 				dst[2] = src[0];

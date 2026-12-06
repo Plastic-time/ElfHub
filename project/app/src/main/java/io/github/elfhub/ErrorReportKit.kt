@@ -105,6 +105,8 @@ internal object ErrorReportKit {
     private const val CRASH_RETRY_DELAY_MS = 150L
 
     private val epochLineRegex = Regex("""^(Timestamp\s*:\s*)epoch:(\d+)\s*$""", RegexOption.MULTILINE)
+    private val timestampLineRegex = Regex("""^Timestamp\s*:\s*(.+?)\s*$""", RegexOption.MULTILINE)
+    private val nativeCrashLineRegex = Regex("""^\[(AI6WIN|AI5WIN|AI6|AI5|NATIVE)\]|^=== ElfHub Crash Report ===""", RegexOption.MULTILINE)
     private val whitespaceRegex = Regex("""\s+""")
 
     fun isLogFile(file: File): Boolean = file.name.endsWith(".log", ignoreCase = true)
@@ -157,24 +159,67 @@ internal object ErrorReportKit {
         writeSeenCrashMtime(context, maxOf(seen, now, maxObserved))
     }
 
-    fun parseEmbeddedTimestampUpperBoundMs(file: File): Long? {
-        val header = readFileHeadUtf8(file, 2048)
-        if (header.isEmpty()) return null
-        val rawTs = extractHeaderField(header, "Timestamp")?.takeIf { it.isNotBlank() } ?: return null
-        if (rawTs.startsWith("epoch:", ignoreCase = true)) {
-            val sec = rawTs.substring(6).trim().toLongOrNull() ?: return null
+    private fun parseTimestampValueUpperBoundMs(rawTs: String): Long? {
+        val clean = rawTs.trim()
+        if (clean.isEmpty() || clean.equals("unknown", ignoreCase = true)) return null
+        if (clean.startsWith("epoch:", ignoreCase = true)) {
+            val sec = clean.substring(6).trim().toLongOrNull() ?: return null
             return if (sec > 0L) sec * 1000L + 999L else null
         }
-        if (rawTs.equals("unknown", ignoreCase = true)) return null
         return try {
             val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
                 isLenient = false
             }
-            val parsed = sdf.parse(rawTs) ?: return null
+            val parsed = sdf.parse(clean) ?: return null
             if (parsed.time > 0L) parsed.time + 999L else null
         } catch (_: Throwable) {
             null
         }
+    }
+
+    fun parseEmbeddedTimestampUpperBoundMs(file: File): Long? {
+        val fileLen = file.length()
+        if (fileLen <= 0L) return null
+        val tail = readFileTailUtf8(file, 8192)
+        val head = if (fileLen > 8192L) readFileHeadUtf8(file, 2048) else ""
+
+        var latestMs: Long? = null
+        var lastTailTsEnd = -1
+        for (m in timestampLineRegex.findAll(tail)) {
+            val parsed = parseTimestampValueUpperBoundMs(m.groupValues[1])
+            if (parsed != null) {
+                if (latestMs == null || parsed > latestMs) {
+                    latestMs = parsed
+                }
+                lastTailTsEnd = m.range.last + 1
+            }
+        }
+        if (head.isNotEmpty()) {
+            for (m in timestampLineRegex.findAll(head)) {
+                val parsed = parseTimestampValueUpperBoundMs(m.groupValues[1])
+                if (parsed != null && (latestMs == null || parsed > latestMs)) {
+                    latestMs = parsed
+                }
+            }
+        }
+        if (latestMs == null) return null
+
+        // If native engine crash lines or any untimestamped content were appended after the
+        // last parsed Timestamp: (or after its closing banner), do not clamp fileMtime to the
+        // earlier timestamp — otherwise live native crashes appended to crash.log are suppressed.
+        val afterLastTs = if (lastTailTsEnd >= 0) tail.substring(lastTailTsEnd) else tail
+        if (nativeCrashLineRegex.containsMatchIn(afterLastTs)) {
+            return null
+        }
+        val closeBanner = "============================================================"
+        val closingIdx = afterLastTs.indexOf(closeBanner)
+        if (closingIdx >= 0) {
+            val trailing = afterLastTs.substring(closingIdx + closeBanner.length).trim()
+            if (trailing.isNotEmpty()) {
+                return null
+            }
+        }
+        return latestMs
     }
 
     fun effectiveCrashTimeMs(file: File): Long {
@@ -1455,7 +1500,16 @@ internal object ErrorReportKit {
         val nativeIdx = normalized.lastIndexOf("=== ElfHub Crash Report ===")
         val jvmIdx = normalized.lastIndexOf("ElfHub Crash Report\n====")
         val start = maxOf(nativeIdx, jvmIdx)
-        return if (start > 0) normalized.substring(start) else normalized
+        val section = if (start > 0) normalized.substring(start) else normalized
+        val closeBanner = "============================================================"
+        val lastClose = section.lastIndexOf(closeBanner)
+        if (lastClose >= 0) {
+            val trailing = section.substring(lastClose + closeBanner.length).trim()
+            if (trailing.isNotEmpty() && nativeCrashLineRegex.containsMatchIn(trailing)) {
+                return trailing
+            }
+        }
+        return section
     }
 
     private fun detectErrorKind(text: String): ErrorKind {

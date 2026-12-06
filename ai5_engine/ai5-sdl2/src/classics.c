@@ -31,6 +31,12 @@ static uint8_t audio_vol[] = {
 	[AUDIO_CH_SE0] = 31,
 };
 
+void classics_reset(void)
+{
+	audio_vol[AUDIO_CH_BGM] = 31;
+	audio_vol[AUDIO_CH_SE0] = 31;
+}
+
 static unsigned fade_time(uint8_t from_vol, uint8_t to_vol)
 {
 	unsigned diff = abs((int)to_vol - (int)from_vol);
@@ -101,7 +107,12 @@ void classics_audio(struct param_list *params)
 	case 10: classics_audio_fade_out(AUDIO_CH_BGM, vm_expr_param(params, 2), false); break;
 	case 12: audio_stop(AUDIO_CH_SE(0)); break;
 	case 18: classics_audio_restore_volume(AUDIO_CH_BGM); break;
-	default: VM_ERROR("System.Audio.function[%d] not implemented", params->params[0].val);
+	default:
+		if (game->is_generic)
+			WARNING("System.Audio.function[%d] not implemented", params->params[0].val);
+		else
+			VM_ERROR("System.Audio.function[%d] not implemented", params->params[0].val);
+		break;
 	}
 }
 
@@ -115,7 +126,12 @@ void classics_cursor(struct param_list *params)
 	case 4: cursor_load(vm_expr_param(params, 1) * 2, 2, NULL); break;
 	case 5: cursor_show(); break;
 	case 6: cursor_hide(); break;
-	default: VM_ERROR("System.Cursor.function[%u] not implemented", params->params[0].val);
+	default:
+		if (game->is_generic)
+			WARNING("System.Cursor.function[%u] not implemented", params->params[0].val);
+		else
+			VM_ERROR("System.Cursor.function[%u] not implemented", params->params[0].val);
+		break;
 	}
 }
 
@@ -130,7 +146,12 @@ void classics_anim(struct param_list *params)
 	case 4:  WARNING("System.Anim.function[4] not implemented"); break;
 	case 5:  anim_stop_all(); break;
 	case 6:  anim_halt_all(); break;
-	default: VM_ERROR("System.Anim.function[%u] not implemented", params->params[0].val);
+	default:
+		if (game->is_generic)
+			WARNING("System.Anim.function[%u] not implemented", params->params[0].val);
+		else
+			VM_ERROR("System.Anim.function[%u] not implemented", params->params[0].val);
+		break;
 	}
 }
 
@@ -149,7 +170,7 @@ static void palette_set(struct param_list *params)
 		uint8_t r, g, b;
 		uint8_t pal[256*4];
 		check_rgb_param(params, 1, &r, &g, &b);
-		for (int i = 0; i < 256; i += 4) {
+		for (int i = 0; i < 256 * 4; i += 4) {
 			pal[i+0] = b;
 			pal[i+1] = g;
 			pal[i+2] = r;
@@ -195,8 +216,12 @@ void classics_palette(struct param_list *params)
 	case 2:  palette_crossfade2(params); break;
 	case 3:  gfx_display_hide(0); break;
 	case 4:  gfx_display_unhide(); break;
-	default: VM_ERROR("System.Palette.function[%d] not implemented",
-				 params->params[0].val);
+	default:
+		if (game->is_generic)
+			WARNING("System.Palette.function[%d] not implemented", params->params[0].val);
+		else
+			VM_ERROR("System.Palette.function[%d] not implemented", params->params[0].val);
+		break;
 	}
 }
 
@@ -212,8 +237,12 @@ void classics_graphics(struct param_list *params)
 	case 5:  sys_graphics_compose(params); break;
 	case 6:  sys_graphics_invert_colors(params); break;
 	case 20: sys_graphics_copy_progressive(params); break;
-	default: VM_ERROR("System.Image.function[%d] not implemented",
-				 params->params[0].val);
+	default:
+		if (game->is_generic)
+			WARNING("System.Image.function[%d] not implemented", params->params[0].val);
+		else
+			VM_ERROR("System.Image.function[%d] not implemented", params->params[0].val);
+		break;
 	}
 }
 

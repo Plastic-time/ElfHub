@@ -141,12 +141,25 @@ static struct {
 	SDL_Color pal_cha[256];
 } map = {0};
 
+void map_reset(void)
+{
+	vector_destroy(map.sprites);
+	vector_destroy(map.path.frontier);
+	vector_destroy(map.path.path);
+	memset(&map, 0, sizeof(map));
+	map_version = MAP_VERSION_OLD;
+}
+
 // Bitmaps {{{
 
 static void copy_to_bmp(uint8_t *bmp, unsigned bmp_size, unsigned off, struct archive_data *file)
 {
+	if (off >= bmp_size) {
+		WARNING("Bitmap offset 0x%x out of bounds (size 0x%x)", off, bmp_size);
+		return;
+	}
 	unsigned size = file->size;
-	if (off + size > bmp_size) {
+	if (size > bmp_size - off) {
 		WARNING("Tried to write past the end of bitmap");
 		size = bmp_size - off;
 	}
@@ -170,6 +183,7 @@ void map_load_bitmap(const char *name, unsigned col, unsigned row, unsigned whic
 	case 3:  copy_to_bmp_cha(0, file); break;
 	default: copy_to_bmp_cha(0x7800 + col, file); break;
 	}
+	archive_data_release(file);
 }
 
 void map_load_palette(const char *name, unsigned which)
@@ -185,12 +199,13 @@ void map_load_palette(const char *name, unsigned which)
 	else if (file->size > 512)
 		WARNING("Palette file is larger than expected (%uB)", file->size);
 
-	for (unsigned i = 0; i * 2 < file->size && i < 256; i++) {
+	for (unsigned i = 0; i * 2 + 1 < file->size && i < 256; i++) {
 		if (which == 1)
 			map.pal_cha[i] = gfx_decode_bgr555(le_get16(file->data, i * 2));
 		else
 			map.pal_map[i] = gfx_decode_bgr555(le_get16(file->data, i * 2));
 	}
+	archive_data_release(file);
 }
 
 // Bitmaps }}}
@@ -232,14 +247,21 @@ void map_load_tilemap(void)
 	update_map_data();
 
 	uint32_t mpx_off = mem_get_sysvar32(mes_sysvar32_mpx_offset);
+	if (mpx_off > MEMORY_FILE_DATA_SIZE - 4)
+		VM_ERROR("mpx offset out of bounds: 0x%x", mpx_off);
 	map.cols = le_get16(memory.file_data, mpx_off);
 	map.rows = le_get16(memory.file_data, mpx_off + 2);
 	map.location_mode = MAP_LOCATION_DISABLED;
 	map.get_location_enabled = false;
 	map.prev_location = NO_LOCATION;
 
-	if (map.rows * map.cols > MAP_MAX_TILES)
+	uint64_t nr_tiles = (uint64_t)map.rows * (uint64_t)map.cols;
+	if (nr_tiles > MAP_MAX_TILES)
 		VM_ERROR("too many tiles in mpx: %ux%u", map.cols, map.rows);
+
+	size_t entry_sz = (map_version == MAP_VERSION_OLD) ? 3 : 5;
+	if (4ULL + nr_tiles * entry_sz > (uint64_t)(MEMORY_FILE_DATA_SIZE - mpx_off))
+		VM_ERROR("mpx tile data extends past file_data buffer");
 
 	if (map_version == MAP_VERSION_OLD) {
 		uint8_t *mpc = memory.file_data + mpx_off;
@@ -278,12 +300,21 @@ void map_load_tilemap(void)
 
 void map_load_tiles(void)
 {
+	unsigned th = min(map.screen.th, 480u);
+	unsigned tw = min(map.screen.tw, 640u);
 	// load on-screen tiles into tiles array
-	for (unsigned row = 0; row < map.screen.th; row++) {
-		for (unsigned col = 0; col < map.screen.tw; col++) {
-			unsigned i = (row + map.screen.ty) * map.cols + map.screen.tx + col;
-			map.tiles[row][col].bg = map.tile_data[i].bg;
-			map.tiles[row][col].fg = map.tile_data[i].fg;
+	for (unsigned row = 0; row < th; row++) {
+		unsigned map_y = row + map.screen.ty;
+		for (unsigned col = 0; col < tw; col++) {
+			unsigned map_x = col + map.screen.tx;
+			if (map_y < map.rows && map_x < map.cols) {
+				unsigned i = map_y * map.cols + map_x;
+				map.tiles[row][col].bg = map.tile_data[i].bg;
+				map.tiles[row][col].fg = map.tile_data[i].fg;
+			} else {
+				map.tiles[row][col].bg = NO_TILE;
+				map.tiles[row][col].fg = NO_TILE;
+			}
 			map.tiles[row][col].sp = NO_TILE;
 			map.tiles[row][col].sp2 = NO_TILE;
 			map.tiles[row][col].fg_cha = false;
@@ -297,14 +328,21 @@ static int bmp_offset(unsigned tile_no, int w, int h)
 	unsigned tx = tile_no % (w / 16);
 	unsigned x = tx * 16;
 	unsigned y = ty * 16;
+	if ((int)(y + 16) > h || (int)(x + 16) > w)
+		return -1;
 	return ((h - y) - 1) * w + x;
 }
 
 static void blit_tile(SDL_Surface *dst, int x, int y, uint8_t *bmp, SDL_Color pal[256],
 		unsigned tile_no, unsigned bmp_w, unsigned bmp_h)
 {
+	if (x < 0 || y < 0 || x + 16 > dst->w || y + 16 > dst->h)
+		return;
+	int off = bmp_offset(tile_no, bmp_w, bmp_h);
+	if (off < 0)
+		return;
 	uint8_t *dst_row = dst->pixels + (y * dst->pitch + x * 3);
-	uint8_t *bmp_row = bmp + bmp_offset(tile_no, bmp_w, bmp_h);
+	uint8_t *bmp_row = bmp + off;
 
 	for (int row = 0; row < 16; row++, dst_row += dst->pitch, bmp_row -= bmp_w) {
 		uint8_t *dst_p = dst_row;
@@ -321,8 +359,13 @@ static void blit_tile(SDL_Surface *dst, int x, int y, uint8_t *bmp, SDL_Color pa
 static void blit_tile_masked(SDL_Surface *dst, int x, int y, uint8_t *bmp, SDL_Color pal[256],
 		unsigned tile_no, unsigned bmp_w, unsigned bmp_h)
 {
+	if (x < 0 || y < 0 || x + 16 > dst->w || y + 16 > dst->h)
+		return;
+	int off = bmp_offset(tile_no, bmp_w, bmp_h);
+	if (off < 0)
+		return;
 	uint8_t *dst_row = dst->pixels + (y * dst->pitch + x * 3);
-	uint8_t *bmp_row = bmp + bmp_offset(tile_no, bmp_w, bmp_h);
+	uint8_t *bmp_row = bmp + off;
 
 	for (int row = 0; row < 16; row++, dst_row += dst->pitch, bmp_row -= bmp_w) {
 		uint8_t *dst_p = dst_row;
@@ -367,18 +410,28 @@ static void draw_tile(struct tile *tile, int x, int y)
 
 static int surf_offset(unsigned tile_no, SDL_Surface *s)
 {
-	unsigned ty = tile_no / (s->w / 16);
-	unsigned tx = tile_no % (s->w / 16);
+	if (!s || s->w < 16 || s->h < 16)
+		return -1;
+	unsigned cols = (unsigned)(s->w / 16);
+	unsigned ty = tile_no / cols;
+	unsigned tx = tile_no % cols;
 	unsigned x = tx * 16;
 	unsigned y = ty * 16;
+	if ((int)(y + 16) > s->h || (int)(x + 16) > s->w)
+		return -1;
 	return y * s->pitch + x;
 }
 
 static void blit_tile_indexed(SDL_Surface *dst, int x, int y, SDL_Surface *src,
 		unsigned tile_no)
 {
+	if (x < 0 || y < 0 || x + 16 > dst->w || y + 16 > dst->h)
+		return;
+	int off = surf_offset(tile_no, src);
+	if (off < 0)
+		return;
 	uint8_t *dst_row = dst->pixels + (y * dst->pitch + x);
-	uint8_t *src_row = src->pixels + surf_offset(tile_no, src);
+	uint8_t *src_row = src->pixels + off;
 
 	for (int row = 0; row < 16; row++, dst_row += dst->pitch, src_row += src->pitch) {
 		memcpy(dst_row, src_row, 16);
@@ -388,9 +441,14 @@ static void blit_tile_indexed(SDL_Surface *dst, int x, int y, SDL_Surface *src,
 static void blit_tile_masked_indexed(SDL_Surface *dst, int x, int y, SDL_Surface *src,
 		unsigned tile_no)
 {
+	if (x < 0 || y < 0 || x + 16 > dst->w || y + 16 > dst->h)
+		return;
+	int off = surf_offset(tile_no, src);
+	if (off < 0)
+		return;
 	uint8_t mask = mem_get_sysvar16(mes_sysvar16_mask_color);
 	uint8_t *dst_row = dst->pixels + (y * dst->pitch + x);
-	uint8_t *src_row = src->pixels + surf_offset(tile_no, src);
+	uint8_t *src_row = src->pixels + off;
 
 	for (int row = 0; row < 16; row++, dst_row += dst->pitch, src_row += src->pitch) {
 		uint8_t *dst_p = dst_row;
@@ -431,8 +489,10 @@ static void draw_tile_kakyuusei(struct tile *tile, int x, int y)
 
 void map_draw_tiles(void)
 {
-	for (unsigned row = 0; row < map.screen.th; row++) {
-		for (unsigned col = 0; col < map.screen.tw; col++) {
+	unsigned th = min(map.screen.th, 480u);
+	unsigned tw = min(map.screen.tw, 640u);
+	for (unsigned row = 0; row < th; row++) {
+		for (unsigned col = 0; col < tw; col++) {
 			if (map_version == MAP_VERSION_OLD)
 				draw_tile_kakyuusei(&map.tiles[row][col], col * 16, row * 16);
 			else
@@ -458,7 +518,10 @@ void map_draw_tiles(void)
 
 static uint8_t *get_ccd(void)
 {
-	return memory.file_data + mem_get_sysvar32(mes_sysvar32_ccd_offset);
+	uint32_t off = mem_get_sysvar32(mes_sysvar32_ccd_offset);
+	if (off > MEMORY_FILE_DATA_SIZE - 8)
+		return NULL;
+	return memory.file_data + off;
 }
 
 static bool check_sprite_no(unsigned no)
@@ -480,6 +543,8 @@ static struct ccd_sprite *get_sprite(unsigned no)
 void map_load_sprite_scripts(void)
 {
 	MAP_LOG("map_load_sprite_scripts()");
+	map.path.active = false;
+	map.path.saved.sp = NULL;
 	vector_destroy(map.sprites);
 	vector_init(map.sprites);
 
@@ -487,13 +552,21 @@ void map_load_sprite_scripts(void)
 	//      game doesn't seem to access this memory so we just load it into
 	//      private VM memory.
 	uint8_t *ccd = get_ccd();
+	if (!ccd) {
+		WARNING("Invalid CCD offset");
+		return;
+	}
 	uint16_t script_off = le_get16(ccd, 2);
 
-	for (unsigned i = 0; true; i++) {
+	for (unsigned i = 0; i < 256; i++) {
 		struct ccd_sprite sp = ccd_load_sprite(i, ccd);
 		if (sp.state == 0xff)
 			break;
+		if (!mem_ptr_valid(ccd + script_off + sp.script_index * 2, 2))
+			break;
 		sp.script_ptr = le_get16(ccd, script_off + sp.script_index * 2);
+		if (!mem_ptr_valid(ccd + sp.script_ptr, 1))
+			break;
 		sp.script_cmd = ccd[sp.script_ptr] >> 4;
 		sp.script_repetitions = (ccd[sp.script_ptr] & 0xf) + 1;
 		sp.script_ptr++;
@@ -509,9 +582,16 @@ void map_set_sprite_script(unsigned sp_no, unsigned script_no)
 		return;
 
 	uint8_t *ccd = get_ccd();
+	if (!ccd)
+		return;
 	uint16_t script_off = le_get16(ccd, 2);
+	if (!mem_ptr_valid(ccd + script_off + script_no * 2, 2))
+		return;
+	uint16_t ptr = le_get16(ccd, script_off + script_no * 2);
+	if (!mem_ptr_valid(ccd + ptr, 1))
+		return;
 	sp->script_index = script_no;
-	sp->script_ptr = le_get16(ccd, script_off + script_no * 2);
+	sp->script_ptr = ptr;
 	sp->script_cmd = ccd[sp->script_ptr] >> 4;
 	sp->script_repetitions = (ccd[sp->script_ptr] & 0xf) + 1;
 	sp->script_ptr++;
@@ -532,16 +612,19 @@ void map_spawn_sprite(unsigned spawn_no, unsigned sp_no, uint8_t anim_no)
 	if (!sp)
 		return;
 
-	struct ccd_spawn spawn = ccd_load_spawn(spawn_no, get_ccd());
+	uint8_t *ccd = get_ccd();
+	if (!ccd)
+		return;
+	struct ccd_spawn spawn = ccd_load_spawn(spawn_no, ccd);
 
 	uint32_t screen_tx = spawn.screen_x;
 	uint32_t screen_ty = spawn.screen_y;
 
 	// adjust screen location if spawn is near edge of map
 	if (screen_tx + map.screen.tw >= map.cols)
-		screen_tx = map.cols - map.screen.tw;
+		screen_tx = (map.cols > map.screen.tw) ? (map.cols - map.screen.tw) : 0;
 	if (screen_ty + map.screen.th >= map.rows)
-		screen_ty = map.rows - map.screen.th;
+		screen_ty = (map.rows > map.screen.th) ? (map.rows - map.screen.th) : 0;
 
 	map.screen.tx = screen_tx;
 	map.screen.ty = screen_ty;
@@ -583,17 +666,22 @@ static unsigned sprite_tile_offset(struct ccd_sprite *sp)
 static void place_sprite(struct ccd_sprite *sp)
 {
 	uint8_t *ccd = get_ccd();
+	if (!ccd)
+		return;
 	unsigned sp_tile_off = sprite_tile_offset(sp);
-	uint8_t *sp_tiles = ccd + le_get16(ccd, 6) + sp_tile_off;
+	uint16_t tiles_hdr_off = le_get16(ccd, 6);
+	uint8_t *sp_tiles = ccd + tiles_hdr_off + sp_tile_off;
 
 	int off_tx = (int)sp->x - map.screen.tx;
 	int off_ty = (int)sp->y - map.screen.ty;
-	int screen_tw = map.screen.tw;
-	int screen_th = map.screen.th;
+	int screen_tw = (int)min(map.screen.tw, 640u);
+	int screen_th = (int)min(map.screen.th, 480u);
 	for (int row = 0, sp_t = 0; row < sp->h && off_ty + row < screen_th; row++) {
 		for (int col = 0; col < sp->w && off_tx + col < screen_tw; col++, sp_t++) {
 			if (off_tx + col < 0 || off_ty + row < 0)
 				continue;
+			if (!mem_ptr_valid(sp_tiles + sp_t * 2, 2))
+				return;
 			uint16_t tile_no = le_get16(sp_tiles, sp_t * 2);
 			int char_tx = off_tx + col;
 			int char_ty = off_ty + row;
@@ -604,7 +692,7 @@ static void place_sprite(struct ccd_sprite *sp)
 				if (map.tiles[char_ty][char_tx].sp == NO_TILE) {
 					map.tiles[char_ty][char_tx].sp = tile_no;
 				} else if (map.tiles[char_ty][char_tx].sp2 == NO_TILE) {
-					if (vector_A(map.sprites, 0).y < sp->y) {
+					if (vector_length(map.sprites) > 0 && vector_A(map.sprites, 0).y < sp->y) {
 						map.tiles[char_ty][char_tx].sp2 = tile_no;
 					} else {
 						map.tiles[char_ty][char_tx].sp2 =
@@ -670,9 +758,13 @@ static bool map_tiles_collide(unsigned tx, unsigned ty, unsigned tw, unsigned th
 {
 	bool r = false;
 	for (unsigned row = 0, i = 0; row < th; row++) {
-		struct map_tile *t = &map.tile_data[(ty + row) * map.cols + tx];
-		for (unsigned col = 0; col < tw; col++, t++, i++) {
-			if ((result[i] = t->collides))
+		unsigned y = ty + row;
+		for (unsigned col = 0; col < tw; col++, i++) {
+			unsigned x = tx + col;
+			bool c = true;
+			if (y < map.rows && x < map.cols && y * map.cols + x < MAP_MAX_TILES)
+				c = map.tile_data[y * map.cols + x].collides;
+			if ((result[i] = c))
 				r = true;
 		}
 	}
@@ -681,7 +773,7 @@ static bool map_tiles_collide(unsigned tx, unsigned ty, unsigned tw, unsigned th
 
 static bool sprite_can_move_up(struct ccd_sprite *sp, bool *r)
 {
-	if (sp->y == 0) {
+	if (sp->y == 0 || sp->w == 0 || sp->w > 3) {
 		r[0] = true;
 		r[1] = true;
 		r[2] = true;
@@ -692,7 +784,7 @@ static bool sprite_can_move_up(struct ccd_sprite *sp, bool *r)
 
 static bool sprite_can_move_down(struct ccd_sprite *sp, bool *r)
 {
-	if (sp->y + sp->h >= map.rows) {
+	if (sp->y + sp->h >= map.rows || sp->w == 0 || sp->w > 3) {
 		r[0] = true;
 		r[1] = true;
 		r[2] = true;
@@ -703,7 +795,7 @@ static bool sprite_can_move_down(struct ccd_sprite *sp, bool *r)
 
 static bool sprite_can_move_left(struct ccd_sprite *sp, bool *r)
 {
-	if (sp->x == 0) {
+	if (sp->x == 0 || sp->h <= 1 || sp->h > 3) {
 		r[0] = true;
 		r[1] = true;
 		return false;
@@ -713,7 +805,7 @@ static bool sprite_can_move_left(struct ccd_sprite *sp, bool *r)
 
 static bool sprite_can_move_right(struct ccd_sprite *sp, bool *r)
 {
-	if (sp->x + sp->w >= map.cols) {
+	if (sp->x + sp->w >= map.cols || sp->h <= 1 || sp->h > 3) {
 		r[0] = true;
 		r[1] = true;
 		return false;
@@ -1109,11 +1201,17 @@ static uint16_t exec_sprite(struct ccd_sprite *sp)
 	// load next command
 	if (!sp->script_repetitions) {
 		uint8_t *ccd = get_ccd();
+		if (!ccd || !mem_ptr_valid(ccd + sp->script_ptr, 1))
+			return 0;
 		uint8_t *script = ccd + sp->script_ptr;
 		if (*script == 0) {
 			// loop
 			uint16_t script_off = le_get16(ccd, 2);
+			if (!mem_ptr_valid(ccd + script_off + sp->script_index * 2, 2))
+				return 0;
 			sp->script_ptr = le_get16(ccd, script_off + sp->script_index * 2);
+			if (!mem_ptr_valid(ccd + sp->script_ptr, 1))
+				return 0;
 			script = ccd + sp->script_ptr;
 		}
 		sp->script_ptr++;
@@ -1226,13 +1324,17 @@ void map_exec_sprites(void)
 
 void map_exec_sprites_and_redraw(void)
 {
-	assert(vector_length(map.sprites) > 0);
+	if (vector_length(map.sprites) == 0) {
+		mem_set_var16(18, 0xffff);
+		return;
+	}
 	uint16_t r = exec_sprites();
 	if (r) {
 		map_load_tiles();
 		map_place_sprites();
 		map_draw_tiles();
-		mem_set_var16(3, vector_A(map.sprites, 0).frame >> FRAME_BITS);
+		if (vector_length(map.sprites) > 0)
+			mem_set_var16(3, vector_A(map.sprites, 0).frame >> FRAME_BITS);
 	}
 	mem_set_var16(18, r);
 }
@@ -1277,14 +1379,19 @@ static struct ccd_sprite *get_player(void)
 
 static uint16_t get_sprite_location(struct ccd_sprite *sp)
 {
-	uint8_t *eve = memory.file_data + mem_get_sysvar32(mes_sysvar32_eve_offset);
-	for (; le_get16(eve, 0) != 0xffff; eve += 12) {
+	uint32_t eve_off = mem_get_sysvar32(mes_sysvar32_eve_offset);
+	if (eve_off >= MEMORY_FILE_DATA_SIZE)
+		return NO_LOCATION;
+	uint8_t *eve = memory.file_data + eve_off;
+	for (; mem_ptr_valid(eve, 12) && le_get16(eve, 0) != 0xffff; eve += 12) {
 		uint16_t x_left = le_get16(eve, 2);
 		uint16_t y_top = le_get16(eve, 4);
 		uint16_t x_right = le_get16(eve, 6);
 		uint16_t y_bot = le_get16(eve, 8);
 		uint16_t dir_mask = eve[10];
 
+		if (sp->w == 0)
+			continue;
 		if (sp->x + (sp->w - 1) < x_left || sp->x > x_right)
 			continue;
 		if (sp->y + sp->h <= y_top || sp->y >= y_bot)
@@ -1388,6 +1495,8 @@ static struct map_pos frontier_pop(void)
 	if (vector_length(map.path.frontier) > 1) {
 		vector_A(map.path.frontier, 0) = vector_pop(map.path.frontier);
 		frontier_sink(0);
+	} else {
+		vector_length(map.path.frontier) = 0;
 	}
 
 	return r;
@@ -1415,6 +1524,8 @@ static void frontier_push(struct map_pos pos)
 
 static bool map_tile_collides(unsigned x, unsigned y)
 {
+	if (x >= map.cols || y >= map.rows || y * map.cols + x >= MAP_MAX_TILES)
+		return true;
 	return map.tile_data[y * map.cols + x].collides;
 }
 
@@ -1431,6 +1542,8 @@ static bool map_tile_collides(unsigned x, unsigned y)
  */
 static bool sprite_pos_valid(unsigned x, unsigned y)
 {
+	if (x >= 640 || y >= 480)
+		return false;
 	if (map_version == MAP_VERSION_OLD) {
 		return !map_tile_collides(x, y + 1) && !map_tile_collides(x + 1, y + 1);
 	}
@@ -1507,7 +1620,10 @@ void map_path_sprite(unsigned sp_no, unsigned tx, unsigned ty)
 		return;
 	}
 
-	if (tx + 2 >= map.cols || ty < 1 || ty + 1 >= map.rows || map.tile_data[ty * map.cols + tx].collides) {
+	if (map.cols < 3 || map.rows < 2 || sp->x >= 640 || sp->y >= 480
+			|| tx >= 640 || ty >= 480
+			|| tx + 2 >= map.cols || ty < 1 || ty + 1 >= map.rows
+			|| map_tile_collides(tx, ty)) {
 		WARNING("Invalid pathing target: (%u,%u)", tx, ty);
 		return;
 	}

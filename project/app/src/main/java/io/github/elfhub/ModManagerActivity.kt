@@ -70,6 +70,8 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
     private lateinit var titleView: TextView
     private lateinit var summaryView: TextView
     private lateinit var emptyView: TextView
+    private lateinit var btnOnlineCn: Button
+    private lateinit var btnInstall: Button
     private var backedUpFiles: List<BackupFileItem> = emptyList()
     private var latestSnapshot: ModSnapshot? = null
     private lateinit var adapter: BackupAdapter
@@ -106,26 +108,20 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         summaryView = header.findViewById(R.id.mod_mgr_summary)
         emptyView = header.findViewById(R.id.mod_mgr_empty_view)
 
-        val btnOnlineCn = header.findViewById<Button>(R.id.btn_mod_mgr_online_cn)
-        val btnInstall = header.findViewById<Button>(R.id.btn_mod_mgr_install)
+        btnOnlineCn = header.findViewById(R.id.btn_mod_mgr_online_cn)
+        btnInstall = header.findViewById(R.id.btn_mod_mgr_install)
         val btnDir = header.findViewById<Button>(R.id.btn_mod_mgr_switch_game)
         val btnRestore = header.findViewById<Button>(R.id.btn_mod_mgr_restore)
 
-        val cdnBase = if (OnlineInstaller.hasOnlineCnPatch(this, gameId)) OnlineInstaller.cdnUrlForGame(gameId) else null
-        if (cdnBase != null) {
-            btnOnlineCn.visibility = View.VISIBLE
-            btnOnlineCn.background = UiKit.accentButtonBackground(this, accent, 14f)
-            btnOnlineCn.setTextColor(UiKit.contrastOn(accent))
-            btnOnlineCn.setOnClickListener { onOnlineCnPatchClicked(cdnBase) }
-            UiKit.styleTonalAccentButton(btnInstall, accent)
-            (btnInstall.layoutParams as? ViewGroup.MarginLayoutParams)?.marginStart = UiKit.dpInt(this, 4)
-        } else {
-            btnOnlineCn.visibility = View.GONE
-            btnInstall.background = UiKit.accentButtonBackground(this, accent, 14f)
-            btnInstall.setTextColor(UiKit.contrastOn(accent))
-            (btnInstall.layoutParams as? ViewGroup.MarginLayoutParams)?.marginStart = 0
-        }
+        bindOnlineCnButton()
         btnInstall.setOnClickListener { pickPatchArchive() }
+        OnlineInstaller.refreshCatalogAsync(this) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    bindOnlineCnButton()
+                }
+            }
+        }
 
         UiKit.styleTonalAccentButton(btnDir, accent)
         UiKit.styleWhiteDangerButton(btnRestore)
@@ -170,6 +166,24 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             return true
         }
         return super.onOptionsItemSelected(item)
+    }
+
+    private fun bindOnlineCnButton() {
+        val accent = entry.accentColor
+        val cdnBase = if (OnlineInstaller.hasOnlineCnPatch(this, gameId)) OnlineInstaller.cdnUrlForGame(gameId) else null
+        if (cdnBase != null) {
+            btnOnlineCn.visibility = View.VISIBLE
+            btnOnlineCn.background = UiKit.accentButtonBackground(this, accent, 14f)
+            btnOnlineCn.setTextColor(UiKit.contrastOn(accent))
+            btnOnlineCn.setOnClickListener { onOnlineCnPatchClicked(cdnBase) }
+            UiKit.styleTonalAccentButton(btnInstall, accent)
+            (btnInstall.layoutParams as? ViewGroup.MarginLayoutParams)?.marginStart = UiKit.dpInt(this, 4)
+        } else {
+            btnOnlineCn.visibility = View.GONE
+            btnInstall.background = UiKit.accentButtonBackground(this, accent, 14f)
+            btnInstall.setTextColor(UiKit.contrastOn(accent))
+            (btnInstall.layoutParams as? ViewGroup.MarginLayoutParams)?.marginStart = 0
+        }
     }
 
     private fun isBackupMetadataFile(bdir: File, file: File): Boolean {
@@ -581,9 +595,20 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         }
     }
 
+    private fun isIgnoredPatchEntry(payloadRoot: File, file: File): Boolean {
+        val low = file.name.lowercase(Locale.ROOT)
+        if (low == ".ds_store" || low == "thumbs.db" || low == "desktop.ini" || low.startsWith("._")) {
+            return true
+        }
+        val rel = runCatching { file.relativeTo(payloadRoot).path.replace('\\', '/') }.getOrDefault(file.name)
+        return rel.split('/').any { it.equals("__macosx", ignoreCase = true) }
+    }
+
     private fun applyStagedPatchDir(stage: File, root: File): ApplyResult {
         val payloadRoot = unwrapPatchDir(stage)
-        val patchFiles = payloadRoot.walkTopDown().filter { it.isFile }.toList()
+        val patchFiles = payloadRoot.walkTopDown()
+            .filter { it.isFile && !isIgnoredPatchEntry(payloadRoot, it) }
+            .toList()
         var hasUsableAsset = false
         var hasWinBin = false
         for (f in patchFiles) {
@@ -591,7 +616,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             val ext = low.substringAfterLast('.', "")
             if (low.endsWith(".exe") || low.endsWith(".dll")) {
                 hasWinBin = true
-            } else if (!low.startsWith(".") && low != "thumbs.db" && low != "desktop.ini" && ext !in DOC_ONLY_EXTENSIONS) {
+            } else if (!low.startsWith(".") && ext !in DOC_ONLY_EXTENSIONS) {
                 hasUsableAsset = true
             }
         }
@@ -600,6 +625,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         }
 
         val bdir = File(root, BACKUP_DIR_NAME)
+        val bdirExistedBefore = bdir.isDirectory
         if (!bdir.isDirectory && !bdir.mkdirs()) {
             throw IOException("Cannot create backup directory")
         }
@@ -607,10 +633,11 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         val canonPrefix = canonRoot.path + File.separator
         val rootResolver = ArchiveExtractor.CaseInsensitivePathResolver(canonRoot)
         val backupResolver = ArchiveExtractor.CaseInsensitivePathResolver(bdir)
-        val addedSet = readAddedManifest(bdir).toMutableSet()
-        val addedLowerSet = addedSet.map { it.lowercase(Locale.ROOT) }.toMutableSet()
+        val existingAddedSet = readAddedManifest(bdir).toMutableSet()
+        val addedLowerSet = existingAddedSet.map { it.lowercase(Locale.ROOT) }.toMutableSet()
+        val newlyAddedRels = LinkedHashSet<String>()
 
-        data class PlannedOp(val src: File, val dst: File, val variants: List<File>)
+        data class PlannedOp(val src: File, val dst: File, val variants: List<File>, val isNewlyAdded: Boolean)
         val ops = mutableListOf<PlannedOp>()
         var totalCopyBytes = 0L
         var backupBytes = 0L
@@ -618,7 +645,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
 
         for (src in patchFiles) {
             val low = src.name.lowercase(Locale.ROOT)
-            if (low.endsWith(".exe") || low.endsWith(".dll") || low == ".ds_store" || low == "thumbs.db") continue
+            if (low.endsWith(".exe") || low.endsWith(".dll")) continue
             val rawRel = ArchiveExtractor.sanitizeRelPath(src.relativeTo(payloadRoot).path) ?: continue
             val variants = rootResolver.findCaseVariants(rawRel)
             val resolvedDst = rootResolver.resolveFile(rawRel, createParentDirs = false) ?: continue
@@ -627,74 +654,130 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             val actualRel = dst.relativeTo(canonRoot).path.replace('\\', '/')
             val actualRelLow = actualRel.lowercase(Locale.ROOT)
             val exactBak = File(bdir, actualRel)
-            if (!dst.exists() && !exactBak.exists() && actualRel !in addedSet &&
+            val isNew = !dst.exists() && !exactBak.exists() && actualRel !in existingAddedSet &&
                 variants.isEmpty() && backupResolver.findExistingFile(actualRel) == null && actualRelLow !in addedLowerSet
-            ) {
-                addedSet.add(actualRel)
+            if (isNew) {
+                newlyAddedRels.add(actualRel)
                 addedLowerSet.add(actualRelLow)
             }
             for (variant in variants) {
                 if (!variant.isFile) continue
                 val variantRel = variant.relativeTo(canonRoot).path.replace('\\', '/')
                 val bak = File(bdir, variantRel)
-                if (!bak.exists() && variantRel !in addedSet && countedBackupPaths.add(variant.canonicalPath)) {
+                if (!bak.exists() && variantRel !in existingAddedSet && countedBackupPaths.add(variant.canonicalPath)) {
                     backupBytes += variant.length().coerceAtLeast(0L)
                 }
             }
             totalCopyBytes += src.length().coerceAtLeast(0L)
-            ops.add(PlannedOp(src, dst, variants))
+            ops.add(PlannedOp(src, dst, variants, isNew))
         }
 
         ensureSpaceAvailable(root, totalCopyBytes + backupBytes + APPLY_SPACE_MARGIN_BYTES)
 
         // Phase 1: Back up ALL overwritten originals atomically before touching any live file.
-        for (op in ops) {
-            for (variant in op.variants) {
-                if (!variant.isFile) continue
-                val variantRel = variant.relativeTo(canonRoot).path.replace('\\', '/')
-                val bak = File(bdir, variantRel)
-                if (!bak.exists() && variantRel !in addedSet) {
-                    val bakParent = bak.parentFile
-                    bakParent?.mkdirs()
-                    val bakTmp = File(bakParent, ".${bak.name}.bak.tmp")
-                    try {
-                        variant.copyTo(bakTmp, overwrite = true)
-                        if (!bakTmp.renameTo(bak)) {
-                            bakTmp.copyTo(bak, overwrite = true)
-                            bakTmp.delete()
+        val createdBackups = ArrayList<Pair<File, File>>()
+        try {
+            for (op in ops) {
+                for (variant in op.variants) {
+                    if (!variant.isFile) continue
+                    val variantRel = variant.relativeTo(canonRoot).path.replace('\\', '/')
+                    val bak = File(bdir, variantRel)
+                    if (!bak.exists() && variantRel !in existingAddedSet) {
+                        val bakParent = bak.parentFile
+                        bakParent?.mkdirs()
+                        val bakTmp = File(bakParent, ".${bak.name}.bak.tmp")
+                        try {
+                            variant.copyTo(bakTmp, overwrite = true)
+                            if (!bakTmp.renameTo(bak)) {
+                                bakTmp.copyTo(bak, overwrite = true)
+                                bakTmp.delete()
+                            }
+                            createdBackups.add(bak to variant)
+                        } catch (t: Throwable) {
+                            runCatching { bakTmp.delete() }
+                            runCatching { if (bak.exists()) bak.delete() }
+                            throw t
                         }
-                    } catch (t: Throwable) {
-                        runCatching { bakTmp.delete() }
-                        runCatching { if (bak.exists()) bak.delete() }
-                        throw t
                     }
                 }
             }
+        } catch (t: Throwable) {
+            for ((bak, _) in createdBackups) {
+                runCatching { bak.delete() }
+            }
+            if (!bdirExistedBefore && listBackedUpFiles(bdir).isEmpty() && existingAddedSet.isEmpty()) {
+                runCatching { bdir.deleteRecursively() }
+            }
+            throw t
         }
 
-        // Phase 2: Persist added-files manifest, then write patched payloads and delete colliding case variants.
-        if (addedSet.isNotEmpty()) {
-            writeFileAtomically(File(bdir, ADDED_MANIFEST), addedSet.sorted().joinToString("\n") + "\n")
-        }
+        // Phase 2: Write patched payloads and remove colliding case variants; write .added_files.txt
+        // atomically ONLY after Phase 2 succeeds, rolling back cleanly on any failure.
+        val writtenNewFiles = ArrayList<File>()
+        val touchedOps = ArrayList<PlannedOp>()
+        try {
+            for (op in ops) {
+                op.dst.parentFile?.mkdirs()
+                val tmp = File(op.dst.parentFile, ".${op.dst.name}.patch.tmp")
+                try {
+                    op.src.copyTo(tmp, overwrite = true)
+                    if (!tmp.renameTo(op.dst)) {
+                        tmp.copyTo(op.dst, overwrite = true)
+                        tmp.delete()
+                    }
+                } catch (t: Throwable) {
+                    runCatching { tmp.delete() }
+                    throw t
+                }
+                touchedOps.add(op)
+                if (op.isNewlyAdded) {
+                    writtenNewFiles.add(op.dst)
+                }
+                for (variant in op.variants) {
+                    if (variant.isFile && variant.canonicalFile != op.dst.canonicalFile) {
+                        runCatching { variant.delete() }
+                    }
+                }
+            }
 
-        for (op in ops) {
-            op.dst.parentFile?.mkdirs()
-            val tmp = File(op.dst.parentFile, ".${op.dst.name}.patch.tmp")
-            try {
-                op.src.copyTo(tmp, overwrite = true)
-                if (!tmp.renameTo(op.dst)) {
-                    tmp.copyTo(op.dst, overwrite = true)
-                    tmp.delete()
-                }
-            } catch (t: Throwable) {
-                runCatching { tmp.delete() }
-                throw t
+            val finalAddedSet = LinkedHashSet<String>().apply {
+                addAll(existingAddedSet)
+                addAll(newlyAddedRels)
             }
-            for (variant in op.variants) {
-                if (variant.isFile && variant.canonicalFile != op.dst.canonicalFile) {
-                    runCatching { variant.delete() }
+            if (finalAddedSet.isNotEmpty()) {
+                writeFileAtomically(File(bdir, ADDED_MANIFEST), finalAddedSet.sorted().joinToString("\n") + "\n")
+            }
+        } catch (t: Throwable) {
+            for (addedFile in writtenNewFiles) {
+                runCatching { if (addedFile.exists()) addedFile.delete() }
+            }
+            val createdBakPaths = createdBackups.map { it.first.canonicalPath }.toSet()
+            for (op in touchedOps) {
+                for (variant in op.variants) {
+                    val variantRel = runCatching { variant.relativeTo(canonRoot).path.replace('\\', '/') }.getOrNull() ?: continue
+                    val bak = File(bdir, variantRel)
+                    if (bak.isFile) {
+                        runCatching {
+                            variant.parentFile?.mkdirs()
+                            val rtmp = File(variant.parentFile, ".${variant.name}.rollback.tmp")
+                            bak.copyTo(rtmp, overwrite = true)
+                            if (!rtmp.renameTo(variant)) {
+                                rtmp.copyTo(variant, overwrite = true)
+                                rtmp.delete()
+                            }
+                        }
+                    }
                 }
             }
+            for ((bak, _) in createdBackups) {
+                if (bak.canonicalPath in createdBakPaths) {
+                    runCatching { bak.delete() }
+                }
+            }
+            if (!bdirExistedBefore && listBackedUpFiles(bdir).isEmpty() && existingAddedSet.isEmpty()) {
+                runCatching { bdir.deleteRecursively() }
+            }
+            throw t
         }
         return ApplyResult.APPLIED
     }
@@ -702,9 +785,18 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
     private fun unwrapPatchDir(dir: File): File {
         var cur = dir
         for (depth in 0 until 4) {
-            val entries = cur.listFiles()?.filterNot { it.name.startsWith(".") || it.name.equals("__MACOSX", true) } ?: break
-            if (entries.size == 1 && entries[0].isDirectory && entries[0].name.lowercase(Locale.ROOT) !in PAYLOAD_DIR_NAMES) {
-                cur = entries[0]
+            val entries = cur.listFiles()?.filterNot { f ->
+                val low = f.name.lowercase(Locale.ROOT)
+                low.startsWith(".") || low == "__macosx" || low == "thumbs.db" || low == "desktop.ini"
+            } ?: break
+            val dirs = entries.filter { it.isDirectory }
+            val nonDocFiles = entries.filter { f ->
+                f.isFile && f.name.lowercase(Locale.ROOT).substringAfterLast('.', "") !in DOC_ONLY_EXTENSIONS
+            }
+            if (dirs.size == 1 && nonDocFiles.isEmpty() &&
+                dirs[0].name.lowercase(Locale.ROOT) !in PAYLOAD_DIR_NAMES
+            ) {
+                cur = dirs[0]
             } else {
                 break
             }
@@ -747,11 +839,32 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 val canonRoot = root.canonicalFile
                 val canonPrefix = canonRoot.path + File.separator
 
-                // 1. Delete files added by patch and prune empty directories left behind.
+                // 1. Restore all backed-up originals first (keeping backup dir intact until all restores succeed).
+                val restoredPaths = HashSet<String>()
+                val backups = listBackedUpFiles(bdir)
+                for (bak in backups) {
+                    val rel = bak.relativeTo(bdir).path
+                    val dst = File(canonRoot, rel).canonicalFile
+                    if (!dst.path.startsWith(canonPrefix)) continue
+                    dst.parentFile?.mkdirs()
+                    val tmp = File(dst.parentFile, ".${dst.name}.restore.tmp")
+                    try {
+                        bak.copyTo(tmp, overwrite = true)
+                        if (!tmp.renameTo(dst)) {
+                            tmp.copyTo(dst, overwrite = true)
+                            tmp.delete()
+                        }
+                    } catch (t: Throwable) {
+                        runCatching { tmp.delete() }
+                        throw t
+                    }
+                    restoredPaths.add(dst.path)
+                }
+                // 2. Delete files added by patch (never deleting freshly restored originals) and prune empty dirs.
                 val added = readAddedManifest(bdir)
                 for (rel in added) {
                     val f = File(canonRoot, rel).canonicalFile
-                    if (f.path.startsWith(canonPrefix) && f.isFile) {
+                    if (f.path.startsWith(canonPrefix) && f.path !in restoredPaths && f.isFile) {
                         f.delete()
                         var parent = f.parentFile?.canonicalFile
                         while (parent != null && parent != canonRoot && parent.path.startsWith(canonPrefix)) {
@@ -765,28 +878,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                         }
                     }
                 }
-                // 2. Restore backed up originals atomically (copy-then-delete backup so originals are never lost).
-                val backups = listBackedUpFiles(bdir)
-                for (bak in backups) {
-                    val rel = bak.relativeTo(bdir).path
-                    val dst = File(canonRoot, rel).canonicalFile
-                    if (!dst.path.startsWith(canonPrefix)) continue
-                    dst.parentFile?.mkdirs()
-                    if (!bak.renameTo(dst)) {
-                        val tmp = File(dst.parentFile, ".${dst.name}.restore.tmp")
-                        try {
-                            bak.copyTo(tmp, overwrite = true)
-                            if (!tmp.renameTo(dst)) {
-                                tmp.copyTo(dst, overwrite = true)
-                                tmp.delete()
-                            }
-                            bak.delete()
-                        } catch (t: Throwable) {
-                            runCatching { tmp.delete() }
-                            throw t
-                        }
-                    }
-                }
+                // 3. Remove backup directory only after all restores and added-file cleanups succeed.
                 bdir.deleteRecursively()
 
                 runOnUiThread {

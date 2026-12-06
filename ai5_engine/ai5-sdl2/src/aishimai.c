@@ -47,7 +47,22 @@
 #define VAR32_OFF    (SYSVAR16_OFF + 24 * 2)
 #define SYSVAR32_OFF (VAR32_OFF + 26 * 4)
 #define HEAP_OFF     (SYSVAR32_OFF + 62 * 4)
+#define HEAP_SIZE    (MEM16_SIZE - HEAP_OFF)
 _Static_assert(HEAP_OFF == 0xa48);
+_Static_assert(HEAP_SIZE == 1464);
+
+/*
+ * Generic 24-bit games (e.g. Yukinojou) use default_tables where sysvar16 has
+ * 28 slots (including NR_MENU_ENTRIES=24 and MENU_NO=25). Give them 28 * 2
+ * bytes so sysvar16[24..25] never overwrite var32[0].
+ */
+#define GEN24_SYSVAR16_OFF SYSVAR16_OFF
+#define GEN24_VAR32_OFF    (GEN24_SYSVAR16_OFF + 28 * 2)
+#define GEN24_SYSVAR32_OFF (GEN24_VAR32_OFF + 26 * 4)
+#define GEN24_HEAP_OFF     (GEN24_SYSVAR32_OFF + 62 * 4)
+#define GEN24_HEAP_SIZE    (MEM16_SIZE - GEN24_HEAP_OFF)
+_Static_assert(GEN24_HEAP_OFF == 0xa50);
+_Static_assert(GEN24_HEAP_SIZE == 1456);
 
 static void ai_shimai_mem_restore(void)
 {
@@ -276,8 +291,12 @@ static void render_text(const char *txt, struct render_text_params *p)
 	SDL_Surface *surf = gfx_get_surface(p->surface);
 	if (!surf || !surf->pixels || !p->font_tbl || !p->font_msk || !p->font_fnt)
 		return;
-	if (SDL_MUSTLOCK(surf))
-		SDL_CALL(SDL_LockSurface, surf);
+	if (SDL_MUSTLOCK(surf)) {
+		if (SDL_LockSurface(surf) < 0) {
+			WARNING("SDL_LockSurface: %s", SDL_GetError());
+			return;
+		}
+	}
 
 	size_t char_bytes = (size_t)p->char_w * (size_t)p->char_h;
 	bool last_char_is_close = false;
@@ -289,11 +308,13 @@ static void render_text(const char *txt, struct render_text_params *p)
 			WARNING("Invalid character: %04x", char_code);
 			continue;
 		}
-		size_t glyph_off = (size_t)char_i * char_bytes;
-		if (glyph_off + char_bytes > p->font_msk_max || glyph_off + char_bytes > p->font_fnt_max) {
+		if (char_bytes == 0
+				|| (size_t)char_i >= p->font_msk_max / char_bytes
+				|| (size_t)char_i >= p->font_fnt_max / char_bytes) {
 			WARNING("Font glyph index %d out of bounds", char_i);
 			continue;
 		}
+		size_t glyph_off = (size_t)char_i * char_bytes;
 
 		// opener at end of line: drop to next line
 		if (x + char_space > end_x && char_is_opener(txt)) {
@@ -356,7 +377,7 @@ static void render_text_select(const char *txt)
 			|| tbl_off >= MEMORY_FILE_DATA_SIZE
 			|| msk_off >= MEMORY_FILE_DATA_SIZE
 			|| fnt_off >= MEMORY_FILE_DATA_SIZE
-			|| pal_off + 256 * 3 > MEMORY_FILE_DATA_SIZE) {
+			|| pal_off > MEMORY_FILE_DATA_SIZE - 256 * 3) {
 		vm_draw_text(txt, 1);
 		return;
 	}
@@ -378,12 +399,123 @@ static void render_text_select(const char *txt)
 }
 
 /*
+ * Render TTF text into surface 7 using Ai Shimai's separate color/mask layout:
+ * color at (x, y) and mask at (x, y + 256), so System.function[22].function[1]
+ * (update_text) composites non-CP932 (Chinese GBK/UTF-8) text cleanly onto
+ * overlay 0.
+ */
+static void render_text_ttf_separate(const char *txt, bool redscale)
+{
+	const uint16_t start_x = mem_get_sysvar16(mes_sysvar16_text_start_x);
+	const uint16_t end_x = mem_get_sysvar16(mes_sysvar16_text_end_x);
+	const uint16_t char_space = mem_get_sysvar16(mes_sysvar16_char_space);
+	const uint16_t line_space = mem_get_sysvar16(mes_sysvar16_line_space);
+	uint16_t x = mem_get_sysvar16(mes_sysvar16_text_cursor_x);
+	uint16_t y = mem_get_sysvar16(mes_sysvar16_text_cursor_y);
+
+	SDL_Surface *surf = gfx_get_surface(7);
+	if (!surf)
+		return;
+
+	uint32_t saved_bg, saved_fg;
+	gfx_text_get_colors(&saved_bg, &saved_fg);
+	unsigned saved_size = gfx.text.size;
+	int saved_weight = (mes_sysvar16_font_weight != MES_CODE_INVALID)
+			? mem_get_sysvar16(mes_sysvar16_font_weight) : 0;
+	int target_size = (int)saved_size;
+	if (char_space >= 20 && char_space <= 36 && target_size < 20)
+		target_size = min((int)char_space - 2, 26);
+	if (target_size != (int)saved_size)
+		gfx_text_set_size(target_size, saved_weight);
+
+	uint32_t color_fg = redscale ? 0x0000ff : 0xffffff;
+	bool last_char_is_close = false;
+	while (*txt) {
+		int ch = 0;
+		bool zenkaku = SJIS_2BYTE(*txt);
+		uint16_t this_char_space = zenkaku ? char_space : (char_space / 2);
+		uint16_t this_x = x;
+
+		if (x + (zenkaku ? char_space : this_char_space) > end_x) {
+			x = start_x;
+			y += line_space;
+		}
+		if (x + this_char_space * 2 > end_x && char_is_opener(txt)) {
+			x = start_x;
+			y += line_space;
+		}
+		if (x == start_x && !last_char_is_close && char_is_closer(txt) && y >= line_space) {
+			x = this_x;
+			y -= line_space;
+			last_char_is_close = true;
+		} else {
+			last_char_is_close = false;
+		}
+
+		const char *next = sjis_char2unicode(txt, &ch);
+		if (next == txt)
+			break;
+		txt = next;
+
+		if (ch > 0 && ch != ' ' && ch != 0x3000) {
+			gfx_text_set_colors(0x000000, color_fg);
+			gfx_text_draw_glyph(x, y, 7, (uint32_t)ch);
+			if ((int)y + 256 < surf->h) {
+				// Mask value 16 maps 0..255 alpha to 0..16, matching FONT.MSK
+				gfx_text_set_colors(0x101010, 0x101010);
+				gfx_text_draw_glyph(x, y + 256, 7, (uint32_t)ch);
+			}
+		}
+
+		x += this_char_space;
+	}
+
+	gfx_text_set_colors(saved_bg, saved_fg);
+	if (target_size != (int)saved_size)
+		gfx_text_set_size(saved_size, saved_weight);
+
+	mem_set_sysvar16(mes_sysvar16_text_cursor_x, x);
+	mem_set_sysvar16(mes_sysvar16_text_cursor_y, y);
+	gfx_whole_surface_dirty(7);
+}
+
+/*
  * Custom TXT function.
  */
 static void ai_shimai_TXT(const char *txt)
 {
-	if (ai5_target_game != GAME_AI_SHIMAI || ai5_encoding_effective() != AI5_ENC_CP932) {
+	if (ai5_target_game != GAME_AI_SHIMAI) {
 		vm_draw_text(txt, 1);
+		return;
+	}
+	if (ai5_encoding_effective() != AI5_ENC_CP932) {
+		int font_sel = mem_get_var4(2002);
+		bool render_merged = mem_get_var4(2017) != 0;
+		bool render_redscale = mem_get_var4(2018) != 0;
+		if (font_sel == 0 && !render_merged) {
+			render_text_ttf_separate(txt, render_redscale);
+			return;
+		}
+		uint32_t saved_bg, saved_fg;
+		gfx_text_get_colors(&saved_bg, &saved_fg);
+		unsigned saved_size = gfx.text.size;
+		int saved_weight = (mes_sysvar16_font_weight != MES_CODE_INVALID)
+				? mem_get_sysvar16(mes_sysvar16_font_weight) : 0;
+		int target_size = (int)saved_size;
+		uint16_t char_space = mem_get_sysvar16(mes_sysvar16_char_space);
+		if (font_sel >= 1 && font_sel <= 3 && char_space >= 24 && target_size < (int)char_space - 4)
+			target_size = min((int)char_space - 4, 40);
+		else if (font_sel == 0 && char_space >= 20 && char_space <= 36 && target_size < 20)
+			target_size = min((int)char_space - 2, 26);
+		if (target_size != (int)saved_size)
+			gfx_text_set_size(target_size, saved_weight);
+		if (font_sel == 0 && render_redscale)
+			gfx_text_set_colors(saved_bg, 0x0000ff);
+		vm_draw_text(txt, 1);
+		if (font_sel == 0 && render_redscale)
+			gfx_text_set_colors(saved_bg, saved_fg);
+		if (target_size != (int)saved_size)
+			gfx_text_set_size(saved_size, saved_weight);
 		return;
 	}
 	if (mem_get_var4(2002) != 0) {
@@ -443,7 +575,7 @@ static void ai_shimai_cursor(struct param_list *params)
 		default: WARNING("Invalid cursor number: %u", vm_expr_param(params, 1));
 		}
 		break;
-	case 5: cursor_set_direction(CURSOR_DIR_NONE);
+	case 5: cursor_set_direction(CURSOR_DIR_NONE); break;
 	case 6:
 		mem_set_var32(18, cursor_get_direction());
 		cursor_set_direction(CURSOR_DIR_NONE);
@@ -457,9 +589,15 @@ static unsigned vm_anim_param(struct param_list *params, unsigned i)
 {
 	unsigned a = vm_expr_param(params, i);
 	unsigned b = vm_expr_param(params, i+1);
+	if (a >= ANIM_MAX_STREAMS / 10 || b >= 10) {
+		WARNING("Invalid animation stream index: %u:%u", a, b);
+		return 0;
+	}
 	unsigned stream = a * 10 + b;
-	if (a >= ANIM_MAX_STREAMS)
-		VM_ERROR("Invalid animation stream index: %u:%u", a, b);
+	if (stream >= ANIM_MAX_STREAMS) {
+		WARNING("Invalid animation stream index: %u:%u", a, b);
+		return 0;
+	}
 	return stream;
 }
 
@@ -482,10 +620,11 @@ static void ai_shimai_anim(struct param_list *params)
 
 static void ai_shimai_resume_load(const char *save_name)
 {
-	uint8_t buf[VAR4_OFF + VAR4_SIZE];
+	uint8_t buf[VAR4_OFF + VAR4_SIZE] = {0};
 	uint8_t *var4 = buf + VAR4_OFF;
 	uint8_t *mem_var4 = memory_raw + VAR4_OFF;
 	savedata_read(save_name, memory_raw, 0, MEM16_SIZE);
+	memory_raw[MES_NAME_SIZE - 1] = '\0';
 	savedata_read("FLAG00", buf, VAR4_OFF, VAR4_SIZE);
 
 	memcpy(mem_var4 + 700, var4 + 700, 181);
@@ -512,7 +651,7 @@ static void ai_shimai_save_extra_var32(const char *save_name)
 
 static void ai_shimai_load_heap(const char *save_name, int start, int count)
 {
-	if (count <= 0 || start < 0 || start + count > 1464) {
+	if (count <= 0 || start < 0 || start > HEAP_SIZE || count > HEAP_SIZE - start) {
 		WARNING("Invalid heap load: %d+%d", start, count);
 		return;
 	}
@@ -521,7 +660,7 @@ static void ai_shimai_load_heap(const char *save_name, int start, int count)
 
 static void ai_shimai_save_heap(const char *save_name, int start, int count)
 {
-	if (count <= 0 || start < 0 || start + count > 1464) {
+	if (count <= 0 || start < 0 || start > HEAP_SIZE || count > HEAP_SIZE - start) {
 		WARNING("Invalid heap save: %d+%d", start, count);
 		return;
 	}
@@ -542,35 +681,36 @@ static void ai_shimai_savedata(struct param_list *params)
 				vm_expr_param(params, 3)); break;
 	case 8: ai_shimai_save_heap(sys_save_name(params), vm_expr_param(params, 2),
 				vm_expr_param(params, 3)); break;
-	default: VM_ERROR("System.SaveData.function[%u] not implemented",
+	default: WARNING("System.SaveData.function[%u] not implemented",
 				 params->params[0].val);
 	}
 }
 
+static bool audio_have_next = false;
+static char audio_next_bgm[128] = {0};
+
 static void ai_shimai_audio(struct param_list *params)
 {
-	static bool have_next = false;
-	static char next[128] = {0};
 	switch (vm_expr_param(params, 0)) {
 	case 0: audio_bgm_play(vm_string_param(params, 1), true); break;
 	case 1: audio_stop(AUDIO_CH_BGM); break;
 	case 2: audio_fade(AUDIO_CH_BGM, AUDIO_VOLUME_MIN, 3000, true, false); break;
 	case 3: audio_fade(AUDIO_CH_BGM, AUDIO_VOLUME_MIN, 3000, true, true); break;
 	case 4:
-		snprintf(next, sizeof(next), "%s", vm_string_param(params, 1));
-		have_next = true;
+		snprintf(audio_next_bgm, sizeof(audio_next_bgm), "%s", vm_string_param(params, 1));
+		audio_have_next = true;
 		break;
 	case 5:
-		if (have_next) {
-			audio_bgm_play(next, true);
-			have_next = false;
+		if (audio_have_next) {
+			audio_bgm_play(audio_next_bgm, true);
+			audio_have_next = false;
 		}
 		break;
 	case 6: audio_se_play(vm_string_param(params, 1), vm_expr_param(params, 2)); break;
 	case 7: audio_se_stop(vm_expr_param(params, 1)); break;
 	case 8: audio_se_fade(AUDIO_VOLUME_MIN, 3000, true, false, vm_expr_param(params, 1)); break;
 	case 9: audio_se_fade(AUDIO_VOLUME_MIN, 3000, true, true, vm_expr_param(params, 1)); break;
-	default: VM_ERROR("System.Audio.function[%u] not implemented",
+	default: WARNING("System.Audio.function[%u] not implemented",
 				 params->params[0].val);
 	}
 }
@@ -639,7 +779,7 @@ static void ai_shimai_display(struct param_list *params)
 			gfx_display_fade_in(250);
 		}
 		break;
-	default: VM_ERROR("System.Display.function[%u] not implemented",
+	default: WARNING("System.Display.function[%u] not implemented",
 				 params->params[0].val);
 	}
 }
@@ -662,7 +802,7 @@ static void ai_shimai_graphics(struct param_list *params)
 		break;
 	}
 	case 7: sys_graphics_blend_masked(params); break;
-	default: VM_ERROR("System.Graphics.function[%u] not implemented",
+	default: WARNING("System.Graphics.function[%u] not implemented",
 				 params->params[0].val);
 	}
 }
@@ -671,6 +811,8 @@ static void ai_shimai_get_time(struct param_list *params)
 {
 	time_t t = time(NULL);
 	struct tm *tm = localtime(&t);
+	if (!tm)
+		return;
 	mem_set_var16(0, tm->tm_year + 1900);
 	mem_set_var16(1, tm->tm_mon + 1);
 	mem_set_var16(2, tm->tm_wday);
@@ -701,23 +843,39 @@ static void update_text(struct param_list *params)
 
 	SDL_Surface *src = gfx_get_surface(7);
 	SDL_Surface *dst = gfx_get_overlay(0);
-	if (SDL_MUSTLOCK(src))
-		SDL_CALL(SDL_LockSurface, src);
-	if (SDL_MUSTLOCK(dst))
-		SDL_CALL(SDL_LockSurface, dst);
+	if (!src || !dst || src->w < 640 || src->h < 384 || dst->w < 640 || dst->h < 464)
+		return;
 
-	// clear overlay
+	// clear overlay (must be done before locking dst)
 	SDL_Rect r = { 0, 336, 640, 128 };
-	SDL_CALL(SDL_FillRect, dst, &r, SDL_MapRGBA(dst->format, 0, 0, 0, 0));
+	if (SDL_FillRect(dst, &r, SDL_MapRGBA(dst->format, 0, 0, 0, 0)) < 0) {
+		WARNING("SDL_FillRect: %s", SDL_GetError());
+		return;
+	}
+
+	if (SDL_MUSTLOCK(src)) {
+		if (SDL_LockSurface(src) < 0) {
+			WARNING("SDL_LockSurface: %s", SDL_GetError());
+			return;
+		}
+	}
+	if (SDL_MUSTLOCK(dst)) {
+		if (SDL_LockSurface(dst) < 0) {
+			WARNING("SDL_LockSurface: %s", SDL_GetError());
+			if (SDL_MUSTLOCK(src))
+				SDL_UnlockSurface(src);
+			return;
+		}
+	}
 
 	// merge color/mask from surface 7 and write to overlay surface
 	// color data is at (0,   0) -> (640, 128) on surface 7
 	// mask data is at  (0, 256) -> (640, 384) on surface 7
 	// destination is   (0, 336) -> (640, 464) on overlay
 	for (int row = 0; row < 128; row++) {
-		uint8_t *fnt = src->pixels + row * src->pitch;
-		uint8_t *msk = src->pixels + (row + 256) * src->pitch;
-		uint8_t *p = dst->pixels + (row + 336) * dst->pitch;
+		uint8_t *fnt = (uint8_t*)src->pixels + row * src->pitch;
+		uint8_t *msk = (uint8_t*)src->pixels + (row + 256) * src->pitch;
+		uint8_t *p = (uint8_t*)dst->pixels + (row + 336) * dst->pitch;
 		for (int col = 0; col < 640; col++, fnt += 3, msk += 3, p += 4) {
 			// XXX: only blue channel matters for mask
 			if (msk[2] == 0)
@@ -729,7 +887,7 @@ static void update_text(struct param_list *params)
 			if (msk[2] > 15) {
 				p[3] = 255;
 			} else {
-				p[3] = *msk * 16 - 8;
+				p[3] = msk[2] * 16 - 8;
 			}
 		}
 	}
@@ -750,8 +908,13 @@ static void update_text(struct param_list *params)
 static void clear_text(struct param_list *params)
 {
 	SDL_Surface *dst = gfx_get_overlay(0);
+	if (!dst)
+		return;
 	SDL_Rect r = { 0, 336, 640, 128 };
-	SDL_CALL(SDL_FillRect, dst, &r, SDL_MapRGBA(dst->format, 0, 0, 0, 0));
+	if (SDL_FillRect(dst, &r, SDL_MapRGBA(dst->format, 0, 0, 0, 0)) < 0) {
+		WARNING("SDL_FillRect: %s", SDL_GetError());
+		return;
+	}
 
 	// TODO: mark (x,y,w,h) as dirty
 	//int x = vm_expr_param(params, 2);
@@ -759,7 +922,6 @@ static void clear_text(struct param_list *params)
 	//int w = vm_expr_param(params, 4);
 	//int h = vm_expr_param(params, 5);
 	gfx_screen_dirty();
-
 }
 
 static void sys_22(struct param_list *params)
@@ -788,15 +950,17 @@ static bool ime_composition_finished = false;
 
 static void ime_reset(void)
 {
-	ime_enabled = true;
 	ime_composition_started = false;
 	ime_composition_finished = false;
+	ime_cursor_pos = 0;
+	ime_cursor_inside = false;
 }
 
 static void ime_enable(void)
 {
 	IME_LOG("ime_enable()");
 	ime_reset();
+	ime_enabled = true;
 	memset(ime_buf, 0, sizeof(ime_buf));
 	SDL_StartTextInput();
 }
@@ -806,6 +970,7 @@ static void ime_disable(void)
 	IME_LOG("ime_disable()");
 	SDL_StopTextInput();
 	ime_reset();
+	ime_enabled = false;
 }
 
 /*
@@ -817,6 +982,10 @@ static unsigned calc_cursor_pos(const char *sjis, unsigned cursor)
 	unsigned len = 0;
 	for (unsigned i = 0; i < cursor && *sjis; i++) {
 		if (SJIS_2BYTE(*sjis)) {
+			if (!sjis[1]) {
+				len++;
+				break;
+			}
 			len += 2;
 			sjis += 2;
 		} else {
@@ -999,11 +1168,18 @@ static void ime_commit_text(const char *utf8)
 
 static void sys_ime_get_text(struct param_list *params)
 {
-	uint8_t *out = memory_raw + vm_expr_param(params, 1);
-	unsigned out_len = vm_expr_param(params, 2);
-	if (!mem_ptr_valid(out, out_len + 2))
-		VM_ERROR("Invalid output buffer for System.IME.get_string");
-	if (!memchr(out, 0, out_len + 2)) {
+	uint32_t out_off = vm_expr_param(params, 1);
+	uint32_t out_len = vm_expr_param(params, 2);
+	if ((size_t)out_off >= sizeof(struct memory)
+			|| (size_t)out_len > sizeof(struct memory) - out_off
+			|| 2 > sizeof(struct memory) - out_off - out_len) {
+		WARNING("Invalid output buffer for System.IME.get_string");
+		mem_set_var16(18, 0);
+		mem_set_var32(18, 0);
+		return;
+	}
+	uint8_t *out = memory_raw + out_off;
+	if (!memchr(out, 0, (size_t)out_len + 2)) {
 		WARNING("Output buffer is not null-terminated");
 		out[out_len] = 0;
 		out[out_len + 1] = 0;
@@ -1029,6 +1205,11 @@ static void sys_ime_get_text(struct param_list *params)
 static void sys_ime_strcmp(struct param_list *params)
 {
 	char *str = mem_get_cstring(vm_expr_param(params, 1));
+	if (!str) {
+		WARNING("Invalid cstring parameter for System.IME.strcmp");
+		mem_set_var16(18, 1);
+		return;
+	}
 	mem_set_var16(18, strcmp(str, (char*)ime_buf));
 	//IME_LOG("ime_strcmp(...) -> %u", mem_get_var16(18));
 }
@@ -1044,6 +1225,8 @@ static void ai_shimai_ime(struct param_list *params)
 	case 5: mem_set_var16(18, ime_cursor_pos); break;
 	case 6: sys_ime_strcmp(params); break;
 	case 7: mem_set_var16(18, ime_composition_finished ? 2 : 0); break;
+	default: WARNING("System.IME.function[%u] not implemented",
+				 vm_expr_param(params, 0));
 	}
 }
 
@@ -1053,10 +1236,16 @@ static void util_shift_screen(struct param_list *params)
 	int32_t y = vm_expr_param(params, 2);
 
 	vm_timer_t timer = vm_timer_create();
-	SDL_Rect src_r = { 0, 0, 640, 480 };
-	SDL_Rect dst_r = { x, y, 640, 480 };
-	SDL_CALL(SDL_RenderCopy, gfx.renderer, gfx.texture, &src_r, &dst_r);
-	SDL_RenderPresent(gfx.renderer);
+	if (!gfx_is_backgrounded() && gfx.renderer && gfx.texture) {
+		SDL_Rect src_r = { 0, 0, 640, 480 };
+		SDL_Rect dst_r = { x, y, 640, 480 };
+		if (SDL_RenderClear(gfx.renderer) < 0)
+			WARNING("SDL_RenderClear: %s", SDL_GetError());
+		if (SDL_RenderCopy(gfx.renderer, gfx.texture, &src_r, &dst_r) < 0)
+			WARNING("SDL_RenderCopy: %s", SDL_GetError());
+		else
+			SDL_RenderPresent(gfx.renderer);
+	}
 	vm_timer_tick(&timer, 16);
 }
 
@@ -1073,41 +1262,84 @@ static void util_copy_to_surface_7(struct param_list *params)
 
 static void util_strcpy(struct param_list *params)
 {
-	uint8_t *dst = memory_raw + vm_expr_param(params, 1);
+	uint32_t dst_off = vm_expr_param(params, 1);
 	char *src = mem_get_cstring(vm_expr_param(params, 2));
-	if (!mem_ptr_valid(dst, strlen(src) + 1))
-		VM_ERROR("Invalid destination for strcpy");
-	strcpy((char*)dst, src);
+	if (!src) {
+		WARNING("Invalid source for strcpy");
+		return;
+	}
+	size_t len = strlen(src) + 1;
+	if ((size_t)dst_off >= sizeof(struct memory) || len > sizeof(struct memory) - dst_off) {
+		WARNING("Invalid destination for strcpy");
+		return;
+	}
+	memmove(memory_raw + dst_off, src, len);
 }
 
 static void util_strcpy2(struct param_list *params)
 {
-	uint8_t *src = memory_raw + vm_expr_param(params, 1);
-	uint8_t *dst = memory_raw + vm_expr_param(params, 2);
-	unsigned count = vm_expr_param(params, 3);
-	unsigned off = vm_expr_param(params, 4);
+	uint32_t src_off = vm_expr_param(params, 1);
+	uint32_t dst_off = vm_expr_param(params, 2);
+	uint32_t count = vm_expr_param(params, 3);
+	uint32_t off = vm_expr_param(params, 4);
 
-	if (!mem_ptr_valid(src + off + 1, count))
-		VM_ERROR("Invalid source for strcpy2");
-	if (!mem_ptr_valid(dst, count + 2))
-		VM_ERROR("Invalid destination for strcpy2");
-
+	if ((size_t)src_off >= sizeof(struct memory)
+			|| (size_t)off >= sizeof(struct memory) - src_off) {
+		WARNING("Invalid source for strcpy2");
+		mem_set_var16(18, 0);
+		mem_set_var32(18, off);
+		return;
+	}
+	uint8_t *src_base = memory_raw + src_off;
 	// don't read from 2nd byte of zenkaku character
-	if (off > 1 && (off & 1) && mes_char_is_zenkaku(src[off - 1]))
+	if (off > 1 && (off & 1) && mes_char_is_zenkaku(src_base[off - 1]))
 		off++;
-	src = src + off;
+	if ((size_t)off > sizeof(struct memory) - src_off
+			|| (size_t)count > sizeof(struct memory) - src_off - off) {
+		WARNING("Invalid source for strcpy2");
+		mem_set_var16(18, 0);
+		mem_set_var32(18, off);
+		return;
+	}
+	if ((size_t)dst_off >= sizeof(struct memory)
+			|| (size_t)count > sizeof(struct memory) - dst_off
+			|| 2 > sizeof(struct memory) - dst_off - count) {
+		WARNING("Invalid destination for strcpy2");
+		mem_set_var16(18, 0);
+		mem_set_var32(18, off);
+		return;
+	}
 
-	unsigned i;
-	for (i = 0; i < count && src[i]; i++) {
-		dst[i] = src[i];
+	uint8_t *src = src_base + off;
+	uint8_t *dst = memory_raw + dst_off;
+
+	unsigned i = 0;
+	while (i < count && src[i]) {
 		if (mes_char_is_zenkaku(src[i])) {
-			i++;
+			unsigned clen = ai5_encoding_char_len((const char*)(src + i));
+			if (clen < 2)
+				clen = 2;
+			if (i + clen > count)
+				break;
+			bool truncated = false;
+			for (unsigned k = 1; k < clen; k++) {
+				if (!src[i + k]) {
+					truncated = true;
+					break;
+				}
+			}
+			if (truncated)
+				break;
+			for (unsigned k = 0; k < clen; k++)
+				dst[i + k] = src[i + k];
+			i += clen;
+		} else {
 			dst[i] = src[i];
+			i++;
 		}
 	}
-	i = min(i, count);
 	dst[i] = 0;
-	dst[i+1] = 0;
+	dst[i + 1] = 0;
 
 	mem_set_var16(18, i);
 	mem_set_var32(18, off);
@@ -1115,31 +1347,78 @@ static void util_strcpy2(struct param_list *params)
 
 static void util_location_index(struct param_list *params)
 {
-	static const char *out_loc[5] = {
+	static const char *out_loc_sjis[5] = {
 		"\x8a\x77\x8d\x5a",         // 学校
 		"\x96\x6b\x91\xf2\x89\xc6", // 北沢家
 		"\x8e\x96\x96\xb1\x8f\x8a", // 事務所
 		"\x96\xec\x90\xec\x89\xc6", // 野川家
 		NULL
 	};
-	static const char *school_loc[6] = {
-		"\x8a\x77\x8d\x5a\x82\xcc\x8a\x4f",         //"学校の外",
-		"\x91\xcc\x88\xe7\x8f\x80\x94\xf5\x8e\xba", //"体育準備室",
-		"\x94\xfc\x8f\x70\x8f\x80\x94\xf5\x8e\xba", //"美術準備室",
-		"\x8d\x5a\x8e\xc9\x82\xcc\x89\xae\x8f\xe3", //"校舎の屋上",
-		"\x8b\xb3\x8e\xba",                         //"教室",
+	static const char *school_loc_sjis[6] = {
+		"\x8a\x77\x8d\x5a\x82\xcc\x8a\x4f",         // 学校の外
+		"\x91\xcc\x88\xe7\x8f\x80\x94\xf5\x8e\xba", // 体育準備室
+		"\x94\xfc\x8f\x70\x8f\x80\x94\xf5\x8e\xba", // 美術準備室
+		"\x8d\x5a\x8e\xc9\x82\xcc\x89\xae\x8f\xe3", // 校舎の屋上
+		"\x8b\xb3\x8e\xba",                         // 教室
 		NULL
 	};
-	const char **options = vm_expr_param(params, 1) ? school_loc : out_loc;
-	const char *loc = mem_get_cstring(vm_expr_param(params, 2) + 1);
-	if (!loc)
-		VM_ERROR("Invalid cstring parameter");
+	static const char *out_loc_utf8[4][4] = {
+		{ "学校", "學校", NULL },
+		{ "北沢家", "北泽家", "北澤家", NULL },
+		{ "事務所", "事务所", NULL },
+		{ "野川家", NULL },
+	};
+	static const char *school_loc_utf8[5][10] = {
+		{ "学校の外", "学校外面", "学校外", "学校的外面", "学校外边", "學校外", "學校外面", NULL },
+		{ "体育準備室", "体育准备室", "體育準備室", NULL },
+		{ "美術準備室", "美术准备室", NULL },
+		{ "校舎の屋上", "校舍的屋顶", "校舍屋顶", "校舍顶楼", "教学楼屋顶", "屋顶", "天台", "校舍的樓頂", "校舍屋頂", NULL },
+		{ "教室", NULL },
+	};
 
+	bool is_school = vm_expr_param(params, 1) != 0;
+	const char **options = is_school ? school_loc_sjis : out_loc_sjis;
+	uint32_t loc_off = vm_expr_param(params, 2);
+	const char *loc = (loc_off < sizeof(struct memory) - 1) ? mem_get_cstring(loc_off + 1) : NULL;
+	if (!loc) {
+		WARNING("Invalid cstring parameter in Util.location_index");
+		mem_set_var16(18, 255);
+		return;
+	}
+
+	// Fast path: raw Shift-JIS match
 	for (int i = 0; options[i]; i++) {
 		if (!strcmp(options[i], loc)) {
 			mem_set_var16(18, i);
 			return;
 		}
+	}
+
+	// Normalized UTF-8 match (supports GBK/UTF-8 Chinese patches & re-encoded kanji)
+	string loc_utf8 = ai5_cstring_to_utf8_enc(loc, 0, ai5_encoding_effective());
+	if (loc_utf8) {
+		if (is_school) {
+			for (int i = 0; i < 5; i++) {
+				for (int j = 0; school_loc_utf8[i][j]; j++) {
+					if (!strcmp(school_loc_utf8[i][j], loc_utf8)) {
+						string_free(loc_utf8);
+						mem_set_var16(18, i);
+						return;
+					}
+				}
+			}
+		} else {
+			for (int i = 0; i < 4; i++) {
+				for (int j = 0; out_loc_utf8[i][j]; j++) {
+					if (!strcmp(out_loc_utf8[i][j], loc_utf8)) {
+						string_free(loc_utf8);
+						mem_set_var16(18, i);
+						return;
+					}
+				}
+			}
+		}
+		string_free(loc_utf8);
 	}
 	mem_set_var16(18, 255);
 }
@@ -1236,7 +1515,7 @@ static void util_cgmode_zoom(struct param_list *params)
 static void util_scroll(struct param_list *params)
 {
 	int end = vm_expr_param(params, 1);
-	if (end > 1280) {
+	if (end < 0 || end > 1280) {
 		WARNING("Invalid end argument to Util.scroll: %d", end);
 		return;
 	}
@@ -1245,10 +1524,15 @@ static void util_scroll(struct param_list *params)
 	vm_timer_t timer = vm_timer_create();
 	SDL_Surface *src = gfx_get_surface(1);
 	SDL_Surface *dst = gfx_get_surface(0);
+	if (!src || !dst)
+		return;
 	SDL_Rect src_r = { 0, 0, 400, 1280 };
 	for (int y = 479; y >= end; y--) {
 		SDL_Rect dst_r = { 120, y, 400, 1280 - y };
-		SDL_CALL(SDL_BlitSurface, src, &src_r, dst, &dst_r);
+		if (SDL_BlitSurface(src, &src_r, dst, &dst_r) < 0) {
+			WARNING("SDL_BlitSurface: %s", SDL_GetError());
+			break;
+		}
 
 		gfx_whole_surface_dirty(0);
 		vm_peek();
@@ -1274,6 +1558,10 @@ static void util_get_cut(struct param_list *params)
 
 static void ai_shimai_init(void)
 {
+	audio_have_next = false;
+	have_prepared_voice = false;
+	ime_reset();
+	ime_enabled = false;
 	gfx_text_set_colors(0, 0xffffff);
 	gfx_overlay_enable(0);
 }
@@ -1389,8 +1677,84 @@ struct game game_ai_shimai = {
 	}
 };
 
+static void generic_24bit_mem_restore(void)
+{
+	mem_set_sysvar16_ptr(GEN24_SYSVAR16_OFF);
+	mem_set_sysvar32(mes_sysvar32_memory, offsetof(struct memory, mem16));
+	mem_set_sysvar32(mes_sysvar32_file_data, offsetof(struct memory, file_data));
+	mem_set_sysvar32(mes_sysvar32_menu_entry_addresses,
+			offsetof(struct memory, menu_entry_addresses));
+	mem_set_sysvar32(mes_sysvar32_menu_entry_numbers,
+			offsetof(struct memory, menu_entry_numbers));
+	mem_set_sysvar32(mes_sysvar32_map_data, 0);
+
+	uint16_t flags = mem_get_sysvar16(mes_sysvar16_flags);
+	mem_set_sysvar16(mes_sysvar16_flags, (flags & 0xffbf) | 0x21);
+	mem_set_sysvar16(0, GEN24_HEAP_OFF);
+}
+
+static void generic_24bit_mem_init(void)
+{
+	// set up pointer table for memory access (28 sysvar16 slots for default_tables)
+	memory_ptr.mes_name = memory_raw;
+	memory_ptr.var4 = memory_raw + VAR4_OFF;
+	memory_ptr.system_var16_ptr = memory_raw + SV16_PTR_OFF;
+	memory_ptr.var16 = memory_raw + VAR16_OFF;
+	memory_ptr.system_var16 = memory_raw + GEN24_SYSVAR16_OFF;
+	memory_ptr.var32 = memory_raw + GEN24_VAR32_OFF;
+	memory_ptr.system_var32 = memory_raw + GEN24_SYSVAR32_OFF;
+
+	mem_set_sysvar16(mes_sysvar16_flags, 0x60f);
+	mem_set_sysvar16(mes_sysvar16_text_start_x, 0);
+	mem_set_sysvar16(mes_sysvar16_text_start_y, 0);
+	mem_set_sysvar16(mes_sysvar16_text_end_x, 640);
+	mem_set_sysvar16(mes_sysvar16_text_end_y, 480);
+	mem_set_sysvar16(mes_sysvar16_font_width, 16);
+	mem_set_sysvar16(mes_sysvar16_font_height, 16);
+	mem_set_sysvar16(mes_sysvar16_char_space, 16);
+	mem_set_sysvar16(mes_sysvar16_line_space, 16);
+	if (mes_sysvar16_mask_color != MES_CODE_INVALID)
+		mem_set_sysvar16(mes_sysvar16_mask_color, 0);
+
+	mem_set_sysvar32(mes_sysvar32_cg_offset, 0x20000);
+	mem_set_sysvar32(11, 0);
+	generic_24bit_mem_restore();
+}
+
+static void generic_24bit_load_extra_var32(const char *save_name)
+{
+	savedata_read(save_name, memory_raw, GEN24_SYSVAR32_OFF + (12 * 4), 50 * 4);
+}
+
+static void generic_24bit_save_extra_var32(const char *save_name)
+{
+	savedata_write(save_name, memory_raw, GEN24_SYSVAR32_OFF + (12 * 4), 50 * 4);
+}
+
+static void generic_24bit_load_heap(const char *save_name, int start, int count)
+{
+	if (count <= 0 || start < 0 || start > GEN24_HEAP_SIZE || count > GEN24_HEAP_SIZE - start) {
+		WARNING("Invalid heap load: %d+%d", start, count);
+		return;
+	}
+	savedata_read(save_name, memory_raw, GEN24_HEAP_OFF + start, count);
+}
+
+static void generic_24bit_save_heap(const char *save_name, int start, int count)
+{
+	if (count <= 0 || start < 0 || start > GEN24_HEAP_SIZE || count > GEN24_HEAP_SIZE - start) {
+		WARNING("Invalid heap save: %d+%d", start, count);
+		return;
+	}
+	savedata_write(save_name, memory_raw, GEN24_HEAP_OFF + start, count);
+}
+
 static void generic_24bit_init(void)
 {
+	audio_have_next = false;
+	have_prepared_voice = false;
+	ime_reset();
+	ime_enabled = false;
 	gfx_text_set_colors(0, 0xffffff);
 }
 
@@ -1401,12 +1765,12 @@ static void generic_24bit_savedata(struct param_list *params)
 	case 1: savedata_resume_save(sys_save_name(params)); break;
 	case 2: savedata_load_var4_restore(sys_save_name(params)); break;
 	case 3: savedata_save_union_var4(sys_save_name(params)); break;
-	case 4: ai_shimai_load_extra_var32(sys_save_name(params)); break;
-	case 5: ai_shimai_save_extra_var32(sys_save_name(params)); break;
+	case 4: generic_24bit_load_extra_var32(sys_save_name(params)); break;
+	case 5: generic_24bit_save_extra_var32(sys_save_name(params)); break;
 	case 6: memset(memory_raw + VAR4_OFF, 0, VAR4_SIZE); break;
-	case 7: ai_shimai_load_heap(sys_save_name(params), vm_expr_param(params, 2),
+	case 7: generic_24bit_load_heap(sys_save_name(params), vm_expr_param(params, 2),
 				vm_expr_param(params, 3)); break;
-	case 8: ai_shimai_save_heap(sys_save_name(params), vm_expr_param(params, 2),
+	case 8: generic_24bit_save_heap(sys_save_name(params), vm_expr_param(params, 2),
 				vm_expr_param(params, 3)); break;
 	default: WARNING("System.SaveData.function[%u] not implemented",
 				 vm_expr_param(params, 0));
@@ -1490,8 +1854,8 @@ struct game game_generic_24bit = {
 	.var4_size = VAR4_SIZE,
 	.mem16_size = MEM16_SIZE,
 	.handle_event = ai_shimai_handle_event,
-	.mem_init = ai_shimai_mem_init,
-	.mem_restore = ai_shimai_mem_restore,
+	.mem_init = generic_24bit_mem_init,
+	.mem_restore = generic_24bit_mem_restore,
 	.init = generic_24bit_init,
 	.draw_text_zen = NULL,
 	.draw_text_han = NULL,
@@ -1524,13 +1888,7 @@ struct game game_generic_24bit = {
 		[22] = util_noop,
 		[23] = ai_shimai_ime,
 	},
-	.util = {
-		[0]  = util_shift_screen,
-		[2]  = util_strcpy,
-		[3]  = util_strcpy2,
-		[8]  = util_line,
-		[10] = util_quit,
-	},
+	.util = { 0 },
 	.flags = {
 		[FLAG_ANIM_ENABLE]  = 0x0004,
 		[FLAG_MENU_RETURN]  = 0x0008,

@@ -421,7 +421,7 @@ bool is_directory(const char *path)
 {
 	ustat s;
 	if (stat_utf8(path, &s) < 0)
-		return -1;
+		return false;
 	return S_ISDIR(s.st_mode);
 }
 

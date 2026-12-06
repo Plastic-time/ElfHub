@@ -65,11 +65,7 @@
             android:preferMinimalPostProcessing="true"
             android:hardwareAccelerated="true"
             android:screenOrientation="sensorLandscape"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
-            </intent-filter>
-        </activity>
+            android:exported="false" />
 
         <activity
             android:name="io.github.elfhub.SaveManagerActivity"

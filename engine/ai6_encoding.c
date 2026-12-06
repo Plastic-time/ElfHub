@@ -40,18 +40,32 @@ static uint32_t decode_cp936(const uint8_t *s, size_t len, size_t *pos) {
 static uint32_t decode_utf8(const uint8_t *s, size_t len, size_t *pos) {
     uint8_t b0 = s[*pos];
     if (b0 < 0x80) { (*pos)++; return b0; }
-    if ((b0 & 0xE0) == 0xC0 && *pos + 1 < len) {
-        uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (s[*pos + 1] & 0x3F);
-        *pos += 2; return cp;
+    if (b0 >= 0xC2 && b0 <= 0xDF && *pos + 1 < len && (s[*pos + 1] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(s[*pos + 1] & 0x3F);
+        *pos += 2;
+        return cp;
     }
-    if ((b0 & 0xF0) == 0xE0 && *pos + 2 < len) {
-        uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(s[*pos + 1] & 0x3F) << 6) | (s[*pos + 2] & 0x3F);
-        *pos += 3; return cp;
+    if (b0 >= 0xE0 && b0 <= 0xEF && *pos + 2 < len &&
+        (s[*pos + 1] & 0xC0) == 0x80 && (s[*pos + 2] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) |
+                      ((uint32_t)(s[*pos + 1] & 0x3F) << 6) |
+                      (uint32_t)(s[*pos + 2] & 0x3F);
+        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+            *pos += 3;
+            return cp;
+        }
     }
-    if ((b0 & 0xF8) == 0xF0 && *pos + 3 < len) {
-        uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(s[*pos + 1] & 0x3F) << 12) |
-                      ((uint32_t)(s[*pos + 2] & 0x3F) << 6) | (s[*pos + 3] & 0x3F);
-        *pos += 4; return cp;
+    if (b0 >= 0xF0 && b0 <= 0xF4 && *pos + 3 < len &&
+        (s[*pos + 1] & 0xC0) == 0x80 && (s[*pos + 2] & 0xC0) == 0x80 &&
+        (s[*pos + 3] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) |
+                      ((uint32_t)(s[*pos + 1] & 0x3F) << 12) |
+                      ((uint32_t)(s[*pos + 2] & 0x3F) << 6) |
+                      (uint32_t)(s[*pos + 3] & 0x3F);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+            *pos += 4;
+            return cp;
+        }
     }
     (*pos)++;
     return 0xFFFD;
@@ -138,18 +152,23 @@ Ai6Encoding ai6_detect_text_encoding(const char *s, size_t len, Ai6Encoding defa
 
     /* Pass 1: inspect GBK (CP936) structure */
     int gb2312_pairs = 0;
+    int gbk_ext_pairs = 0;
     int invalid_936 = 0;
+    int non_ascii = 0;
     for (size_t i = 0; i < n; ) {
         uint8_t b0 = u[i];
         if (b0 < 0x80) {
             i++;
         } else if (b0 >= 0x81 && b0 <= 0xFE && i + 1 < n && u[i + 1] >= 0x40 && u[i + 1] <= 0xFE) {
+            non_ascii++;
             uint8_t b1 = u[i + 1];
             uint16_t cp = k_cp936_double[b0 - 0x81][b1 - 0x40];
             if (!cp) invalid_936++;
             else if (b0 >= 0xA1 && b0 <= 0xF7 && b1 >= 0xA1 && b1 <= 0xFE) gb2312_pairs++;
+            else gbk_ext_pairs++;
             i += 2;
         } else {
+            non_ascii++;
             invalid_936++;
             i++;
         }
@@ -207,6 +226,38 @@ Ai6Encoding ai6_detect_text_encoding(const char *s, size_t len, Ai6Encoding defa
             return AI6_ENC_CP936;
         }
         return AI6_ENC_CP932;
+    }
+
+    if (default_enc == AI6_ENC_AUTO) {
+        if (non_ascii == 0) return AI6_ENC_UTF8;
+
+        int score_utf8 = -10000;
+        if (is_strict_multibyte_utf8(u, n)) {
+            int utf8_cjk = 0, utf8_mb = 0;
+            size_t p = 0;
+            while (p < n) {
+                uint32_t cp = decode_utf8(u, n, &p);
+                if (cp >= 0x80u) {
+                    utf8_mb++;
+                    if ((cp >= 0x3000u && cp <= 0x9FFFu) ||
+                        (cp >= 0xFF00u && cp <= 0xFFEFu) ||
+                        (cp >= 0x2000u && cp <= 0x206Fu)) {
+                        utf8_cjk++;
+                    }
+                }
+            }
+            score_utf8 = utf8_cjk * 6 + utf8_mb * 2;
+        }
+
+        int score_936 = gb2312_pairs * 4 + gbk_ext_pairs * 1 - invalid_936 * 10;
+        int score_932 = sj_kana * 6 + sj_mb * 2 - invalid_932 * 10;
+        if (sj_hw_kana > 0 && gb2312_pairs == 0 && invalid_932 == 0) {
+            score_932 += sj_hw_kana;
+        }
+
+        if (score_utf8 >= score_936 && score_utf8 >= score_932) return AI6_ENC_UTF8;
+        if (score_932 > score_936) return AI6_ENC_CP932;
+        return AI6_ENC_CP936;
     }
 
     return default_enc;

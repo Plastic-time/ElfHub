@@ -44,6 +44,23 @@ struct {
 
 static void item_overlay_create(void);
 
+static void item_window_destroy_handles(void)
+{
+	if (item_window.texture) {
+		SDL_DestroyTexture(item_window.texture);
+		item_window.texture = NULL;
+	}
+	if (item_window.renderer) {
+		SDL_DestroyRenderer(item_window.renderer);
+		item_window.renderer = NULL;
+	}
+	if (item_window.window) {
+		SDL_DestroyWindow(item_window.window);
+		item_window.window = NULL;
+	}
+	item_window.window_id = 0;
+}
+
 static void item_window_create(void)
 {
 #ifdef __ANDROID__
@@ -52,6 +69,7 @@ static void item_window_create(void)
 	item_overlay_create();
 	return;
 #else
+	item_window_destroy_handles();
 	int x, y;
 	SDL_GetWindowPosition(gfx.window, &x, &y);
 	SDL_CTOR(SDL_CreateWindow, item_window.window, "Items",
@@ -71,6 +89,8 @@ static void item_window_create(void)
 static void item_overlay_create(void)
 {
 	SDL_Surface *s = gfx_get_overlay(1);
+	if (!s)
+		return;
 	SDL_Rect r = { 0, 0, 640, 480 };
 	SDL_CALL(SDL_FillRect, s, &r, SDL_MapRGBA(s->format, 0, 0, 0, 200));
 }
@@ -86,6 +106,9 @@ void isaku_item_window_create(void)
 		item_window_create();
 	item_window.created = true;
 	item_window.enabled = true;
+	item_window.opened = false;
+	item_window.lmb_down = false;
+	item_window.rmb_down = false;
 	item_window.selected = -1;
 }
 
@@ -93,18 +116,35 @@ static void item_window_update(void)
 {
 	if (!item_window.renderer || !item_window.texture)
 		return;
-	SDL_CALL(SDL_UpdateTexture, item_window.texture, NULL, gfx.surface[7].s->pixels,
-			gfx.surface[7].s->pitch);
-	SDL_CALL(SDL_RenderClear, item_window.renderer);
-	SDL_CALL(SDL_RenderCopy, item_window.renderer, item_window.texture, NULL, NULL);
+	SDL_Surface *s7 = gfx_get_surface(7);
+	if (!s7 || !s7->pixels)
+		return;
+	if (SDL_MUSTLOCK(s7))
+		SDL_CALL(SDL_LockSurface, s7);
+	int rc = SDL_UpdateTexture(item_window.texture, NULL, s7->pixels, s7->pitch);
+	if (SDL_MUSTLOCK(s7))
+		SDL_UnlockSurface(s7);
+	if (rc < 0) {
+		WARNING("SDL_UpdateTexture: %s", SDL_GetError());
+		return;
+	}
+	if (SDL_RenderClear(item_window.renderer) < 0 ||
+			SDL_RenderCopy(item_window.renderer, item_window.texture, NULL, NULL) < 0) {
+		WARNING("SDL_RenderCopy: %s", SDL_GetError());
+		return;
+	}
 	SDL_RenderPresent(item_window.renderer);
 }
 
 static void item_overlay_update(void)
 {
+	SDL_Surface *s7 = gfx_get_surface(7);
+	SDL_Surface *ov = gfx_get_overlay(1);
+	if (!s7 || !ov)
+		return;
 	SDL_Rect src = { 0, 0, ITEM_WINDOW_W, ITEM_WINDOW_H };
 	SDL_Rect dst = { OVERLAY_X, OVERLAY_Y, ITEM_WINDOW_W, ITEM_WINDOW_H };
-	SDL_CALL(SDL_BlitSurface, gfx.surface[7].s, &src, gfx_get_overlay(1), &dst);
+	SDL_CALL(SDL_BlitSurface, s7, &src, ov, &dst);
 	gfx_screen_dirty();
 }
 
@@ -129,6 +169,8 @@ void isaku_item_window_toggle(void)
 			SDL_HideWindow(item_window.window);
 		isaku_builtin_se_play("wincls.wav");
 		item_window.opened = false;
+		item_window.lmb_down = false;
+		item_window.rmb_down = false;
 	} else {
 		if (item_window.use_overlay)
 			gfx_overlay_enable(1);
@@ -217,7 +259,7 @@ static bool item_window_event(SDL_Event *e)
 		return true;
 	case SDL_KEYUP:
 	case SDL_KEYDOWN:
-		if (e->window.windowID != item_window.window_id)
+		if (e->key.windowID != item_window.window_id)
 			return false;
 		// handle space only so that window can be closed when focused
 		if (e->key.keysym.sym == SDLK_SPACE)
@@ -268,7 +310,10 @@ static bool item_overlay_event(SDL_Event *e)
 		return true;
 	case SDL_FINGERUP:
 		item_overlay_touch_pos(e->tfinger.x, e->tfinger.y);
-		if (item_window.rmb_down) {
+		if (SDL_GetNumTouchFingers(e->tfinger.touchId) == 0) {
+			item_window.lmb_down = false;
+			item_window.rmb_down = false;
+		} else if (item_window.rmb_down) {
 			item_window.rmb_down = false;
 		} else {
 			item_window.lmb_down = false;
@@ -352,6 +397,8 @@ void isaku_item_window_enable(void)
 void isaku_item_window_disable(void)
 {
 	item_window.enabled = false;
+	item_window.lmb_down = false;
+	item_window.rmb_down = false;
 	if (item_window.opened) {
 		if (item_window.use_overlay)
 			gfx_overlay_disable(1);

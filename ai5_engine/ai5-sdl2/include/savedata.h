@@ -25,8 +25,9 @@
 /*
  * Read bytes from a save file into a buffer.
  * `off` is both a read offset into the file, and a write offset into the buffer.
+ * Returns true if the full read succeeded; on failure zeroes the requested range.
  */
-void savedata_read(const char *save_name, uint8_t *buf, uint32_t off, size_t size);
+bool savedata_read(const char *save_name, uint8_t *buf, uint32_t off, size_t size);
 
 /*
  * Write bytes from a buffer into a save file.

@@ -78,6 +78,8 @@ struct gfx {
 };
 extern struct gfx gfx;
 
+bool gfx_is_backgrounded(void);
+
 SDL_Surface *gfx_get_surface(unsigned i);
 SDL_Surface *gfx_get_overlay(int n);
 void _gfx_update_palette(int start, int n);

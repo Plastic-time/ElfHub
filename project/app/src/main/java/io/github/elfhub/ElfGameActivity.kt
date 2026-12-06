@@ -146,13 +146,19 @@ class ElfGameActivity : SDLActivity() {
             fallbackGame?.effectiveEncoding(this) ?: AppSettings.getGameEncodingOverride(this, gameId)
         }
         val rawAi5Id = src?.getStringExtra(EXTRA_AI5_GAME_ID)?.trim()
-        ai5GameId = if (!rawAi5Id.isNullOrEmpty()) {
-            rawAi5Id
+        ai5GameId = if (engineMode == ElfEngine.AI5WIN) {
+            if (!rawAi5Id.isNullOrEmpty()) {
+                rawAi5Id
+            } else {
+                val rootDir = gameDir.takeIf { it.isNotEmpty() }?.let { File(it) } ?: fallbackGame?.gameRoot
+                rootDir?.let { GameCatalog.detectAi5GameId(it) }
+                    ?: fallbackGame?.entry?.ai5GameId
+                    ?: GameCatalog.findById(gameId)?.ai5GameId
+                    ?: GameCatalog.findById(gameId)?.id
+                    ?: ""
+            }
         } else {
-            fallbackGame?.gameRoot?.let { GameCatalog.detectAi5GameId(it) }
-                ?: fallbackGame?.entry?.ai5GameId
-                ?: GameCatalog.findById(gameId)?.ai5GameId
-                ?: ""
+            ""
         }
         gameTitle = src?.getStringExtra(EXTRA_GAME_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
             ?: fallbackGame?.entry?.localizedTitle(this)
@@ -187,7 +193,20 @@ class ElfGameActivity : SDLActivity() {
             "--font", fontPath,
             "--encoding", encoding
         )
-        if (engineMode == ElfEngine.AI5WIN && ai5GameId.isNotEmpty()) {
+        if (engineMode == ElfEngine.AI6WIN) {
+            val catalogEntry = ElfRuntimeUtils.entryFor(this, gameId)
+            val savedMult = AppSettings.getGameSpeedMult(this, gameId)
+            if (gameId.isNotEmpty()) {
+                args += "--game-id"
+                args += gameId
+            }
+            args += "--width"
+            args += catalogEntry.width.toString()
+            args += "--height"
+            args += catalogEntry.height.toString()
+            args += "--speed"
+            args += savedMult.toString()
+        } else if (engineMode == ElfEngine.AI5WIN && ai5GameId.isNotEmpty()) {
             args += "--game-id"
             args += ai5GameId
         }
@@ -213,18 +232,6 @@ class ElfGameActivity : SDLActivity() {
         installWindowInsetsWatcher()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         AppSettings.setRunningGameIdSync(this, gameId)
-
-        // Apply saved AI6 speed multiplier once engine initializes
-        if (engineMode == ElfEngine.AI6WIN) {
-            val savedMult = AppSettings.getGameSpeedMult(this, gameId)
-            if (savedMult > 1) {
-                mainHandler.postDelayed({
-                    if (!exitRequested && !isFinishing && !isDestroyed) {
-                        ElfEngineBridge.setSpeedSafe(savedMult)
-                    }
-                }, 400L)
-            }
-        }
 
         attachOverlays()
         registerModernBackCallback()
@@ -314,6 +321,7 @@ class ElfGameActivity : SDLActivity() {
         if (exitRequested) {
             gamepadView?.releaseAllInputs(notifyNative = false)
             GamepadBridge.clearLocalVirtualInputState()
+            ElfEngineBridge.resetMouseButtons(notifyNative = false)
         } else {
             val gp = gamepadView
             if (gp != null) {
@@ -321,6 +329,7 @@ class ElfGameActivity : SDLActivity() {
             } else {
                 runCatching { GamepadBridge.nativeClearVirtualInputs() }
             }
+            ElfEngineBridge.resetMouseButtons(notifyNative = true)
         }
     }
 
@@ -350,6 +359,7 @@ class ElfGameActivity : SDLActivity() {
             gamepadView?.releaseAllInputs(notifyNative = false)
             runCatching { GamepadBridge.nativeClearVirtualInputs() }
         }
+        ElfEngineBridge.resetMouseButtons(notifyNative = false)
         try { if (exitConfirmDialog?.isShowing == true) exitConfirmDialog?.dismiss() } catch (_: Throwable) {}
         exitConfirmDialog = null
         try { if (gamepadConfigDialog?.isShowing == true) gamepadConfigDialog?.dismiss() } catch (_: Throwable) {}

@@ -620,7 +620,7 @@ static void dungeon_load_view(int x, int y, enum dungeon_direction dir)
 	case DUNGEON_EAST:
 		for (int v_x = x + 2, i = 0; v_x >= x; v_x--) {
 			for (int v_y = y - 2; v_y <= y + 2; v_y++, i++) {
-				if (v_x >= dungeon.tw || v_y < 0 || v_y >= dungeon.th)
+				if (v_x < 0 || v_x >= (int)dungeon.tw || v_y < 0 || v_y >= (int)dungeon.th)
 					continue;
 				uint16_t walls = dungeon.tile[v_y][v_x].walls;
 				view[i] = rotate_walls_facing_east(walls);
@@ -630,7 +630,7 @@ static void dungeon_load_view(int x, int y, enum dungeon_direction dir)
 	case DUNGEON_NORTH:
 		for (int v_y = y - 2, i = 0; v_y <= y; v_y++) {
 			for (int v_x = x - 2; v_x <= x + 2; v_x++, i++) {
-				if (v_y < 0 || v_x < 0 || v_x >= dungeon.tw)
+				if (v_y < 0 || v_y >= (int)dungeon.th || v_x < 0 || v_x >= (int)dungeon.tw)
 					continue;
 				view[i] = dungeon.tile[v_y][v_x].walls;
 			}
@@ -639,7 +639,7 @@ static void dungeon_load_view(int x, int y, enum dungeon_direction dir)
 	case DUNGEON_WEST:
 		for (int v_x = x - 2, i = 0; v_x <= x; v_x++) {
 			for (int v_y = y + 2; v_y >= y - 2; v_y--, i++) {
-				if (v_x < 0 || v_y < 0 || v_y >= dungeon.th)
+				if (v_x < 0 || v_x >= (int)dungeon.tw || v_y < 0 || v_y >= (int)dungeon.th)
 					continue;
 				uint16_t walls = dungeon.tile[v_y][v_x].walls;
 				view[i] = rotate_walls_facing_west(walls);
@@ -649,7 +649,7 @@ static void dungeon_load_view(int x, int y, enum dungeon_direction dir)
 	case DUNGEON_SOUTH:
 		for (int v_y = y + 2, i = 0; v_y >= y; v_y--) {
 			for (int v_x = x + 2; v_x >= x - 2; v_x--, i++) {
-				if (v_y >= dungeon.th || v_x < 0 || v_x >= dungeon.tw)
+				if (v_y < 0 || v_y >= (int)dungeon.th || v_x < 0 || v_x >= (int)dungeon.tw)
 					continue;
 				uint16_t walls = dungeon.tile[v_y][v_x].walls;
 				view[i] = rotate_walls_facing_south(walls);
@@ -728,8 +728,6 @@ static void dungeon_draw_cg(SDL_Surface *dst, unsigned x, unsigned y, uint8_t wa
 
 	bool mirrored = wall_id & VIEW_MIRRORED;
 	wall_id &= ~VIEW_MIRRORED;
-	if (wall_id >= ARRAY_SIZE(kabe_entry))
-		VM_ERROR("Invalid wall ID: %u", (unsigned)wall_id);
 
 	// get CG archive
 	uint8_t *kabe_dat;
@@ -743,8 +741,14 @@ static void dungeon_draw_cg(SDL_Surface *dst, unsigned x, unsigned y, uint8_t wa
 	} else {
 		VM_ERROR("Invalid wall type: %u", wall_type);
 	}
+	if (wall_id >= ARRAY_SIZE(kabe_entry))
+		VM_ERROR("Invalid wall ID: %u", (unsigned)wall_id);
+	if (!kabe_dat || !dst || dst->format->BytesPerPixel != 3)
+		return;
 
 	struct kabe_entry *kabe = &kabe_entry[wall_id];
+	if (x + kabe->w > (unsigned)dst->w || y + kabe->h > (unsigned)dst->h)
+		return;
 	uint8_t *src = kabe_dat + kabe->offset;
 
 	// XXX: CG data is 4-bit indexed bitmap
@@ -801,8 +805,16 @@ static int move_frame_time[] = {
 	[DUNGEON_SLOW] = 50
 };
 
+void dungeon_reset(void)
+{
+	memset(&dungeon, 0, sizeof(dungeon));
+	dungeon_speed = DUNGEON_NORMAL;
+}
+
 void dungeon_set_move_speed(enum dungeon_speed speed)
 {
+	if ((unsigned)speed >= ARRAY_SIZE(move_frame_time))
+		return;
 	dungeon_speed = speed;
 }
 
@@ -861,10 +873,10 @@ static void dungeon_move_forward(void)
 	dungeon.moved_through_wall = dungeon.view[VIEW_12_FRONT];
 	dungeon_draw_view(VIEW_MODE_FORWARD);
 	switch (dungeon.player.dir) {
-	case DUNGEON_NORTH: dungeon.player.y -= 1; break;
-	case DUNGEON_SOUTH: dungeon.player.y += 1; break;
-	case DUNGEON_WEST:  dungeon.player.x -= 1; break;
-	case DUNGEON_EAST:  dungeon.player.x += 1; break;
+	case DUNGEON_NORTH: if (dungeon.player.y > 0) dungeon.player.y -= 1; break;
+	case DUNGEON_SOUTH: if (dungeon.player.y + 1 < dungeon.th) dungeon.player.y += 1; break;
+	case DUNGEON_WEST:  if (dungeon.player.x > 0) dungeon.player.x -= 1; break;
+	case DUNGEON_EAST:  if (dungeon.player.x + 1 < dungeon.tw) dungeon.player.x += 1; break;
 	}
 	dungeon_load_view(dungeon.player.x, dungeon.player.y, dungeon.player.dir);
 	dungeon_draw_view(VIEW_MODE_BACKWARD);
@@ -876,10 +888,10 @@ static void dungeon_move_backward(void)
 	dungeon.moved_through_wall = dungeon.view[VIEW_12_BACK];
 	dungeon_draw_view(VIEW_MODE_BACKWARD);
 	switch (dungeon.player.dir) {
-	case DUNGEON_NORTH: dungeon.player.y += 1; break;
-	case DUNGEON_SOUTH: dungeon.player.y -= 1; break;
-	case DUNGEON_WEST:  dungeon.player.x += 1; break;
-	case DUNGEON_EAST:  dungeon.player.x -= 1; break;
+	case DUNGEON_NORTH: if (dungeon.player.y + 1 < dungeon.th) dungeon.player.y += 1; break;
+	case DUNGEON_SOUTH: if (dungeon.player.y > 0) dungeon.player.y -= 1; break;
+	case DUNGEON_WEST:  if (dungeon.player.x + 1 < dungeon.tw) dungeon.player.x += 1; break;
+	case DUNGEON_EAST:  if (dungeon.player.x > 0) dungeon.player.x -= 1; break;
 	}
 	dungeon_load_view(dungeon.player.x, dungeon.player.y, dungeon.player.dir);
 	dungeon_draw_view(VIEW_MODE_FORWARD);
@@ -898,7 +910,7 @@ static void dungeon_rotate_left(void)
 static void dungeon_rotate_right(void)
 {
 	dungeon_draw_view(VIEW_MODE_ROT_RIGHT);
-	dungeon.player.dir = (dungeon.player.dir - 1) % 4;
+	dungeon.player.dir = (dungeon.player.dir + 3) % 4;
 	dungeon_load_view(dungeon.player.x, dungeon.player.y, dungeon.player.dir);
 	dungeon_draw_view(VIEW_MODE_ROT_LEFT);
 	dungeon_draw_view(VIEW_MODE_STANDARD);
@@ -940,7 +952,8 @@ uint16_t dungeon_move(enum dungeon_move_command cmd)
 		VM_ERROR("Invalid movement command: %d", cmd);
 	}
 
-	uint8_t id = dungeon.tile[dungeon.player.y][dungeon.player.x].id;
+	uint8_t id = (dungeon.player.y < MAX_TH && dungeon.player.x < MAX_TW)
+		? dungeon.tile[dungeon.player.y][dungeon.player.x].id : 0;
 	if (id)
 		return ((uint16_t)id << 8) | 0xff;
 	if ((dungeon.moved_through_wall & 0x7) == 3) {

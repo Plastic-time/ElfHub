@@ -348,19 +348,21 @@ class PEResourceExtractor private constructor(
                     return@withChannel null
                 }
 
-                val out = ByteArrayOutputStream()
-                // Write 6-byte ICONDIR header
-                out.write(0)
-                out.write(0)
-                out.write(type and 0xff)
-                out.write((type shr 8) and 0xff)
-                out.write(count and 0xff)
-                out.write((count shr 8) and 0xff)
-                buf.position(6)
+                data class ValidIconEntry(
+                    val width: Int,
+                    val height: Int,
+                    val colorCount: Int,
+                    val entryReserved: Int,
+                    val planes: Int,
+                    val bitCount: Int,
+                    val actualBytesInRes: Int,
+                    val bytes: ByteArray
+                )
 
-                var offsetInFileLong = 6L + count.toLong() * 16L
-                val entryHeader = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
-                val icons = Array(count) {
+                buf.position(6)
+                val validIcons = ArrayList<ValidIconEntry>(count)
+                var totalPayloadBytes = 0L
+                for (i in 0 until count) {
                     val width = buf.get().toInt() and 0xFF
                     val height = buf.get().toInt() and 0xFF
                     val colorCount = buf.get().toInt() and 0xFF
@@ -370,28 +372,58 @@ class PEResourceExtractor private constructor(
                     val declaredBytes = buf.int // dwBytesInRes (may be validated against actual size)
                     val iconId = buf.short.toInt() and 0xFFFF
 
-                    val iconBytes = iconResources.getDirectory(iconId)?.getFirstResource()
-                        ?: return@withChannel null
+                    val iconBytes = iconResources.getDirectory(iconId)?.getFirstResource() ?: continue
                     if (iconBytes.isEmpty() || iconBytes.size > MAX_RESOURCE_SIZE) {
-                        return@withChannel null
+                        continue
                     }
-                    if (offsetInFileLong + iconBytes.size.toLong() > MAX_TOTAL_ICO_SIZE.toLong()) {
-                        return@withChannel null
+                    val projectedSize = 6L + (validIcons.size + 1).toLong() * 16L + totalPayloadBytes + iconBytes.size.toLong()
+                    if (projectedSize > MAX_TOTAL_ICO_SIZE.toLong()) {
+                        continue
                     }
                     val actualBytesInRes = if (declaredBytes > 0 && declaredBytes == iconBytes.size) {
                         declaredBytes
                     } else {
                         iconBytes.size
                     }
+                    validIcons.add(
+                        ValidIconEntry(
+                            width = width,
+                            height = height,
+                            colorCount = colorCount,
+                            entryReserved = entryReserved,
+                            planes = planes,
+                            bitCount = bitCount,
+                            actualBytesInRes = actualBytesInRes,
+                            bytes = iconBytes
+                        )
+                    )
+                    totalPayloadBytes += iconBytes.size.toLong()
+                }
+                if (validIcons.isEmpty()) {
+                    return@withChannel null
+                }
 
+                val validCount = validIcons.size
+                val out = ByteArrayOutputStream()
+                // Write 6-byte ICONDIR header
+                out.write(0)
+                out.write(0)
+                out.write(type and 0xff)
+                out.write((type shr 8) and 0xff)
+                out.write(validCount and 0xff)
+                out.write((validCount shr 8) and 0xff)
+
+                var offsetInFileLong = 6L + validCount.toLong() * 16L
+                val entryHeader = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+                for (entry in validIcons) {
                     entryHeader.clear()
-                    entryHeader.put(width.toByte())
-                    entryHeader.put(height.toByte())
-                    entryHeader.put(colorCount.toByte())
-                    entryHeader.put(entryReserved.toByte())
-                    entryHeader.putShort(planes.toShort())
-                    entryHeader.putShort(bitCount.toShort())
-                    entryHeader.putInt(actualBytesInRes)
+                    entryHeader.put(entry.width.toByte())
+                    entryHeader.put(entry.height.toByte())
+                    entryHeader.put(entry.colorCount.toByte())
+                    entryHeader.put(entry.entryReserved.toByte())
+                    entryHeader.putShort(entry.planes.toShort())
+                    entryHeader.putShort(entry.bitCount.toShort())
+                    entryHeader.putInt(entry.actualBytesInRes)
                     out.write(entryHeader.array(), 0, 12)
 
                     val offsetInFile = offsetInFileLong.toInt()
@@ -400,11 +432,10 @@ class PEResourceExtractor private constructor(
                     out.write((offsetInFile shr 16) and 0xff)
                     out.write((offsetInFile shr 24) and 0xff)
 
-                    offsetInFileLong += iconBytes.size.toLong()
-                    iconBytes
+                    offsetInFileLong += entry.bytes.size.toLong()
                 }
-                for (icon in icons) {
-                    out.write(icon)
+                for (entry in validIcons) {
+                    out.write(entry.bytes)
                 }
                 out.toByteArray()
             }

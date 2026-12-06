@@ -31,9 +31,10 @@ static unsigned gxx_stride(struct cg_metrics *metrics)
 static uint8_t *bgr555_to_rgba(uint8_t *data, size_t size, struct cg_metrics *metrics)
 {
 	unsigned stride = gxx_stride(metrics);
-	if (size != stride * metrics->h) {
-		WARNING("Unexpected size for CG: expected %u; got %u",
-				stride * metrics->h, (unsigned)size);
+	size_t expected = (size_t)stride * (size_t)metrics->h;
+	if (size < expected) {
+		WARNING("Unexpected size for CG: expected at least %zu; got %zu",
+				expected, size);
 		return NULL;
 	}
 
@@ -74,9 +75,10 @@ static uint8_t *rgba_to_bgr555(uint8_t *data, struct cg_metrics *metrics)
 static uint8_t *bgr_to_rgba(uint8_t *data, size_t size, struct cg_metrics *metrics)
 {
 	unsigned stride = gxx_stride(metrics);
-	if (size != stride * metrics->h) {
-		WARNING("Unexpected size for CG: expected %u; got %u",
-				stride * metrics->h, (unsigned)size);
+	size_t expected = (size_t)stride * (size_t)metrics->h;
+	if (size < expected) {
+		WARNING("Unexpected size for CG: expected at least %zu; got %zu",
+				expected, size);
 		return NULL;
 	}
 
@@ -114,9 +116,10 @@ static uint8_t *rgba_to_bgr(uint8_t *data, struct cg_metrics *metrics)
 static uint8_t *bgra_to_rgba(uint8_t *data, size_t size, struct cg_metrics *metrics)
 {
 	unsigned stride = gxx_stride(metrics);
-	if (size != stride * metrics->h) {
-		WARNING("Unexpected size for CG: expected %u; got %u",
-				stride * metrics->h, (unsigned)size);
+	size_t expected = (size_t)stride * (size_t)metrics->h;
+	if (size < expected) {
+		WARNING("Unexpected size for CG: expected at least %zu; got %zu",
+				expected, size);
 		return NULL;
 	}
 

@@ -10,7 +10,7 @@ object UpdateCheck {
     private const val API = "https://api.github.com/repos/TomorrowX6/ElfHub"
     private val releaseTag = Regex("[A-Za-z0-9._-]{1,64}")
     private val buildCommit = Regex("[0-9a-fA-F]{40}")
-    private val semverPrefix = Regex("""^[vV]?(\d+)\.(\d+)(?:\.(\d+))?""")
+    private val semverPrefix = Regex("""^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?""")
     private val sha256Pattern = Regex("[0-9a-fA-F]{64}")
 
     data class ReleaseInfo(
@@ -44,20 +44,58 @@ object UpdateCheck {
             "$API/compare/$tag...$commit?per_page=1"
         } else null
 
-    internal fun parseSemverTriple(raw: String?): Triple<Int, Int, Int>? {
+    internal data class Semver(
+        val major: Int,
+        val minor: Int,
+        val patch: Int,
+        val prerelease: List<String> = emptyList()
+    ) : Comparable<Semver> {
+        override fun compareTo(other: Semver): Int {
+            if (major != other.major) return major.compareTo(other.major)
+            if (minor != other.minor) return minor.compareTo(other.minor)
+            if (patch != other.patch) return patch.compareTo(other.patch)
+            val aPre = prerelease
+            val bPre = other.prerelease
+            if (aPre.isEmpty() && bPre.isEmpty()) return 0
+            if (aPre.isEmpty()) return 1
+            if (bPre.isEmpty()) return -1
+            val n = minOf(aPre.size, bPre.size)
+            for (i in 0 until n) {
+                val ai = aPre[i]
+                val bi = bPre[i]
+                if (ai == bi) continue
+                val aNum = ai.toLongOrNull()
+                val bNum = bi.toLongOrNull()
+                return when {
+                    aNum != null && bNum != null -> aNum.compareTo(bNum)
+                    aNum != null -> -1
+                    bNum != null -> 1
+                    else -> ai.compareTo(bi)
+                }
+            }
+            return aPre.size.compareTo(bPre.size)
+        }
+    }
+
+    internal fun parseSemver(raw: String?): Semver? {
         val m = semverPrefix.find(raw?.trim().orEmpty()) ?: return null
         val major = m.groupValues[1].toIntOrNull() ?: return null
         val minor = m.groupValues[2].toIntOrNull() ?: return null
         val patch = m.groupValues[3].toIntOrNull() ?: 0
-        return Triple(major, minor, patch)
+        val preRaw = m.groupValues[4]
+        val pre = if (preRaw.isNotEmpty()) preRaw.split('.').filter { it.isNotEmpty() } else emptyList()
+        return Semver(major, minor, patch, pre)
+    }
+
+    internal fun parseSemverTriple(raw: String?): Triple<Int, Int, Int>? {
+        val v = parseSemver(raw) ?: return null
+        return Triple(v.major, v.minor, v.patch)
     }
 
     internal fun isNewerSemver(candidate: String, baseline: String): Boolean {
-        val a = parseSemverTriple(candidate) ?: return false
-        val b = parseSemverTriple(baseline) ?: return false
-        if (a.first != b.first) return a.first > b.first
-        if (a.second != b.second) return a.second > b.second
-        return a.third > b.third
+        val a = parseSemver(candidate) ?: return false
+        val b = parseSemver(baseline) ?: return false
+        return a > b
     }
 
     private fun isSafeApkFilename(name: String): Boolean =

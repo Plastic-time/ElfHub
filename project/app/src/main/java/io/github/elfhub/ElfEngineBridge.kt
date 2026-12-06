@@ -18,6 +18,9 @@ object ElfEngineBridge {
     @Volatile
     private var engineReady: Boolean = false
 
+    private val mouseButtonLock = Any()
+    private var heldMouseButtonsMask: Int = 0
+
     fun setActiveEngine(engine: ElfEngine) {
         activeEngine = engine
     }
@@ -32,9 +35,25 @@ object ElfEngineBridge {
 
     fun markEngineReady(ready: Boolean) {
         engineReady = ready
+        if (!ready) {
+            resetMouseButtons()
+        }
     }
 
     fun isEngineReady(): Boolean = engineReady
+
+    fun resetMouseButtons(notifyNative: Boolean = false) {
+        val hadHeld = synchronized(mouseButtonLock) {
+            val prev = heldMouseButtonsMask
+            heldMouseButtonsMask = 0
+            prev != 0
+        }
+        if (notifyNative && hadHeld && engineReady) {
+            runCatching {
+                SDLActivity.onNativeMouse(0, MotionEvent.ACTION_UP, 0f, 0f, false)
+            }
+        }
+    }
 
     // ---- AI6WIN JNI (libai6_engine.so) ----
     @JvmStatic external fun nativeAi6ToggleSkip()
@@ -203,8 +222,9 @@ object ElfEngineBridge {
 
     fun injectMouseMoveSafe(surfaceX: Float, surfaceY: Float) {
         if (!engineReady) return
+        val stateMask = synchronized(mouseButtonLock) { heldMouseButtonsMask }
         runCatching {
-            SDLActivity.onNativeMouse(0, MotionEvent.ACTION_MOVE, surfaceX, surfaceY, false)
+            SDLActivity.onNativeMouse(stateMask, MotionEvent.ACTION_MOVE, surfaceX, surfaceY, false)
         }
     }
 
@@ -215,9 +235,17 @@ object ElfEngineBridge {
             2 -> MotionEvent.BUTTON_TERTIARY
             else -> MotionEvent.BUTTON_PRIMARY
         }
+        val stateMask = synchronized(mouseButtonLock) {
+            heldMouseButtonsMask = if (down) {
+                heldMouseButtonsMask or androidButton
+            } else {
+                heldMouseButtonsMask and androidButton.inv()
+            }
+            heldMouseButtonsMask
+        }
         val action = if (down) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP
         runCatching {
-            SDLActivity.onNativeMouse(androidButton, action, surfaceX, surfaceY, false)
+            SDLActivity.onNativeMouse(stateMask, action, surfaceX, surfaceY, false)
         }
     }
 

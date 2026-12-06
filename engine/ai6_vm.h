@@ -105,7 +105,9 @@ typedef struct {
     uint8_t  gbytes[AI6_VM_GBYTES_CAP]; /* persistent global flags (CG/BGM/Movie/Scene/etc.) */
     unsigned gbyte_count;
     uint16_t gwords[AI6_VM_WORDS_CAP];  /* op 0x08/0x12 global words */
+    unsigned gword_count;
     uint32_t gdwords[AI6_VM_WORDS_CAP]; /* op 0x09/0x13 global dwords */
+    unsigned gdword_count;
     Ai6Value globals[2][AI6_VM_GLOBALS_CAP]; /* g0 (51+) and g1 (100+) */
     unsigned global_count[2];
 

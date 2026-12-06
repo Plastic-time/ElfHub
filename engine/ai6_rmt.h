@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define AI6_IMAGE_MAX_DIM    4096
+#define AI6_IMAGE_MAX_PIXELS 16777216u
+
 typedef struct {
     int32_t x;
     int32_t y;
@@ -12,7 +15,14 @@ typedef struct {
     uint8_t *bgra; /* w * h * 4 bytes, top-down, B, G, R, A */
 } Ai6Image;
 
+typedef int (*Ai6ImageBaseResolver)(void *ctx, const char *base_name,
+                                    uint8_t **out_data, size_t *out_size);
+
 int  ai6_rmt_decode(const uint8_t *data, size_t size, Ai6Image *out);
+int  ai6_rmt_decode_ex(const uint8_t *data, size_t size,
+                       Ai6ImageBaseResolver resolver, void *ctx,
+                       int depth, Ai6Image *out);
+int  ai6_gxx_decode(const uint8_t *data, size_t size, int bpp, Ai6Image *out);
 void ai6_image_free(Ai6Image *img);
 int  ai6_image_alloc(Ai6Image *img, int w, int h);
 void ai6_image_fill(Ai6Image *img, uint8_t r, uint8_t g, uint8_t b, uint8_t a);

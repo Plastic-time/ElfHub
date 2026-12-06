@@ -49,10 +49,10 @@
 // Helper for System.SaveData functions.
 const char *_sys_save_name_fmt(const char *fmt, unsigned save_no)
 {
-	static char save_name[7];
+	static char save_name[64];
 	if (save_no > 99)
 		VM_ERROR("Invalid save number: %u", save_no);
-	sprintf(save_name, fmt, save_no);
+	snprintf(save_name, sizeof(save_name), fmt, save_no);
 	return save_name;
 }
 
@@ -181,7 +181,12 @@ void sys_file(struct param_list *params)
 	switch (vm_expr_param(params, 0)) {
 	case 0:  vm_load_data_file(vm_string_param(params, 1), vm_expr_param(params, 2)); break;
 	case 1:  // TODO: File.write
-	default: VM_ERROR("System.File.function[%d] not implemented", params->params[0].val);
+	default:
+		if (game && game->is_generic) {
+			WARNING("System.File.function[%u] not implemented", params->params[0].val);
+			return;
+		}
+		VM_ERROR("System.File.function[%d] not implemented", params->params[0].val);
 	}
 }
 
@@ -192,6 +197,8 @@ void sys_load_file(struct param_list *params)
 
 void _sys_load_image(const char *name, unsigned i, unsigned x_mult)
 {
+	if (!x_mult)
+		x_mult = 1;
 	GFX_LOG("load_image(\"%s\", %d)", name, i);
 	struct archive_data *data = _asset_cg_load(name);
 	if (!data) {
@@ -201,8 +208,10 @@ void _sys_load_image(const char *name, unsigned i, unsigned x_mult)
 
 	// copy CG data into file_data
 	uint32_t off = mem_get_sysvar32(mes_sysvar32_cg_offset);
-	if (off + data->size > MEMORY_FILE_DATA_SIZE)
+	if (off > MEMORY_FILE_DATA_SIZE || data->size > MEMORY_FILE_DATA_SIZE - off) {
+		archive_data_release(data);
 		VM_ERROR("CG data would exceed buffer size");
+	}
 	vm_load_file(data, off);
 
 	// decode CG
@@ -363,9 +372,13 @@ void sys_graphics_blend_masked(struct param_list *params)
 	int dst_x = vm_expr_param(params, 6);
 	int dst_y = vm_expr_param(params, 7);
 	unsigned dst_i = vm_expr_param(params, 8);
-	uint8_t *mask = memory_raw + vm_expr_param(params, 9) + 4;
-	if (!mem_ptr_valid(mask, w * h))
+	if (w <= 0 || h <= 0)
+		return;
+	uint64_t mask_off = (uint64_t)vm_expr_param(params, 9) + 4ULL;
+	uint64_t mask_size = (uint64_t)w * (uint64_t)h;
+	if (mask_off > sizeof(struct memory) || mask_size > sizeof(struct memory) - mask_off)
 		VM_ERROR("Invalid mask pointer");
+	uint8_t *mask = memory_raw + (size_t)mask_off;
 
 	gfx_blend_masked(src_x, src_y, w, h, src_i, dst_x, dst_y, dst_i, mask);
 }
@@ -480,6 +493,12 @@ void _sys_get_cursor_segment(unsigned x, unsigned y, uint32_t off)
 		return;
 	}
 
+	if (off > MEMORY_FILE_DATA_SIZE - 10) {
+		WARNING("Invalid offset to System.get_cursor_segment: 0x%x", off);
+		mem_set_var16(18, 0xffff);
+		return;
+	}
+
 	uint8_t *a = memory.file_data + off;
 	while (a < memory.file_data + MEMORY_FILE_DATA_SIZE - 10) {
 		uint16_t id = le_get16(a, 0);
@@ -541,11 +560,13 @@ void sys_get_time(struct param_list *params)
 {
 	time_t t = time(NULL);
 	struct tm *tm = localtime(&t);
+	if (!tm)
+		return;
 	mem_set_var16(0, tm->tm_year + 1900);
 	mem_set_var16(1, tm->tm_mon + 1);
 	mem_set_var16(2, tm->tm_wday);
 	mem_set_var16(3, tm->tm_mday);
 	mem_set_var16(4, tm->tm_hour);
 	mem_set_var16(5, tm->tm_min);
-	mem_set_var16(6, max(tm->tm_sec, 59));
+	mem_set_var16(6, min(tm->tm_sec, 59));
 }

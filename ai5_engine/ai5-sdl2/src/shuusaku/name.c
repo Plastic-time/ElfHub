@@ -281,6 +281,9 @@ static SDL_Surface *kigou_s;
 static button_list kigou_btn;
 
 static bool kettei = false;
+static SDL_Point eye_prev_mouse = { 0, 0 };
+static SDL_Point eye_prev_pupil = { 0, 0 };
+static struct button *ui_pressed_button = NULL;
 
 static SDL_Surface *alloc_surface(unsigned w, unsigned h)
 {
@@ -295,13 +298,16 @@ static SDL_Surface *alloc_surface(unsigned w, unsigned h)
 // next character. Thus it can easily be used in a loop.
 uint32_t decode_utf8_code_point(const char **s)
 {
-	int k = **s ? __builtin_clz(~(**s << 24)) : 0; // Count # of leading 1 bits.
-	int mask = (1 << (8 - k)) - 1;                 // All 1s with k leading 0s.
-	int value = **s & mask;
+	uint8_t b0 = (uint8_t)**s;
+	int k = b0 ? __builtin_clz(~((uint32_t)b0 << 24)) : 0; // Count # of leading 1 bits.
+	if (k > 4)
+		k = 0;
+	uint32_t mask = (1u << (8 - k)) - 1u;                 // All 1s with k leading 0s.
+	uint32_t value = b0 & mask;
 	// k = 0 for one-byte code points; otherwise, k = #total bytes.
-	for (++(*s), --k; k > 0 && (((**s) & 0xc0) == 0x80); --k, ++(*s)) {
+	for (++(*s), --k; k > 0 && (((uint8_t)(**s) & 0xc0) == 0x80); --k, ++(*s)) {
 		value <<= 6;
-		value += (**s & 0x3F);
+		value += ((uint8_t)(**s) & 0x3F);
 	}
 	return value;
 }
@@ -778,16 +784,18 @@ static void draw_buttons(struct button *buttons, unsigned nr_buttons)
 
 static void draw_cursor(struct text_input *input)
 {
-	assert(input->cursor < 5);
+	if (input->cursor >= 5)
+		return;
 	gfx_copy_masked(48, 80, 24, 23, PARTS, input->pos.x + input->cursor*24, input->pos.y,
 			SCREEN, MASK_COLOR);
 }
 
 static void clear_cursor(struct text_input *input)
 {
+	if (input->cursor >= 5)
+		return;
 	unsigned x = input->pos.x + input->cursor * 24;
 	unsigned y = 408;
-	assert(input->cursor < 5);
 	gfx_fill(x, y, 24, 3, SCREEN, 42);
 	gfx_fill(x, y+20, 24, 3, SCREEN, 42);
 	gfx_fill(x, y+3, 2, 17, SCREEN, 42);
@@ -885,16 +893,18 @@ static enum moji_mode {
 
 static void update_eye(SDL_Point mouse)
 {
-	static SDL_Point prev_mouse = { 0, 0 };
-	static SDL_Point prev_pupil = { 0, 0 };
-	if (prev_mouse.x == mouse.x && prev_mouse.y == mouse.y)
+	if (eye_prev_mouse.x == mouse.x && eye_prev_mouse.y == mouse.y)
 		return;
-	prev_mouse = mouse;
+	eye_prev_mouse = mouse;
 
 	// We use Bresenham's line drawing algorithm to trace a line from the
 	// center of the eye to the first solid pixel on the peephole mask.
 	// The pupil will be centered on the last transparent pixel.
 	SDL_Surface *surf = gfx_get_surface(ANIM);
+	if (!surf || !surf->pixels)
+		return;
+	if (SDL_MUSTLOCK(surf))
+		SDL_CALL(SDL_LockSurface, surf);
 
 	int x = PEEP_BG_CENTER_X;
 	int y = PEEP_BG_CENTER_Y;
@@ -913,8 +923,10 @@ static void update_eye(SDL_Point mouse)
 		// get pixel location on anim surface
 		int px = PEEP_MASK_CENTER_X + (PEEP_BG_CENTER_X - x);
 		int py = PEEP_MASK_CENTER_Y - (PEEP_BG_CENTER_Y - y);
-		if (unlikely(px < 0 || py < 0 || px >= surf->w || py >= surf->h))
-			VM_ERROR("Failed to find pupil location");
+		if (unlikely(px < 0 || py < 0 || px >= surf->w || py >= surf->h)) {
+			WARNING("Failed to find pupil location");
+			break;
+		}
 
 		// break if solid pixel
 		uint8_t c = *(((uint8_t*)surf->pixels) + surf->pitch * py + px);
@@ -935,7 +947,10 @@ static void update_eye(SDL_Point mouse)
 		}
 	}
 
-	if (prev_pupil.x == pupil_x && prev_pupil.y == pupil_y)
+	if (SDL_MUSTLOCK(surf))
+		SDL_UnlockSurface(surf);
+
+	if (eye_prev_pupil.x == pupil_x && eye_prev_pupil.y == pupil_y)
 		return;
 
 	// draw peephole background
@@ -948,20 +963,19 @@ static void update_eye(SDL_Point mouse)
 	gfx_copy_masked(PEEP_MASK_SRC_X, PEEP_MASK_SRC_Y, PEEP_W, PEEP_H, ANIM,
 			PEEP_DST_X, PEEP_DST_Y, SCREEN, MASK_COLOR);
 
-	prev_pupil.x = pupil_x;
-	prev_pupil.y = pupil_y;
+	eye_prev_pupil.x = pupil_x;
+	eye_prev_pupil.y = pupil_y;
 }
 
 static void update_buttons(SDL_Point mouse)
 {
-	static struct button *pressed_button = NULL;
-	if (pressed_button) {
+	if (ui_pressed_button) {
 		// wait for release
 		if (input_down(INPUT_ACTIVATE))
 			return;
-		if (!pressed_button->hold)
-			draw_button_normal(pressed_button);
-		pressed_button = NULL;
+		if (!ui_pressed_button->hold)
+			draw_button_normal(ui_pressed_button);
+		ui_pressed_button = NULL;
 	}
 
 	if (!input_down(INPUT_ACTIVATE))
@@ -969,7 +983,7 @@ static void update_buttons(SDL_Point mouse)
 
 	for (unsigned i = 0; i < ARRAY_SIZE(buttons); i++) {
 		if (SDL_PointInRect(&mouse, &buttons[i]->pos)) {
-			pressed_button = buttons[i];
+			ui_pressed_button = buttons[i];
 			goto handle_button_press;
 		}
 	}
@@ -979,7 +993,7 @@ static void update_buttons(SDL_Point mouse)
 		struct button *btn;
 		vector_foreach_p(btn, kana_btn) {
 			if (SDL_PointInRect(&mouse, &btn->pos)) {
-				pressed_button = btn;
+				ui_pressed_button = btn;
 				goto handle_button_press;
 			}
 		}
@@ -989,14 +1003,14 @@ static void update_buttons(SDL_Point mouse)
 			struct button *btn;
 			vector_foreach_p(btn, *row_btn) {
 				if (SDL_PointInRect(&mouse, &btn->pos)) {
-					pressed_button = btn;
+					ui_pressed_button = btn;
 					goto handle_button_press;
 				}
 			}
 		}
 		for (unsigned i = 0; i < ARRAY_SIZE(kanji_nav_btn); i++) {
 			if (SDL_PointInRect(&mouse, &kanji_nav_btn[i].pos)) {
-				pressed_button = &kanji_nav_btn[i];
+				ui_pressed_button = &kanji_nav_btn[i];
 				goto handle_button_press;
 			}
 		}
@@ -1004,15 +1018,15 @@ static void update_buttons(SDL_Point mouse)
 		struct button *btn;
 		vector_foreach_p(btn, kigou_btn) {
 			if (SDL_PointInRect(&mouse, &btn->pos)) {
-				pressed_button = btn;
+				ui_pressed_button = btn;
 				goto handle_button_press;
 			}
 		}
 	}
 	return;
 handle_button_press:
-	draw_button_pressed(pressed_button);
-	pressed_button->pressed(pressed_button);
+	draw_button_pressed(ui_pressed_button);
+	ui_pressed_button->pressed(ui_pressed_button);
 }
 
 static void name_screen_handle_input(void)
@@ -1029,6 +1043,21 @@ void shuusaku_name_input_screen(uint8_t *myouji, uint8_t *namae)
 	// namepart.gpx loaded to surface 1
 	// name.gpx loaded to surface 2 & surface 0
 	// namean.gpx loaded to surface 6
+
+	kettei = false;
+	moji_mode = MODE_KANA;
+	kanji_row = 0;
+	moji_group.down = 0;
+	name_group.down = 0;
+	myouji_input.cursor = 0;
+	myouji_input.nr_chars = 0;
+	memset(myouji_input.chars, 0, sizeof(myouji_input.chars));
+	namae_input.cursor = 0;
+	namae_input.nr_chars = 0;
+	memset(namae_input.chars, 0, sizeof(namae_input.chars));
+	eye_prev_mouse = (SDL_Point) { 0, 0 };
+	eye_prev_pupil = (SDL_Point) { 0, 0 };
+	ui_pressed_button = NULL;
 
 	uint32_t saved_bg, saved_fg;
 	gfx_text_get_colors(&saved_bg, &saved_fg);
@@ -1084,18 +1113,32 @@ void shuusaku_name_input_screen(uint8_t *myouji, uint8_t *namae)
 	text_shadow = TEXT_SHADOW_B;
 	gfx_text_set_size(16, 1);
 
-	for (unsigned i = 0; i < myouji_input.nr_chars; i++) {
-		uint16_t c = unicode_to_sjis(myouji_input.chars[i]);
-		myouji[i*2+0] = c >> 8;
-		myouji[i*2+1] = c & 0xff;
+	unsigned out_i = 0;
+	for (unsigned i = 0; i < myouji_input.nr_chars && out_i + 2 < 16; i++) {
+		unsigned c = unicode_to_sjis(myouji_input.chars[i]);
+		if (c == 0) {
+			myouji[out_i++] = '?';
+		} else if (c <= 0xff) {
+			myouji[out_i++] = (uint8_t)c;
+		} else {
+			myouji[out_i++] = (uint8_t)(c >> 8);
+			myouji[out_i++] = (uint8_t)(c & 0xff);
+		}
 	}
-	myouji[myouji_input.nr_chars * 2] = 0xff;
-	for (unsigned i = 0; i < namae_input.nr_chars; i++) {
-		uint16_t c = unicode_to_sjis(namae_input.chars[i]);
-		namae[i*2+0] = c >> 8;
-		namae[i*2+1] = c & 0xff;
+	myouji[out_i] = 0xff;
+	out_i = 0;
+	for (unsigned i = 0; i < namae_input.nr_chars && out_i + 2 < 16; i++) {
+		unsigned c = unicode_to_sjis(namae_input.chars[i]);
+		if (c == 0) {
+			namae[out_i++] = '?';
+		} else if (c <= 0xff) {
+			namae[out_i++] = (uint8_t)c;
+		} else {
+			namae[out_i++] = (uint8_t)(c >> 8);
+			namae[out_i++] = (uint8_t)(c & 0xff);
+		}
 	}
-	namae[namae_input.nr_chars * 2] = 0xff;
+	namae[out_i] = 0xff;
 }
 
 static void radio_button_pressed(struct button *_btn)
@@ -1154,7 +1197,7 @@ static void left_arrow_pressed(struct button *btn)
 static void right_arrow_pressed(struct button *btn)
 {
 	struct text_input *input = get_text_input();
-	if (input->cursor < input->nr_chars) {
+	if (input->cursor < input->nr_chars && input->cursor < 4) {
 		clear_cursor(input);
 		input->cursor++;
 		draw_cursor(input);
@@ -1164,10 +1207,12 @@ static void right_arrow_pressed(struct button *btn)
 static void modoru_pressed(struct button *btn)
 {
 	struct text_input *input = get_text_input();
-	if (input->cursor == 0)
+	if (input->cursor == 0 || input->nr_chars == 0)
 		return;
 	clear_char(input, input->cursor - 1);
 	unsigned limit = input->nr_chars + (input->cursor == input->nr_chars ? 1 : 0);
+	if (limit > 5)
+		limit = 5;
 	for (unsigned i = input->cursor; i < limit; i++) {
 		unsigned src_x = input->pos.x + i * 24;
 		unsigned dst_x = src_x - 24;
@@ -1176,7 +1221,10 @@ static void modoru_pressed(struct button *btn)
 	}
 	input->cursor--;
 	input->nr_chars--;
-	clear_char(input, input->nr_chars + (input->cursor == input->nr_chars ? 1 : 0));
+	unsigned clear_idx = input->nr_chars + (input->cursor == input->nr_chars ? 1 : 0);
+	if (clear_idx < 5)
+		clear_char(input, clear_idx);
+	draw_cursor(input);
 }
 
 static void kettei_pressed(struct button *btn)
@@ -1199,10 +1247,12 @@ static void namae_pressed(struct radio_button *btn)
 static void char_button_pressed(struct button *button)
 {
 	struct text_input *input = get_text_input();
+	if (input->cursor >= 5)
+		return;
 	clear_char(input, input->cursor);
 	draw_char(input, input->cursor, button->data);
 	input->chars[input->cursor] = button->data;
-	if (input->cursor == input->nr_chars) {
+	if (input->cursor == input->nr_chars && input->nr_chars < 5) {
 		input->nr_chars++;
 	}
 	if (input->cursor < 4) {

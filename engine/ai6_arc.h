@@ -46,10 +46,13 @@ int  ai6_arc_read_index_raw(Ai6Archive *arc, uint32_t index, uint8_t **out_data,
 /* Reads by name with loose-file override + optional ZIP overlay + archive fallback. */
 int  ai6_arc_read_name(Ai6Archive *arc, Ai6ZipOverlay *zip_overlay, const char *name,
                        uint8_t **out_data, size_t *out_size);
+int  ai6_arc_read_loose(const char *dir, const char *stem, const char *name,
+                        uint8_t **out_data, size_t *out_size);
 
 int  ai6_zip_open(Ai6ZipOverlay *zip, const char *path);
 void ai6_zip_close(Ai6ZipOverlay *zip);
 int  ai6_zip_read_name(Ai6ZipOverlay *zip, const char *name, uint8_t **out_data, size_t *out_size);
+int  ai6_zip_has_game_assets(const Ai6ZipOverlay *zip);
 
 /* Case-insensitive path lookup inside a directory. Returns 0 and writes full_path on match. */
 int  ai6_find_file_ci(const char *dir, const char *name, char *out_path, size_t out_cap);

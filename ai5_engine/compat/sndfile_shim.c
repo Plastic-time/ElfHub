@@ -97,6 +97,8 @@ static int32_t clamp_s16(int32_t v)
 static size_t ov_read_cb(void *ptr, size_t size, size_t nmemb, void *datasource)
 {
 	SNDFILE *sf = (SNDFILE *)datasource;
+	if (size == 0 || nmemb == 0 || nmemb > (size_t)INT64_MAX / size)
+		return 0;
 	sf_count_t want = (sf_count_t)(size * nmemb);
 	if (want <= 0)
 		return 0;
@@ -463,15 +465,26 @@ static int open_wav(SNDFILE *sf)
 			free(sbuf);
 		}
 
-		pos = cdata + (sf_count_t)csize + (csize & 1);
+		sf_count_t step = (sf_count_t)csize + (sf_count_t)(csize & 1);
+		if (step > file_len - cdata)
+			break;
+		pos = cdata + step;
 	}
 
 	if (!got_fmt || !got_data || w->channels == 0 || w->channels > 2 || w->sample_rate == 0)
 		return 0;
 
 	if (w->format_tag == 1 || w->format_tag == 3) {
+		if (w->format_tag == 1) {
+			if (w->bits_per_sample != 8 && w->bits_per_sample != 16
+					&& w->bits_per_sample != 24 && w->bits_per_sample != 32)
+				return 0;
+		} else {
+			if (w->bits_per_sample != 32 && w->bits_per_sample != 64)
+				return 0;
+		}
 		uint32_t frame_bytes = (uint32_t)w->channels * (uint32_t)(w->bits_per_sample / 8);
-		if (frame_bytes == 0)
+		if (frame_bytes == 0 || frame_bytes > 4096)
 			return 0;
 		w->block_align = (uint16_t)frame_bytes;
 		w->total_frames = w->data_size / (sf_count_t)frame_bytes;
@@ -488,7 +501,7 @@ static int open_wav(SNDFILE *sf)
 			else
 				w->samples_per_block = (uint16_t)(((w->block_align - 4 * w->channels) * 2) / w->channels + 1);
 		}
-		if (w->samples_per_block == 0)
+		if (w->samples_per_block == 0 || w->samples_per_block > 16384)
 			return 0;
 		sf_count_t nblocks = (w->data_size + w->block_align - 1) / w->block_align;
 		w->total_frames = nblocks * (sf_count_t)w->samples_per_block;
@@ -527,19 +540,22 @@ static sf_count_t wav_readf_float(SNDFILE *sf, float *out, sf_count_t frames)
 
 	int ch = w->channels;
 	if (w->format_tag == 1 || w->format_tag == 3) {
+		uint8_t tmp[4096];
+		if (w->block_align == 0 || w->block_align > sizeof(tmp))
+			return 0;
 		sf_count_t byte_off = w->data_offset + w->cur_frame * w->block_align;
 		sf->vio.seek(byte_off, SEEK_SET, sf->user_data);
 
-		uint8_t tmp[4096];
 		sf_count_t done = 0;
 		sf_count_t max_chunk = (sf_count_t)(sizeof(tmp) / w->block_align);
-		if (max_chunk < 1) max_chunk = 1;
 
 		while (done < frames) {
 			sf_count_t chunk = frames - done;
 			if (chunk > max_chunk) chunk = max_chunk;
 			sf_count_t want_bytes = chunk * w->block_align;
 			sf_count_t got_bytes = sf->vio.read(tmp, want_bytes, sf->user_data);
+			if (got_bytes <= 0)
+				break;
 			sf_count_t got_frames = got_bytes / w->block_align;
 			if (got_frames <= 0)
 				break;
@@ -584,6 +600,8 @@ static sf_count_t wav_readf_float(SNDFILE *sf, float *out, sf_count_t frames)
 	}
 
 	/* ADPCM block streaming */
+	if (w->samples_per_block == 0 || w->block_align == 0 || !w->block_pcm || !w->block_raw)
+		return 0;
 	sf_count_t done = 0;
 	while (done < frames) {
 		int64_t blk = w->cur_frame / w->samples_per_block;

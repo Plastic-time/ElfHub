@@ -25,6 +25,7 @@
 
 uint8_t *lzss_decompress_with_limit(uint8_t *input, size_t input_size, size_t *output_size)
 {
+	const size_t max_output = 64u * 1024u * 1024u;
 	uint8_t frame[FRAME_SIZE] = {0};
 	unsigned frame_pos = 0xfee;
 
@@ -35,21 +36,26 @@ uint8_t *lzss_decompress_with_limit(uint8_t *input, size_t input_size, size_t *o
 	size_t limit = *output_size;
 	if (!limit) {
 		buffer_init(&out, NULL, 0);
-		limit = 0xffffffff;
+		limit = max_output;
 	} else {
+		if (limit > max_output)
+			limit = max_output;
 		buffer_init(&out, xmalloc(limit), limit);
 	}
 
 	while (!buffer_end(&in)) {
 		if (unlikely(out.index >= limit))
 			break;
-		buffer_reserve(&out, 18 * 8);
+		size_t need = min((size_t)(18 * 8), limit - out.index);
+		buffer_reserve(&out, need);
 		uint8_t ctl = buffer_read_u8_uc(&in);
 		for (unsigned bit = 1; bit != 0x100; bit <<= 1) {
+			if (unlikely(out.index >= limit))
+				break;
 			if (ctl & bit) {
 				if (unlikely(buffer_remaining(&in) < 1))
 					break;
-				uint8_t b = buffer_read_u8_uc(&in);;
+				uint8_t b = buffer_read_u8_uc(&in);
 				frame[frame_pos++ & FRAME_MASK] = b;
 				buffer_write_u8_uc(&out, b);
 			} else {

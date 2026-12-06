@@ -44,8 +44,9 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         private const val REQ_EXPORT_ZIP = 3001
         private const val REQ_IMPORT_ZIP = 3002
         private const val SAVE_SPACE_MARGIN_BYTES = 16L * 1024L * 1024L
-        private val FLAG_SLOT_REGEX = Regex("^flag(\\d{3})$", RegexOption.IGNORE_CASE)
-        private val THUMB_SLOT_REGEX = Regex("^thm(\\d{3})$", RegexOption.IGNORE_CASE)
+        private val FLAG_SLOT_REGEX = Regex("^flag(\\d{2,3})(?:\\.dat)?$", RegexOption.IGNORE_CASE)
+        private val THUMB_SLOT_REGEX = Regex("^thm(\\d{2,3})(?:\\.(?:bmp|png|dat))?$", RegexOption.IGNORE_CASE)
+        private val DAT_SLOT_REGEX = Regex("^(?:save|data|slot)?(\\d{1,3})\\.dat$", RegexOption.IGNORE_CASE)
     }
 
     private data class SaveFileItem(
@@ -182,7 +183,11 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                     activeProgressDialog = dlg
                     ioExecutor.execute {
                         try {
-                            saveDir.listFiles()?.forEach { it.deleteRecursively() }
+                            saveDir.listFiles()?.forEach { child ->
+                                if (!(child.isDirectory && child.name.equals("screenshots", ignoreCase = true))) {
+                                    child.deleteRecursively()
+                                }
+                            }
                             runOnUiThread {
                                 safeDismissProgress(dlg)
                                 if (!isFinishing && !isDestroyed) {
@@ -258,6 +263,9 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         return super.onOptionsItemSelected(item)
     }
 
+    private fun isSaveSlotFile(fileName: String): Boolean =
+        FLAG_SLOT_REGEX.matches(fileName) || DAT_SLOT_REGEX.matches(fileName)
+
     private fun classifySaveTag(file: File): Pair<String, UiKit.Tone> {
         if (ErrorReportKit.isLogFile(file)) {
             return getString(R.string.save_tag_log) to UiKit.Tone.WARNING
@@ -265,9 +273,12 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         val name = file.name
         val flagMatch = FLAG_SLOT_REGEX.matchEntire(name)
         if (flagMatch != null) {
-            val slot = flagMatch.groupValues[1].toIntOrNull() ?: 0
+            val digits = flagMatch.groupValues[1]
+            val slot = digits.toIntOrNull() ?: 0
             return if (slot == 0) {
                 "GLOBAL" to UiKit.Tone.INFO
+            } else if (digits.length == 2) {
+                String.format(Locale.US, "SLOT #%02d", slot) to UiKit.Tone.PRIMARY
             } else {
                 String.format(Locale.US, "SLOT #%03d", slot) to UiKit.Tone.PRIMARY
             }
@@ -278,6 +289,16 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         }
         if (name.equals("onemes.dat", ignoreCase = true)) {
             return "READ" to UiKit.Tone.INFO
+        }
+        val datSlotMatch = DAT_SLOT_REGEX.matchEntire(name)
+        if (datSlotMatch != null) {
+            val digits = datSlotMatch.groupValues[1]
+            val slot = digits.toIntOrNull() ?: 0
+            return if (slot == 0) {
+                "GLOBAL" to UiKit.Tone.INFO
+            } else {
+                String.format(Locale.US, "SLOT #%02d", slot) to UiKit.Tone.PRIMARY
+            }
         }
         val ext = file.extension.uppercase(Locale.ROOT)
         return if (ext.isNotEmpty()) ext to UiKit.Tone.PRIMARY else "SAVE" to UiKit.Tone.PRIMARY
@@ -303,7 +324,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                             tagTone = tagTone
                         )
                     }.sortedWith(
-                        compareByDescending<SaveFileItem> { FLAG_SLOT_REGEX.matches(it.file.name) }
+                        compareByDescending<SaveFileItem> { isSaveSlotFile(it.file.name) }
                             .thenByDescending { it.lastModifiedMs }
                     )
                 }.getOrDefault(emptyList())
@@ -384,9 +405,27 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
     private fun collectFiles(dir: File): List<File> {
         val out = mutableListOf<File>()
         dir.walkTopDown()
-            .onEnter { it == dir || !it.name.startsWith(".") }
+            .onEnter { d ->
+                d == dir || (!d.name.startsWith(".") && !d.name.equals("screenshots", ignoreCase = true))
+            }
             .forEach { if (it.isFile && !it.name.startsWith(".")) out += it }
         return out.sortedByDescending { it.lastModified() }
+    }
+
+    private fun unwrapSaveStageDir(stageDir: File): File {
+        var cur = stageDir
+        for (depth in 0 until 4) {
+            val entries = cur.listFiles()?.filterNot { f ->
+                val low = f.name.lowercase(Locale.ROOT)
+                low.startsWith(".") || low == "__macosx" || low == "thumbs.db" || low == "desktop.ini"
+            } ?: break
+            if (entries.size == 1 && entries[0].isDirectory) {
+                cur = entries[0]
+            } else {
+                break
+            }
+        }
+        return cur
     }
 
     @Deprecated("Deprecated in Java")
@@ -554,21 +593,24 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                 }
                 if (stagedCount <= 0) throw IOException("Archive contains no valid save files")
 
+                val payloadRoot = unwrapSaveStageDir(stageDir)
                 val canonSave = saveDir.canonicalFile
                 val canonSavePrefix = canonSave.path + File.separator
                 val liveResolver = ArchiveExtractor.CaseInsensitivePathResolver(canonSave)
-                val stagedFiles = stageDir.walkTopDown()
+                val stagedFiles = payloadRoot.walkTopDown()
                     .filter { f ->
                         if (!f.isFile) return@filter false
-                        val relPath = f.relativeTo(stageDir).path.replace('\\', '/')
-                        !relPath.startsWith("__MACOSX/", ignoreCase = true) &&
+                        val relPath = f.relativeTo(payloadRoot).path.replace('\\', '/')
+                        !relPath.split('/').any { it.equals("__macosx", ignoreCase = true) } &&
                             !f.name.equals(".DS_Store", ignoreCase = true) &&
-                            !f.name.equals("Thumbs.db", ignoreCase = true)
+                            !f.name.equals("Thumbs.db", ignoreCase = true) &&
+                            !f.name.equals("desktop.ini", ignoreCase = true) &&
+                            !f.name.startsWith("._")
                     }
                     .toList()
                 val planned = ArrayList<Triple<File, File, List<File>>>(stagedFiles.size)
                 for (src in stagedFiles) {
-                    val rel = ArchiveExtractor.sanitizeRelPath(src.relativeTo(stageDir).path) ?: continue
+                    val rel = ArchiveExtractor.sanitizeRelPath(src.relativeTo(payloadRoot).path) ?: continue
                     val variants = liveResolver.findCaseVariants(rel)
                     val dst = if (variants.isNotEmpty()) variants[0] else {
                         liveResolver.resolveFile(rel, createParentDirs = false)?.canonicalFile ?: continue

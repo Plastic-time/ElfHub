@@ -110,8 +110,8 @@ static void nanpa2_cursor(struct param_list *params)
 	case 3: sys_cursor_save_pos(params); break;
 	case 4: cursor_set_pos(vm_expr_param(params, 1), vm_expr_param(params, 2)); break;
 	case 5: cursor_load(vm_expr_param(params, 1) * 2, 2, NULL); break;
-	default: VM_ERROR("System.Cursor.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Cursor.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -126,8 +126,8 @@ static void nanpa2_anim(struct param_list *params)
 	case 5: anim_stop_all(); break;
 	case 6: anim_halt_all(); break;
 	case 7: anim_restart_all(); break;
-	default: VM_ERROR("System.Anim.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Anim.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -137,8 +137,8 @@ static void nanpa2_savedata(struct param_list *params)
 	case 0: savedata_resume_load(sys_save_name(params)); break;
 	case 1: savedata_resume_save(sys_save_name(params)); break;
 	case 2: savedata_load(sys_save_name(params), VAR4_OFF); break;
-	default: VM_ERROR("System.SaveData.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.SaveData.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -150,8 +150,8 @@ static void nanpa2_audio(struct param_list *params)
 	case 2: audio_fade(AUDIO_CH_BGM, AUDIO_VOLUME_MIN, 250, true, false); break;
 	case 3: audio_se_play(vm_string_param(params, 1), 0); break;
 	case 4: audio_se_fade(AUDIO_VOLUME_MIN, 250, true, false, 0); break;
-	default: VM_ERROR("System.Audio.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Audio.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -164,10 +164,11 @@ static void nanpa2_voice(struct param_list *params)
 		audio_voice_play(vm_string_param(params, 1), 0);
 		while (audio_is_playing(AUDIO_CH_VOICE0)) {
 			vm_peek();
+			vm_delay(16);
 		}
 		break;
-	default: VM_ERROR("System.Voice.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Voice.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -255,18 +256,27 @@ static void nanpa2_palette(struct param_list *params)
 		gfx_palette_crossfade(memory.palette, 0, 236, 400);
 		gfx_palette_copy(memory.palette, 0, 256);
 		break;
-	case 2:
-		PALETTE_LOG("Palette.crossfade_range(%d, %d)", vm_expr_param(params, 1),
-				vm_expr_param(params, 2));
-		gfx_palette_crossfade(memory.palette, vm_expr_param(params, 1),
-				vm_expr_param(params, 2), 400);
+	case 2: {
+		int start = (int)vm_expr_param(params, 1);
+		int n = (int)vm_expr_param(params, 2);
+		PALETTE_LOG("Palette.crossfade_range(%d, %d)", start, n);
+		if (start < 0 || start >= 256 || n <= 0)
+			break;
+		if (n > 256 - start)
+			n = 256 - start;
+		gfx_palette_crossfade(memory.palette, (unsigned)start, (unsigned)n, 400);
 		gfx_palette_copy(memory.palette, 0, 256);
 		break;
+	}
 	case 5: {
-		int start = vm_expr_param(params, 1);
-		int n = vm_expr_param(params, 2);
+		int start = (int)vm_expr_param(params, 1);
+		int n = (int)vm_expr_param(params, 2);
 		PALETTE_LOG("Palette.set(%d, %d)", start, n);
-		_gfx_palette_set(memory.palette + start * 4, start, n);
+		if (start < 0 || start >= 256 || n <= 0)
+			break;
+		if (n > 256 - start)
+			n = 256 - start;
+		_gfx_palette_set(memory.palette + start * 4, (unsigned)start, (unsigned)n);
 		_gfx_update_palette(start, n);
 		break;
 	}
@@ -294,8 +304,8 @@ static void nanpa2_palette(struct param_list *params)
 		}
 		gfx_palette_copy(memory.palette, 0, 256);
 		break;
-	default: VM_ERROR("System.Palette.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Palette.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 	if (vm_flag_is_on(FLAG_LOAD_PALETTE)) {
 		PALETTE_LOG("(Palette restored)");
@@ -326,8 +336,8 @@ static void nanpa2_graphics(struct param_list *params)
 	case 4: sys_graphics_swap_bg_fg(params); break;
 	case 5: nanpa2_pixel_crossfade(params); break;
 	case 6: sys_graphics_compose(params); break;
-	default: VM_ERROR("System.Graphics.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Graphics.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -337,10 +347,10 @@ static void nanpa2_map_draw_waku(void)
 	int month = mem_get_var16(7) / 100;
 	int day = mem_get_var16(7) % 100;
 	int day_of_week = mem_get_var16(4);
-	int hour = mem_get_var16(19) / 100;
-	int minute = mem_get_var16(19) % 100;
+	int hour = clamp(0, 23, (int)(mem_get_var16(19) / 100));
+	int minute = clamp(0, 59, (int)(mem_get_var16(19) % 100));
 	int money = mem_get_var16(12);
-	int location = mem_get_var4(2047);
+	int location = clamp(0, 6, (int)mem_get_var4(2047));
 
 	gfx_copy(0, 8, 640, 80, 0, 0, 0, 4); // save map bg to surface 4
 	gfx_copy(0, 80, 88, 80, 5, 8, 8, 0); // draw datetime frame
@@ -358,7 +368,7 @@ static void nanpa2_map_draw_waku(void)
 	int day_i = day;
 	if (day_i > 7)
 		day_i -= 8;
-	day_i--;
+	day_i = clamp(0, 23, day_i - 1);
 	gfx_copy(432 + (day_i % 5) * 38, (day_i / 5) * 36, 38, 36, 5, 36, 12, 0);
 
 	// day of week
@@ -377,7 +387,7 @@ static void nanpa2_map_draw_waku(void)
 	} else {
 		// normal day
 		src_x = 622;
-		src_y = (day_of_week - 1) * 36;
+		src_y = (clamp(1, 6, day_of_week) - 1) * 36;
 	}
 	gfx_copy(src_x, src_y, 14, 36, 5, 78, 12, 0);
 
@@ -484,8 +494,8 @@ static void nanpa2_map(struct param_list *params)
 	case 20: map_rewind_sprite_pos(vm_expr_param(params, 1), vm_expr_param(params, 2)); break;
 	case 21: map_skip_pathing(0); break;
 	case 22: map_set_sprite_anim(vm_expr_param(params, 1), vm_expr_param(params, 2)); break;
-	default: VM_ERROR("System.Map.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Map.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -501,8 +511,8 @@ static void nanpa2_backlog(struct param_list *params)
 		break;
 	}
 	case 4: mem_set_var32(18, backlog_get_pointer(vm_expr_param(params, 1))); break;
-	default: VM_ERROR("System.Backlog.function[%u] not implemented",
-				 params->params[0].val);
+	default: WARNING("System.Backlog.function[%u] not implemented",
+				 params->params[0].val); break;
 	}
 }
 
@@ -516,10 +526,14 @@ static void nanpa2_checkdisc(struct param_list *params)
 
 static void nanpa2_sys_20(struct param_list *params)
 {
-	while (!input_down(INPUT_ACTIVATE) && !input_down(INPUT_CANCEL))
+	while (!input_down(INPUT_ACTIVATE) && !input_down(INPUT_CANCEL)) {
 		vm_peek();
-	while (input_down(INPUT_ACTIVATE) || input_down(INPUT_CANCEL))
+		vm_delay(16);
+	}
+	while (input_down(INPUT_ACTIVATE) || input_down(INPUT_CANCEL)) {
 		vm_peek();
+		vm_delay(16);
+	}
 }
 
 static uint8_t *saved_memory = NULL;
@@ -533,6 +547,10 @@ static void nanpa2_save_memory(struct param_list *params)
 
 static void nanpa2_restore_memory(struct param_list *params)
 {
+	if (!saved_memory) {
+		WARNING("nanpa2_restore_memory called before nanpa2_save_memory");
+		return;
+	}
 	memcpy(memory_raw + 0x83a, saved_memory + 0x83a, 29);
 	memcpy(memory_raw + 0xef8, saved_memory + 0xef8, 36);
 	memory_raw[VAR4_OFF + 2030] = saved_memory[VAR4_OFF + 2030];
@@ -540,16 +558,16 @@ static void nanpa2_restore_memory(struct param_list *params)
 
 static void nanpa2_save_palette(struct param_list *params)
 {
-	int start = vm_expr_param(params, 1);
-	int n = vm_expr_param(params, 2);
+	int start = (int)vm_expr_param(params, 1);
+	int n = (int)vm_expr_param(params, 2);
 	PALETTE_LOG("nanpa2_save_palette(%d, %d)", start, n);
-	if (n < 0)
+	if (start < 0 || start >= 256 || n <= 0)
 		return;
-	if (start + n > 256) {
-		WARNING("Invalid range in restore_palette");
+	if (n > 256 - start) {
+		WARNING("Invalid range in save_palette: start=%d, n=%d", start, n);
 		n = 256 - start;
 	}
-	memcpy(memory.saved_palette + start * 4, memory.palette + start * 4, n * 4);
+	memcpy(memory.saved_palette + start * 4, memory.palette + start * 4, (size_t)n * 4);
 }
 
 static void nanpa2_restore_palette(struct param_list *params)
@@ -577,10 +595,14 @@ static void nanpa2_activate_is_down(struct param_list *params)
 
 static void nanpa2_wait_for_activate_cancel_up(struct param_list *params)
 {
-	while (input_down(INPUT_ACTIVATE))
+	while (input_down(INPUT_ACTIVATE)) {
 		vm_peek();
-	while (input_down(INPUT_CANCEL))
+		vm_delay(16);
+	}
+	while (input_down(INPUT_CANCEL)) {
 		vm_peek();
+		vm_delay(16);
+	}
 }
 
 #define MAP_FRAME_TIME 54
@@ -633,8 +655,10 @@ static void nanpa2_crossfade_static_palette(struct param_list *params)
 static void nanpa2_util_110(struct param_list *params)
 {
 	unsigned i = vm_expr_param(params, 1) * 4 + vm_expr_param(params, 2);
-	if (i >= 16)
-		VM_ERROR("Invalid palette number: %u", i);
+	if (i >= 16) {
+		WARNING("Invalid palette number: %u", i);
+		return;
+	}
 
 	memcpy(memory.palette + 16 * 4, nanpa2_map_palettes[i], 172 * 4);
 }
@@ -752,7 +776,7 @@ static void nanpa2_util_123(struct param_list *params)
 	memset(memory.palette + 10 * 4, 0, 226 * 4);
 	gfx_palette_crossfade(memory.palette, 0, 236, 400);
 	gfx_palette_copy(memory.palette, 0, 256);
-	gfx_fill(0, 0, 640, 400, 0, mes_sysvar16_bg_color >> 4);
+	gfx_fill(0, 0, 640, 400, 0, (mem_get_sysvar16(mes_sysvar16_bg_color) >> 8) & 0xf);
 	gfx.surface[gfx.screen].dirty = false;
 	mem_set_var16(18, 1);
 }
@@ -771,22 +795,28 @@ static void nanpa2_anim_load_palette(uint8_t *src)
 	gfx_palette_set(pal, 0, 236);
 }
 
+static void nanpa2_reset_effects(void);
+
 static void nanpa2_init(void)
 {
+	map_version = MAP_VERSION_OLD;
+	async_crossfade_active = false;
+	free(saved_memory);
+	saved_memory = NULL;
+	nanpa2_map_timer = 0;
+	nanpa2_reset_effects();
+
 	bool have_boy = asset_set_voice_archive("boy.arc");
 	bool have_girl = asset_set_voice2_archive("girl.arc");
 	bool have_pr = asset_set_voice3_archive("pr.arc");
 	bool have_sp = asset_set_voice4_archive("sp.arc");
 	if (!have_boy || !have_girl || !have_pr || !have_sp) {
-		char msg[1024];
-		snprintf(msg, 1024, "Missing voice archives:\n%s%s%s%s"
-				"Voice archives from both game discs must be copied into "
-				"the game directory,\notherwise some voices may be missing.",
-				have_boy ? "" : "\t\"boy.arc\"\n",
-				have_girl ? "" : "\t\"girl.arc\"\n",
-				have_pr ? "" : "\t\"pr.arc\"\n",
-				have_sp ? "" : "\t\"sp.arc\"\n");
-		gfx_warning_message(msg);
+		WARNING("Missing voice archives:%s%s%s%s "
+				"(voice archives from both game discs should be in the game directory)",
+				have_boy ? "" : " boy.arc",
+				have_girl ? "" : " girl.arc",
+				have_pr ? "" : " pr.arc",
+				have_sp ? "" : " sp.arc");
 	}
 
 	text_shadow = TEXT_SHADOW_A;
@@ -816,8 +846,14 @@ struct {
 
 static void hana_spawn(void)
 {
-	assert(hana.nr_petals < MAX_PETALS);
-	unsigned i = hana.nr_petals++;
+	int i;
+	for (i = 0; i < MAX_PETALS; i++) {
+		if (!hana.petals[i].active)
+			break;
+	}
+	if (i >= MAX_PETALS)
+		return;
+	hana.nr_petals++;
 	hana.petals[i].active = true;
 	hana.petals[i].size = rand() % 3;
 	hana.petals[i].speed = hana.petals[i].size;
@@ -851,6 +887,8 @@ static void _hana_tick(struct hana *p)
 
 	// despawn
 	if (p->pos.x <= -16 || p->pos.y >= 280) {
+		if (hana.nr_petals > 0)
+			hana.nr_petals--;
 		p->active = false;
 		return;
 	}
@@ -869,7 +907,8 @@ static void _hana_tick(struct hana *p)
 	if (y > 264) {
 		h -= y - 264;
 	}
-	assert(w > 0 && h > 0);
+	if (w <= 0 || h <= 0)
+		return;
 
 	// draw petal
 	if (x < 448)
@@ -878,9 +917,20 @@ static void _hana_tick(struct hana *p)
 
 static void hana_erase(struct hana *p)
 {
-	int x = p->pos.x + 96;
-	int y = p->pos.y + 60;
-	gfx_indexed_copy_masked_dst_gt(x, y, 16, 16, 2, x, y, 0, 0, 155);
+	int x = p->pos.x;
+	int y = p->pos.y;
+	int w = 16;
+	int h = 16;
+	if (x < 0) {
+		w += x;
+		x = 0;
+	}
+	if (y > 264) {
+		h -= y - 264;
+	}
+	if (w <= 0 || h <= 0 || x >= 448)
+		return;
+	gfx_indexed_copy_masked_dst_gt(x + 96, y + 60, w, h, 2, x + 96, y + 60, 0, 0, 155);
 }
 
 static void hana_tick(void)
@@ -955,18 +1005,19 @@ static void _yuki_tick(struct yuki *p)
 	// speed 0: tick, tick, tock
 	// speed 1: tick, tock
 	// speed 2: tick, tock, tock
-	int spawn_tick = p->spawn_ticks++;
-	if (p->speed == 0 && (spawn_tick % 3) > 2) {
+	unsigned spawn_tick = (unsigned)p->spawn_ticks++;
+	if (p->speed == 0 && (spawn_tick % 3) > 1) {
 		return;
 	} else if (p->speed == 1 && (spawn_tick % 2) > 0) {
 		return;
-	} else if (p->speed == 2 && (spawn_tick % 3) > 1) {
+	} else if (p->speed == 2 && (spawn_tick % 3) > 0) {
 		return;
 	}
 
 	// despawn
 	if (dst_y + 1 > 400) {
-		yuki.nr_flakes--;
+		if (yuki.nr_flakes > 0)
+			yuki.nr_flakes--;
 		p->active = false;
 		return;
 	}
@@ -990,7 +1041,7 @@ static void yuki_erase(struct yuki *p)
 	gfx_indexed_copy_masked_dst_gt(p->pos.x, p->pos.y, 8, 8, 1,
 			p->pos.x, p->pos.y, 0, 0, 109);
 	gfx_indexed_copy_masked_dst_gt(p->pos.x, p->pos.y, 8, 8, 1,
-			p->pos.x, p->pos.y, 0, 2, 109);
+			p->pos.x, p->pos.y, 2, 0, 109);
 }
 
 static void yuki_spawn(void)
@@ -1084,6 +1135,12 @@ static void nanpa2_yuki_end(struct param_list *params)
 static void nanpa2_yuki_resume(struct param_list *params)
 {
 	yuki.enabled = true;
+}
+
+static void nanpa2_reset_effects(void)
+{
+	memset(&hana, 0, sizeof hana);
+	memset(&yuki, 0, sizeof yuki);
 }
 
 static void nanpa2_update(void)

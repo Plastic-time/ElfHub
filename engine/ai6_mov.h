@@ -23,6 +23,8 @@ typedef struct {
 
 struct plm_t;
 
+typedef int (*Ai6MovieFileReader)(void *ctx, const char *name, uint8_t **out_data, size_t *out_size);
+
 typedef struct {
     Ai6MovTable table;
     int active;
@@ -36,14 +38,17 @@ typedef struct {
     struct plm_t *plm;
     int width;
     int height;
-    uint8_t *bgra; /* current decoded 800x600 BGRA frame */
+    uint8_t *bgra; /* current decoded BGRA frame */
     double frame_accum_sec;
     double fps;
+    Ai6MovieFileReader reader;
+    void *reader_ctx;
 } Ai6MoviePlayer;
 
 int  ai6_mov_parse(const uint8_t *data, size_t size, Ai6MovTable *out);
 
 void ai6_movie_init(Ai6MoviePlayer *mp);
+void ai6_movie_set_reader(Ai6MoviePlayer *mp, Ai6MovieFileReader reader, void *ctx);
 void ai6_movie_stop(Ai6MoviePlayer *mp);
 void ai6_movie_free(Ai6MoviePlayer *mp);
 /* Load a .mov table and open the VSD file from game_dir. */

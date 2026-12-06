@@ -92,6 +92,19 @@ static struct mixer *mixers = NULL;
 static int nr_mixers = 0;
 
 static SDL_AudioDeviceID audio_device = 0;
+static atomic_bool mixer_paused = false;
+
+static inline void lock_audio(void)
+{
+	if (audio_device)
+		SDL_LockAudioDevice(audio_device);
+}
+
+static inline void unlock_audio(void)
+{
+	if (audio_device)
+		SDL_UnlockAudioDevice(audio_device);
+}
 
 /*
  * The SDL2 audio callback.
@@ -156,11 +169,14 @@ static int cb_read_frames(struct mixer_stream *ch, float *out, sf_count_t frame_
 		sf_count_t to_read = ch->loop_end - ch->frame;
 		if (to_read > frame_count)
 			to_read = frame_count;
-		*num_read = sf_readf_float(ch->file, out, to_read);
+		sf_count_t r1 = sf_readf_float(ch->file, out, to_read);
+		if (r1 < 0)
+			return STS_STREAM_COMPLETE;
+		*num_read = (uint_least32_t)r1;
 		// adjust parameters for later
-		ch->frame += *num_read;
-		out += (*num_read) * ch->info.channels;
-		frame_count -= *num_read;
+		ch->frame += (uint_least32_t)r1;
+		out += r1 * ch->info.channels;
+		frame_count -= r1;
 		// seek to loop_start
 		if (!cb_loop(ch))
 			return STS_STREAM_COMPLETE;
@@ -170,8 +186,10 @@ static int cb_read_frames(struct mixer_stream *ch, float *out, sf_count_t frame_
 
 	// read remaining data
 	sf_count_t n = sf_readf_float(ch->file, out, frame_count);
-	*num_read += n;
-	ch->frame += n;
+	if (n < 0)
+		return STS_STREAM_COMPLETE;
+	*num_read += (uint_least32_t)n;
+	ch->frame += (uint_least32_t)n;
 	out += n * ch->info.channels;
 	frame_count -= n;
 
@@ -182,7 +200,11 @@ static int cb_read_frames(struct mixer_stream *ch, float *out, sf_count_t frame_
 	if (frame_count > 0) {
 		if (!cb_loop(ch))
 			return STS_STREAM_COMPLETE;
-		*num_read += sf_readf_float(ch->file, out, frame_count);
+		sf_count_t r2 = sf_readf_float(ch->file, out, frame_count);
+		if (r2 > 0) {
+			*num_read += (uint_least32_t)r2;
+			ch->frame += (uint_least32_t)r2;
+		}
 	}
 
 	return STS_STREAM_CONTINUE;
@@ -289,28 +311,33 @@ static int refill_mixer(sts_mixer_sample_t *sample, void *data)
 
 int mixer_stream_play(struct mixer_stream *ch)
 {
-	SDL_LockAudioDevice(audio_device);
+	if (!ch || !mixers || ch->mixer_no < 0 || ch->mixer_no >= nr_mixers)
+		return 0;
+	lock_audio();
 	if (ch->voice >= 0) {
-		SDL_UnlockAudioDevice(audio_device);
+		unlock_audio();
 		return 1;
 	}
 	memset(ch->data, 0, sizeof(ch->data));
 	ch->voice = sts_mixer_play_stream(&mixers[ch->mixer_no].mixer, &ch->stream, 1.0f);
-	SDL_UnlockAudioDevice(audio_device);
+	unlock_audio();
 	return 1;
 }
 
 int mixer_stream_stop(struct mixer_stream *ch)
 {
-	SDL_LockAudioDevice(audio_device);
+	if (!ch || !mixers || ch->mixer_no < 0 || ch->mixer_no >= nr_mixers)
+		return 0;
+	lock_audio();
 	if (ch->voice < 0) {
-		SDL_UnlockAudioDevice(audio_device);
+		unlock_audio();
 		return 1;
 	}
 	cb_seek(ch, 0);
 	sts_mixer_stop_voice(&mixers[ch->mixer_no].mixer, ch->voice);
 	ch->voice = -1;
-	SDL_UnlockAudioDevice(audio_device);
+	ch->fade.fading = false;
+	unlock_audio();
 	return 1;
 }
 
@@ -359,34 +386,41 @@ int mixer_stream_set_volume(struct mixer_stream *ch, int volume)
 
 int mixer_stream_fade(struct mixer_stream *ch, int time, int volume, bool stop)
 {
-	if (!time && stop)
-		return mixer_stream_stop(ch);
-	if (!time)
+	if (!ch)
+		return 0;
+	if (time <= 0 || !audio_device || mixer_paused || ch->info.samplerate <= 0) {
+		if (stop)
+			return mixer_stream_stop(ch);
 		return mixer_stream_set_volume(ch, volume);
+	}
 
-	SDL_LockAudioDevice(audio_device);
+	lock_audio();
 	ch->fade.fading = true;
 	ch->fade.stop = stop;
 	ch->fade.frames = muldiv(time, ch->info.samplerate, 1000);
 	ch->fade.elapsed = 0;
 	ch->fade.start_volume = (float)ch->volume / 100.0;
 	ch->fade.end_volume = clamp(0.0f, 1.0f, (float)volume / 100.0f);
-	SDL_UnlockAudioDevice(audio_device);
+	unlock_audio();
 	return 1;
 }
 
 int mixer_stream_stop_fade(struct mixer_stream *ch)
 {
-	SDL_LockAudioDevice(audio_device);
+	if (!ch)
+		return 0;
+	lock_audio();
 	// XXX: we need to set the volume to end_volume and potentially stop the
 	//      stream here; better to let the callback do it
 	ch->fade.elapsed = ch->fade.frames;
-	SDL_UnlockAudioDevice(audio_device);
+	unlock_audio();
 	return 1;
 }
 
 int mixer_stream_is_fading(struct mixer_stream *ch)
 {
+	if (!ch || !audio_device || mixer_paused || ch->info.samplerate <= 0)
+		return 0;
 	return mixer_stream_is_playing(ch) && ch->fade.fading;
 }
 
@@ -409,11 +443,15 @@ int mixer_stream_is_paused(struct mixer_stream *ch)
 
 int mixer_stream_get_pos(struct mixer_stream *ch)
 {
+	if (!ch || ch->info.samplerate <= 0)
+		return 0;
 	return muldiv(ch->frame, 1000, ch->info.samplerate);
 }
 
 int mixer_stream_get_length(struct mixer_stream *ch)
 {
+	if (!ch || ch->info.samplerate <= 0)
+		return 0;
 	// FIXME: how is this different than mixer_stream_get_time_length?
 	return muldiv(ch->info.frames, 1000, ch->info.samplerate);
 }
@@ -449,6 +487,8 @@ int mixer_stream_get_volume(struct mixer_stream *ch)
 
 int mixer_stream_get_time_length(struct mixer_stream *ch)
 {
+	if (!ch || ch->info.samplerate <= 0)
+		return 0;
 	return muldiv(ch->info.frames, 1000, ch->info.samplerate);
 }
 
@@ -478,8 +518,13 @@ static sf_count_t mixer_stream_vio_seek(sf_count_t offset, int whence, void *dat
 static sf_count_t mixer_stream_vio_read(void *ptr, sf_count_t count, void *data)
 {
 	struct mixer_stream *ch = data;
-	sf_count_t c = min(count, (sf_count_t)ch->dfile->size - ch->offset);
-	memcpy(ptr, ch->dfile->data + ch->offset, c);
+	if (count <= 0 || ch->offset < 0 || ch->offset >= (sf_count_t)ch->dfile->size)
+		return 0;
+	sf_count_t avail = (sf_count_t)ch->dfile->size - ch->offset;
+	sf_count_t c = min(count, avail);
+	if (c <= 0)
+		return 0;
+	memcpy(ptr, ch->dfile->data + ch->offset, (size_t)c);
 	ch->offset += c;
 	return c;
 }
@@ -504,6 +549,8 @@ static SF_VIRTUAL_IO mixer_stream_vio = {
 
 struct mixer_stream *mixer_stream_open(struct archive_data *dfile, enum mix_channel mixer)
 {
+	if (!dfile || !mixers || (int)mixer < 0 || (int)mixer >= nr_mixers)
+		return NULL;
 	struct mixer_stream *ch = xcalloc(1, sizeof(struct mixer_stream));
 
 	// take ownership of archive file
@@ -524,6 +571,12 @@ struct mixer_stream *mixer_stream_open(struct archive_data *dfile, enum mix_chan
 		WARNING("Audio file has unsupported channel count: %d", ch->info.channels);
 		goto error;
 	}
+	if (ch->info.samplerate <= 0) {
+		WARNING("Audio file has invalid sample rate: %d", ch->info.samplerate);
+		goto error;
+	}
+	if (ch->info.frames < 0)
+		ch->info.frames = 0;
 
 	// create stream
 	ch->stream.userdata = ch;
@@ -541,9 +594,10 @@ struct mixer_stream *mixer_stream_open(struct archive_data *dfile, enum mix_chan
 	unsigned loop_start = 0;
 	unsigned loop_end = 0;
 	unsigned loop_count = 0;
-	if (dfile->archive && dfile->archive->meta.type == ARCHIVE_TYPE_AWD) {
+	if (dfile->archive && (dfile->archive->meta.type == ARCHIVE_TYPE_AWD
+			|| dfile->archive->meta.type == ARCHIVE_TYPE_AWF)) {
 		// loop info stored in archive
-		if (dfile->meta.loop_start != 0xffffffff) {
+		if (dfile->meta.loop_start != 0xffffffff && dfile->meta.loop_end > dfile->meta.loop_start) {
 			// XXX: convert to sample offsets (assuming 16-bit mono PCM)
 			loop_start = dfile->meta.loop_start * 2;
 			loop_end = dfile->meta.loop_end * 2;
@@ -561,7 +615,10 @@ struct mixer_stream *mixer_stream_open(struct archive_data *dfile, enum mix_chan
 		}
 	}
 
-	if (loop_start != loop_end) {
+	if (ch->info.frames > 0 && loop_end > (uint64_t)ch->info.frames)
+		loop_end = (unsigned)ch->info.frames;
+
+	if (loop_end > loop_start) {
 		ch->loop_start = loop_start;
 		ch->loop_end = loop_end;
 		ch->loop_count = loop_count;
@@ -636,7 +693,13 @@ void mixer_init(void)
 		.callback = audio_callback,
 	};
 	audio_device = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-	SDL_PauseAudioDevice(audio_device, 0);
+	if (audio_device) {
+		mixer_paused = false;
+		SDL_PauseAudioDevice(audio_device, 0);
+	} else {
+		WARNING("SDL_OpenAudioDevice failed: %s", SDL_GetError());
+		mixer_paused = true;
+	}
 }
 
 int mixer_get_numof(void)
@@ -694,27 +757,29 @@ int mixer_set_volume(int n, int volume)
 
 int mixer_fade(int n, int time, int volume, bool stop)
 {
-	if (!time && stop)
-		return mixer_stop(n);
-	if (!time)
-		return mixer_set_volume(n, volume);
-	if (n < 0 || n >= nr_mixers)
+	if (n < 0 || n >= nr_mixers || !mixers)
 		return 0;
+	if (time <= 0 || !audio_device || mixer_paused || mixers[n].stream.sample.frequency == 0) {
+		if (stop)
+			mixer_stop(n);
+		return mixer_set_volume(n, volume);
+	}
 
-	SDL_LockAudioDevice(audio_device);
+	lock_audio();
 	mixers[n].fade.fading = true;
 	mixers[n].fade.stop = stop;
 	mixers[n].fade.frames = muldiv(time, mixers[n].stream.sample.frequency, 1000);
 	mixers[n].fade.elapsed = 0;
 	mixers[n].fade.start_volume = mixers[n].mixer.gain;
 	mixers[n].fade.end_volume = clamp(0.0f, 1.0f, (float)volume / 100.0f);
-	SDL_UnlockAudioDevice(audio_device);
+	unlock_audio();
 	return 1;
 }
 
 int mixer_is_fading(int n)
 {
-	if (n < 0 || n >= nr_mixers)
+	if (n < 0 || n >= nr_mixers || !mixers || !audio_device || mixer_paused
+			|| mixers[n].stream.sample.frequency == 0)
 		return 0;
 	return mixers[n].fade.fading;
 }
@@ -763,12 +828,14 @@ void mixer_sts_stream_stop(int voice)
 
 void mixer_pause(bool pause)
 {
+	mixer_paused = pause;
 	if (audio_device)
 		SDL_PauseAudioDevice(audio_device, pause ? 1 : 0);
 }
 
 void mixer_fini(void)
 {
+	mixer_paused = true;
 	if (audio_device) {
 		SDL_PauseAudioDevice(audio_device, 1);
 		SDL_CloseAudioDevice(audio_device);

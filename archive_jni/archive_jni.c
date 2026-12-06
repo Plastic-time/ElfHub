@@ -12,6 +12,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+
+#define MAX_SPARSE_ENTRY_SIZE ((int64_t)(8ULL * 1024ULL * 1024ULL * 1024ULL))
+#define COPY_LINK_BUF_SIZE 65536
+#define COPY_LINK_PROGRESS_INTERVAL (512 * 1024)
+
 #ifdef __ANDROID__
 #include <android/log.h>
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ArchiveJNI", __VA_ARGS__)
@@ -317,21 +325,39 @@ struct extracted_path {
 	struct extracted_path *next;
 };
 
-static int copy_link_target(const char *source, const char *destination)
+static int copy_link_target(
+	const char *source,
+	const char *destination,
+	JNIEnv *env,
+	jobject callback,
+	jmethodID midOnProgress,
+	int64_t *total_written,
+	int64_t *last_reported,
+	int *out_jni_exc)
 {
-	int in_fd = open(source, O_RDONLY | O_CLOEXEC);
+	if (out_jni_exc) *out_jni_exc = 0;
+	int in_fd = open(source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (in_fd < 0) return -1;
-	int out_fd = open(destination, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	int out_fd = open(destination, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
 	if (out_fd < 0) {
 		int saved_errno = errno;
 		close(in_fd);
 		errno = saved_errno;
 		return -1;
 	}
-	uint8_t buffer[131072];
+	uint8_t *buffer = (uint8_t *)malloc(COPY_LINK_BUF_SIZE);
+	if (!buffer) {
+		close(in_fd);
+		close(out_fd);
+		unlink(destination);
+		errno = ENOMEM;
+		return -1;
+	}
 	int error = 0;
+	int jni_exc = 0;
+	int64_t copied_since_check = 0;
 	for (;;) {
-		ssize_t n = read(in_fd, buffer, sizeof(buffer));
+		ssize_t n = read(in_fd, buffer, COPY_LINK_BUF_SIZE);
 		if (n < 0 && errno == EINTR) continue;
 		if (n < 0) {
 			error = errno;
@@ -339,9 +365,27 @@ static int copy_link_target(const char *source, const char *destination)
 		}
 		if (n == 0) break;
 		if (write_all_fd(out_fd, buffer, (size_t)n, &error) != 0) break;
+		if (total_written) *total_written += (int64_t)n;
+		copied_since_check += (int64_t)n;
+		if (env && callback && midOnProgress && copied_since_check >= COPY_LINK_PROGRESS_INTERVAL) {
+			copied_since_check = 0;
+			if (total_written && last_reported) *last_reported = *total_written;
+			(*env)->CallVoidMethod(env, callback, midOnProgress,
+				(jlong)(total_written ? *total_written : 0));
+			if ((*env)->ExceptionCheck(env)) {
+				jni_exc = 1;
+				break;
+			}
+		}
 	}
+	free(buffer);
 	close(in_fd);
-	if (close(out_fd) != 0 && !error) error = errno;
+	if (close(out_fd) != 0 && !error && !jni_exc) error = errno;
+	if (jni_exc) {
+		unlink(destination);
+		if (out_jni_exc) *out_jni_exc = 1;
+		return -1;
+	}
 	if (error) {
 		unlink(destination);
 		errno = error;
@@ -350,8 +394,17 @@ static int copy_link_target(const char *source, const char *destination)
 	return 0;
 }
 
-static int replace_hard_link(const char *source, const char *destination)
+static int replace_hard_link(
+	const char *source,
+	const char *destination,
+	JNIEnv *env,
+	jobject callback,
+	jmethodID midOnProgress,
+	int64_t *total_written,
+	int64_t *last_reported,
+	int *out_jni_exc)
 {
+	if (out_jni_exc) *out_jni_exc = 0;
 	struct stat st;
 	if (lstat(destination, &st) == 0) {
 		if (S_ISDIR(st.st_mode)) {
@@ -376,6 +429,7 @@ static int replace_hard_link(const char *source, const char *destination)
 	}
 	char *temp_path = malloc(strlen(temp_dir) + sizeof("/content"));
 	int error = 0;
+	int jni_exc = 0;
 	if (!temp_path) {
 		error = ENOMEM;
 	} else {
@@ -385,19 +439,24 @@ static int replace_hard_link(const char *source, const char *destination)
 			if (link_error == EPERM || link_error == EACCES || link_error == EXDEV ||
 				link_error == ENOTSUP || link_error == EOPNOTSUPP ||
 				link_error == ENOSYS || link_error == EMLINK) {
-				if (copy_link_target(source, temp_path) != 0) {
-					error = errno;
+				if (copy_link_target(source, temp_path, env, callback, midOnProgress,
+						total_written, last_reported, &jni_exc) != 0) {
+					if (!jni_exc) error = errno;
 				}
 			} else {
 				error = link_error;
 			}
 		}
-		if (!error && rename(temp_path, destination) != 0) error = errno;
+		if (!error && !jni_exc && rename(temp_path, destination) != 0) error = errno;
 		unlink(temp_path);
 		free(temp_path);
 	}
 	rmdir(temp_dir);
 	free(temp_dir);
+	if (jni_exc) {
+		if (out_jni_exc) *out_jni_exc = 1;
+		return -1;
+	}
 	if (error) {
 		errno = error;
 		return -1;
@@ -408,13 +467,28 @@ static int replace_hard_link(const char *source, const char *destination)
 static char *relative_link_name(const char *name)
 {
 	if (!name || !*name || *name == '/' || *name == '\\' || strchr(name, ':')) return NULL;
+	size_t name_len = strlen(name);
+	int utf8_ok = is_valid_utf8(name, name_len);
 	char *result = strdup(name);
 	if (!result) return NULL;
 	char *out = result;
 	const char *p = name;
 	while (*p) {
 		const char *start = p;
-		while (*p && *p != '/' && *p != '\\') p++;
+		while (*p) {
+			if (*p == '/') break;
+			if (*p == '\\') break;
+			/* Avoid splitting a Shift-JIS / GBK multibyte character whose trail byte is 0x5C ('\\'). */
+			if (!utf8_ok) {
+				uint8_t b0 = (uint8_t)p[0];
+				uint8_t b1 = (uint8_t)p[1];
+				if (b0 >= 0x81 && b0 <= 0xFE && b1 >= 0x40 && b1 <= 0xFE && b1 != 0x7F) {
+					p += 2;
+					continue;
+				}
+			}
+			p++;
+		}
 		size_t len = (size_t)(p - start);
 		if (len == 2 && start[0] == '.' && start[1] == '.') {
 			free(result);
@@ -621,8 +695,11 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 		}
 
 		pending_path = utf8_out_path;
-		const char *hardlink = archive_entry_hardlink(entry);
-		if (hardlink) {
+		const char *hardlink = archive_entry_hardlink_utf8(entry);
+		if (!hardlink || !*hardlink) {
+			hardlink = archive_entry_hardlink(entry);
+		}
+		if (hardlink && *hardlink) {
 			char *target = relative_link_name(hardlink);
 			if (!target) {
 				throw_io_exception(env, "Invalid or escaping archive hard link target");
@@ -635,7 +712,12 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 				throw_io_exception(env, "Archive hard link target was not previously extracted");
 				goto cleanup;
 			}
-			if (replace_hard_link(source->path, pending_path) != 0) {
+			int link_jni_exc = 0;
+			if (replace_hard_link(source->path, pending_path, env, callback, midOnProgress,
+					&total_written, &last_reported, &link_jni_exc) != 0) {
+				if (link_jni_exc || (*env)->ExceptionCheck(env)) {
+					goto cleanup;
+				}
 				int link_error = errno;
 				char msg[512];
 				snprintf(msg, sizeof(msg), "Cannot create archive hard link: %s%s",
@@ -648,7 +730,7 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 			goto entry_complete;
 		}
 
-		int out_fd = open(utf8_out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		int out_fd = open(utf8_out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
 		int open_err = errno;
 
 		if (out_fd < 0) {
@@ -686,9 +768,10 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 				throw_io_exception(env, msg);
 				goto cleanup;
 			}
-			if (chunk_off < 0 || chunk_off < cur_off) {
+			if (chunk_off < 0 || chunk_off < cur_off || chunk_off > MAX_SPARSE_ENTRY_SIZE) {
 				close(out_fd);
-				throw_io_exception(env, "Invalid or non-monotonic sparse block offset in archive");
+				unlink(utf8_out_path);
+				throw_io_exception(env, "Invalid or excessive sparse block offset in archive");
 				goto cleanup;
 			}
 			if (chunk_off > cur_off) {
@@ -735,6 +818,18 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 		}
 
 		if (entry_size > cur_off) {
+			if (entry_size > MAX_SPARSE_ENTRY_SIZE) {
+				close(out_fd);
+				unlink(utf8_out_path);
+				throw_io_exception(env, "Archive entry size exceeds maximum supported limit (8 GiB)");
+				goto cleanup;
+			}
+			(*env)->CallVoidMethod(env, callback, midOnProgress, (jlong)total_written);
+			if ((*env)->ExceptionCheck(env)) {
+				close(out_fd);
+				unlink(utf8_out_path);
+				goto cleanup;
+			}
 			int tr_ret;
 			do {
 				tr_ret = ftruncate(out_fd, (off_t)entry_size);
@@ -742,6 +837,7 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 			if (tr_ret != 0) {
 				int tr_err = errno;
 				close(out_fd);
+				unlink(utf8_out_path);
 				char msg[512];
 				if (tr_err == ENOSPC || tr_err == EDQUOT) {
 					snprintf(msg, sizeof(msg), "ENOSPC: No space left on device");

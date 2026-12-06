@@ -151,17 +151,19 @@ int shuusaku_absolute_time(unsigned day, unsigned t)
  * Get the flag number for a cell on the schedule, given by day/time and location.
  * (This is the flag which contains the `enum sched_flag` value.)
  */
-static unsigned schedule_flag_no(unsigned abs_t, unsigned location)
+static unsigned schedule_flag_no(int abs_t, unsigned location)
 {
-	if (abs_t < 0)
-		VM_ERROR("Invalid absolute time: %u", abs_t);
+	if (abs_t < 0 || abs_t >= NR_INTERVALS) {
+		WARNING("Invalid absolute time: %d", abs_t);
+		return 3000;
+	}
 
 	// XXX: Akaya flags are out of order
 	if (location == LOC_AYAKA)
-		return 3000 + abs_t;
+		return 3000 + (unsigned)abs_t;
 	if (location < LOC_TOILET)
 		location++;
-	return 3000 + location * 150 + abs_t;
+	return 3000 + location * 150 + (unsigned)abs_t;
 }
 
 static void get_camera_info(unsigned location, unsigned *cam_type, unsigned *cam_placed,
@@ -183,8 +185,13 @@ static void get_camera_info(unsigned location, unsigned *cam_type, unsigned *cam
 		return;
 	}
 
-	*cam_placed = shuusaku_absolute_time(mem_get_var16(120 + location * 3),
+	int placed = shuusaku_absolute_time(mem_get_var16(120 + location * 3),
 			mem_get_var16(121 + location * 3));
+	if (placed < 0) {
+		*cam_type = CAM_NONE;
+		return;
+	}
+	*cam_placed = (unsigned)placed;
 	*cam_elapsed = mem_get_var16(213 + location * 2 + ((t == CAM_DIGI) ? 1 : 0));
 }
 
@@ -206,8 +213,13 @@ static void get_pink_info(unsigned location, bool *pink, unsigned *start_t)
 		return;
 	}
 
+	int st = shuusaku_absolute_time(mem_get_var16(start_var), mem_get_var16(start_var + 1));
+	if (st < 0) {
+		*pink = false;
+		return;
+	}
 	*pink = true;
-	*start_t = shuusaku_absolute_time(mem_get_var16(start_var), mem_get_var16(start_var + 1));
+	*start_t = (unsigned)st;
 }
 
 /*
@@ -215,13 +227,21 @@ static void get_pink_info(unsigned location, bool *pink, unsigned *start_t)
  */
 void shuusaku_schedule_set_flag(unsigned location, unsigned day, unsigned t, uint8_t flag)
 {
-	unsigned abs_t = shuusaku_absolute_time(day, t);
+	int abs_t = shuusaku_absolute_time(day, t);
+	if (abs_t < 0 || abs_t >= NR_INTERVALS || location >= NR_LOC) {
+		WARNING("Invalid schedule_set_flag(loc=%u, day=%u, t=%u)", location, day, t);
+		return;
+	}
 	if (flag == SCHED_FLAG_EVENT)
 		flag |= SCHED_FLAG_OCCUPIED;
 
 	// set flag
 	// XXX: location 0 is Ayaka here (otherwise in normal schedule order)
-	unsigned flag_no = 3000 + location * 150 + abs_t;
+	unsigned flag_no = 3000 + location * 150 + (unsigned)abs_t;
+	if (flag_no >= game->var4_size * 2) {
+		WARNING("Schedule flag out of bounds: %u", flag_no);
+		return;
+	}
 	mem_set_var4_packed(flag_no, mem_get_var4_packed(flag_no) | flag);
 }
 
@@ -326,14 +346,31 @@ void schedule_window_draw(void)
 	}
 }
 
+static void schedule_window_destroy_handles(void)
+{
+	if (schedule.texture)
+		SDL_DestroyTexture(schedule.texture);
+	if (schedule.renderer)
+		SDL_DestroyRenderer(schedule.renderer);
+	if (schedule.window)
+		SDL_DestroyWindow(schedule.window);
+	if (schedule.parts)
+		SDL_FreeSurface(schedule.parts);
+	if (schedule.display)
+		SDL_FreeSurface(schedule.display);
+	if (schedule.saved)
+		SDL_FreeSurface(schedule.saved);
+}
+
 void schedule_window_init(void)
 {
+	schedule_window_destroy_handles();
 	memset(&schedule, 0, sizeof(schedule));
 	schedule.current_t = -1;
 	schedule.plan_t = -1;
+	shuusaku_init_away_events(away_events);
 #ifdef __ANDROID__
 	/* Android SDL2 does not support multiple SDL_Windows; keep schedule subwindow disabled. */
-	shuusaku_init_away_events(away_events);
 	return;
 #else
 	int x, y;
@@ -374,12 +411,16 @@ void schedule_window_init(void)
 		cg_free(cg);
 		return;
 	}
+	if (SDL_MUSTLOCK(schedule.parts))
+		SDL_CALL(SDL_LockSurface, schedule.parts);
 	uint8_t *base = schedule.parts->pixels;
 	for (int row = 0; row < cg->metrics.h; row++) {
 		uint8_t *dst = base + row * schedule.parts->pitch;
 		uint8_t *src = cg->pixels + row * cg->metrics.w;
 		memcpy(dst, src, cg->metrics.w);
 	}
+	if (SDL_MUSTLOCK(schedule.parts))
+		SDL_UnlockSurface(schedule.parts);
 
 	uint8_t *c = cg->palette;
 	SDL_Color pal[256];
@@ -387,6 +428,7 @@ void schedule_window_init(void)
 		pal[i].r = c[2];
 		pal[i].g = c[1];
 		pal[i].b = c[0];
+		pal[i].a = 255;
 	}
 
 	SDL_CALL(SDL_SetPaletteColors, schedule.parts->format->palette, pal, 0, 256);
@@ -396,8 +438,6 @@ void schedule_window_init(void)
 
 	// draw static part of display (room names)
 	blit_parts(0, 0, 160, SCHEDULE_WINDOW_H, 0, 0);
-
-	shuusaku_init_away_events(away_events);
 #endif
 }
 
@@ -581,10 +621,19 @@ static void run_cam_event(struct sched_cam_event *ev)
 
 	// save surface 0 pixels
 	SDL_Surface *screen = gfx_get_surface(0);
-	uint8_t *saved = xcalloc(640, 480);
-	for (int row = 0; row < 480; row++) {
-		memcpy(saved+row*640, screen->pixels+row*screen->pitch, 640);
+	if (!screen || !screen->pixels) {
+		game->flags[FLAG_ANIM_ENABLE] = FLAG_ALWAYS_ON;
+		shuusaku_running_cam_event = false;
+		return;
 	}
+	uint8_t *saved = xcalloc(640, 480);
+	if (SDL_MUSTLOCK(screen))
+		SDL_CALL(SDL_LockSurface, screen);
+	for (int row = 0; row < 480; row++) {
+		memcpy(saved + row * 640, (uint8_t*)screen->pixels + row * screen->pitch, 640);
+	}
+	if (SDL_MUSTLOCK(screen))
+		SDL_UnlockSurface(screen);
 	// save palettes
 	uint8_t mem_palette[256*4];
 	memcpy(mem_palette, memory.palette, 256*4);
@@ -651,10 +700,15 @@ static void run_cam_event(struct sched_cam_event *ev)
 	// restore palette
 	memcpy(memory.palette, mem_palette, sizeof(mem_palette));
 
+	if (SDL_MUSTLOCK(screen))
+		SDL_CALL(SDL_LockSurface, screen);
 	for (int row = 0; row < 480; row++) {
-		memcpy(screen->pixels+row*screen->pitch, saved+row*640, 640);
+		memcpy((uint8_t*)screen->pixels + row * screen->pitch, saved + row * 640, 640);
 	}
+	if (SDL_MUSTLOCK(screen))
+		SDL_UnlockSurface(screen);
 	free(saved);
+	gfx_whole_surface_dirty(0);
 
 	// crossfade to original palette/pixels
 	_gfx_palette_crossfade(gfx_palette, 0, 256, mem_get_sysvar16(13) * 16);

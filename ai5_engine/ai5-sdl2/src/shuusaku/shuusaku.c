@@ -21,6 +21,7 @@
 #include "ai5/mes.h"
 
 #include "ai5.h"
+#include "ai5_encoding.h"
 #include "anim.h"
 #include "asset.h"
 #include "audio.h"
@@ -55,6 +56,8 @@
 
 #define MASK_COLOR 10
 
+static bool msg_window_shown = false;
+
 static int screen_y(void)
 {
 	return gfx.surface[0].src.y;
@@ -62,17 +65,19 @@ static int screen_y(void)
 
 static void set_screen_y(int y)
 {
-	gfx.surface[0].src.y = y;
+	gfx.surface[0].src.y = clamp(0, 720, y);
 	gfx_screen_dirty();
 }
 
 static void shuusaku_mem_restore(void)
 {
-
+	msg_window_shown = false;
 }
 
 static void shuusaku_mem_init(void)
 {
+	msg_window_shown = false;
+
 	// set up pointer table for memory access
 	memory_ptr.mes_name = memory_raw;
 	memory_ptr.var4 = memory_raw + VAR4_OFF;
@@ -93,7 +98,7 @@ static void shuusaku_mem_init(void)
 
 static void unprefixed_error(void)
 {
-	VM_ERROR("Unprefixed text");
+	WARNING("Unprefixed text at 0x%x", vm.ip.ptr);
 }
 
 void shuusaku_draw_text(const char *_text)
@@ -136,13 +141,45 @@ void shuusaku_draw_text(const char *_text)
 static void stmt_txt(void)
 {
 	char str[VM_TXT_BUF_SIZE];
-	vm_read_text_aiw(str, 0xff);
+	uint8_t term = (ai5_target_game == GAME_KISAKU || ai5_target_game == GAME_KAWARAZAKIKE) ? 0x00 : 0xff;
+	vm_read_text_aiw(str, term);
 	shuusaku_draw_text(str);
 }
 
 #define PARAMS(name) \
 	struct param_list name = {0}; \
 	game->vm.read_params(&name);
+
+static void stmt_ptr_set8_aiw(void)
+{
+	uint8_t var_no = vm_read_byte();
+	uint32_t off = game->vm.eval();
+	uint8_t mask = (ai5_target_game == GAME_KAWARAZAKIKE) ? 0xfe : 0xff;
+	uint32_t base = (var_no < 26) ? mem_get_var32(var_no) : 0;
+	do {
+		uint32_t val = game->vm.eval();
+		if (var_no < 26 && base < sizeof(struct memory) && off < sizeof(struct memory) - base)
+			memory_raw[base + off] = (uint8_t)val;
+		off++;
+	} while ((vm_peek_byte() & mask) != mask);
+	vm_read_byte();
+}
+
+static void stmt_ptr_set16_aiw(void)
+{
+	uint8_t var_no = vm_read_byte();
+	uint32_t off = game->vm.eval();
+	uint8_t mask = (ai5_target_game == GAME_KAWARAZAKIKE) ? 0xfe : 0xff;
+	uint32_t base = (var_no < 26) ? mem_get_var32(var_no) : 0;
+	do {
+		uint32_t val = game->vm.eval();
+		if (var_no < 26 && base < sizeof(struct memory) &&
+				off < (sizeof(struct memory) - base) / 2)
+			le_put16(memory_raw + base, off * 2, (uint16_t)val);
+		off++;
+	} while ((vm_peek_byte() & mask) != mask);
+	vm_read_byte();
+}
 
 static const char *aiw_save_name(struct param_list *params)
 {
@@ -155,6 +192,8 @@ static void stmt_load(void)
 	switch (vm_expr_param(&params, 0)) {
 	case 0:
 		savedata_read(aiw_save_name(&params), memory_raw, 0, MEM16_SIZE);
+		memory_raw[MES_NAME_SIZE - 1] = '\0';
+		msg_window_shown = false;
 		vm_mesjmp_aiw(mem_mes_name());
 		break;
 	case 2:
@@ -165,18 +204,25 @@ static void stmt_load(void)
 		savedata_read(aiw_save_name(&params), memory_raw,
 				VAR32_OFF, VAR16_OFF - VAR32_OFF);
 		break;
-	case 4:
+	case 4: {
+		unsigned idx = vm_expr_param(&params, 2);
+		if (idx >= 500) {
+			WARNING("Load.function[4] var16 index out of range: %u", idx);
+			break;
+		}
 		savedata_read(aiw_save_name(&params), memory_raw,
-				VAR16_OFF + vm_expr_param(&params, 2) * 2, 2);
+				VAR16_OFF + idx * 2, 2);
 		break;
+	}
 	default:
-		VM_ERROR("Load.function[%u] not implemented", params.params[0].val);
+		WARNING("Load.function[%u] not implemented", params.params[0].val);
+		break;
 	}
 }
 
 static void shuusaku_save_flags(const char *save_name)
 {
-	uint8_t save[MEM16_SIZE];
+	uint8_t save[MEM16_SIZE] = {0};
 	savedata_read(save_name, save, VAR4_OFF, VAR4_SIZE + 100);
 
 	uint8_t *var4 = save + VAR4_OFF;
@@ -212,12 +258,19 @@ static void stmt_save(void)
 	case 3:
 		shuusaku_save_flags(aiw_save_name(&params));
 		break;
-	case 4:
+	case 4: {
+		unsigned idx = vm_expr_param(&params, 2);
+		if (idx >= 500) {
+			WARNING("Save.function[4] var16 index out of range: %u", idx);
+			break;
+		}
 		savedata_write(aiw_save_name(&params), memory_raw,
-				VAR16_OFF + vm_expr_param(&params, 1) * 2, 2);
+				VAR16_OFF + idx * 2, 2);
 		break;
+	}
 	default:
-		VM_ERROR("Save.function[%u] not implemented", params.params[0].val);
+		WARNING("Save.function[%u] not implemented", params.params[0].val);
+		break;
 	}
 	mem_set_var16(116, var);
 }
@@ -229,8 +282,10 @@ static void stmt_menuexec(void)
 
 	PARAMS(params);
 	unsigned no = vm_expr_param(&params, 0);
-	if (no >= AIW_MAX_MENUS)
-		VM_ERROR("Invalid menu index: %u", no);
+	if (no >= AIW_MAX_MENUS) {
+		WARNING("Invalid menu index: %u", no);
+		return;
+	}
 	unsigned mode = vm_expr_param(&params, 1);
 
 	uint32_t saved_ip = vm.ip.ptr;
@@ -329,6 +384,10 @@ static void toggle_message_window(void)
 
 static void stmt_commit_message(void)
 {
+	if (ai5_target_game == GAME_KAWARAZAKIKE) {
+		struct param_list params = {0};
+		vm_read_params_aiw(&params);
+	}
 	texthook_commit();
 	bool hidden = false;
 	while (true) {
@@ -443,6 +502,20 @@ static void stmt_surface_copy_masked(void)
 	gfx_copy_masked(src_x, src_y, src_w, src_h, src_i, dst_x, dst_y, dst_i, MASK_COLOR);
 }
 
+static void stmt_surface_swap(void)
+{
+	PARAMS(params);
+	int src_x = vm_expr_param(&params, 0) * 8;
+	int src_y = vm_expr_param(&params, 1);
+	int src_w = (vm_expr_param(&params, 2) * 8 - src_x) + 8;
+	int src_h = (vm_expr_param(&params, 3) - src_y) + 1;
+	unsigned src_i = vm_expr_param(&params, 4);
+	int dst_x = vm_expr_param(&params, 5) * 8;
+	int dst_y = vm_expr_param(&params, 6);
+	unsigned dst_i = vm_expr_param(&params, 7);
+	gfx_copy_swap(src_x, src_y, src_w, src_h, src_i, dst_x, dst_y, dst_i);
+}
+
 static void stmt_surface_fill(void)
 {
 	PARAMS(params);
@@ -454,11 +527,21 @@ static void stmt_surface_fill(void)
 			(mem_get_sysvar16(mes_sysvar16_bg_color) >> 8) + 10);
 }
 
+static void stmt_surface_invert(void)
+{
+	PARAMS(params);
+	int x = vm_expr_param(&params, 0) * 8;
+	int y = vm_expr_param(&params, 1);
+	int w = (vm_expr_param(&params, 2) * 8 - x) + 8;
+	int h = (vm_expr_param(&params, 3) - y) + 1;
+	gfx_invert_colors(x, y, w, h, mem_get_sysvar16(mes_sysvar16_dst_surface));
+}
+
 static void stmt_set_color(void)
 {
 	PARAMS(params);
 	unsigned i = vm_expr_param(&params, 0);
-	if (i > 15 && i < 32)
+	if (i >= 246 || (i > 15 && i < 32))
 		return;
 	memory.palette[(10+i)*4+0] = vm_expr_param(&params, 3);
 	memory.palette[(10+i)*4+1] = vm_expr_param(&params, 2);
@@ -554,6 +637,7 @@ static void shuusaku_crossfade2(uint8_t *pal)
 		new_pal[i].b = pal[(10+i)*4 + 0];
 		new_pal[i].g = pal[(10+i)*4 + 1];
 		new_pal[i].r = pal[(10+i)*4 + 2];
+		new_pal[i].a = 255;
 	}
 
 	unsigned ms = mem_get_sysvar16(13);
@@ -562,7 +646,7 @@ static void shuusaku_crossfade2(uint8_t *pal)
 		for (int i = 0; i < 236; i++) {
 			if (freeze_low && i < 16)
 				continue;
-			if (i > 15 && i < 22)
+			if (i > 15 && i < 32)
 				continue;
 			SDL_Color *cur_c = &gfx.palette[10 + i];
 			SDL_Color *new_c = &new_pal[i];
@@ -586,7 +670,7 @@ static void shuusaku_crossfade2(uint8_t *pal)
 			for (int i = 0; i < 236; i++) {
 				if (freeze_low && i < 16)
 					continue;
-				if (i > 15 && i < 22)
+				if (i > 15 && i < 32)
 					continue;
 				gfx.palette[10 + i] = new_pal[i];
 			}
@@ -620,10 +704,17 @@ static void load_anim(const char *str, int no)
 {
 	struct archive_data *data = asset_data_load(str);
 	if (!data) {
-		VM_ERROR("Failed to load file: \"%s\"", str);
+		WARNING("Failed to load file: \"%s\"", str);
+		return;
+	}
+	if (data->size > ANIM_SIZE) {
+		WARNING("Animation file \"%s\" too large (%zu > %u)", str, data->size, ANIM_SIZE);
+		archive_data_release(data);
+		return;
 	}
 	// XXX: only 2 animation files can be loaded at once.
 	vm_load_file(data, ANIM_OFFSET + (no ? ANIM_SIZE : 0));
+	archive_data_release(data);
 	for (int i = 0; i < 10; i++) {
 		anim_halt(no ? i + 10 : i);
 	}
@@ -634,6 +725,7 @@ static void anim_start_sync(int no)
 	anim_start(no);
 	while (anim_stream_running(no)) {
 		vm_peek();
+		vm_delay(16);
 	}
 }
 
@@ -654,8 +746,10 @@ static void shuusaku_anim_load_palette(uint8_t *src)
 static void stmt_anim(void)
 {
 	PARAMS(params);
-	if (params.nr_params == 0)
-		VM_ERROR("Too few parameters");
+	if (params.nr_params == 0) {
+		WARNING("Too few parameters in stmt_anim");
+		return;
+	}
 	if (params.params[0].type == MES_PARAM_STRING) {
 		int no = params.nr_params > 1 ? vm_expr_param(&params, 1) : 0;
 		load_anim(vm_string_param(&params, 0), no);
@@ -681,7 +775,8 @@ static void stmt_anim(void)
 	case 19: anim_start_sync(vm_expr_param(&params, 1) + 10); break;
 	case 20: anim_halt(vm_expr_param(&params, 1) + 10); break;
 	default:
-		VM_ERROR("Anim.function[%u] not implemented", params.params[0].val);
+		WARNING("Anim.function[%u] not implemented", params.params[0].val);
+		break;
 	}
 }
 
@@ -751,8 +846,37 @@ static void stmt_audio(void)
 		}
 		break;
 	default:
-		VM_ERROR("Audio.function[%u] not implemented", params.params[0].val);
+		WARNING("Audio.function[%u] not implemented", params.params[0].val);
+		break;
 	}
+}
+
+static void stmt_cursor_aiw(void)
+{
+	PARAMS(params);
+	WARNING("AIW Cursor statement (0x2d) not implemented (nr_params=%u)", params.nr_params);
+}
+
+static void stmt_34_aiw(void)
+{
+	PARAMS(params);
+	WARNING("AIW statement 0x34 not implemented (nr_params=%u)", params.nr_params);
+}
+
+static void stmt_35_aiw(void)
+{
+	for (int i = 0; i < 4; i++)
+		(void)vm_read_byte();
+}
+
+static void stmt_37_aiw(void)
+{
+	for (int i = 0; i < 4; i++)
+		(void)vm_read_byte();
+}
+
+static void stmt_fe_aiw(void)
+{
 }
 
 struct movie {
@@ -1035,9 +1159,9 @@ static void check_time(unsigned t)
 	unsigned hour = t / 100;
 	unsigned minute = t % 100;
 	if (hour > 23)
-		VM_ERROR("Invalid time (bad hour): %u", t);
+		WARNING("Invalid time (bad hour): %u", t);
 	if (minute > 45 || (minute % 15))
-		VM_ERROR("Invalid time (bad minute): %u", t);
+		WARNING("Invalid time (bad minute): %u", t);
 }
 
 static void plan_tick(void)
@@ -1086,7 +1210,7 @@ static void plan_init(void)
 
 static void plan_draw_datetime(void)
 {
-	if (!plan.flash_enabled)
+	if (!plan.flash_enabled || plan.i >= 4)
 		return;
 
 	// draw next plan datetime entry
@@ -1104,6 +1228,13 @@ static void plan_draw_datetime(void)
 	plan.time += 15;
 	if ((plan.time % 100) == 60)
 		plan.time = plan.time + 40;
+	if (plan.time >= 2400) {
+		plan.time = 0;
+		if (plan.day == DAY_SAT)
+			plan.day = DAY_SUN;
+		else if (plan.day == DAY_SUN)
+			plan.day = DAY_MON;
+	}
 
 	// XXX: hack to immediately show flashing datetime
 	plan.flash_timer = vm_timer_create() - 1001;
@@ -1155,15 +1286,15 @@ static void util_plan(struct param_list *params)
 		plan_back();
 		break;
 	default:
-		VM_ERROR("Util.Plan.function[%u] not implemented", params->params[1].val);
+		WARNING("Util.Plan.function[%u] not implemented", params->params[1].val);
+		break;
 	}
 }
 
 static void util_show_hide_message_window(struct param_list *params)
 {
-	static bool shown = false;
 	if (vm_expr_param(params, 1)) {
-		if (!shown) {
+		if (!msg_window_shown) {
 			// draw mesage window
 			int y = screen_y() + 371;
 			anim_pause(1);
@@ -1175,15 +1306,15 @@ static void util_show_hide_message_window(struct param_list *params)
 			gfx_copy_masked(0, 0, 640, 74, 4, 0, 80, 4, MASK_COLOR);
 			// copy message window back to surface 0
 			gfx_copy(0, 80, 640, 74, 4, 0, y, 0);
-			shown = true;
+			msg_window_shown = true;
 		}
 	} else {
-		if (shown) {
+		if (msg_window_shown) {
 			int y = screen_y() + 371;
 			// copy bg from surface 4 @ (0,160) to screen
 			gfx_copy(0, 160, 640, 74, 4, 0, y, 0);
 			anim_unpause(1);
-			shown = false;
+			msg_window_shown = false;
 		}
 	}
 }
@@ -1191,8 +1322,10 @@ static void util_show_hide_message_window(struct param_list *params)
 static void util_update_schedule(struct param_list *params)
 {
 	unsigned location = vm_expr_param(params, 1);
-	if (location != 0xff && location > 10)
-		VM_ERROR("Invalid location: %u", location);
+	if (location != 0xff && location > 10) {
+		WARNING("Invalid location: %u", location);
+		return;
+	}
 
 	if (location != 0xff) {
 		unsigned day = mem_get_var32(4);
@@ -1250,15 +1383,32 @@ static void util_draw_datetime(struct param_list *params)
 
 #define ZOOM_STEPS 8
 
+static void clamp_rect_640x480(SDL_Rect *r)
+{
+	if (r->x < 0) { r->w += r->x; r->x = 0; }
+	if (r->y < 0) { r->h += r->y; r->y = 0; }
+	if (r->x >= 640 || r->y >= 480) { r->w = 0; r->h = 0; return; }
+	if (r->x + r->w > 640) r->w = 640 - r->x;
+	if (r->y + r->h > 480) r->h = 480 - r->y;
+	if (r->w < 0) r->w = 0;
+	if (r->h < 0) r->h = 0;
+}
+
 static SDL_Surface *copy_surface(unsigned i)
 {
-	SDL_Surface *dst;
 	SDL_Surface *src = gfx_get_surface(i);
-	SDL_CTOR(SDL_CreateRGBSurfaceWithFormat, dst, 0, 640, 480,
+	if (!src || !gfx.display)
+		return NULL;
+	SDL_Surface *dst = SDL_CreateRGBSurfaceWithFormat(0, 640, 480,
 			GFX_DIRECT_BPP, GFX_DIRECT_FORMAT);
-	SDL_CALL(SDL_FillRect, dst, NULL, SDL_MapRGB(gfx.display->format, 0, 0, 0));
-	SDL_CALL(SDL_SetPaletteColors, src->format->palette, gfx.palette, 0, 256);
-	SDL_CALL(SDL_BlitSurface, src, NULL, dst, NULL);
+	if (!dst) {
+		WARNING("SDL_CreateRGBSurfaceWithFormat: %s", SDL_GetError());
+		return NULL;
+	}
+	SDL_FillRect(dst, NULL, SDL_MapRGB(dst->format, 0, 0, 0));
+	if (src->format && src->format->palette)
+		SDL_SetPaletteColors(src->format->palette, gfx.palette, 0, 256);
+	SDL_BlitSurface(src, NULL, dst, NULL);
 	return dst;
 }
 
@@ -1280,27 +1430,39 @@ void shuusaku_zoom(int x, int y, int w, int h, unsigned src_i)
 	zoom_w_step = (640 - w) / ZOOM_STEPS;
 	zoom_h_step = (480 - h) / ZOOM_STEPS;
 
-	SDL_Rect dst_r = { x, y, w, h };
-	SDL_Rect src_r = { 0, 0, 640, 480 };
-	vm_timer_t timer = vm_timer_create();
-	for (int i = 0; i < ZOOM_STEPS - 1; i++) {
-		dst_r.x -= zoom_x_step;
-		dst_r.y -= zoom_y_step;
-		dst_r.w += zoom_w_step;
-		dst_r.h += zoom_h_step;
+	if (src && dst && gfx.renderer && gfx.texture) {
+		SDL_Rect dst_r = { x, y, w, h };
+		SDL_Rect src_r = { 0, 0, 640, 480 };
+		vm_timer_t timer = vm_timer_create();
+		for (int i = 0; i < ZOOM_STEPS - 1; i++) {
+			dst_r.x -= zoom_x_step;
+			dst_r.y -= zoom_y_step;
+			dst_r.w += zoom_w_step;
+			dst_r.h += zoom_h_step;
 
-		SDL_CALL(SDL_BlitScaled, src, &src_r, dst, &dst_r);
-		uint8_t *p = dst->pixels + dst_r.y * dst->pitch + dst_r.x * dst->format->BytesPerPixel;
-		SDL_CALL(SDL_UpdateTexture, gfx.texture, &dst_r, p, dst->pitch);
-		SDL_CALL(SDL_RenderClear, gfx.renderer);
-		SDL_CALL(SDL_RenderCopy, gfx.renderer, gfx.texture, NULL, NULL);
-		SDL_RenderPresent(gfx.renderer);
-		vm_timer_tick(&timer, 20);
+			SDL_Rect upd_r = dst_r;
+			clamp_rect_640x480(&upd_r);
+			if (upd_r.w > 0 && upd_r.h > 0) {
+				SDL_Rect blit_r = upd_r;
+				SDL_BlitScaled(src, &src_r, dst, &blit_r);
+				if (SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
+				uint8_t *p = (uint8_t*)dst->pixels + upd_r.y * dst->pitch + upd_r.x * dst->format->BytesPerPixel;
+				int rc = SDL_UpdateTexture(gfx.texture, &upd_r, p, dst->pitch);
+				if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+				if (rc == 0 && SDL_RenderClear(gfx.renderer) == 0 &&
+						SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) == 0) {
+					SDL_RenderPresent(gfx.renderer);
+				}
+			}
+			vm_peek();
+			vm_timer_tick(&timer, 20);
+		}
 	}
 
 	// update surface 0
 	gfx_copy(0, 0, 640, 480, src_i, 0, 0, 0);
-	SDL_FreeSurface(src);
+	if (src)
+		SDL_FreeSurface(src);
 }
 
 static void util_zoom_movie(struct param_list *params)
@@ -1315,53 +1477,74 @@ static void util_scene_viewer_zoom_out(struct param_list *params)
 	SDL_Surface *src = copy_surface(0);
 	SDL_Surface *dst = gfx.display;
 	SDL_Surface *bg = gfx_get_surface(8);
-	SDL_CALL(SDL_SetPaletteColors, bg->format->palette, gfx.palette, 0, 256);
+	if (src && dst && bg && gfx.renderer && gfx.texture) {
+		if (bg->format && bg->format->palette)
+			SDL_SetPaletteColors(bg->format->palette, gfx.palette, 0, 256);
 
-	SDL_Rect prev_r = { 0, 0, 640, 480 };
-	SDL_Rect dst_r = { 0, 0, 640, 480 };
-	SDL_Rect src_r = { 0, 0, 640, 480 };
-	vm_timer_t timer = vm_timer_create();
-	for (int i = 0; i < ZOOM_STEPS - 1; i++) {
-		// retore background
-		SDL_CALL(SDL_BlitSurface, bg, &dst_r, dst, &dst_r);
-		prev_r = dst_r;
-		// update zoom area
-		dst_r.x += zoom_x_step;
-		dst_r.y += zoom_y_step;
-		dst_r.w -= zoom_w_step;
-		dst_r.h -= zoom_h_step;
-		// draw zoomed surface
-		SDL_CALL(SDL_BlitScaled, src, &src_r, dst, &dst_r);
-		uint8_t *p = dst->pixels + prev_r.y * dst->pitch + prev_r.x * dst->format->BytesPerPixel;
-		SDL_CALL(SDL_UpdateTexture, gfx.texture, &prev_r, p, dst->pitch);
-		SDL_CALL(SDL_RenderClear, gfx.renderer);
-		SDL_CALL(SDL_RenderCopy, gfx.renderer, gfx.texture, NULL, NULL);
-		SDL_RenderPresent(gfx.renderer);
-		vm_timer_tick(&timer, 20);
+		SDL_Rect prev_r = { 0, 0, 640, 480 };
+		SDL_Rect dst_r = { 0, 0, 640, 480 };
+		SDL_Rect src_r = { 0, 0, 640, 480 };
+		vm_timer_t timer = vm_timer_create();
+		for (int i = 0; i < ZOOM_STEPS - 1; i++) {
+			SDL_Rect bg_r = dst_r;
+			clamp_rect_640x480(&bg_r);
+			if (bg_r.w > 0 && bg_r.h > 0) {
+				SDL_Rect bg_dst = bg_r;
+				SDL_BlitSurface(bg, &bg_r, dst, &bg_dst);
+			}
+			prev_r = bg_r;
+			// update zoom area
+			dst_r.x += zoom_x_step;
+			dst_r.y += zoom_y_step;
+			dst_r.w -= zoom_w_step;
+			dst_r.h -= zoom_h_step;
+			// draw zoomed surface
+			SDL_Rect blit_r = dst_r;
+			clamp_rect_640x480(&blit_r);
+			if (blit_r.w > 0 && blit_r.h > 0)
+				SDL_BlitScaled(src, &src_r, dst, &blit_r);
+			if (prev_r.w > 0 && prev_r.h > 0) {
+				if (SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
+				uint8_t *p = (uint8_t*)dst->pixels + prev_r.y * dst->pitch + prev_r.x * dst->format->BytesPerPixel;
+				int rc = SDL_UpdateTexture(gfx.texture, &prev_r, p, dst->pitch);
+				if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+				if (rc == 0 && SDL_RenderClear(gfx.renderer) == 0 &&
+						SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) == 0) {
+					SDL_RenderPresent(gfx.renderer);
+				}
+			}
+			vm_peek();
+			vm_timer_tick(&timer, 20);
+		}
 	}
 
 	// restore full background to screen surface
 	gfx_copy(0, 0, 640, 480, 8, 0, 0, 0);
-	SDL_FreeSurface(src);
+	if (src)
+		SDL_FreeSurface(src);
 }
 
 void shuusaku_cam_event_zoom(unsigned cg_x, unsigned cg_y, unsigned cg_w, unsigned cg_h)
 {
+	if (!gfx.renderer || !gfx.texture)
+		return;
 	unsigned step_w = cg_w / 16;
 	unsigned step_h = cg_h / 16;
 	SDL_Rect r = { cg_x + cg_w / 2, cg_y + cg_h / 2, 1, 1 };
 
 	for (int i = 0; i < 16; i++) {
-		SDL_CALL(SDL_RenderClear, gfx.renderer);
-		SDL_CALL(SDL_RenderCopy, gfx.renderer, gfx.texture, NULL, NULL);
-		SDL_CALL(SDL_SetRenderDrawColor, gfx.renderer, 255, 255, 255, SDL_ALPHA_OPAQUE);
-		SDL_CALL(SDL_RenderDrawRect, gfx.renderer, &r);
-		SDL_CALL(SDL_SetRenderDrawColor, gfx.renderer, 0, 0, 0, SDL_ALPHA_OPAQUE);
-		SDL_RenderPresent(gfx.renderer);
+		if (SDL_RenderClear(gfx.renderer) == 0 &&
+				SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) == 0) {
+			SDL_SetRenderDrawColor(gfx.renderer, 255, 255, 255, SDL_ALPHA_OPAQUE);
+			SDL_RenderDrawRect(gfx.renderer, &r);
+			SDL_SetRenderDrawColor(gfx.renderer, 0, 0, 0, SDL_ALPHA_OPAQUE);
+			SDL_RenderPresent(gfx.renderer);
+		}
 		r.x -= step_w/2;
 		r.y -= step_h/2;
 		r.w += step_w;
 		r.h += step_h;
+		vm_peek();
 		vm_delay(20);
 	}
 }
@@ -1480,11 +1663,20 @@ static void util_credits(struct param_list *params)
 	gfx_text_set_size(font_size, 1);
 	gfx_text_set_colors(gfx.text.bg, fg_color);
 	text_shadow = TEXT_SHADOW_NONE;
+	bool hardcoded_cp932 = (which != 2);
 	const char *text_p = (char*)text;
 	while (*text_p) {
-		int ch;
-		unsigned char_space = font_size / (SJIS_2BYTE(*text_p) ? 1 : 2);
-		text_p = sjis_char2unicode(text_p, &ch);
+		int ch = 0;
+		uint8_t b0 = (uint8_t)*text_p;
+		bool is_2byte;
+		if (hardcoded_cp932) {
+			is_2byte = (b0 >= 0x81 && b0 <= 0x9F) || (b0 >= 0xE0 && b0 <= 0xFC);
+			text_p = ai5_char2unicode_enc(text_p, &ch, AI5_ENC_CP932);
+		} else {
+			is_2byte = SJIS_2BYTE(b0);
+			text_p = sjis_char2unicode(text_p, &ch);
+		}
+		unsigned char_space = font_size / (is_2byte ? 1 : 2);
 		gfx_text_draw_glyph(x, y, 0, ch);
 		x += char_space;
 	}
@@ -1526,6 +1718,10 @@ static void util_pixel_drop(struct param_list *params)
 
 	SDL_Surface *dst = gfx_get_surface(0);
 	SDL_Surface *fg = gfx_get_surface(1);
+	if (!dst || !fg || !dst->pixels || !fg->pixels) {
+		free(drop);
+		return;
+	}
 	unsigned freeze_low = mem_get_sysvar16(69);
 
 	uint16_t mod = 11;
@@ -1534,14 +1730,19 @@ static void util_pixel_drop(struct param_list *params)
 		// draw background
 		gfx_copy(0, 0, 640, 480, 3, 0, 0, 0);
 
+		if (SDL_MUSTLOCK(dst)) SDL_CALL(SDL_LockSurface, dst);
+		if (fg != dst && SDL_MUSTLOCK(fg)) SDL_CALL(SDL_LockSurface, fg);
+
 		// draw fg pixels
 		struct pixel_drop *p = drop;
 		for (int row = 0; row < 480; row++) {
 			for (int col = 0; col < 640; col++, p++) {
-				uint8_t *dst_p = dst->pixels + p->y * dst->pitch + col;
-				uint8_t *fg_p = fg->pixels + row * dst->pitch + col;
-				if (p->y >= 480 || *fg_p == MASK_COLOR)
+				if (p->y < 0 || p->y >= 480)
 					continue;
+				uint8_t *fg_p = (uint8_t*)fg->pixels + row * fg->pitch + col;
+				if (*fg_p == MASK_COLOR)
+					continue;
+				uint8_t *dst_p = (uint8_t*)dst->pixels + p->y * dst->pitch + col;
 				*dst_p = *fg_p;
 				uint16_t v = i % mod;
 				if (v < 7)
@@ -1551,6 +1752,9 @@ static void util_pixel_drop(struct param_list *params)
 				i = i * 5723 + 1;
 			}
 		}
+
+		if (fg != dst && SDL_MUSTLOCK(fg)) SDL_UnlockSurface(fg);
+		if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
 
 		// crossfade
 		for (int i = 0; i < 236; i++) {
@@ -1592,6 +1796,7 @@ static void util_anim_wait(struct param_list *params)
 			return;
 		}
 		vm_peek();
+		vm_delay(16);
 	}
 }
 
@@ -1734,6 +1939,7 @@ static int init_volume(int *val, int ch)
 
 static void shuusaku_init(void)
 {
+	msg_window_shown = false;
 	schedule_window_init();
 	shuusaku_status_init();
 
@@ -1824,6 +2030,8 @@ struct game game_shuusaku = {
 		[0x05] = vm_stmt_set_flag_const16_aiw,
 		[0x06] = vm_stmt_set_flag_expr_aiw,
 		[0x07] = vm_stmt_set_var32_const8_aiw,
+		[0x08] = stmt_ptr_set8_aiw,
+		[0x09] = stmt_ptr_set16_aiw,
 		[0x0a] = vm_stmt_set_var16_const16_aiw,
 		[0x0b] = vm_stmt_set_var16_expr_aiw,
 		[0x0c] = vm_stmt_set_sysvar16_const16_aiw,
@@ -1843,17 +2051,24 @@ struct game game_shuusaku = {
 		[0x23] = stmt_load_image,
 		[0x24] = stmt_surface_copy,
 		[0x25] = stmt_surface_copy_masked,
+		[0x26] = stmt_surface_swap,
 		[0x27] = stmt_surface_fill,
+		[0x28] = stmt_surface_invert,
 		[0x29] = stmt_set_color,
 		[0x2a] = stmt_show_hide,
 		[0x2b] = stmt_crossfade,
 		[0x2c] = stmt_crossfade2,
+		[0x2d] = stmt_cursor_aiw,
 		[0x2e] = stmt_anim,
 		[0x2f] = stmt_load_audio,
 		[0x30] = stmt_load_effect,
 		[0x31] = stmt_load_voice,
 		[0x32] = stmt_audio,
 		[0x33] = stmt_play_movie,
+		[0x34] = stmt_34_aiw,
+		[0x35] = stmt_35_aiw,
+		[0x37] = stmt_37_aiw,
+		[0xfe] = stmt_fe_aiw,
 	},
 	// XXX: no syscall op
 	.sys = {0},

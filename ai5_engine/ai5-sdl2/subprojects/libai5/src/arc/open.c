@@ -170,7 +170,8 @@ static bool arc_try_typical_metadata(FILE *fp, struct arc_metadata *meta_out)
 
 		// check that name is valid with key
 		for (unsigned j = 0; j < len && entry[j] != name_key; j++) {
-			if (!isprint(entry[j] ^ name_key))
+			uint8_t c = entry[j] ^ name_key;
+			if (c < 0x20 || c == 0x7f)
 				goto next;
 		}
 
@@ -248,7 +249,7 @@ next: ;
 				continue;
 			bool valid = entry[0] != 0;
 			for (unsigned j = 0; j < len && entry[j] != 0; j++) {
-				if (!isprint(entry[j])) {
+				if (entry[j] < 0x20 || entry[j] == 0x7f) {
 					valid = false;
 					break;
 				}
@@ -446,8 +447,8 @@ static void create_index(struct archive *arc)
 	for (int i = 0; i < vector_length(arc->files); i++) {
 		// upcase filename
 		char *name = vector_A(arc->files, i).name;
-		for (int i = 0; name[i]; i++) {
-			name[i] = toupper(name[i]);
+		for (int j = 0; name[j]; j++) {
+			name[j] = toupper((unsigned char)name[j]);
 		}
 
 		int ret;
@@ -710,7 +711,7 @@ static bool kisaku_anim_read_index(FILE *fp, struct archive *arc)
 	}
 
 	// read file entries
-	uint8_t dec[260];
+	uint8_t dec[261];
 	vector_init(arc->files);
 	vector_resize(struct archive_data, arc->files, arc->meta.nr_files);
 	memset(arc->files.a, 0, sizeof(struct archive_data) * arc->meta.nr_files);
@@ -879,17 +880,25 @@ error:
 	return NULL;
 }
 
+void archive_set_cache_size(struct archive *arc, unsigned cache_size);
+
 void archive_close(struct archive *arc)
 {
+	archive_set_cache_size(arc, 0);
+	for (unsigned i = 0; i < vector_length(arc->files); i++) {
+		struct archive_data *f = &vector_A(arc->files, i);
+		if (f->data && !f->mapped) {
+			free(f->data);
+			f->data = NULL;
+		}
+		string_free(f->name);
+	}
 	if (arc->mapped) {
 		if (munmap(arc->map.data, arc->map.size))
 			WARNING("munmap: %s", strerror(errno));
 	} else {
 		if (fclose(arc->fp))
 			WARNING("fclose: %s", strerror(errno));
-	}
-	for (unsigned i = 0; i < vector_length(arc->files); i++) {
-		string_free(vector_A(arc->files, i).name);
 	}
 	vector_destroy(arc->files);
 	hashtable_destroy(arcindex, &arc->index);
@@ -1078,9 +1087,9 @@ int archive_get_index(struct archive *arc, const char *name)
 {
 	// convert name to uppercase
 	int i;
-	char upname[256];
-	for (i = 0; name[i] && i < 255; i++) {
-		upname[i] = toupper(name[i]);
+	char upname[264];
+	for (i = 0; name[i] && i < (int)sizeof(upname) - 1; i++) {
+		upname[i] = toupper((unsigned char)name[i]);
 	}
 	upname[i] = 0;
 

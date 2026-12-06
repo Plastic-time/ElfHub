@@ -31,9 +31,14 @@ struct Ai6Audio {
     Ai6Archive *music_arc;
     Ai6Archive *effect_arc;
     Ai6Archive *voice_arc;
+    Ai6Archive *patch_arcs;
+    int         patch_arc_count;
+    Ai6Archive *extra_arcs;
+    int         extra_arc_count;
     Ai6ZipOverlay *zip_overlay;
     AudioChannel bgm;
     AudioChannel se[AI6_SE_CHANNELS];
+    int         se_rr;
     AudioChannel voice;
     float bgm_vol;
     float se_vol;
@@ -89,9 +94,203 @@ static int resample_to_stereo_44100(const int16_t *src, size_t src_frames, int c
     return 0;
 }
 
+static const int16_t k_ima_step[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+    253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+    1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+    3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+    11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+static const int8_t k_ima_index[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+
+static int16_t ima_decode_nibble(uint8_t nib, int *pred, int *idx) {
+    int step = k_ima_step[*idx];
+    int diff = step >> 3;
+    if (nib & 1u) diff += step >> 2;
+    if (nib & 2u) diff += step >> 1;
+    if (nib & 4u) diff += step;
+    if (nib & 8u) *pred -= diff;
+    else *pred += diff;
+    if (*pred > 32767) *pred = 32767;
+    else if (*pred < -32768) *pred = -32768;
+    *idx += k_ima_index[nib & 15u];
+    if (*idx < 0) *idx = 0;
+    else if (*idx > 88) *idx = 88;
+    return (int16_t)*pred;
+}
+
+static int decode_wav_ima_adpcm(const uint8_t *pcm_data, size_t pcm_bytes,
+                                int ch, int rate, int block_align,
+                                int16_t **out_pcm, size_t *out_frames) {
+    if ((ch != 1 && ch != 2) || block_align < 4 * ch) return -1;
+    size_t num_blocks = (pcm_bytes + (size_t)block_align - 1u) / (size_t)block_align;
+    size_t max_frames_per_blk = 1u + ((size_t)(block_align - 4 * ch) * 2u) / (size_t)ch;
+    uint64_t cap_frames = (uint64_t)num_blocks * (uint64_t)max_frames_per_blk;
+    if (cap_frames == 0) return -1;
+    if (cap_frames > AI6_AUDIO_MAX_FRAMES) cap_frames = AI6_AUDIO_MAX_FRAMES;
+
+    int16_t *tmp = (int16_t *)malloc((size_t)cap_frames * (size_t)ch * sizeof(int16_t));
+    if (!tmp) return -1;
+    size_t frames_out = 0;
+
+    for (size_t off = 0; off < pcm_bytes && frames_out < (size_t)cap_frames; off += (size_t)block_align) {
+        size_t blen = pcm_bytes - off;
+        if (blen > (size_t)block_align) blen = (size_t)block_align;
+        if (blen < (size_t)(4 * ch)) break;
+        const uint8_t *blk = pcm_data + off;
+
+        int pred[2] = { 0, 0 };
+        int idx[2]  = { 0, 0 };
+        for (int c = 0; c < ch; c++) {
+            pred[c] = (int16_t)le16(blk + (size_t)c * 4u);
+            idx[c]  = (int)blk[(size_t)c * 4u + 2u];
+            if (idx[c] < 0) idx[c] = 0;
+            else if (idx[c] > 88) idx[c] = 88;
+            tmp[frames_out * (size_t)ch + (size_t)c] = (int16_t)pred[c];
+        }
+        frames_out++;
+
+        size_t pos = (size_t)(4 * ch);
+        if (ch == 1) {
+            while (pos < blen && frames_out < (size_t)cap_frames) {
+                uint8_t byte = blk[pos++];
+                tmp[frames_out++] = ima_decode_nibble(byte & 0x0Fu, &pred[0], &idx[0]);
+                if (frames_out < (size_t)cap_frames) {
+                    tmp[frames_out++] = ima_decode_nibble((byte >> 4) & 0x0Fu, &pred[0], &idx[0]);
+                }
+            }
+        } else {
+            while (pos + 8u <= blen && frames_out < (size_t)cap_frames) {
+                int16_t ls[8], rs[8];
+                for (int k = 0; k < 4; k++) {
+                    uint8_t b = blk[pos + (size_t)k];
+                    ls[k * 2]     = ima_decode_nibble(b & 0x0Fu, &pred[0], &idx[0]);
+                    ls[k * 2 + 1] = ima_decode_nibble((b >> 4) & 0x0Fu, &pred[0], &idx[0]);
+                }
+                for (int k = 0; k < 4; k++) {
+                    uint8_t b = blk[pos + 4u + (size_t)k];
+                    rs[k * 2]     = ima_decode_nibble(b & 0x0Fu, &pred[1], &idx[1]);
+                    rs[k * 2 + 1] = ima_decode_nibble((b >> 4) & 0x0Fu, &pred[1], &idx[1]);
+                }
+                pos += 8u;
+                for (int k = 0; k < 8 && frames_out < (size_t)cap_frames; k++) {
+                    tmp[frames_out * 2u + 0u] = ls[k];
+                    tmp[frames_out * 2u + 1u] = rs[k];
+                    frames_out++;
+                }
+            }
+        }
+    }
+
+    if (frames_out == 0) { free(tmp); return -1; }
+    int rc = resample_to_stereo_44100(tmp, frames_out, ch, rate, out_pcm, out_frames);
+    free(tmp);
+    return rc;
+}
+
+static const int k_ms_adapt[16] = {
+    230, 230, 230, 230, 307, 409, 512, 614,
+    768, 614, 512, 409, 307, 230, 230, 230
+};
+
+static int decode_wav_ms_adpcm(const uint8_t *pcm_data, size_t pcm_bytes,
+                               const uint8_t *fmt_ptr, size_t fmt_len,
+                               int ch, int rate, int block_align,
+                               int16_t **out_pcm, size_t *out_frames) {
+    if ((ch != 1 && ch != 2) || block_align < 7 * ch) return -1;
+
+    int16_t coef1[32] = { 256, 512, 0, 192, 240, 460, 392 };
+    int16_t coef2[32] = { 0, -256, 0, 64, 0, -208, -232 };
+    int num_coef = 7;
+    if (fmt_ptr && fmt_len >= 22u) {
+        int nc = (int)le16(fmt_ptr + 20);
+        if (nc > 0 && nc <= 32 && fmt_len >= 22u + (size_t)nc * 4u) {
+            num_coef = nc;
+            for (int i = 0; i < nc; i++) {
+                coef1[i] = (int16_t)le16(fmt_ptr + 22u + (size_t)i * 4u);
+                coef2[i] = (int16_t)le16(fmt_ptr + 22u + (size_t)i * 4u + 2u);
+            }
+        }
+    }
+
+    size_t num_blocks = (pcm_bytes + (size_t)block_align - 1u) / (size_t)block_align;
+    size_t max_frames_per_blk = 2u + ((size_t)(block_align - 7 * ch) * 2u) / (size_t)ch;
+    uint64_t cap_frames = (uint64_t)num_blocks * (uint64_t)max_frames_per_blk;
+    if (cap_frames == 0) return -1;
+    if (cap_frames > AI6_AUDIO_MAX_FRAMES) cap_frames = AI6_AUDIO_MAX_FRAMES;
+
+    int16_t *tmp = (int16_t *)malloc((size_t)cap_frames * (size_t)ch * sizeof(int16_t));
+    if (!tmp) return -1;
+    size_t frames_out = 0;
+
+    for (size_t off = 0; off < pcm_bytes && frames_out < (size_t)cap_frames; off += (size_t)block_align) {
+        size_t blen = pcm_bytes - off;
+        if (blen > (size_t)block_align) blen = (size_t)block_align;
+        if (blen < (size_t)(7 * ch)) break;
+        const uint8_t *blk = pcm_data + off;
+
+        int bpred[2] = { 0, 0 };
+        int delta[2] = { 16, 16 };
+        int s1[2]    = { 0, 0 };
+        int s2[2]    = { 0, 0 };
+        for (int c = 0; c < ch; c++) {
+            bpred[c] = blk[c];
+            if (bpred[c] >= num_coef) bpred[c] = 0;
+        }
+        size_t hp = (size_t)ch;
+        for (int c = 0; c < ch; c++, hp += 2u) delta[c] = (int16_t)le16(blk + hp);
+        for (int c = 0; c < ch; c++, hp += 2u) s1[c]    = (int16_t)le16(blk + hp);
+        for (int c = 0; c < ch; c++, hp += 2u) s2[c]    = (int16_t)le16(blk + hp);
+
+        if (frames_out < (size_t)cap_frames) {
+            for (int c = 0; c < ch; c++) tmp[frames_out * (size_t)ch + (size_t)c] = (int16_t)s2[c];
+            frames_out++;
+        }
+        if (frames_out < (size_t)cap_frames) {
+            for (int c = 0; c < ch; c++) tmp[frames_out * (size_t)ch + (size_t)c] = (int16_t)s1[c];
+            frames_out++;
+        }
+
+        int cur_ch = 0;
+        for (size_t pos = hp; pos < blen && frames_out < (size_t)cap_frames; pos++) {
+            uint8_t byte = blk[pos];
+            for (int half = 0; half < 2 && frames_out < (size_t)cap_frames; half++) {
+                int nib = (half == 0) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
+                int sn = (nib >= 8) ? (nib - 16) : nib;
+                int c = cur_ch;
+                int pred = ((s1[c] * (int)coef1[bpred[c]] + s2[c] * (int)coef2[bpred[c]]) / 256) + sn * delta[c];
+                if (pred > 32767) pred = 32767;
+                else if (pred < -32768) pred = -32768;
+                s2[c] = s1[c];
+                s1[c] = pred;
+                delta[c] = (delta[c] * k_ms_adapt[nib]) / 256;
+                if (delta[c] < 16) delta[c] = 16;
+
+                tmp[frames_out * (size_t)ch + (size_t)c] = (int16_t)pred;
+                if (++cur_ch >= ch) {
+                    cur_ch = 0;
+                    frames_out++;
+                }
+            }
+        }
+    }
+
+    if (frames_out == 0) { free(tmp); return -1; }
+    int rc = resample_to_stereo_44100(tmp, frames_out, ch, rate, out_pcm, out_frames);
+    free(tmp);
+    return rc;
+}
+
 static int decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, size_t *out_frames) {
     if (!data || size < 44 || memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8, "WAVE", 4) != 0) return -1;
-    int fmt = 0, ch = 0, rate = 0, bps = 0;
+    int fmt = 0, ch = 0, rate = 0, block_align = 0, bps = 0;
+    const uint8_t *fmt_ptr = NULL;
+    size_t fmt_len = 0;
     const uint8_t *pcm_data = NULL;
     size_t pcm_bytes = 0;
     size_t p = 12;
@@ -100,10 +299,13 @@ static int decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, size_
         size_t avail = size - (p + 8u);
         size_t chunk_len = ((size_t)csz > avail) ? avail : (size_t)csz;
         if (memcmp(data + p, "fmt ", 4) == 0 && chunk_len >= 16u) {
-            fmt  = (int)le16(data + p + 8);
-            ch   = (int)le16(data + p + 10);
-            rate = (int)le32(data + p + 12);
-            bps  = (int)le16(data + p + 22);
+            fmt_ptr     = data + p + 8;
+            fmt_len     = chunk_len;
+            fmt         = (int)le16(data + p + 8);
+            ch          = (int)le16(data + p + 10);
+            rate        = (int)le32(data + p + 12);
+            block_align = (int)le16(data + p + 20);
+            bps         = (int)le16(data + p + 22);
         } else if (memcmp(data + p, "data", 4) == 0) {
             pcm_data = data + p + 8;
             pcm_bytes = chunk_len;
@@ -112,11 +314,19 @@ static int decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, size_
         if (step > size - p) break;
         p += step;
     }
-    if (fmt != 1 || !pcm_data || pcm_bytes == 0 || pcm_bytes > AI6_AUDIO_MAX_PCM_BYTES ||
+    if (!pcm_data || pcm_bytes == 0 || pcm_bytes > AI6_AUDIO_MAX_PCM_BYTES ||
         ch < 1 || ch > AI6_AUDIO_MAX_CHANNELS ||
         rate < AI6_AUDIO_MIN_RATE || rate > AI6_AUDIO_MAX_RATE) {
         return -1;
     }
+    if (fmt == 17) { /* IMA-ADPCM */
+        return decode_wav_ima_adpcm(pcm_data, pcm_bytes, ch, rate, block_align, out_pcm, out_frames);
+    }
+    if (fmt == 2) { /* MS-ADPCM */
+        return decode_wav_ms_adpcm(pcm_data, pcm_bytes, fmt_ptr, fmt_len, ch, rate, block_align, out_pcm, out_frames);
+    }
+    if (fmt != 1) return -1;
+
     if (bps == 16) {
         size_t frames = pcm_bytes / (size_t)(ch * 2);
         if (frames == 0 || frames > AI6_AUDIO_MAX_FRAMES) return -1;
@@ -130,6 +340,19 @@ static int decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, size_
             return rc;
         }
         return resample_to_stereo_44100((const int16_t *)pcm_data, frames, ch, rate, out_pcm, out_frames);
+    } else if (bps == 24) {
+        size_t frames = pcm_bytes / (size_t)(ch * 3);
+        if (frames == 0 || frames > AI6_AUDIO_MAX_FRAMES) return -1;
+        size_t samples = frames * (size_t)ch;
+        int16_t *tmp = (int16_t *)malloc(samples * sizeof(int16_t));
+        if (!tmp) return -1;
+        for (size_t i = 0; i < samples; i++) {
+            const uint8_t *sp = pcm_data + i * 3u;
+            tmp[i] = (int16_t)((uint16_t)sp[1] | ((uint16_t)sp[2] << 8));
+        }
+        int rc = resample_to_stereo_44100(tmp, frames, ch, rate, out_pcm, out_frames);
+        free(tmp);
+        return rc;
     } else if (bps == 8) {
         size_t frames = pcm_bytes / (size_t)ch;
         if (frames == 0 || frames > AI6_AUDIO_MAX_FRAMES) return -1;
@@ -142,6 +365,10 @@ static int decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, size_
         return rc;
     }
     return -1;
+}
+
+int ai6_audio_decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, size_t *out_frames) {
+    return decode_wav(data, size, out_pcm, out_frames);
 }
 
 typedef struct { const uint8_t *buf; size_t size; size_t pos; } MemOgg;
@@ -398,6 +625,15 @@ void ai6_audio_set_archives(Ai6Audio *a, Ai6Archive *music, Ai6Archive *effect, 
     a->voice_arc = voice;
 }
 
+void ai6_audio_set_extra_archives(Ai6Audio *a, Ai6Archive *patch_arcs, int patch_count,
+                                  Ai6Archive *extra_arcs, int extra_count) {
+    if (!a) return;
+    a->patch_arcs = patch_arcs;
+    a->patch_arc_count = patch_count > 0 ? patch_count : 0;
+    a->extra_arcs = extra_arcs;
+    a->extra_arc_count = extra_count > 0 ? extra_count : 0;
+}
+
 void ai6_audio_set_zip_overlay(Ai6Audio *a, Ai6ZipOverlay *zip) {
     if (!a) return;
     a->zip_overlay = zip;
@@ -421,9 +657,33 @@ void ai6_audio_set_enables(Ai6Audio *a, int bgm_on, int se_on, int voice_on) {
     unlock_audio(a);
 }
 
-static int read_audio_with_fallback(Ai6Archive *arc, Ai6ZipOverlay *zip, const char *name,
+static int read_audio_single(Ai6Audio *a, Ai6Archive *primary, const char *name,
+                             uint8_t **raw, size_t *sz) {
+    /* Priority: loose files -> ZIP overlay -> patch_arcs -> primary arc -> extra_arcs */
+    if (primary && primary->dir[0]) {
+        if (ai6_arc_read_loose(primary->dir, primary->stem, name, raw, sz) == 0) return 0;
+    }
+    if (a->zip_overlay && a->zip_overlay->fp) {
+        if (ai6_zip_read_name(a->zip_overlay, name, raw, sz) == 0) return 0;
+    }
+    for (int i = 0; i < a->patch_arc_count; i++) {
+        int idx = ai6_arc_find(&a->patch_arcs[i], name);
+        if (idx >= 0 && ai6_arc_read_index(&a->patch_arcs[i], (uint32_t)idx, raw, sz) == 0) return 0;
+    }
+    if (primary && primary->fp) {
+        int idx = ai6_arc_find(primary, name);
+        if (idx >= 0 && ai6_arc_read_index(primary, (uint32_t)idx, raw, sz) == 0) return 0;
+    }
+    for (int i = 0; i < a->extra_arc_count; i++) {
+        int idx = ai6_arc_find(&a->extra_arcs[i], name);
+        if (idx >= 0 && ai6_arc_read_index(&a->extra_arcs[i], (uint32_t)idx, raw, sz) == 0) return 0;
+    }
+    return -1;
+}
+
+static int read_audio_with_fallback(Ai6Audio *a, Ai6Archive *arc, const char *name,
                                     uint8_t **raw, size_t *sz) {
-    if (ai6_arc_read_name(arc, zip, name, raw, sz) == 0) return 0;
+    if (read_audio_single(a, arc, name, raw, sz) == 0) return 0;
 
     /* Try .ogg / .wav extension fallback */
     const char *dot = strrchr(name, '.');
@@ -437,10 +697,10 @@ static int read_audio_with_fallback(Ai6Archive *arc, Ai6ZipOverlay *zip, const c
     memcpy(alt, name, stem_len);
 
     memcpy(alt + stem_len, ".ogg", 5u);
-    if (ai6_arc_read_name(arc, zip, alt, raw, sz) == 0) return 0;
+    if (read_audio_single(a, arc, alt, raw, sz) == 0) return 0;
 
     memcpy(alt + stem_len, ".wav", 5u);
-    if (ai6_arc_read_name(arc, zip, alt, raw, sz) == 0) return 0;
+    if (read_audio_single(a, arc, alt, raw, sz) == 0) return 0;
 
     return -1;
 }
@@ -455,7 +715,7 @@ static int play_from_arc(Ai6Audio *a, Ai6Archive *arc, AudioChannel *ch, const c
     chan_stop(a, ch);
     uint8_t *raw = NULL;
     size_t sz = 0;
-    if (read_audio_with_fallback(arc, a->zip_overlay, name, &raw, &sz) != 0) return -1;
+    if (read_audio_with_fallback(a, arc, name, &raw, &sz) != 0) return -1;
     int16_t *pcm = NULL;
     size_t frames = 0;
     int rc = -1;
@@ -475,7 +735,23 @@ void ai6_audio_bgm_fade(Ai6Audio *a, int frames) { if (a) chan_fade(a, &a->bgm, 
 int  ai6_audio_bgm_playing(Ai6Audio *a) { return a ? atomic_load(&a->bgm.playing) : 0; }
 
 int  ai6_audio_se_play(Ai6Audio *a, int ch, const char *name, int loop) {
-    if (!a || ch < 0 || ch >= AI6_SE_CHANNELS) return -1;
+    if (!a || ch >= AI6_SE_CHANNELS) return -1;
+    if (ch < 0) {
+        /* Auto-pick first idle SE slot (skipping ch 2 used for movie audio when possible) */
+        int picked = -1;
+        for (int i = 0; i < AI6_SE_CHANNELS; i++) {
+            if (i == 2) continue;
+            if (!atomic_load(&a->se[i].playing)) { picked = i; break; }
+        }
+        if (picked < 0) {
+            if (!atomic_load(&a->se[2].playing)) picked = 2;
+            else {
+                picked = a->se_rr % AI6_SE_CHANNELS;
+                a->se_rr = (a->se_rr + 1) % AI6_SE_CHANNELS;
+            }
+        }
+        ch = picked;
+    }
     return play_from_arc(a, a->effect_arc, &a->se[ch], name, loop);
 }
 void ai6_audio_se_stop(Ai6Audio *a, int ch) {

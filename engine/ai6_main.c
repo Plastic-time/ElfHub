@@ -31,16 +31,7 @@ static void log_crash_diag(const char *fmt, ...) {
     va_end(ap);
 
     ALOGE("%s", msg);
-
-    const char *crash_path = getenv("ELFHUB_CRASH_LOG_PATH");
-    if (crash_path && crash_path[0]) {
-        FILE *fp = fopen(crash_path, "ab");
-        if (fp) {
-            fprintf(fp, "[AI6WIN] %s\n", msg);
-            fflush(fp);
-            fclose(fp);
-        }
-    }
+    ai6_write_crash_log(msg);
 }
 
 /* Thread-safe command queue from Android Java UI thread -> SDL engine loop */
@@ -99,8 +90,22 @@ static void push_cmd(const EngineCmd *c) {
     cmd_unlock();
 }
 
-static void drain_cmds(Ai6Runtime *rt) {
+static void drain_cmds(Ai6Runtime *rt, int paused) {
     if (!cmd_lock()) return;
+    if (paused) {
+        /* While paused, only honor CMD_QUIT; defer all other JNI commands until resumed */
+        int cur = g_cmd_tail;
+        while (cur != g_cmd_head) {
+            if (g_cmds[cur].type == CMD_QUIT) {
+                rt->mode = AI6_MODE_QUIT;
+                atomic_store(&g_quit_requested, 1);
+                break;
+            }
+            cur = (cur + 1) % 64;
+        }
+        cmd_unlock();
+        return;
+    }
     while (g_cmd_tail != g_cmd_head) {
         EngineCmd c = g_cmds[g_cmd_tail];
         g_cmd_tail = (g_cmd_tail + 1) % 64;
@@ -132,7 +137,7 @@ static int SDLCALL app_event_watch(void *userdata, SDL_Event *ev) {
     case SDL_APP_WILLENTERBACKGROUND:
     case SDL_APP_DIDENTERBACKGROUND:
         atomic_store(&g_app_paused, 1);
-        /* Wait for any in-flight SDL_RenderPresent on the SDL thread before Android destroys the EGL surface */
+        /* Wait for any in-flight SDL_Renderer/SDL_Texture operation before Android tears down EGL */
         render_lock();
         render_unlock();
         break;
@@ -219,6 +224,12 @@ static void map_to_logical(int px, int py, const SDL_Rect *vp, int log_w, int lo
     if (*ly < 0) *ly = 0; else if (*ly >= log_h) *ly = log_h - 1;
 }
 
+static int clamp_coord(int v, int limit) {
+    if (v < 0) return 0;
+    if (limit > 0 && v >= limit) return limit - 1;
+    return v;
+}
+
 static Ai6Encoding parse_enc(const char *s) {
     if (!s) return AI6_ENC_AUTO;
     if (strcasecmp(s, "cp936") == 0 || strcasecmp(s, "gbk") == 0) return AI6_ENC_CP936;
@@ -233,6 +244,9 @@ int main(int argc, char **argv) {
     const char *font_path = "";
     const char *enc_str = "auto";
     const char *game_id = "";
+    int init_w = 0;
+    int init_h = 0;
+    int init_speed = 1;
     int has_explicit_game_dir = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -248,6 +262,12 @@ int main(int argc, char **argv) {
             enc_str = argv[++i];
         } else if (strcmp(argv[i], "--game-id") == 0 && i + 1 < argc) {
             game_id = argv[++i];
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            init_w = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            init_h = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--speed") == 0 && i + 1 < argc) {
+            init_speed = atoi(argv[++i]);
         } else if (strncmp(argv[i], "--", 2) == 0) {
             /* Unknown long option: skip following non-flag argument so it cannot clobber game_dir */
             if (!strchr(argv[i], '=') && i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
@@ -261,8 +281,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    ALOGI("Starting AI6WIN engine: game_dir=%s save_dir=%s enc=%s game_id=%s",
-          game_dir, save_dir, enc_str, game_id);
+    ALOGI("Starting AI6WIN engine: game_dir=%s save_dir=%s enc=%s game_id=%s req=%dx%d speed=%d",
+          game_dir, save_dir, enc_str, game_id, init_w, init_h, init_speed);
 
     atomic_store(&g_quit_requested, 0);
     atomic_store(&g_app_paused, 0);
@@ -288,12 +308,15 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
 #endif
 
+    int win_init_w = (init_w >= 320 && init_w <= 1920) ? init_w : AI6_SCREEN_W;
+    int win_init_h = (init_h >= 240 && init_h <= 1200) ? init_h : AI6_SCREEN_H;
+
     Uint32 win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
 #ifdef __ANDROID__
     win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 #endif
     SDL_Window *win = SDL_CreateWindow("ElfHub AI6WIN", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                       AI6_SCREEN_W, AI6_SCREEN_H, win_flags);
+                                       win_init_w, win_init_h, win_flags);
     if (!win) {
         log_crash_diag("SDL_CreateWindow failed: %s", SDL_GetError());
 #ifdef _WIN32
@@ -315,7 +338,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    Ai6Runtime *rt = ai6_runtime_create(game_dir, save_dir, font_path, parse_enc(enc_str), 0);
+    Ai6Runtime *rt = ai6_runtime_create_ex(game_dir, save_dir, font_path, parse_enc(enc_str), 0,
+                                           game_id, init_w, init_h);
     if (!rt) {
         log_crash_diag("Failed to initialize AI6WIN runtime for game_dir=%s", game_dir);
         SDL_DestroyRenderer(ren);
@@ -326,17 +350,26 @@ int main(int argc, char **argv) {
         SDL_Quit();
         return 2;
     }
+    if (init_speed > 1) {
+        ai6_runtime_set_speed(rt, init_speed);
+    }
 
 #ifndef __ANDROID__
-    if (rt->screen_w != AI6_SCREEN_W || rt->screen_h != AI6_SCREEN_H) {
+    if (rt->screen_w != win_init_w || rt->screen_h != win_init_h) {
         SDL_SetWindowSize(win, rt->screen_w, rt->screen_h);
     }
 #endif
 
-    SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
-                                         rt->screen_w, rt->screen_h);
+    int tex_w = rt->screen_w;
+    int tex_h = rt->screen_h;
+    SDL_Texture *tex = NULL;
+
+    render_lock();
+    SDL_RenderSetLogicalSize(ren, tex_w, tex_h);
+    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h);
+    render_unlock();
     if (!tex) {
-        log_crash_diag("SDL_CreateTexture(%dx%d) failed: %s", rt->screen_w, rt->screen_h, SDL_GetError());
+        log_crash_diag("SDL_CreateTexture(%dx%d) failed: %s", tex_w, tex_h, SDL_GetError());
         ai6_runtime_destroy(rt);
         SDL_DestroyRenderer(ren);
         SDL_DestroyWindow(win);
@@ -351,19 +384,18 @@ int main(int argc, char **argv) {
 
     Uint32 last_ticks = SDL_GetTicks();
     int two_finger_down = 0;
+    int finger1_active = 0;
+    SDL_FingerID finger1_id = 0;
+    int finger1_down_x = 0, finger1_down_y = 0;
+    int finger1_dragged = 0;
 
     while (!atomic_load(&g_quit_requested)) {
         int out_w = rt->screen_w, out_h = rt->screen_h;
         if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) != 0 || out_w <= 0 || out_h <= 0) {
             SDL_GetWindowSize(win, &out_w, &out_h);
         }
-        int win_w = out_w, win_h = out_h;
-        SDL_GetWindowSize(win, &win_w, &win_h);
-        if (win_w <= 0 || win_h <= 0) { win_w = out_w; win_h = out_h; }
-
-        SDL_Rect vp, win_vp;
+        SDL_Rect vp;
         compute_viewport(out_w, out_h, rt->screen_w, rt->screen_h, &vp);
-        compute_viewport(win_w, win_h, rt->screen_w, rt->screen_h, &win_vp);
 
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
@@ -385,8 +417,13 @@ int main(int argc, char **argv) {
             case SDL_APP_DIDENTERFOREGROUND:
                 atomic_store(&g_app_paused, 0);
                 if (rt->audio) ai6_audio_pause_all(rt->audio, 0);
-                SDL_RenderSetViewport(ren, NULL);
-                SDL_RenderSetClipRect(ren, NULL);
+                render_lock();
+                if (!atomic_load(&g_app_paused)) {
+                    SDL_RenderSetViewport(ren, NULL);
+                    SDL_RenderSetClipRect(ren, NULL);
+                    SDL_RenderSetLogicalSize(ren, tex_w, tex_h);
+                }
+                render_unlock();
                 last_ticks = SDL_GetTicks();
                 break;
             case SDL_WINDOWEVENT:
@@ -394,31 +431,41 @@ int main(int argc, char **argv) {
                     ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
                     ev.window.event == SDL_WINDOWEVENT_RESTORED ||
                     ev.window.event == SDL_WINDOWEVENT_EXPOSED) {
-                    SDL_RenderSetViewport(ren, NULL);
-                    SDL_RenderSetClipRect(ren, NULL);
+                    render_lock();
+                    if (!atomic_load(&g_app_paused)) {
+                        SDL_RenderSetViewport(ren, NULL);
+                        SDL_RenderSetClipRect(ren, NULL);
+                        SDL_RenderSetLogicalSize(ren, tex_w, tex_h);
+                    }
+                    render_unlock();
                 }
                 break;
             case SDL_RENDER_DEVICE_RESET:
             case SDL_RENDER_TARGETS_RESET:
+                render_lock();
                 if (tex) { SDL_DestroyTexture(tex); tex = NULL; }
                 if (!atomic_load(&g_app_paused)) {
+                    tex_w = rt->screen_w;
+                    tex_h = rt->screen_h;
+                    SDL_RenderSetLogicalSize(ren, tex_w, tex_h);
                     tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
-                                            rt->screen_w, rt->screen_h);
+                                            tex_w, tex_h);
                     if (!tex) {
                         ALOGE("Failed to recreate texture after render reset: %s", SDL_GetError());
                     }
                 }
+                render_unlock();
                 break;
             case SDL_MOUSEMOTION: {
-                int lx, ly;
-                map_to_logical(ev.motion.x, ev.motion.y, &win_vp, rt->screen_w, rt->screen_h, &lx, &ly);
+                int lx = clamp_coord(ev.motion.x, rt->screen_w);
+                int ly = clamp_coord(ev.motion.y, rt->screen_h);
                 ai6_runtime_mouse_move(rt, lx, ly);
                 break;
             }
             case SDL_MOUSEBUTTONDOWN:
             case SDL_MOUSEBUTTONUP: {
-                int lx, ly;
-                map_to_logical(ev.button.x, ev.button.y, &win_vp, rt->screen_w, rt->screen_h, &lx, &ly);
+                int lx = clamp_coord(ev.button.x, rt->screen_w);
+                int ly = clamp_coord(ev.button.y, rt->screen_h);
                 ai6_runtime_mouse_button(rt, ev.button.button, ev.type == SDL_MOUSEBUTTONDOWN, lx, ly);
                 break;
             }
@@ -427,15 +474,19 @@ int main(int argc, char **argv) {
                 int py = (int)(ev.tfinger.y * (float)out_h);
                 int lx, ly;
                 map_to_logical(px, py, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
+                ai6_runtime_mouse_move(rt, lx, ly);
                 if (SDL_GetNumTouchFingers(ev.tfinger.touchId) >= 2) {
-                    if (!two_finger_down) {
-                        ai6_runtime_mouse_button(rt, 1, 0, lx, ly);
-                    }
                     two_finger_down = 1;
+                    finger1_active = 0;
                     ai6_runtime_mouse_button(rt, 3, 1, lx, ly);
                 } else {
+                    /* Defer left-click until SDL_FINGERUP so two-finger right-click never triggers a left-click */
                     two_finger_down = 0;
-                    ai6_runtime_mouse_button(rt, 1, 1, lx, ly);
+                    finger1_active = 1;
+                    finger1_id = ev.tfinger.fingerId;
+                    finger1_down_x = lx;
+                    finger1_down_y = ly;
+                    finger1_dragged = 0;
                 }
                 break;
             }
@@ -445,6 +496,13 @@ int main(int argc, char **argv) {
                 int lx, ly;
                 map_to_logical(px, py, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
                 ai6_runtime_mouse_move(rt, lx, ly);
+                if (finger1_active && ev.tfinger.fingerId == finger1_id) {
+                    int dx = lx - finger1_down_x;
+                    int dy = ly - finger1_down_y;
+                    if (dx * dx + dy * dy > 32 * 32) {
+                        finger1_dragged = 1;
+                    }
+                }
                 break;
             }
             case SDL_FINGERUP: {
@@ -457,8 +515,12 @@ int main(int argc, char **argv) {
                     if (SDL_GetNumTouchFingers(ev.tfinger.touchId) == 0) {
                         two_finger_down = 0;
                     }
-                } else {
-                    ai6_runtime_mouse_button(rt, 1, 0, lx, ly);
+                } else if (finger1_active && ev.tfinger.fingerId == finger1_id) {
+                    finger1_active = 0;
+                    if (!finger1_dragged) {
+                        ai6_runtime_mouse_button(rt, 1, 1, lx, ly);
+                        ai6_runtime_mouse_button(rt, 1, 0, lx, ly);
+                    }
                 }
                 break;
             }
@@ -474,18 +536,13 @@ int main(int argc, char **argv) {
             }
         }
 
-        drain_cmds(rt);
+        drain_cmds(rt, atomic_load(&g_app_paused));
 
         if (atomic_load(&g_quit_requested)) break;
 
         if (atomic_load(&g_app_paused)) {
             SDL_Delay(50);
             continue;
-        }
-
-        if (!tex) {
-            tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
-                                    rt->screen_w, rt->screen_h);
         }
 
         Uint32 now = SDL_GetTicks();
@@ -496,22 +553,28 @@ int main(int argc, char **argv) {
         if (ai6_runtime_tick(rt, dt) != 0) break;
 
         render_lock();
-        if (tex && !atomic_load(&g_app_paused) && rt->screen.bgra) {
-            if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) != 0 || out_w <= 0 || out_h <= 0) {
-                SDL_GetWindowSize(win, &out_w, &out_h);
-            }
-            compute_viewport(out_w, out_h, rt->screen_w, rt->screen_h, &vp);
-            if (SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4) != 0) {
-                SDL_DestroyTexture(tex);
+        if (!atomic_load(&g_app_paused) && rt->screen.bgra) {
+            if (!tex || rt->screen_w != tex_w || rt->screen_h != tex_h) {
+                if (tex) { SDL_DestroyTexture(tex); tex = NULL; }
+                tex_w = rt->screen_w;
+                tex_h = rt->screen_h;
+                SDL_RenderSetLogicalSize(ren, tex_w, tex_h);
                 tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
-                                        rt->screen_w, rt->screen_h);
-                if (tex) SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4);
+                                        tex_w, tex_h);
             }
-            if (tex) {
-                SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-                SDL_RenderClear(ren);
-                SDL_RenderCopy(ren, tex, NULL, &vp);
-                SDL_RenderPresent(ren);
+            if (tex && rt->screen.w == tex_w && rt->screen.h == tex_h) {
+                if (SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4) != 0) {
+                    SDL_DestroyTexture(tex);
+                    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+                                            tex_w, tex_h);
+                    if (tex) SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4);
+                }
+                if (tex) {
+                    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+                    SDL_RenderClear(ren);
+                    SDL_RenderCopy(ren, tex, NULL, NULL);
+                    SDL_RenderPresent(ren);
+                }
             }
         }
         render_unlock();
@@ -527,8 +590,10 @@ int main(int argc, char **argv) {
 
     SDL_DelEventWatch(app_event_watch, NULL);
     ai6_runtime_destroy(rt);
+    render_lock();
     if (tex) SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
+    render_unlock();
     SDL_DestroyWindow(win);
 #ifdef _WIN32
     SDL_DestroyMutex(g_cmd_mtx);

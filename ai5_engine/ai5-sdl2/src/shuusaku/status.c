@@ -93,7 +93,9 @@ static void status_window_draw(void)
 	blit_number(mem_get_var16(104), 3);
 	blit_number(mem_get_var16(103), 4);
 
-	unsigned abs_t = shuusaku_absolute_time(mem_get_sysvar16(60), mem_get_sysvar16(61));
+	int abs_t = shuusaku_absolute_time(mem_get_sysvar16(60), mem_get_sysvar16(61));
+	if (abs_t < 0)
+		return;
 	if (abs_t >= shuusaku_absolute_time(DAY_SAT, 1900)) {
 		// Saturday dinner
 		blit_meal(mem_get_var4_packed(170), 0);
@@ -190,8 +192,23 @@ bool shuusaku_status_window_event(SDL_Event *e)
 	return false;
 }
 
+static void status_window_destroy_handles(void)
+{
+	if (status.texture)
+		SDL_DestroyTexture(status.texture);
+	if (status.renderer)
+		SDL_DestroyRenderer(status.renderer);
+	if (status.window)
+		SDL_DestroyWindow(status.window);
+	if (status.parts)
+		SDL_FreeSurface(status.parts);
+	if (status.display)
+		SDL_FreeSurface(status.display);
+}
+
 void shuusaku_status_init(void)
 {
+	status_window_destroy_handles();
 	memset(&status, 0, sizeof(status));
 #ifdef __ANDROID__
 	/* Android SDL2 does not support multiple SDL_Windows; keep status subwindow disabled. */
@@ -232,12 +249,16 @@ void shuusaku_status_init(void)
 		cg_free(cg);
 		return;
 	}
+	if (SDL_MUSTLOCK(status.parts))
+		SDL_CALL(SDL_LockSurface, status.parts);
 	uint8_t *base = status.parts->pixels;
 	for (int row = 0; row < cg->metrics.h; row++) {
 		uint8_t *dst = base + row * status.parts->pitch;
 		uint8_t *src = cg->pixels + row * cg->metrics.w;
 		memcpy(dst, src, cg->metrics.w);
 	}
+	if (SDL_MUSTLOCK(status.parts))
+		SDL_UnlockSurface(status.parts);
 
 	uint8_t *c = cg->palette;
 	SDL_Color pal[256];
@@ -245,6 +266,7 @@ void shuusaku_status_init(void)
 		pal[i].r = c[2];
 		pal[i].g = c[1];
 		pal[i].b = c[0];
+		pal[i].a = 255;
 	}
 
 	SDL_CALL(SDL_SetPaletteColors, status.parts->format->palette, pal, 0, 256);

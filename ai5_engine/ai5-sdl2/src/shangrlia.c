@@ -99,11 +99,28 @@ static void shangrlia_savedata(struct param_list *params)
 	case 4: savedata_load_var4(sys_save_name(params)); break;
 	case 5: savedata_save_var4(sys_save_name(params)); break;
 	case 6: savedata_save_union_var4(sys_save_name(params)); break;
-	case 7: savedata_load_var4_slice(sys_save_name(params), vm_expr_param(params, 2),
-				vm_expr_param(params, 3)); break;
-	case 8: savedata_save_var4_slice(sys_save_name(params), vm_expr_param(params, 2),
-				vm_expr_param(params, 3)); break;
-	default: VM_ERROR("System.savedata.function[%u] not implemented", params->params[0].val);
+	case 7: {
+		unsigned from = vm_expr_param(params, 2);
+		unsigned to = vm_expr_param(params, 3);
+		if (from > to || to >= VAR4_SIZE) {
+			WARNING("Invalid var4 slice load: %u..%u", from, to);
+			break;
+		}
+		savedata_load_var4_slice(sys_save_name(params), from, to);
+		break;
+	}
+	case 8: {
+		unsigned from = vm_expr_param(params, 2);
+		unsigned to = vm_expr_param(params, 3);
+		if (from > to || to >= VAR4_SIZE) {
+			WARNING("Invalid var4 slice save: %u..%u", from, to);
+			break;
+		}
+		savedata_save_var4_slice(sys_save_name(params), from, to);
+		break;
+	}
+	default: WARNING("System.savedata.function[%u] not implemented",
+				 vm_expr_param(params, 0));
 	}
 }
 
@@ -211,11 +228,22 @@ static struct tile tilemap[MAP_TH][MAP_TW];
 
 static void load_map(uint8_t *map)
 {
-	memset(tilemap, 0, sizeof(tilemap));
-	if (le_get16(map, 1) != MAP_TW)
-		VM_ERROR("Unexpected map width: %u", le_get16(map, 1));
-	if (le_get16(map, 3) != MAP_TH)
-		VM_ERROR("Unexpected map height: %u", le_get16(map, 3));
+	for (int row = 0; row < MAP_TH; row++) {
+		for (int col = 0; col < MAP_TW; col++) {
+			tilemap[row][col].tile_no = 0;
+			tilemap[row][col].unit_no = NO_UNIT;
+		}
+	}
+	if (!map)
+		return;
+	if (le_get16(map, 1) != MAP_TW) {
+		WARNING("Unexpected map width: %u", le_get16(map, 1));
+		return;
+	}
+	if (le_get16(map, 3) != MAP_TH) {
+		WARNING("Unexpected map height: %u", le_get16(map, 3));
+		return;
+	}
 
 	uint8_t *p = map + 5;
 	for (int row = 0; row < MAP_TH; row++) {
@@ -228,6 +256,8 @@ static void load_map(uint8_t *map)
 
 static void load_unit(uint8_t *unit)
 {
+	if (!unit)
+		return;
 	for (int i = 0; i < 64; i++, unit += 8) {
 		units[i].present = unit[0] & 0xf;
 		units[i].index = unit[1];
@@ -254,6 +284,10 @@ static void place_units(void)
 			continue;
 		}
 		struct unit *unit = &units[i];
+		if (unit->tx >= MAP_TW || unit->ty >= MAP_TH) {
+			WARNING("Unit %d out of map bounds: (%u, %u)", i, unit->tx, unit->ty);
+			continue;
+		}
 		struct tile *tile = &tilemap[unit->ty][unit->tx];
 		tile->unit_no = i;
 	}
@@ -261,6 +295,10 @@ static void place_units(void)
 
 static void update_map(void)
 {
+	if (!mapdata.map_ptr || !mapdata.unit_ptr) {
+		WARNING("Map data not initialized");
+		return;
+	}
 	load_map(mapdata.map_ptr);
 	load_unit(mapdata.unit_ptr);
 	load_unitpara(mapdata.unitpara_ptr);
@@ -270,34 +308,55 @@ static void update_map(void)
 
 static void util_map_init(struct param_list *params)
 {
-	uint8_t *map = memory_raw + vm_expr_param(params, 2);
-	uint8_t *unit = memory_raw + vm_expr_param(params, 3);
-	uint8_t *unitpara = memory_raw + vm_expr_param(params, 4);
-	uint8_t *chikei = memory_raw + vm_expr_param(params, 5);
+	uint32_t map_off = vm_expr_param(params, 2);
+	uint32_t unit_off = vm_expr_param(params, 3);
+	uint32_t unitpara_off = vm_expr_param(params, 4);
+	uint32_t chikei_off = vm_expr_param(params, 5);
 	//unsigned uk1 = vm_expr_param(params, 6);
-	uint8_t *uk2 = memory_raw + vm_expr_param(params, 7);
-	uint8_t *uk3 = memory_raw + vm_expr_param(params, 8);
-	if (!mem_ptr_valid(map, 5 + MAP_TW * MAP_TH * 4))
-		VM_ERROR("Invalid map pointer: 0x%x", params->params[2].val);
-	if (!mem_ptr_valid(unit, 1))
-		VM_ERROR("Invalid unit pointer: 0x%x", params->params[3].val);
-	if (!mem_ptr_valid(unitpara, 1))
-		VM_ERROR("Invalid unitpara pointer: 0x%x", params->params[4].val);
-	if (!mem_ptr_valid(chikei, 1))
-		VM_ERROR("Invalid chikei pointer: 0x%x", params->params[5].val);
-	if (!mem_ptr_valid(uk2, 1))
-		VM_ERROR("Invalid uk2 pointer: 0x%x", params->params[7].val);
-	if (!mem_ptr_valid(uk3, 1))
-		VM_ERROR("Invalid uk3 pointer: 0x%x", params->params[8].val);
-	mapdata.map_ptr = map;
-	mapdata.unit_ptr = unit;
-	mapdata.unitpara_ptr = unitpara;
-	mapdata.chikei_ptr = chikei;
+	uint32_t uk2_off = vm_expr_param(params, 7);
+	uint32_t uk3_off = vm_expr_param(params, 8);
+
+	if (map_off > sizeof(struct memory)
+			|| !mem_ptr_valid(memory_raw + map_off, 5 + MAP_TW * MAP_TH * 4)) {
+		WARNING("Invalid map pointer: 0x%x", map_off);
+		return;
+	}
+	if (unit_off > sizeof(struct memory)
+			|| !mem_ptr_valid(memory_raw + unit_off, 64 * 8)) {
+		WARNING("Invalid unit pointer: 0x%x", unit_off);
+		return;
+	}
+	if (unitpara_off > sizeof(struct memory)
+			|| !mem_ptr_valid(memory_raw + unitpara_off, 1)) {
+		WARNING("Invalid unitpara pointer: 0x%x", unitpara_off);
+		return;
+	}
+	if (chikei_off > sizeof(struct memory)
+			|| !mem_ptr_valid(memory_raw + chikei_off, 1)) {
+		WARNING("Invalid chikei pointer: 0x%x", chikei_off);
+		return;
+	}
+	if (uk2_off > sizeof(struct memory)
+			|| !mem_ptr_valid(memory_raw + uk2_off, 1)) {
+		WARNING("Invalid uk2 pointer: 0x%x", uk2_off);
+		return;
+	}
+	if (uk3_off > sizeof(struct memory)
+			|| !mem_ptr_valid(memory_raw + uk3_off, 1)) {
+		WARNING("Invalid uk3 pointer: 0x%x", uk3_off);
+		return;
+	}
+	mapdata.map_ptr = memory_raw + map_off;
+	mapdata.unit_ptr = memory_raw + unit_off;
+	mapdata.unitpara_ptr = memory_raw + unitpara_off;
+	mapdata.chikei_ptr = memory_raw + chikei_off;
 	update_map();
 }
 
 static void draw_tile(int col, int row)
 {
+	if (col < 0 || col >= MAP_TW || row < 0 || row >= MAP_TH)
+		return;
 	uint8_t tile_no = tilemap[row][col].tile_no;
 	unsigned tile_ord = (tile_no & 0xf) * 4 + (tile_no >> 4);
 	int src_x = (tile_ord % 20) * TILE_SIZE;
@@ -307,7 +366,7 @@ static void draw_tile(int col, int row)
 	gfx_copy(src_x, src_y, TILE_SIZE, TILE_SIZE, 1, dst_x, dst_y, 0);
 
 	int unit_no = tilemap[row][col].unit_no;
-	if (unit_no == NO_UNIT)
+	if (unit_no == NO_UNIT || unit_no >= 64)
 		return;
 
 	if (unit_no < 32) {
@@ -376,12 +435,15 @@ static void handle_map_input(void)
 		}
 		vm_peek();
 		gfx_update();
+		vm_delay(16);
 	} while (mouse_btn == 0);
 
 	if (mouse_btn == 1) {
+		input_wait_until_up(INPUT_ACTIVATE);
 		mem_set_var16(18, (mouse_tx << 8) | mouse_ty);
 		mem_set_var16(19, mouse_tx);
 	} else {
+		input_wait_until_up(INPUT_CANCEL);
 		mem_set_var16(18, 0xffff);
 	}
 }
@@ -404,13 +466,18 @@ static void util_map(struct param_list *params)
 		handle_map_input();
 		break;
 	case 7:
+		if (!mapdata.map_ptr || !mapdata.unit_ptr) {
+			WARNING("Map data not initialized");
+			break;
+		}
 		load_map(mapdata.map_ptr);
 		load_unit(mapdata.unit_ptr);
 		place_units();
 		draw_map();
 		break;
 	case 1:
-		VM_ERROR("Util.Map.function[%d] not implemented", params->params[1].val);
+	default:
+		WARNING("Util.Map.function[%u] not implemented", vm_expr_param(params, 1));
 		break;
 	}
 }
@@ -433,7 +500,10 @@ static void shangrlia_draw_text(const char *text)
 			y += line_space;
 		}
 
-		text = sjis_char2unicode(text, &ch);
+		const char *next = sjis_char2unicode(text, &ch);
+		if (next == text)
+			break;
+		text = next;
 		gfx_text_draw_glyph(x, y, surface, ch);
 		x += this_char_space;
 	}
@@ -443,6 +513,17 @@ static void shangrlia_draw_text(const char *text)
 
 static void shangrlia_init(void)
 {
+	memset(&mapdata, 0, sizeof(mapdata));
+	memset(units, 0, sizeof(units));
+	for (int row = 0; row < MAP_TH; row++) {
+		for (int col = 0; col < MAP_TW; col++) {
+			tilemap[row][col].tile_no = 0;
+			tilemap[row][col].unit_no = NO_UNIT;
+		}
+	}
+	mouse_tx = 0;
+	mouse_ty = 0;
+	mouse_btn = 0;
 	asset_effect_is_bgm = false;
 }
 
@@ -474,7 +555,7 @@ struct game game_shangrlia = {
 		[3] = classics_anim,
 		[4] = shangrlia_savedata,
 		[5] = classics_audio,
-		[6] = NULL, // unused
+		[6] = util_warn_unimplemented, // unused
 		[7] = sys_file,
 		[8] = sys_load_image,
 		[9] = classics_palette,
@@ -486,7 +567,7 @@ struct game game_shangrlia = {
 		[15] = sys_menu_get_no,
 		[17] = util_noop,
 		[18] = sys_check_input,
-		[19] = NULL, // unused
+		[19] = util_warn_unimplemented, // unused
 		[20] = util_noop,
 		[21] = sys_strlen,
 		[22] = util_noop,
@@ -495,7 +576,7 @@ struct game game_shangrlia = {
 	.util = {
 		[0] = util_map,
 		[1] = classics_get_text_colors,
-		[100] = NULL,
+		[100] = util_warn_unimplemented,
 	},
 	.flags = {
 		[FLAG_ANIM_ENABLE]  = 0x0004,

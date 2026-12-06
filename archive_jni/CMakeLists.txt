@@ -10,7 +10,7 @@ target_include_directories(archive_jni PRIVATE
   "${CMAKE_FIND_ROOT_PATH}/include"
   "${CMAKE_INSTALL_PREFIX}/include"
 )
-target_compile_definitions(archive_jni PRIVATE LIBARCHIVE_STATIC)
+target_compile_definitions(archive_jni PRIVATE LIBARCHIVE_STATIC _FILE_OFFSET_BITS=64)
 target_link_libraries(archive_jni PRIVATE
   "${LIBARCHIVE_LIB}"
   "${LIBLZMA_LIB}"

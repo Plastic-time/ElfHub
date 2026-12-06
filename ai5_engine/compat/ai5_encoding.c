@@ -132,6 +132,7 @@ void ai5_encoding_probe_buffer(const uint8_t *data, size_t len)
 
 	int sjis_score = 0;
 	int gbk_score = 0;
+	int gbk_unambig = 0;
 	int utf8_score = 0;
 
 	/* Scan high-byte text runs (at least 4 consecutive high bytes) to avoid
@@ -177,6 +178,26 @@ void ai5_encoding_probe_buffer(const uint8_t *data, size_t len)
 		if (u_valid && u_cjk >= 2)
 			utf8_score += u_cjk * 3;
 
+		/* Check if all high bytes in this run fall in Shift-JIS half-width katakana (0xA1..0xDF).
+		 * Pairing 0xA1..0xDF bytes looks like GB2312 Level-1 Hanzi, so do not award GBK points
+		 * for runs containing only half-width katakana bytes.
+		 */
+		bool pure_hankaku_kana = true;
+		int hankaku_kana_cnt = 0;
+		for (size_t p = start; p < i; p++) {
+			uint8_t b = data[p];
+			if (b >= 0x80) {
+				if (b >= 0xA1 && b <= 0xDF)
+					hankaku_kana_cnt++;
+				else
+					pure_hankaku_kana = false;
+			}
+		}
+		if (pure_hankaku_kana && hankaku_kana_cnt >= 4) {
+			sjis_score += 2;
+			continue;
+		}
+
 		/* Score Shift-JIS vs GBK pairs over the run */
 		for (size_t p = start; p + 1 < i; ) {
 			uint8_t b0 = data[p];
@@ -201,10 +222,15 @@ void ai5_encoding_probe_buffer(const uint8_t *data, size_t len)
 				p += 2;
 				continue;
 			}
-			/* Strong GBK (GB2312 Level-1 Hanzi 0xB0..0xD7 + 0xA1..0xFE, and A1/A3 punct) */
+			/* Strong GBK (GB2312 Level-1 Hanzi 0xB0..0xD7 + 0xA1..0xFE, and A1/A3 punct).
+			 * Pairs with b0 in 0xA1..0xDF and b1 in 0xE0..0xFE cannot be Shift-JIS half-width
+			 * katakana or Shift-JIS 2-byte characters, so count them as unambiguous GBK evidence.
+			 */
 			if (b0 >= 0xB0 && b0 <= 0xD7 && b1 >= 0xA1 && b1 <= 0xFE) {
 				if (k_cp936_double[b0 - 0x81][b1 - 0x40] != 0) {
 					gbk_score += 3;
+					if (b1 >= 0xE0)
+						gbk_unambig++;
 					p += 2;
 					continue;
 				}
@@ -212,6 +238,8 @@ void ai5_encoding_probe_buffer(const uint8_t *data, size_t len)
 			if ((b0 == 0xA1 || b0 == 0xA3) && b1 >= 0xA1 && b1 <= 0xFE) {
 				if (k_cp936_double[b0 - 0x81][b1 - 0x40] != 0) {
 					gbk_score += 2;
+					if (b1 >= 0xE0)
+						gbk_unambig++;
 					p += 2;
 					continue;
 				}
@@ -220,7 +248,7 @@ void ai5_encoding_probe_buffer(const uint8_t *data, size_t len)
 		}
 	}
 
-	if (gbk_score >= 12 && gbk_score > sjis_score * 2) {
+	if (gbk_unambig >= 3 && gbk_score >= 12 && gbk_score > sjis_score * 2) {
 		atomic_store(&g_auto_enc, AI5_ENC_CP936);
 		atomic_store(&g_auto_locked, true);
 	} else if (utf8_score >= 12 && utf8_score > sjis_score * 2 && utf8_score > gbk_score * 2) {
@@ -410,6 +438,8 @@ int sjis_index(const char *_src, int index)
 
 static string to_utf8_internal(const char *_src, size_t len, enum ai5_encoding enc)
 {
+	if (!_src || len == 0)
+		return string_new_len("", 0);
 	const uint8_t *src = (const uint8_t *)_src;
 	const uint8_t *end = src + len;
 	string dst = string_new_len(NULL, len * 4 + 1);
@@ -449,16 +479,22 @@ static string to_utf8_internal(const char *_src, size_t len, enum ai5_encoding e
 
 char *ai5_cstring_to_utf8_enc(const char *src, size_t len, enum ai5_encoding enc)
 {
+	if (!src)
+		return string_new_len("", 0);
 	return to_utf8_internal(src, len ? len : strlen(src), enc);
 }
 
 string sjis_cstring_to_utf8(const char *src, size_t len)
 {
+	if (!src)
+		return string_new_len("", 0);
 	return to_utf8_internal(src, len ? len : strlen(src), ai5_encoding_effective());
 }
 
 string sjis_to_utf8(string src)
 {
+	if (!src)
+		return string_new_len("", 0);
 	return to_utf8_internal(src, string_length(src), ai5_encoding_effective());
 }
 
@@ -483,9 +519,13 @@ unsigned unicode_to_sjis(unsigned u)
 	return 0;
 }
 
-unsigned utf8_char_to_sjis(char *dst, const char *_src, const char **out)
+static unsigned utf8_char_to_sjis_bounded(char *dst, const char *_src, size_t max_len, const char **out)
 {
 	const uint8_t *src = (const uint8_t *)_src;
+	if (!src || max_len == 0) {
+		*out = _src;
+		return 0;
+	}
 
 	if (*src <= 0x7F) {
 		*out = (const char *)(src + 1);
@@ -494,15 +534,16 @@ unsigned utf8_char_to_sjis(char *dst, const char *_src, const char **out)
 	}
 
 	int u;
-	if (*src >= 0xC0 && *src <= 0xDF && src[1] && (src[1] & 0xC0) == 0x80) {
+	if (*src >= 0xC0 && *src <= 0xDF && max_len >= 2 && src[1] && (src[1] & 0xC0) == 0x80) {
 		u = ((src[0] & 0x1F) << 6) | (src[1] & 0x3F);
 		*out = (const char *)(src + 2);
-	} else if (*src >= 0xE0 && *src <= 0xEF && src[1] && src[2]
+	} else if (*src >= 0xE0 && *src <= 0xEF && max_len >= 3 && src[1] && src[2]
 			&& (src[1] & 0xC0) == 0x80 && (src[2] & 0xC0) == 0x80) {
 		u = ((src[0] & 0x0F) << 12) | ((src[1] & 0x3F) << 6) | (src[2] & 0x3F);
 		*out = (const char *)(src + 3);
 	} else {
-		do src++; while (*src && (*src & 0xC0) == 0x80);
+		const uint8_t *end = src + max_len;
+		do src++; while (src < end && *src && (*src & 0xC0) == 0x80);
 		*out = (const char *)src;
 		*dst = '?';
 		return 1;
@@ -523,6 +564,11 @@ unsigned utf8_char_to_sjis(char *dst, const char *_src, const char **out)
 	return 1;
 }
 
+unsigned utf8_char_to_sjis(char *dst, const char *_src, const char **out)
+{
+	return utf8_char_to_sjis_bounded(dst, _src, SIZE_MAX, out);
+}
+
 unsigned utf8_sjis_char_length(const char *src, const char **out)
 {
 	char tmp[2];
@@ -531,6 +577,8 @@ unsigned utf8_sjis_char_length(const char *src, const char **out)
 
 size_t utf8_sjis_length(const char *src)
 {
+	if (!src)
+		return 0;
 	size_t len = 0;
 	while (*src) {
 		len += utf8_sjis_char_length(src, &src);
@@ -540,11 +588,13 @@ size_t utf8_sjis_length(const char *src)
 
 static string utf8_to_sjis_internal(const char *src, size_t len)
 {
-	const char *_src = src;
+	if (!src || len == 0)
+		return string_new_len("", 0);
+	const char *end = src + len;
 	string dst = string_new_len(NULL, len + 1);
 	char *dstp = dst;
-	while (*src && (size_t)(src - _src) < len) {
-		dstp += utf8_char_to_sjis(dstp, src, &src);
+	while (src < end && *src) {
+		dstp += utf8_char_to_sjis_bounded(dstp, src, (size_t)(end - src), &src);
 	}
 	*dstp = '\0';
 	_string_set_length(dst, (size_t)(dstp - dst));
@@ -553,11 +603,15 @@ static string utf8_to_sjis_internal(const char *src, size_t len)
 
 string utf8_cstring_to_sjis(const char *src, size_t len)
 {
+	if (!src)
+		return string_new_len("", 0);
 	return utf8_to_sjis_internal(src, len ? len : strlen(src));
 }
 
 string utf8_to_sjis(string src)
 {
+	if (!src)
+		return string_new_len("", 0);
 	return utf8_to_sjis_internal(src, string_length(src));
 }
 

@@ -28,6 +28,7 @@
 #include <SDL.h>
 
 #include "ai5.h"
+#include "ai5/arc.h"
 #include "ai5/game.h"
 #include "ai5/mes.h"
 #include "ai5/anim.h"
@@ -39,6 +40,7 @@
 #include "ai5_encoding.h"
 #include "asset.h"
 #include "audio.h"
+#include "backlog.h"
 #include "cursor.h"
 #include "debug.h"
 #include "game.h"
@@ -47,6 +49,13 @@
 #include "input.h"
 #include "memory.h"
 #include "vm.h"
+
+extern void anim_reset(void);
+extern void menu_reset(void);
+extern void map_reset(void);
+extern void dungeon_reset(void);
+extern void classics_reset(void);
+extern void input_reset(void);
 
 #include "version.h"
 
@@ -132,6 +141,8 @@ static int cfg_handler(void *user, const char *section, const char *name, const 
 	if (MATCH("CONFIG", "TITLE")) {
 		free(config_title_raw);
 		config_title_raw = strdup(value);
+		if (config->title)
+			string_free(config->title);
 		config->title = sjis_cstring_to_utf8(value, strlen(value));
 	} else if (MATCH("CONFIG", "STARTMES")) {
 		string cleaned = ini_clean_string(value);
@@ -200,6 +211,8 @@ static int cfg_handler(void *user, const char *section, const char *name, const 
 	} else if (MATCH("FILE", "ARCSPECIALNAME")) {
 		ini_set_arc_name(&config->file.priv, value, false);
 	} else if (MATCH("FILE", "CDDRV")) {
+		if (config->file.cddrv)
+			string_free(config->file.cddrv);
 		config->file.cddrv = string_new(value);
 	} else if (MATCH("FILE", "MES")) {
 		ini_set_arc_name(&config->file.mes, value, true);
@@ -277,6 +290,7 @@ static int cfg_handler(void *user, const char *section, const char *name, const 
 		config->itemwin.y = atoi(value);
 	// [AI5SDL2]
 	} else if (MATCH("AI5SDL2", "FONT")) {
+		free(config->font_path);
 		config->font_path = strdup(value);
 	} else if (MATCH("AI5SDL2", "FONTFACE")) {
 		config->font_face = atoi(value);
@@ -468,6 +482,33 @@ static bool str_contains_icase(const char *haystack, const char *needle)
 	return false;
 }
 
+static bool str_contains_word_icase(const char *haystack, const char *needle)
+{
+	if (!haystack || !needle || !*needle)
+		return false;
+	size_t nlen = strlen(needle);
+	for (const char *p = haystack; *p; p++) {
+		if (!strncasecmp(p, needle, nlen)) {
+			bool left_ok = (p == haystack) || !isalnum((unsigned char)p[-1]);
+			bool right_ok = !isalnum((unsigned char)p[nlen]);
+			if (left_ok && right_ok)
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool stem_equals_icase(const char *path, const char *target)
+{
+	if (!path || !*path || !target || !*target)
+		return false;
+	const char *base = path_basename(path);
+	const char *dot = strrchr(base, '.');
+	size_t slen = dot ? (size_t)(dot - base) : strlen(base);
+	size_t tlen = strlen(target);
+	return slen == tlen && !strncasecmp(base, target, tlen);
+}
+
 static const char *game_description_for_id(enum ai5_game_id id)
 {
 	for (unsigned i = 0; i < ARRAY_SIZE(ai5_games); i++) {
@@ -484,6 +525,156 @@ static bool has_aiwin_structure(void)
 		|| dir_has_icase("shuusaku.exe")
 		|| dir_has_ext("awd") || dir_has_ext("awf")
 		|| (dir_has_icase("mes.dat") && dir_has_icase("pic.dat"));
+}
+
+struct game_media_probe {
+	bool has_s4_gp4;
+	bool has_gp8;
+	bool has_g16;
+	bool has_24bit;
+	bool has_aiwin;
+};
+
+static bool media_probed = false;
+static struct game_media_probe media_probe = {0};
+static struct game generic_game_copy;
+
+static struct game *use_generic_profile(const struct game *base)
+{
+	generic_game_copy = *base;
+	generic_game_copy.is_generic = true;
+	return &generic_game_copy;
+}
+
+static void probe_classify_name(const char *name, struct game_media_probe *out)
+{
+	if (!name)
+		return;
+	const char *ext = file_extension(name);
+	if (!ext || !*ext)
+		return;
+	if (!strcasecmp(ext, "s4") || !strcasecmp(ext, "gp4")) {
+		out->has_s4_gp4 = true;
+	} else if (!strcasecmp(ext, "gp8")) {
+		out->has_gp8 = true;
+	} else if (!strcasecmp(ext, "g16")) {
+		out->has_g16 = true;
+	} else if (!strcasecmp(ext, "g24") || !strcasecmp(ext, "g32")
+			|| !strcasecmp(ext, "akb") || !strcasecmp(ext, "gcc")
+			|| !strcasecmp(ext, "gpr")) {
+		out->has_24bit = true;
+	} else if (!strcasecmp(ext, "awd") || !strcasecmp(ext, "awf")) {
+		out->has_aiwin = true;
+	}
+}
+
+static void probe_archive_entries(const char *arc_name, struct game_media_probe *out)
+{
+	if (!arc_name || !*arc_name)
+		return;
+	char *path = path_get_icase(arc_name);
+	if (!path)
+		return;
+	struct archive *arc = archive_open(path, ARCHIVE_RAW);
+	free(path);
+	if (!arc)
+		return;
+	if (arc->meta.type == ARCHIVE_TYPE_DAT
+			|| arc->meta.type == ARCHIVE_TYPE_AWD
+			|| arc->meta.type == ARCHIVE_TYPE_AWF) {
+		out->has_aiwin = true;
+	}
+	unsigned scanned = 0;
+	struct archive_data *ent;
+	archive_foreach(ent, arc) {
+		probe_classify_name(ent->name, out);
+		if (++scanned >= 256 && (out->has_24bit || out->has_g16 || out->has_gp8 || out->has_s4_gp4))
+			break;
+	}
+	archive_close(arc);
+}
+
+static const struct game_media_probe *probe_game_media(void)
+{
+	if (media_probed)
+		return &media_probe;
+	memset(&media_probe, 0, sizeof(media_probe));
+	media_probe.has_aiwin = has_aiwin_structure();
+
+	// 1. Scan loose files in game directory
+	DIR *d = opendir(".");
+	if (d) {
+		struct dirent *ent;
+		while ((ent = readdir(d)) != NULL) {
+			if (ent->d_name[0] == '.')
+				continue;
+			probe_classify_name(ent->d_name, &media_probe);
+		}
+		closedir(d);
+	}
+
+	// 2. Inspect entries inside configured and common CG/DATA/MES archives
+	const char *candidates[] = {
+		config.file.bg.name,
+		config.file.data.name,
+		config.file.mes.name,
+		"BG.ARC",
+		"PIC.DAT",
+		"GRP.ARC",
+		"CG.ARC",
+		"BG.DAT",
+		"DATA.ARC",
+		"MES.ARC",
+		"MES.DAT",
+	};
+	for (unsigned i = 0; i < ARRAY_SIZE(candidates); i++) {
+		if (!candidates[i] || !candidates[i][0])
+			continue;
+		bool dup = false;
+		for (unsigned j = 0; j < i; j++) {
+			if (candidates[j] && !strcasecmp(candidates[i], candidates[j])) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+			probe_archive_entries(candidates[i], &media_probe);
+	}
+
+	media_probed = true;
+	return &media_probe;
+}
+
+static void select_generic_profile_from_media(const char *name, bool prefer_allstars, bool allow_aiwin)
+{
+	const struct game_media_probe *m = probe_game_media();
+	if (allow_aiwin && m->has_aiwin) {
+		NOTICE("Booting \"%s\" with AIWIN (shuusaku) fallback profile", name);
+		ai5_set_game("shuusaku");
+		game = use_generic_profile(&game_shuusaku);
+	} else if (m->has_24bit) {
+		NOTICE("Booting \"%s\" with generic 24-bit AI5WIN profile", name);
+		ai5_target_game = GAME_YUKINOJOU;
+		mes_set_game(GAME_YUKINOJOU);
+		anim_set_game(GAME_AI_SHIMAI);
+		game = use_generic_profile(&game_generic_24bit);
+	} else if (m->has_s4_gp4) {
+		NOTICE("Booting \"%s\" with classics (yuno) fallback profile", name);
+		ai5_set_game("yuno");
+		game = use_generic_profile(&game_yuno);
+	} else if (m->has_gp8) {
+		NOTICE("Booting \"%s\" with 8-bit AI5WIN (doukyuusei2) fallback profile", name);
+		ai5_set_game("doukyuusei2");
+		game = use_generic_profile(&game_doukyuusei2);
+	} else if (prefer_allstars) {
+		NOTICE("Booting \"%s\" with 16-bit AI5WIN (beyond/allstars) fallback profile", name);
+		ai5_set_game("allstars");
+		game = use_generic_profile(&game_beyond);
+	} else {
+		NOTICE("Booting \"%s\" with 16-bit AI5WIN (isaku) fallback profile", name);
+		ai5_set_game("isaku");
+		game = use_generic_profile(&game_isaku);
+	}
 }
 
 static bool set_game(const char *name)
@@ -563,7 +754,7 @@ static bool set_game(const char *name)
 		ai5_target_game = GAME_YUKINOJOU;
 		mes_set_game(GAME_YUKINOJOU);
 		anim_set_game(GAME_AI_SHIMAI);
-		game = &game_generic_24bit;
+		game = use_generic_profile(&game_generic_24bit);
 		return true;
 	}
 	if (!strcasecmp(name, "generic-24bit") || !strcasecmp(name, "generic_24bit")) {
@@ -571,7 +762,7 @@ static bool set_game(const char *name)
 		ai5_target_game = GAME_YUKINOJOU;
 		mes_set_game(GAME_YUKINOJOU);
 		anim_set_game(GAME_AI_SHIMAI);
-		game = &game_generic_24bit;
+		game = use_generic_profile(&game_generic_24bit);
 		return true;
 	}
 	if (!strcasecmp(name, "doukyuusei2") || !strcasecmp(name, "doukyusei2")) {
@@ -590,13 +781,13 @@ static bool set_game(const char *name)
 			|| !strcasecmp(name, "kawarazaki-ke")) {
 		NOTICE("Booting \"%s\" with AIWIN (shuusaku) profile", name);
 		ai5_set_game("kawarazakike");
-		game = &game_shuusaku;
+		game = use_generic_profile(&game_shuusaku);
 		return true;
 	}
 	if (!strcasecmp(name, "kisaku")) {
 		NOTICE("Booting \"%s\" with AIWIN (shuusaku) profile", name);
 		ai5_set_game("kisaku");
-		game = &game_shuusaku;
+		game = use_generic_profile(&game_shuusaku);
 		return true;
 	}
 	if (!strcasecmp(name, "kisaku-anim") || !strcasecmp(name, "kisaku_anim")) {
@@ -604,22 +795,52 @@ static bool set_game(const char *name)
 		ai5_target_game = GAME_KISAKU_ANIM;
 		mes_set_game(GAME_KISAKU_ANIM);
 		anim_set_game(GAME_AI_SHIMAI);
-		game = &game_generic_24bit;
+		game = use_generic_profile(&game_generic_24bit);
 		return true;
 	}
 	if (!strcasecmp(name, "nonomura")) {
-		NOTICE("Booting \"%s\" with generic 24-bit AI5WIN profile (nonomura opcodes)", name);
+		const struct game_media_probe *m = probe_game_media();
+		const struct game *base;
+		enum ai5_game_id anim_gid;
+		if (m->has_s4_gp4) {
+			base = &game_yuno;
+			anim_gid = GAME_YUNO;
+		} else if (m->has_gp8) {
+			base = &game_doukyuusei2;
+			anim_gid = GAME_DOUKYUUSEI2;
+		} else if (m->has_24bit) {
+			base = &game_generic_24bit;
+			anim_gid = GAME_AI_SHIMAI;
+		} else if (m->has_g16) {
+			base = &game_isaku;
+			anim_gid = GAME_ISAKU;
+		} else {
+			base = &game_doukyuusei2;
+			anim_gid = GAME_DOUKYUUSEI2;
+		}
+		NOTICE("Booting \"%s\" with Nonomura opcodes (base %dbpp)", name, base->bpp);
 		ai5_set_game("nonomura");
-		anim_set_game(GAME_AI_SHIMAI);
-		game = &game_generic_24bit;
+		anim_set_game(anim_gid);
+		game = use_generic_profile(base);
+		game->id = GAME_NONOMURA;
+		vm_install_nonomura_ops(game);
 		return true;
 	}
 	if (!strcasecmp(name, "koihime")) {
-		NOTICE("Booting \"%s\" with 16-bit AI5WIN (isaku) fallback profile", name);
-		ai5_target_game = GAME_KOIHIME;
-		mes_set_game(GAME_ISAKU);
-		anim_set_game(GAME_ISAKU);
-		game = &game_isaku;
+		const struct game_media_probe *m = probe_game_media();
+		if (m->has_24bit) {
+			NOTICE("Booting \"%s\" with generic 24-bit AI5WIN profile", name);
+			ai5_target_game = GAME_KOIHIME;
+			mes_set_game(GAME_YUKINOJOU);
+			anim_set_game(GAME_AI_SHIMAI);
+			game = use_generic_profile(&game_generic_24bit);
+		} else {
+			NOTICE("Booting \"%s\" with 16-bit AI5WIN (isaku) fallback profile", name);
+			ai5_target_game = GAME_KOIHIME;
+			mes_set_game(GAME_ISAKU);
+			anim_set_game(GAME_ISAKU);
+			game = use_generic_profile(&game_isaku);
+		}
 		return true;
 	}
 	if (!strcasecmp(name, "yukinojou") || !strcasecmp(name, "yukinojou2")) {
@@ -627,7 +848,7 @@ static bool set_game(const char *name)
 		ai5_target_game = GAME_YUKINOJOU;
 		mes_set_game(GAME_YUKINOJOU);
 		anim_set_game(GAME_AI_SHIMAI);
-		game = &game_generic_24bit;
+		game = use_generic_profile(&game_generic_24bit);
 		return true;
 	}
 	if (!strcasecmp(name, "refrain_blue") || !strcasecmp(name, "refrainblue")
@@ -677,115 +898,44 @@ static bool set_game(const char *name)
 		ai5_target_game = GAME_YUKINOJOU;
 		mes_set_game(GAME_YUKINOJOU);
 		anim_set_game(GAME_AI_SHIMAI);
-		game = &game_generic_24bit;
+		game = use_generic_profile(&game_generic_24bit);
 		return true;
 	}
 	if (!strcasecmp(name, "dragon_knight4") || !strcasecmp(name, "dragonknight4")
 			|| !strcasecmp(name, "dragon-knight4") || !strcasecmp(name, "dk4")) {
-		if (dir_has_ext("s4") || dir_has_ext("gp4")) {
-			NOTICE("Booting \"%s\" with classics (yuno) fallback profile", name);
-			ai5_set_game("yuno");
-			game = &game_yuno;
-		} else if (dir_has_ext("gp8")) {
-			NOTICE("Booting \"%s\" with 8-bit AI5WIN (doukyuusei2) fallback profile", name);
-			ai5_set_game("doukyuusei2");
-			game = &game_doukyuusei2;
-		} else if (dir_has_ext("g24") || dir_has_ext("akb") || dir_has_ext("gcc")) {
-			NOTICE("Booting \"%s\" with generic 24-bit AI5WIN profile", name);
-			ai5_target_game = GAME_YUKINOJOU;
-			mes_set_game(GAME_YUKINOJOU);
-			anim_set_game(GAME_AI_SHIMAI);
-			game = &game_generic_24bit;
-		} else {
-			NOTICE("Booting \"%s\" with 16-bit AI5WIN (isaku) fallback profile", name);
-			ai5_set_game("isaku");
-			game = &game_isaku;
-		}
+		select_generic_profile_from_media(name, false, false);
 		return true;
 	}
 	if (!strcasecmp(name, "hyakki")) {
-		if (dir_has_ext("g24") || dir_has_ext("akb") || dir_has_ext("gcc")) {
-			NOTICE("Booting \"%s\" with generic 24-bit AI5WIN profile", name);
-			ai5_target_game = GAME_YUKINOJOU;
-			mes_set_game(GAME_YUKINOJOU);
-			anim_set_game(GAME_AI_SHIMAI);
-			game = &game_generic_24bit;
-		} else if (dir_has_ext("gp8")) {
-			NOTICE("Booting \"%s\" with 8-bit AI5WIN (doukyuusei2) fallback profile", name);
-			ai5_set_game("doukyuusei2");
-			game = &game_doukyuusei2;
-		} else if (dir_has_ext("s4") || dir_has_ext("gp4")) {
-			NOTICE("Booting \"%s\" with classics (yuno) fallback profile", name);
-			ai5_set_game("yuno");
-			game = &game_yuno;
-		} else {
-			NOTICE("Booting \"%s\" with 16-bit AI5WIN (isaku) fallback profile", name);
-			ai5_set_game("isaku");
-			game = &game_isaku;
-		}
+		select_generic_profile_from_media(name, false, false);
 		return true;
 	}
 	if (!strcasecmp(name, "hagesaku")) {
-		if (has_aiwin_structure()) {
-			NOTICE("Booting \"%s\" with AIWIN (shuusaku) fallback profile", name);
-			ai5_set_game("shuusaku");
-			game = &game_shuusaku;
-		} else if (dir_has_ext("g24") || dir_has_ext("akb") || dir_has_ext("gcc")) {
-			NOTICE("Booting \"%s\" with generic 24-bit AI5WIN profile", name);
-			ai5_target_game = GAME_YUKINOJOU;
-			mes_set_game(GAME_YUKINOJOU);
-			anim_set_game(GAME_AI_SHIMAI);
-			game = &game_generic_24bit;
-		} else {
-			NOTICE("Booting \"%s\" with 16-bit AI5WIN (isaku) fallback profile", name);
-			ai5_set_game("isaku");
-			game = &game_isaku;
-		}
+		select_generic_profile_from_media(name, false, true);
 		return true;
 	}
 	if (!strcasecmp(name, "datsuijan2") || !strcasecmp(name, "allstars2")) {
-		if (dir_has_ext("g24") || dir_has_ext("akb") || dir_has_ext("gcc")) {
-			NOTICE("Booting \"%s\" with generic 24-bit AI5WIN profile", name);
-			ai5_target_game = GAME_YUKINOJOU;
-			mes_set_game(GAME_YUKINOJOU);
-			anim_set_game(GAME_AI_SHIMAI);
-			game = &game_generic_24bit;
-		} else {
-			NOTICE("Booting \"%s\" with 16-bit AI5WIN (beyond/allstars) fallback profile", name);
-			ai5_set_game("allstars");
-			game = &game_beyond;
-		}
+		select_generic_profile_from_media(name, true, false);
 		return true;
 	}
 	if (!strcasecmp(name, "words_worth") || !strcasecmp(name, "wordsworth")
 			|| !strcasecmp(name, "words-worth")) {
-		if (dir_has_ext("s4") || dir_has_ext("gp4")) {
-			NOTICE("Booting \"%s\" with classics (yuno) fallback profile", name);
-			ai5_set_game("yuno");
-			game = &game_yuno;
-		} else {
-			NOTICE("Booting \"%s\" with 16-bit AI5WIN (isaku) fallback profile", name);
-			ai5_set_game("isaku");
-			game = &game_isaku;
-		}
+		select_generic_profile_from_media(name, false, false);
 		return true;
 	}
 	if (!strcasecmp(name, "tousaku")) {
-		if (has_aiwin_structure()) {
-			NOTICE("Booting \"%s\" with AIWIN (shuusaku) fallback profile", name);
-			ai5_set_game("shuusaku");
-			game = &game_shuusaku;
-		} else {
-			NOTICE("Booting \"%s\" with 16-bit AI5WIN (isaku) fallback profile", name);
-			ai5_set_game("isaku");
-			game = &game_isaku;
-		}
+		select_generic_profile_from_media(name, false, true);
 		return true;
 	}
 	if (!strcasecmp(name, "elle")) {
-		NOTICE("Booting \"%s\" with classics (yuno) fallback profile", name);
-		ai5_set_game("yuno");
-		game = &game_yuno;
+		const struct game_media_probe *m = probe_game_media();
+		if (m->has_24bit || m->has_g16 || m->has_gp8) {
+			select_generic_profile_from_media(name, false, false);
+		} else {
+			NOTICE("Booting \"%s\" with classics (yuno) fallback profile", name);
+			ai5_set_game("yuno");
+			game = use_generic_profile(&game_yuno);
+		}
 		return true;
 	}
 
@@ -806,15 +956,15 @@ static const char *match_game_from_title_str(const char *t)
 		return "shangrlia2";
 	if (strstr(t, "ｼｬﾝｸﾞﾘﾗ") || str_contains_icase(t, "SHANGRLIA") || strstr(t, "香格里拉"))
 		return "shangrlia";
-	if (strstr(t, "遺作") || strstr(t, "遗作") || str_contains_icase(t, "ISAKU"))
-		return "isaku";
-	if (strstr(t, "臭作") || str_contains_icase(t, "SHUUSAKU") || str_contains_icase(t, "SYUUSAKU"))
-		return "shuusaku";
 	if ((strstr(t, "鬼作") && strstr(t, "アニメ"))
 			|| str_contains_icase(t, "KISAKU-ANIM") || str_contains_icase(t, "KISAKU_ANIM"))
 		return "kisaku-anim";
 	if (strstr(t, "鬼作") || str_contains_icase(t, "KISAKU"))
 		return "kisaku";
+	if (strstr(t, "遺作") || strstr(t, "遗作") || str_contains_icase(t, "ISAKU"))
+		return "isaku";
+	if (strstr(t, "臭作") || str_contains_icase(t, "SHUUSAKU") || str_contains_icase(t, "SYUUSAKU"))
+		return "shuusaku";
 	if (strstr(t, "禿作") || strstr(t, "秃作") || str_contains_icase(t, "HAGESAKU"))
 		return "hagesaku";
 	if (strstr(t, "盗作") || str_contains_icase(t, "TOUSAKU"))
@@ -866,7 +1016,7 @@ static const char *match_game_from_title_str(const char *t)
 	if (strstr(t, "オールスターズ") || strstr(t, "脱衣雀") || strstr(t, "脫衣雀")
 			|| str_contains_icase(t, "ALLSTARS") || str_contains_icase(t, "DATSUIJAN"))
 		return "allstars";
-	if (str_contains_icase(t, "ELLE"))
+	if (str_contains_word_icase(t, "ELLE"))
 		return "elle";
 	return NULL;
 }
@@ -905,8 +1055,21 @@ static const char *match_game_from_keyword(const char *s)
 	if (str_contains_icase(s, "shangrlia")) return "shangrlia";
 	if (str_contains_icase(s, "datsuijan2") || str_contains_icase(s, "allstars2")) return "datsuijan2";
 	if (str_contains_icase(s, "allstars") || str_contains_icase(s, "datsuijan")) return "allstars";
-	if (str_contains_icase(s, "elle")) return "elle";
+	if (stem_equals_icase(s, "elle")) return "elle";
 	return NULL;
+}
+
+static bool filename_is_ignored_for_detect(const char *fname)
+{
+	if (!fname || !*fname || fname[0] == '.')
+		return true;
+	if (!strcasecmp(fname, "AI5SDL2.INI") || !strcasecmp(fname, "desktop.ini")
+			|| !strcasecmp(fname, "id.ini") || !strcasecmp(fname, "autorun.ini"))
+		return true;
+	if (str_contains_icase(fname, "uninst") || str_contains_icase(fname, "install")
+			|| str_contains_icase(fname, "setup"))
+		return true;
+	return false;
 }
 
 static bool set_game_from_config(const char *ini_name, const char *game_dir_hint)
@@ -948,43 +1111,49 @@ static bool set_game_from_config(const char *ini_name, const char *game_dir_hint
 			name = match_game_from_keyword(path_basename(ini_name));
 	}
 
-	/* 3. Scan directory filenames (.exe / .ini / .arc) and game_dir basename */
+	/* 3. Scan directory filenames prioritizing .ini > .exe > .arc/.dat > other */
 	if (!name) {
 		DIR *d = opendir(".");
 		if (d) {
+			const char *best_hit = NULL;
+			int best_prio = 99;
 			struct dirent *ent;
 			while ((ent = readdir(d)) != NULL) {
-				if (ent->d_name[0] == '.') continue;
+				if (filename_is_ignored_for_detect(ent->d_name))
+					continue;
+				const char *ext = file_extension(ent->d_name);
+				int prio = 4;
+				if (ext && !strcasecmp(ext, "ini"))
+					prio = 1;
+				else if (ext && !strcasecmp(ext, "exe"))
+					prio = 2;
+				else if (ext && (!strcasecmp(ext, "arc") || !strcasecmp(ext, "dat")))
+					prio = 3;
+				else if (ext && !strcasecmp(ext, "dll"))
+					continue;
+				if (prio >= best_prio)
+					continue;
 				const char *hit = match_game_from_keyword(ent->d_name);
 				if (hit) {
-					name = hit;
-					break;
+					best_hit = hit;
+					best_prio = prio;
+					if (best_prio == 1)
+						break;
 				}
 			}
 			closedir(d);
+			name = best_hit;
 		}
 	}
 	if (!name && game_dir_hint)
 		name = match_game_from_keyword(path_basename(game_dir_hint));
 
-	/* 4. Structural fallback so unrecognized AI5WIN titles still attempt to boot */
+	/* 4. Structural fallback inspecting both loose files and archive contents */
 	if (!name) {
-		if (has_aiwin_structure()) {
-			name = "shuusaku";
-		} else if (dir_has_ext("s4") || dir_has_ext("gp4")) {
-			name = "yuno";
-		} else if (dir_has_ext("gp8")) {
-			name = "doukyuusei2";
-		} else if (dir_has_ext("g24") || dir_has_ext("akb") || dir_has_ext("gcc")) {
-			name = "generic-24bit";
-		} else {
-			name = "isaku";
-		}
-		NOTICE("Unrecognized AI5WIN title; falling back to \"%s\" profile", name);
-	} else {
-		NOTICE("Auto-detected AI5WIN game: \"%s\"", name);
+		select_generic_profile_from_media("auto-fallback", false, true);
+		return true;
 	}
-
+	NOTICE("Auto-detected AI5WIN game: \"%s\"", name);
 	return set_game(name);
 }
 
@@ -1119,6 +1288,17 @@ void restart(void)
 #ifdef __ANDROID__
 	NOTICE("Restart requested on Android; reloading %s", config.start_mes ? config.start_mes : "START.MES");
 	if (config.start_mes && game) {
+		audio_stop(AUDIO_CH_BGM);
+		for (unsigned i = 0; i < 3; i++)
+			audio_se_stop(i);
+		for (unsigned i = 0; i < 2; i++)
+			audio_voice_stop(i);
+		anim_reset();
+		menu_reset();
+		backlog_clear();
+		map_reset();
+		dungeon_reset();
+		vm_reset_for_restart();
 		vm_load_mes(config.start_mes);
 		if (game_is_aiwin()) {
 			vm.ip.ptr = 0;
@@ -1136,12 +1316,53 @@ void restart(void)
 #endif
 }
 
+static void ai5_free_config_strings(void)
+{
+	if (config.title) string_free(config.title);
+	if (config.start_mes) string_free(config.start_mes);
+	if (config.file.bg.name) string_free(config.file.bg.name);
+	if (config.file.mes.name) string_free(config.file.mes.name);
+	if (config.file.bgm.name) string_free(config.file.bgm.name);
+	if (config.file.voice.name) string_free(config.file.voice.name);
+	if (config.file.voice2.name) string_free(config.file.voice2.name);
+	if (config.file.voice3.name) string_free(config.file.voice3.name);
+	if (config.file.voice4.name) string_free(config.file.voice4.name);
+	if (config.file.voicesub.name) string_free(config.file.voicesub.name);
+	if (config.file.effect.name) string_free(config.file.effect.name);
+	if (config.file.data.name) string_free(config.file.data.name);
+	if (config.file.priv.name) string_free(config.file.priv.name);
+	if (config.file.movie.name) string_free(config.file.movie.name);
+	if (config.file.sysse.name) string_free(config.file.sysse.name);
+	if (config.file.cddrv) string_free(config.file.cddrv);
+	free(config.exe_path);
+	free(config.save_dir);
+	free(config.font_path);
+}
+
+static void ai5_reset_subsystems(void)
+{
+	vm_reset();
+	anim_reset();
+	menu_reset();
+	backlog_clear();
+	map_reset();
+	dungeon_reset();
+	classics_reset();
+	input_reset();
+	asset_effect_is_bgm = true;
+	text_antialias = false;
+	text_shadow = TEXT_SHADOW_NONE;
+}
+
 static void ai5_reset_config(void)
 {
+	ai5_free_config_strings();
 	free(config_title_raw);
 	config_title_raw = NULL;
 	ini_mes_arc_set = false;
 	ini_start_mes_set = false;
+	media_probed = false;
+	memset(&media_probe, 0, sizeof(media_probe));
 	memset(&config, 0, sizeof(config));
 	config.mes.mes_type = 1;
 	config.data.data_type = 0;
@@ -1169,6 +1390,8 @@ static void ai5_android_cleanup(void)
 	gfx_text_fini();
 	cursor_fini();
 	gfx_fini();
+	ai5_reset_subsystems();
+	ai5_reset_config();
 }
 
 SDLMAIN_DECLSPEC int main(int argc, char *argv[])
@@ -1176,6 +1399,7 @@ SDLMAIN_DECLSPEC int main(int argc, char *argv[])
 	ai5_android_reset_state();
 	ai5_encoding_reset_auto();
 	ai5_reset_config();
+	ai5_reset_subsystems();
 	optind = 1;
 
 	saved_argc = argc;
