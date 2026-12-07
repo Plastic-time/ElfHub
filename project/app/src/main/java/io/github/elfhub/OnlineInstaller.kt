@@ -149,7 +149,7 @@ object OnlineInstaller {
         "gatenkei" to 1_737_907_110L,
         "hagesaku" to 163_133_015L,
         "hanatohebi" to 2_019_765_413L,
-        "hyakki" to 1_021_892_875L,
+        "hyakki" to 1_383_472_971L,
         "isaku" to 477_873_033L,
         "kakyuusei" to 924_617_576L,
         "kakyuusei2" to 2_741_523_522L,

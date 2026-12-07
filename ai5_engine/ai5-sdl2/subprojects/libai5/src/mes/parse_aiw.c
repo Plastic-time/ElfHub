@@ -274,7 +274,8 @@ static enum aiw_mes_statement_op aiw_mes_opcode_to_stmt(uint8_t b)
 static string aiw_mes_parse_text(struct buffer *mes)
 {
 	uint8_t term = 0xff;
-	if (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_KISAKU)
+	if (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_KISAKU
+			|| ai5_target_game == GAME_HAGESAKU)
 		term = 0;
 	size_t rem = buffer_remaining(mes);
 	uint8_t *str = (uint8_t*)buffer_strdata(mes);

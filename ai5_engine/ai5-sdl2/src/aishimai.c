@@ -17,10 +17,13 @@
 #include <time.h>
 
 #include "nulib.h"
+#include "nulib/file.h"
 #include "nulib/string.h"
 #include "nulib/utfsjis.h"
 #include "ai5.h"
 #include "ai5/anim.h"
+#include "ai5/arc.h"
+#include "ai5/cg.h"
 #include "ai5/mes.h"
 
 #include "ai5_encoding.h"
@@ -2213,6 +2216,1035 @@ struct game game_generic_24bit = {
 		[FLAG_LOG_TEXT]     = 0x0040,
 		[FLAG_LOG]          = 0x0080,
 		[FLAG_VOICE_ENABLE] = 0x0100,
+		[FLAG_LOG_SYS]      = 0x1000,
+		[FLAG_WAIT_KEYUP]   = FLAG_ALWAYS_ON,
+	}
+};
+
+/* ======================== Elle & Koihime (16bpp aishimai-syscall family) ======================== */
+
+static unsigned ek_overlay_surf[16] = {0};
+
+static void ek_mem_restore(void)
+{
+	mem_set_sysvar16_ptr(SYSVAR16_OFF);
+	mem_set_sysvar32(mes_sysvar32_memory, offsetof(struct memory, mem16));
+	mem_set_sysvar32(mes_sysvar32_file_data, offsetof(struct memory, file_data));
+	mem_set_sysvar32(mes_sysvar32_menu_entry_addresses,
+			offsetof(struct memory, menu_entry_addresses));
+	mem_set_sysvar32(mes_sysvar32_menu_entry_numbers,
+			offsetof(struct memory, menu_entry_numbers));
+	mem_set_sysvar32(mes_sysvar32_map_data, 0);
+
+	uint16_t flags = mem_get_sysvar16(mes_sysvar16_flags);
+	mem_set_sysvar16(mes_sysvar16_flags, flags | 4);
+	mem_set_sysvar16(0, HEAP_OFF);
+}
+
+static void ek_mem_init(void)
+{
+	memory_ptr.mes_name = memory_raw;
+	memory_ptr.var4 = memory_raw + VAR4_OFF;
+	memory_ptr.system_var16_ptr = memory_raw + SV16_PTR_OFF;
+	memory_ptr.var16 = memory_raw + VAR16_OFF;
+	memory_ptr.system_var16 = memory_raw + SYSVAR16_OFF;
+	memory_ptr.var32 = memory_raw + VAR32_OFF;
+	memory_ptr.system_var32 = memory_raw + SYSVAR32_OFF;
+
+	mem_set_sysvar16(mes_sysvar16_flags, 0x60f);
+	mem_set_sysvar16(mes_sysvar16_text_start_x, 0);
+	mem_set_sysvar16(mes_sysvar16_text_start_y, 0);
+	mem_set_sysvar16(mes_sysvar16_text_end_x, 640);
+	mem_set_sysvar16(mes_sysvar16_text_end_y, 480);
+	mem_set_sysvar16(mes_sysvar16_font_width, 16);
+	mem_set_sysvar16(mes_sysvar16_font_height, 16);
+	mem_set_sysvar16(mes_sysvar16_char_space, 16);
+	mem_set_sysvar16(mes_sysvar16_line_space, 16);
+	mem_set_sysvar16(mes_sysvar16_mask_color, 0x03e0);
+
+	mem_set_sysvar32(mes_sysvar32_cg_offset, 0x20000);
+	ek_mem_restore();
+}
+
+static void ek_init(void)
+{
+	generic_24bit_init();
+	memset(ek_overlay_surf, 0, sizeof(ek_overlay_surf));
+	gfx_text_set_colors(0, 0x7fff);
+}
+
+static void ek_savedata(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: savedata_resume_load(sys_save_name(params)); break;
+	case 1: savedata_resume_save(sys_save_name(params)); break;
+	case 2: savedata_load_var4_restore(sys_save_name(params)); break;
+	case 3: savedata_save_union_var4(sys_save_name(params)); break;
+	case 4: savedata_read(sys_save_name(params), memory_raw, SYSVAR32_OFF + 12 * 4, 50 * 4); break;
+	case 5: savedata_write(sys_save_name(params), memory_raw, SYSVAR32_OFF + 12 * 4, 50 * 4); break;
+	case 6: memset(memory_raw + VAR4_OFF, 0, VAR4_SIZE); break;
+	case 7:
+	case 9:
+		if (params->nr_params >= 4) {
+			savedata_load_var4_slice(sys_save_name(params),
+					vm_expr_param(params, 2), vm_expr_param(params, 3));
+		}
+		break;
+	case 8:
+	case 10:
+		if (params->nr_params >= 4) {
+			savedata_save_var4_slice(sys_save_name(params),
+					vm_expr_param(params, 2), vm_expr_param(params, 3));
+		}
+		break;
+	default:
+		WARNING("ek System.SaveData.function[%u] not implemented", vm_expr_param(params, 0));
+		break;
+	}
+}
+
+static void ek_load_image(struct param_list *params)
+{
+	anim_halt_all();
+	const char *name = vm_string_param(params, 0);
+	unsigned dst_i = mem_get_sysvar16(mes_sysvar16_dst_surface);
+
+	// Koihime 4-arg ruby load: SYS[8]('rubi.g16', w, h, raw_dst_ptr)
+	if (params->nr_params >= 4) {
+		struct archive_data *data = _asset_cg_load(name);
+		if (data) {
+			uint32_t raw_dst = vm_expr_param(params, 3);
+			uint32_t fd_off = offsetof(struct memory, file_data);
+			if (raw_dst >= fd_off && raw_dst - fd_off < MEMORY_FILE_DATA_SIZE
+					&& data->size <= MEMORY_FILE_DATA_SIZE - (raw_dst - fd_off)) {
+				vm_load_file(data, raw_dst - fd_off);
+			}
+			archive_data_release(data);
+		}
+		return;
+	}
+
+	// Elle 3-arg load_image(name, x, y)
+	if (params->nr_params >= 3) {
+		struct cg *cg = asset_cg_load(name);
+		if (!cg) {
+			WARNING("Failed to load CG \"%s\"", name);
+			return;
+		}
+		int dx = (int)vm_expr_param(params, 1);
+		int dy = (int)vm_expr_param(params, 2);
+		gfx_draw_cg_at(dst_i, cg, dx, dy);
+		mem_set_sysvar16(mes_sysvar16_cg_x, (uint16_t)dx);
+		mem_set_sysvar16(mes_sysvar16_cg_y, (uint16_t)dy);
+		mem_set_sysvar16(mes_sysvar16_cg_w, (uint16_t)cg->metrics.w);
+		mem_set_sysvar16(mes_sysvar16_cg_h, (uint16_t)cg->metrics.h);
+		cg_free(cg);
+		return;
+	}
+
+	_sys_load_image(name, dst_i, 1);
+}
+
+static void ek_graphics_blend_masked(struct param_list *params)
+{
+	if (params->nr_params >= 13) {
+		// 3-surface masked blend (koihime sub 10 / beyond sub 10)
+		int a_x = vm_expr_param(params, 1);
+		int a_y = vm_expr_param(params, 2);
+		int w = (vm_expr_param(params, 3) - a_x) + 1;
+		int h = (vm_expr_param(params, 4) - a_y) + 1;
+		unsigned a_i = vm_expr_param(params, 5);
+		int b_x = vm_expr_param(params, 6);
+		int b_y = vm_expr_param(params, 7);
+		unsigned b_i = vm_expr_param(params, 8);
+		int dst_x = vm_expr_param(params, 9);
+		int dst_y = vm_expr_param(params, 10);
+		unsigned dst_i = vm_expr_param(params, 11);
+		uint32_t mask_off = vm_expr_param(params, 12);
+		if (mask_off > MEMORY_FILE_DATA_SIZE - 4)
+			return;
+		uint8_t *mask = memory.file_data + mask_off;
+		uint16_t mw = le_get16(mask, 0);
+		uint16_t mh = le_get16(mask, 2);
+		if (mw == 0 || mh == 0 || (size_t)mw * mh > MEMORY_FILE_DATA_SIZE - mask_off - 4)
+			return;
+		gfx_blend_with_mask_color_to(a_x, a_y, w, h, a_i, b_x, b_y, b_i, dst_x, dst_y, dst_i,
+				mw, mh, mask + 4);
+		return;
+	}
+	if (params->nr_params >= 10) {
+		// 2-surface masked blend (elle sub 7)
+		int src_x = vm_expr_param(params, 1);
+		int src_y = vm_expr_param(params, 2);
+		int w = (vm_expr_param(params, 3) - src_x) + 1;
+		int h = (vm_expr_param(params, 4) - src_y) + 1;
+		unsigned src_i = vm_expr_param(params, 5);
+		int dst_x = vm_expr_param(params, 6);
+		int dst_y = vm_expr_param(params, 7);
+		unsigned dst_i = vm_expr_param(params, 8);
+		uint32_t mask_off = vm_expr_param(params, 9);
+		if (w <= 0 || h <= 0 || mask_off > MEMORY_FILE_DATA_SIZE - 4)
+			return;
+		uint8_t *mask = memory.file_data + mask_off;
+		uint16_t mw = le_get16(mask, 0);
+		uint16_t mh = le_get16(mask, 2);
+		if (mw == 0 || mh == 0) {
+			if ((size_t)w * h <= MEMORY_FILE_DATA_SIZE - mask_off - 4)
+				gfx_blend_masked(src_x, src_y, w, h, src_i, dst_x, dst_y, dst_i, mask + 4);
+			return;
+		}
+		if ((size_t)mw * mh > MEMORY_FILE_DATA_SIZE - mask_off - 4)
+			return;
+		gfx_blend_with_mask_color_to(src_x, src_y, w, h, src_i, dst_x, dst_y, dst_i,
+				dst_x, dst_y, dst_i, mw, mh, mask + 4);
+	}
+}
+
+static void ek_graphics(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: sys_graphics_copy(params); break;
+	case 1: sys_graphics_copy_masked(params); break;
+	case 2: sys_graphics_fill_bg(params); break;
+	case 3: sys_graphics_copy_swap(params); break;
+	case 4: sys_graphics_swap_bg_fg(params); break;
+	case 5:
+		if (params->nr_params >= 10)
+			sys_graphics_blend(params);
+		else
+			sys_graphics_copy_progressive(params);
+		break;
+	case 6:
+		if (params->nr_params >= 12) {
+			sys_graphics_compose(params);
+		} else if (params->nr_params >= 10) {
+			sys_graphics_blend(params);
+		} else if (params->nr_params >= 7) {
+			int x = vm_expr_param(params, 1);
+			int y = vm_expr_param(params, 2);
+			int w = (vm_expr_param(params, 3) - x) + 1;
+			int h = (vm_expr_param(params, 4) - y) + 1;
+			unsigned dst = mem_get_sysvar16(mes_sysvar16_dst_surface);
+			uint32_t col = vm_expr_param(params, 5);
+			unsigned rate = vm_expr_param(params, 6);
+			gfx_blend_fill(x, y, w, h, dst, col, rate > 15 ? 255 : (uint8_t)(rate * 16));
+		}
+		break;
+	case 7:
+	case 10:
+		ek_graphics_blend_masked(params);
+		break;
+	case 8:
+		sys_graphics_copy_masked(params);
+		break;
+	case 9:
+		if (params->nr_params >= 12)
+			sys_graphics_compose(params);
+		else
+			sys_graphics_copy_masked(params);
+		break;
+	default:
+		WARNING("ek System.Graphics.function[%u] not implemented", vm_expr_param(params, 0));
+		break;
+	}
+}
+
+static void ek_get_cursor_segment(struct param_list *params)
+{
+	unsigned x = vm_expr_param(params, 0);
+	unsigned y = vm_expr_param(params, 1);
+	uint32_t off = mem_get_sysvar32(mes_sysvar32_a6_offset);
+	if (params->nr_params >= 3) {
+		uint32_t p2 = vm_expr_param(params, 2);
+		uint32_t fd_off = offsetof(struct memory, file_data);
+		off = (p2 >= fd_off && p2 < fd_off + MEMORY_FILE_DATA_SIZE) ? (p2 - fd_off) : p2;
+	}
+	_sys_get_cursor_segment(x, y, off);
+}
+
+static void ek_overlay(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0:
+		if (params->nr_params >= 3) {
+			unsigned slot = vm_expr_param(params, 1);
+			unsigned surf = vm_expr_param(params, 2);
+			if (slot < ARRAY_SIZE(ek_overlay_surf))
+				ek_overlay_surf[slot] = surf;
+		}
+		break;
+	case 1:
+	case 3:
+		if (params->nr_params >= 6) {
+			unsigned slot = vm_expr_param(params, 1);
+			int x = (int)vm_expr_param(params, 2);
+			int y = (int)vm_expr_param(params, 3);
+			int w = (int)vm_expr_param(params, 4);
+			int h = (int)vm_expr_param(params, 5);
+			if (slot < GFX_NR_OVERLAYS && ek_overlay_surf[slot] != 0
+					&& ek_overlay_surf[slot] < GFX_NR_SURFACES) {
+				SDL_Surface *ov = gfx_get_overlay((int)slot);
+				if (ov) {
+					gfx_masked_blit_to_rgba32(x, y, w, h, ek_overlay_surf[slot],
+							x, y, ov, mem_get_sysvar16(mes_sysvar16_mask_color));
+					gfx_overlay_enable((int)slot);
+				}
+			}
+			gfx_screen_dirty();
+		}
+		break;
+	case 2:
+		if (params->nr_params >= 2) {
+			unsigned slot = vm_expr_param(params, 1);
+			if (slot < GFX_NR_OVERLAYS && ek_overlay_surf[slot] != 0) {
+				SDL_Surface *ov = gfx_get_overlay((int)slot);
+				if (ov)
+					SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+				gfx_overlay_disable((int)slot);
+			}
+			gfx_screen_dirty();
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static void ek_sys24(struct param_list *params)
+{
+	// Elle: movie stub (return 1 = disabled/done); Koihime: ruby draw noop
+	if (ai5_target_game == GAME_ELLE) {
+		mem_set_var16(18, 1);
+		mem_set_var32(18, 1);
+	}
+	(void)params;
+}
+
+static void ek_util_zero_v16_0(struct param_list *params)
+{
+	(void)params;
+	mem_set_var16(0, 0);
+}
+
+static void ek_util_wait_ms(struct param_list *params)
+{
+	uint32_t ms = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+	if (ms == 0 || ms > 10000)
+		return;
+	uint32_t start = vm_get_ticks();
+	while (vm_get_ticks() - start < ms) {
+		if (vm_restart_requested() || input_down(INPUT_ACTIVATE) || input_down(INPUT_CTRL))
+			break;
+		vm_peek();
+		vm_delay(16);
+	}
+}
+
+static void ek_util_get_ticks(struct param_list *params)
+{
+	(void)params;
+	mem_set_var32(18, vm_get_ticks());
+}
+
+struct game game_elle_koihime = {
+	.id = GAME_ELLE,
+	.surface_sizes = {
+		{  640,  480 },
+		{ 1280, 1280 },
+		{  640,  480 },
+		{  640,  960 },
+		{  640,  480 },
+		{  640,  480 },
+		{  640,  480 },
+		{  640,  960 },
+		{  640,  960 },
+		{  640,  480 },
+		{    0,    0 }
+	},
+	.bpp = 16,
+	.var4_size = VAR4_SIZE,
+	.mem16_size = MEM16_SIZE,
+	.handle_event = ai_shimai_handle_event,
+	.mem_init = ek_mem_init,
+	.mem_restore = ek_mem_restore,
+	.init = ek_init,
+	.fini = ai_shimai_fini,
+	.vm = VM_AI5,
+	.expr_op = { DEFAULT_EXPR_OP },
+	.stmt_op = { DEFAULT_STMT_OP },
+	.sys = {
+		[0]  = sys_set_font_size,
+		[1]  = sys_display_number,
+		[2]  = generic_24bit_cursor,
+		[3]  = ai_shimai_anim,
+		[4]  = ek_savedata,
+		[5]  = generic_24bit_audio,
+		[6]  = ai_shimai_voice,
+		[7]  = generic_24bit_file,
+		[8]  = ek_load_image,
+		[9]  = generic_24bit_display,
+		[10] = ek_graphics,
+		[11] = sys_wait,
+		[12] = sys_set_text_colors_direct,
+		[13] = sys_farcall,
+		[14] = ek_get_cursor_segment,
+		[15] = sys_menu_get_no,
+		[16] = ai_shimai_get_time,
+		[17] = util_noop,
+		[18] = sys_check_input,
+		[19] = ai_shimai_backlog,
+		[20] = util_noop,
+		[21] = sys_strlen,
+		[22] = ek_overlay,
+		[23] = ai_shimai_ime,
+		[24] = ek_sys24,
+	},
+	.util = {
+		[0]  = util_shift_screen,
+		[1]  = util_noop,
+		[2]  = util_strcpy,
+		[6]  = util_noop,
+		[14] = ek_util_zero_v16_0,
+		[15] = ek_util_zero_v16_0,
+		[18] = ek_util_wait_ms,
+		[22] = ek_util_get_ticks,
+	},
+	.flags = {
+		[FLAG_ANIM_ENABLE]  = 0x0004,
+		[FLAG_MENU_RETURN]  = 0x0008,
+		[FLAG_RETURN]       = 0x0010,
+		[FLAG_LOG_ENABLE]   = 0x0020,
+		[FLAG_LOG_TEXT]     = 0x0040,
+		[FLAG_LOG]          = 0x0080,
+		[FLAG_VOICE_ENABLE] = 0x0100,
+		[FLAG_AUDIO_ENABLE] = FLAG_ALWAYS_ON,
+		[FLAG_LOG_SYS]      = 0x1000,
+		[FLAG_WAIT_KEYUP]   = FLAG_ALWAYS_ON,
+	}
+};
+
+/* ======================== Yukinojou (2001 CN) & Yukinojou 2 (2002) ======================== */
+
+#define YUKINO_VAR4_SIZE     4096
+#define YUKINO_MEM16_SIZE    8192
+#define YUKINO_VAR4_OFF      128
+#define YUKINO_SV16_PTR_OFF  (YUKINO_VAR4_OFF + YUKINO_VAR4_SIZE)   /* 0x1080 */
+#define YUKINO_VAR16_OFF     (YUKINO_SV16_PTR_OFF + 4)              /* 0x1084 */
+#define YUKINO_SYSVAR16_OFF  (YUKINO_VAR16_OFF + 26 * 2)            /* 0x10b8 */
+#define YUKINO_VAR32_OFF     (YUKINO_SYSVAR16_OFF + 24 * 2)         /* 0x10e8 */
+#define YUKINO_SYSVAR32_OFF  (YUKINO_VAR32_OFF + 26 * 4)            /* 0x1150 */
+#define YUKINO_HEAP_OFF      (YUKINO_SYSVAR32_OFF + 62 * 4)         /* 0x1248 */
+_Static_assert(YUKINO_SYSVAR16_OFF == 0x10b8);
+_Static_assert(YUKINO_SYSVAR32_OFF == 0x1150);
+_Static_assert(YUKINO_HEAP_OFF == 0x1248);
+
+static void yukino_mem_restore(void)
+{
+	mem_set_sysvar16_ptr(YUKINO_SYSVAR16_OFF);
+	mem_set_sysvar32(mes_sysvar32_memory, offsetof(struct memory, mem16));
+	mem_set_sysvar32(mes_sysvar32_file_data, offsetof(struct memory, file_data));
+	mem_set_sysvar32(mes_sysvar32_menu_entry_addresses,
+			offsetof(struct memory, menu_entry_addresses));
+	mem_set_sysvar32(mes_sysvar32_menu_entry_numbers,
+			offsetof(struct memory, menu_entry_numbers));
+	mem_set_sysvar32(mes_sysvar32_map_data, 0);
+
+	uint16_t flags = mem_get_sysvar16(mes_sysvar16_flags);
+	mem_set_sysvar16(mes_sysvar16_flags, flags | 4);
+	mem_set_sysvar16(0, YUKINO_HEAP_OFF);
+}
+
+static void yukino_mem_init_common(uint32_t cg_offset)
+{
+	memory_ptr.mes_name = memory_raw;
+	memory_ptr.var4 = memory_raw + YUKINO_VAR4_OFF;
+	memory_ptr.system_var16_ptr = memory_raw + YUKINO_SV16_PTR_OFF;
+	memory_ptr.var16 = memory_raw + YUKINO_VAR16_OFF;
+	memory_ptr.system_var16 = memory_raw + YUKINO_SYSVAR16_OFF;
+	memory_ptr.var32 = memory_raw + YUKINO_VAR32_OFF;
+	memory_ptr.system_var32 = memory_raw + YUKINO_SYSVAR32_OFF;
+
+	mem_set_sysvar16(mes_sysvar16_flags, 0x60f);
+	mem_set_sysvar16(mes_sysvar16_text_start_x, 0);
+	mem_set_sysvar16(mes_sysvar16_text_start_y, 0);
+	mem_set_sysvar16(mes_sysvar16_text_end_x, 640);
+	mem_set_sysvar16(mes_sysvar16_text_end_y, 480);
+	mem_set_sysvar16(mes_sysvar16_font_width, 16);
+	mem_set_sysvar16(mes_sysvar16_font_height, 16);
+	mem_set_sysvar16(mes_sysvar16_char_space, 16);
+	mem_set_sysvar16(mes_sysvar16_line_space, 16);
+
+	mem_set_sysvar32(mes_sysvar32_a6_offset, 0x100000u);
+	mem_set_sysvar32(5, 0x500000u);
+	mem_set_sysvar32(mes_sysvar32_cg_offset, cg_offset);
+	mem_set_sysvar32(11, 0);
+	yukino_mem_restore();
+}
+
+static void yukinojou_mem_init(void)
+{
+	yukino_mem_init_common(0x697298u);
+}
+
+static void yukinojou2_mem_init(void)
+{
+	yukino_mem_init_common(0x190000u);
+}
+
+static void yukinojou_init(void)
+{
+	generic_24bit_init();
+	/* Load Ai5win_CHS.cpk SJIS->CN glyph remap table if CN patch is present */
+	if (ai5_encoding_get() != AI5_ENC_CP932) {
+		char *cpk = path_get_icase("Ai5win_CHS.cpk");
+		if (cpk) {
+			ai5_encoding_load_cpk_remap(cpk);
+			free(cpk);
+		}
+	}
+}
+
+static void yukino_savedata(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: savedata_resume_load(sys_save_name(params)); break;
+	case 1: savedata_resume_save(sys_save_name(params)); break;
+	case 2: savedata_load_var4_restore(sys_save_name(params)); break;
+	case 3: savedata_save_union_var4(sys_save_name(params)); break;
+	case 4: savedata_read(sys_save_name(params), memory_raw, YUKINO_SYSVAR32_OFF + 12 * 4, 50 * 4); break;
+	case 5: savedata_write(sys_save_name(params), memory_raw, YUKINO_SYSVAR32_OFF + 12 * 4, 50 * 4); break;
+	case 6: memset(memory_raw + YUKINO_VAR4_OFF, 0, YUKINO_VAR4_SIZE); break;
+	case 7:
+		if (params->nr_params >= 4) {
+			unsigned start = vm_expr_param(params, 2);
+			unsigned count = vm_expr_param(params, 3);
+			unsigned max_h = YUKINO_MEM16_SIZE - YUKINO_HEAP_OFF;
+			if (start < max_h && count <= max_h - start)
+				savedata_read(sys_save_name(params), memory_raw, YUKINO_HEAP_OFF + start, count);
+		}
+		break;
+	case 8:
+		if (params->nr_params >= 4) {
+			unsigned start = vm_expr_param(params, 2);
+			unsigned count = vm_expr_param(params, 3);
+			unsigned max_h = YUKINO_MEM16_SIZE - YUKINO_HEAP_OFF;
+			if (start < max_h && count <= max_h - start)
+				savedata_write(sys_save_name(params), memory_raw, YUKINO_HEAP_OFF + start, count);
+		}
+		break;
+	default:
+		WARNING("yukino System.SaveData.function[%u] not implemented", vm_expr_param(params, 0));
+		break;
+	}
+}
+
+static void yukino_sys21(struct param_list *params)
+{
+	if (params->nr_params >= 1) {
+		uint32_t addr = vm_expr_param(params, 0);
+		if (addr >= offsetof(struct memory, file_data) && addr < sizeof(struct memory)) {
+			uint16_t flags = mem_get_sysvar16(mes_sysvar16_flags);
+			mem_set_sysvar16(mes_sysvar16_flags, flags | 2);
+			sys_farcall(params);
+			return;
+		}
+	}
+	sys_strlen(params);
+}
+
+static void yukino_file(struct param_list *params)
+{
+	if (params->nr_params >= 2 && params->params[0].type == MES_PARAM_STRING) {
+		sys_load_file(params);
+		return;
+	}
+	if (params->nr_params >= 2 && params->params[0].type == MES_PARAM_EXPRESSION
+			&& vm_expr_param(params, 0) == 2) {
+		/* yukinojou2 SYS[7](2, "name.a6"): load .A6 hotspot file into a6_offset */
+		const char *name = vm_string_param(params, 1);
+		uint32_t off = mem_get_sysvar32(mes_sysvar32_a6_offset);
+		if (off == 0) {
+			off = 0x100000u;
+			mem_set_sysvar32(mes_sysvar32_a6_offset, off);
+		}
+		if (off >= offsetof(struct memory, file_data))
+			off -= (uint32_t)offsetof(struct memory, file_data);
+		struct archive_data *data = asset_data_load(name);
+		if (data) {
+			if (off < MEMORY_FILE_DATA_SIZE && data->size <= MEMORY_FILE_DATA_SIZE - off)
+				vm_load_file(data, off);
+			archive_data_release(data);
+		}
+		return;
+	}
+	sys_file(params);
+}
+
+static void yukino_anim(struct param_list *params)
+{
+	if (params->nr_params == 0)
+		return;
+	uint32_t sub = vm_expr_param(params, 0);
+	/* yukinojou2 SYS[3](10, "filename.a", bank): load animation file into bank.
+	 * Do NOT overwrite memory.file_data[0] (active MES bytecode) when sv32[data_offset] == 0. */
+	if (sub == 10)
+		return;
+	/* Yukinojou / Yukinojou 2 use a 32-bit-offset .A header (not classic 16-bit ANIM_A);
+	 * keep stream control safe without spamming invalid draw call errors. */
+	if (sub == 4) {
+		/* wait-for-anim-end: return immediately so opening/scenes don't hang */
+		return;
+	}
+}
+
+static void yukino_graphics_blend_masked(struct param_list *params)
+{
+	if (params->nr_params < 10)
+		return;
+	int src_x = (int)vm_expr_param(params, 1);
+	int src_y = (int)vm_expr_param(params, 2);
+	int w = ((int)vm_expr_param(params, 3) - src_x) + 1;
+	int h = ((int)vm_expr_param(params, 4) - src_y) + 1;
+	unsigned src_i = vm_expr_param(params, 5);
+	int dst_x = (int)vm_expr_param(params, 6);
+	int dst_y = (int)vm_expr_param(params, 7);
+	unsigned dst_i = vm_expr_param(params, 8);
+	if (w <= 0 || h <= 0)
+		return;
+	uint64_t mask_off = (uint64_t)vm_expr_param(params, 9) + 4ULL;
+	uint64_t mask_x_off = (params->nr_params >= 11) ? (uint64_t)vm_expr_param(params, 10) : 0;
+	uint64_t mask_stride_extra = (params->nr_params >= 12) ? (uint64_t)vm_expr_param(params, 11) : 0;
+	uint64_t base = mask_off + mask_x_off;
+	uint64_t row_stride = (uint64_t)w + mask_stride_extra;
+	if (base > sizeof(struct memory) || (uint64_t)h * row_stride > sizeof(struct memory) - base) {
+		/* Fallback: relative to memory.file_data if caller omitted file_data offset */
+		uint64_t fd_base = (uint64_t)offsetof(struct memory, file_data) + base;
+		if (fd_base > sizeof(struct memory) || (uint64_t)h * row_stride > sizeof(struct memory) - fd_base)
+			return;
+		base = fd_base;
+	}
+	if (mask_stride_extra == 0) {
+		gfx_blend_masked(src_x, src_y, w, h, src_i, dst_x, dst_y, dst_i, memory_raw + (size_t)base);
+		return;
+	}
+	/* Strided masked blend (Ai5win.exe 0x41ec10) */
+	SDL_Surface *src = gfx_get_surface(src_i);
+	SDL_Surface *dst = gfx_get_surface(dst_i);
+	if (!src || !dst || src->format->BytesPerPixel != 3 || dst->format->BytesPerPixel != 3)
+		return;
+	uint8_t *m = memory_raw + (size_t)base;
+	if (SDL_MUSTLOCK(src)) SDL_LockSurface(src);
+	if (SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
+	for (int y = 0; y < h; y++) {
+		int sy = src_y + y, dy = dst_y + y;
+		if (sy < 0 || sy >= src->h || dy < 0 || dy >= dst->h)
+			continue;
+		uint8_t *sp = (uint8_t *)src->pixels + sy * src->pitch + src_x * 3;
+		uint8_t *dp = (uint8_t *)dst->pixels + dy * dst->pitch + dst_x * 3;
+		uint8_t *mp = m + (size_t)y * (size_t)row_stride;
+		for (int x = 0; x < w; x++) {
+			int sx = src_x + x, dx = dst_x + x;
+			if (sx < 0 || sx >= src->w || dx < 0 || dx >= dst->w)
+				continue;
+			uint8_t a = mp[x];
+			if (a == 0)
+				continue;
+			if (a == 255) {
+				dp[x * 3 + 0] = sp[x * 3 + 0];
+				dp[x * 3 + 1] = sp[x * 3 + 1];
+				dp[x * 3 + 2] = sp[x * 3 + 2];
+			} else {
+				uint32_t ia = 255 - a;
+				dp[x * 3 + 0] = (uint8_t)((sp[x * 3 + 0] * a + dp[x * 3 + 0] * ia) / 255);
+				dp[x * 3 + 1] = (uint8_t)((sp[x * 3 + 1] * a + dp[x * 3 + 1] * ia) / 255);
+				dp[x * 3 + 2] = (uint8_t)((sp[x * 3 + 2] * a + dp[x * 3 + 2] * ia) / 255);
+			}
+		}
+	}
+	if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+	if (SDL_MUSTLOCK(src)) SDL_UnlockSurface(src);
+	if (dst_i == 0)
+		gfx_screen_dirty();
+}
+
+static void yukino_graphics(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: sys_graphics_copy(params); break;
+	case 1: sys_graphics_copy_masked24(params); break;
+	case 2: sys_graphics_fill_bg(params); break;
+	case 3: sys_graphics_copy_swap(params); break;
+	case 4: sys_graphics_swap_bg_fg(params); break;
+	case 5:
+		/* Yukinojou Ai5win.exe 0x41e300: 12-param 3-surface masked compose */
+		if (params->nr_params >= 12)
+			generic_24bit_compose24(params);
+		else
+			sys_graphics_copy(params);
+		break;
+	case 6: {
+		/* Yukinojou Ai5win.exe 0x41e8d0: 10-param alpha blend (0..16) */
+		vm_timer_t timer = vm_timer_create();
+		sys_graphics_blend(params);
+		if (!input_down(INPUT_CTRL))
+			vm_timer_tick(&timer, config.transition_speed * 16);
+		break;
+	}
+	case 7:
+		yukino_graphics_blend_masked(params);
+		break;
+	case 8:
+		if (params->nr_params >= 12)
+			generic_24bit_compose24(params);
+		break;
+	case 9:
+		if (params->nr_params >= 10)
+			sys_graphics_blend(params);
+		break;
+	default:
+		WARNING("yukino System.Graphics.function[%u] not implemented",
+				vm_expr_param(params, 0));
+		break;
+	}
+}
+
+/* Yukinojou UTIL[80]/UTIL[81]: 3-surface per-scanline gradient blend (Ai5win.exe 0x4179f0 / 0x417b50) */
+static struct {
+	int src_x, src_y;
+	unsigned src_i;
+	int bg_x, bg_y;
+	unsigned bg_i;
+	int dst_x, dst_y;
+	unsigned dst_i;
+	int w, h;
+	bool active;
+} yukino_grad;
+
+static void yukino_util_80(struct param_list *params)
+{
+	if (params->nr_params < 12)
+		return;
+	yukino_grad.src_x = (int)vm_expr_param(params, 1);
+	yukino_grad.src_y = (int)vm_expr_param(params, 2);
+	yukino_grad.w     = ((int)vm_expr_param(params, 3) - yukino_grad.src_x) + 1;
+	yukino_grad.h     = ((int)vm_expr_param(params, 4) - yukino_grad.src_y) + 1;
+	yukino_grad.src_i = vm_expr_param(params, 5);
+	yukino_grad.bg_x  = (int)vm_expr_param(params, 6);
+	yukino_grad.bg_y  = (int)vm_expr_param(params, 7);
+	yukino_grad.bg_i  = vm_expr_param(params, 8);
+	yukino_grad.dst_x = (int)vm_expr_param(params, 9);
+	yukino_grad.dst_y = (int)vm_expr_param(params, 10);
+	yukino_grad.dst_i = vm_expr_param(params, 11);
+	yukino_grad.active = (yukino_grad.w > 0 && yukino_grad.h > 0);
+}
+
+static void yukino_util_81(struct param_list *params)
+{
+	if (!yukino_grad.active || params->nr_params < 4)
+		return;
+	int w = (int)vm_expr_param(params, 1);
+	int h = (int)vm_expr_param(params, 2);
+	uint32_t tbl_off = vm_expr_param(params, 3);
+	if (w <= 0 || h <= 0)
+		return;
+	uint32_t col = mem_get_sysvar32(19) & 0xffu;
+	uint64_t need = (uint64_t)(h - 1) * 256ULL + (uint64_t)col + 1ULL;
+	uint64_t base = (uint64_t)tbl_off;
+	if (base > sizeof(struct memory) || need > sizeof(struct memory) - base) {
+		base = (uint64_t)offsetof(struct memory, file_data) + (uint64_t)tbl_off;
+		if (base > sizeof(struct memory) || need > sizeof(struct memory) - base)
+			return;
+	}
+	SDL_Surface *src = gfx_get_surface(yukino_grad.src_i);
+	SDL_Surface *bg  = gfx_get_surface(yukino_grad.bg_i);
+	SDL_Surface *dst = gfx_get_surface(yukino_grad.dst_i);
+	if (!src || !bg || !dst || src->format->BytesPerPixel != 3
+			|| bg->format->BytesPerPixel != 3 || dst->format->BytesPerPixel != 3)
+		return;
+
+	const uint8_t *tbl = memory_raw + (size_t)base + col;
+	if (SDL_MUSTLOCK(src)) SDL_LockSurface(src);
+	if (SDL_MUSTLOCK(bg))  SDL_LockSurface(bg);
+	if (SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
+	for (int y = 0; y < h; y++) {
+		int sy = yukino_grad.src_y + y;
+		int by = yukino_grad.bg_y + y;
+		int dy = yukino_grad.dst_y + y;
+		if (sy < 0 || sy >= src->h || by < 0 || by >= bg->h || dy < 0 || dy >= dst->h)
+			continue;
+		uint8_t a = tbl[(size_t)y * 256];
+		uint8_t *sp = (uint8_t *)src->pixels + sy * src->pitch;
+		uint8_t *bp = (uint8_t *)bg->pixels  + by * bg->pitch;
+		uint8_t *dp = (uint8_t *)dst->pixels + dy * dst->pitch;
+		for (int x = 0; x < w; x++) {
+			int sx = yukino_grad.src_x + x;
+			int bx = yukino_grad.bg_x + x;
+			int dx = yukino_grad.dst_x + x;
+			if (sx < 0 || sx >= src->w || bx < 0 || bx >= bg->w || dx < 0 || dx >= dst->w)
+				continue;
+			uint8_t *spx = sp + sx * 3;
+			uint8_t *bpx = bp + bx * 3;
+			uint8_t *dpx = dp + dx * 3;
+			if (a == 0) {
+				dpx[0] = spx[0]; dpx[1] = spx[1]; dpx[2] = spx[2];
+			} else if (a == 255) {
+				dpx[0] = bpx[0]; dpx[1] = bpx[1]; dpx[2] = bpx[2];
+			} else {
+				uint32_t ia = 255 - a;
+				dpx[0] = (uint8_t)((bpx[0] * a + spx[0] * ia) / 255);
+				dpx[1] = (uint8_t)((bpx[1] * a + spx[1] * ia) / 255);
+				dpx[2] = (uint8_t)((bpx[2] * a + spx[2] * ia) / 255);
+			}
+		}
+	}
+	if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+	if (SDL_MUSTLOCK(bg))  SDL_UnlockSurface(bg);
+	if (SDL_MUSTLOCK(src)) SDL_UnlockSurface(src);
+	if (yukino_grad.dst_i == 0) {
+		gfx_screen_dirty();
+		gfx_update();
+	}
+}
+
+static void yukino_util_84(struct param_list *params)
+{
+	/* yukinojou2 UTIL[84](name, dst_off): load mask/data file from BG or DATA archive */
+	if (params->nr_params < 3 || params->params[1].type != MES_PARAM_STRING)
+		return;
+	const char *name = vm_string_param(params, 1);
+	uint32_t dst_off = vm_expr_param(params, 2);
+	struct archive_data *data = asset_data_load(name);
+	if (!data)
+		data = _asset_cg_load(name);
+	if (!data)
+		return;
+	uint64_t off = dst_off;
+	if (off == 0) {
+		off = 0x500000u;
+		mem_set_sysvar32(5, (uint32_t)off);
+	}
+	if (off < offsetof(struct memory, file_data))
+		off += offsetof(struct memory, file_data);
+	if (off >= offsetof(struct memory, file_data) + 0x40000u
+			&& off <= sizeof(struct memory) && data->size <= sizeof(struct memory) - off)
+		memcpy(memory_raw + (size_t)off, data->data, data->size);
+	archive_data_release(data);
+}
+
+static void yukino_util_3(struct param_list *params)
+{
+	/* yukinojou2 UTIL[3](x1, y1, x2, y2, src, dx, dy, dst): screen copy/transition */
+	if (params->nr_params >= 9) {
+		sys_graphics_copy(params);
+		gfx_update();
+	}
+}
+
+static void yukino_util_27(struct param_list *params)
+{
+	/* yukinojou2 UTIL[27](fg_x, fg_y, fg_x2, fg_y2, fg, bg_x, bg_y, bg, dx, dy, dst): masked compose */
+	if (params->nr_params >= 12)
+		generic_24bit_compose24(params);
+}
+
+static void yukino2_stmt_line_mark(void)
+{
+	struct param_list params = {0};
+	game->vm.read_params(&params);
+}
+
+static void yukino2_stmt_mes_point(void)
+{
+	struct param_list params = {0};
+	game->vm.read_params(&params);
+}
+
+struct game game_yukinojou = {
+	.id = GAME_YUKINOJOU,
+	.surface_sizes = {
+		[0] = {  640,  480 },
+		[1] = {  640, 1440 },
+		[2] = {  640,  480 },
+		[3] = {  640,  960 },
+		[4] = {  272,  184 },
+		[5] = {  640,  700 },
+		[6] = {  640,  480 },
+		[7] = {  640,  480 },
+		[8] = { 1264, 2068 },
+		[9] = {  640,  480 },
+	},
+	.bpp = 24,
+	.var4_size = YUKINO_VAR4_SIZE,
+	.mem16_size = YUKINO_MEM16_SIZE,
+	.handle_event = ai_shimai_handle_event,
+	.mem_init = yukinojou_mem_init,
+	.mem_restore = yukino_mem_restore,
+	.init = yukinojou_init,
+	.fini = ai_shimai_fini,
+	.vm = VM_AI5,
+	.expr_op = { DEFAULT_EXPR_OP },
+	.stmt_op = { DEFAULT_STMT_OP },
+	.sys = {
+		[0]  = sys_set_font_size,
+		[1]  = sys_display_number,
+		[2]  = generic_24bit_cursor,
+		[3]  = yukino_anim,
+		[4]  = yukino_savedata,
+		[5]  = generic_24bit_audio,
+		[6]  = ai_shimai_voice,
+		[7]  = yukino_file,
+		[8]  = ek_load_image,
+		[9]  = generic_24bit_display,
+		[10] = yukino_graphics,
+		[11] = sys_wait,
+		[12] = sys_set_text_colors_direct,
+		[13] = sys_farcall,
+		[14] = ek_get_cursor_segment,
+		[15] = sys_menu_get_no,
+		[16] = ai_shimai_get_time,
+		[17] = util_noop,
+		[18] = sys_check_input,
+		[19] = ai_shimai_backlog,
+		[20] = util_noop,
+		[21] = yukino_sys21,
+		[22] = util_noop,
+		[23] = ai_shimai_ime,
+		[24] = util_noop,
+	},
+	.util = {
+		[0]   = util_shift_screen,
+		[2]   = util_strcpy,
+		[3]   = yukino_util_3,
+		[4]   = util_noop,
+		[5]   = util_noop,
+		[27]  = yukino_util_27,
+		[28]  = util_noop,
+		[33]  = util_noop,
+		[34]  = util_noop,
+		[35]  = util_noop,
+		[39]  = util_noop,
+		[43]  = util_noop,
+		[50]  = util_noop,
+		[53]  = util_noop,
+		[80]  = yukino_util_80,
+		[81]  = yukino_util_81,
+		[84]  = yukino_util_84,
+		[85]  = util_noop,
+		[205] = util_noop,
+		[206] = util_noop,
+		[207] = util_noop,
+		[208] = util_noop,
+		[267] = util_noop,
+	},
+	.flags = {
+		[FLAG_ANIM_ENABLE]  = 0x0004,
+		[FLAG_MENU_RETURN]  = 0x0008,
+		[FLAG_RETURN]       = 0x0010,
+		[FLAG_LOG_ENABLE]   = 0x0020,
+		[FLAG_LOG_TEXT]     = 0x0040,
+		[FLAG_LOG]          = 0x0080,
+		[FLAG_VOICE_ENABLE] = 0x0100,
+		[FLAG_AUDIO_ENABLE] = FLAG_ALWAYS_ON,
+		[FLAG_LOG_SYS]      = 0x1000,
+		[FLAG_WAIT_KEYUP]   = FLAG_ALWAYS_ON,
+	}
+};
+
+struct game game_yukinojou2 = {
+	.id = GAME_YUKINOJOU2,
+	.surface_sizes = {
+		[0]  = {  640,  480 },
+		[1]  = {  640, 1440 },
+		[2]  = {  640,  480 },
+		[3]  = {  640,  960 },
+		[4]  = {  272,  208 },
+		[5]  = {  640,  700 },
+		[6]  = {  640,  480 },
+		[7]  = {  640,  480 },
+		[8]  = { 1144, 2380 },
+		[9]  = {  640,  480 },
+		[10] = {  436,  368 },
+		[11] = {  128,  384 },
+		[12] = {  128,  384 },
+		[13] = {  128,  384 },
+		[14] = {  640,  984 },
+	},
+	.bpp = 24,
+	.var4_size = YUKINO_VAR4_SIZE,
+	.mem16_size = YUKINO_MEM16_SIZE,
+	.handle_event = ai_shimai_handle_event,
+	.mem_init = yukinojou2_mem_init,
+	.mem_restore = yukino_mem_restore,
+	.init = generic_24bit_init,
+	.fini = ai_shimai_fini,
+	.vm = VM_AI5,
+	.expr_op = { DEFAULT_EXPR_OP },
+	.stmt_op = {
+		DEFAULT_STMT_OP,
+		[0x15] = yukino2_stmt_line_mark,
+		[0x16] = yukino2_stmt_mes_point,
+	},
+	.sys = {
+		[0]  = sys_set_font_size,
+		[1]  = sys_display_number,
+		[2]  = generic_24bit_cursor,
+		[3]  = yukino_anim,
+		[4]  = yukino_savedata,
+		[5]  = generic_24bit_audio,
+		[6]  = ai_shimai_voice,
+		[7]  = yukino_file,
+		[8]  = ek_load_image,
+		[9]  = generic_24bit_display,
+		[10] = yukino_graphics,
+		[11] = sys_wait,
+		[12] = sys_set_text_colors_direct,
+		[13] = sys_farcall,
+		[14] = ek_get_cursor_segment,
+		[15] = sys_menu_get_no,
+		[16] = ai_shimai_get_time,
+		[17] = util_noop,
+		[18] = sys_check_input,
+		[19] = ai_shimai_backlog,
+		[20] = util_noop,
+		[21] = yukino_sys21,
+		[22] = util_noop,
+		[23] = ai_shimai_ime,
+		[24] = util_noop,
+	},
+	.util = {
+		[0]   = util_shift_screen,
+		[2]   = util_strcpy,
+		[3]   = yukino_util_3,
+		[4]   = util_noop,
+		[5]   = util_noop,
+		[27]  = yukino_util_27,
+		[28]  = util_noop,
+		[33]  = util_noop,
+		[34]  = util_noop,
+		[35]  = util_noop,
+		[39]  = util_noop,
+		[43]  = util_noop,
+		[50]  = util_noop,
+		[53]  = util_noop,
+		[80]  = yukino_util_80,
+		[81]  = yukino_util_81,
+		[84]  = yukino_util_84,
+		[85]  = util_noop,
+		[205] = util_noop,
+		[206] = util_noop,
+		[207] = util_noop,
+		[208] = util_noop,
+		[267] = util_noop,
+	},
+	.flags = {
+		[FLAG_ANIM_ENABLE]  = 0x0004,
+		[FLAG_MENU_RETURN]  = 0x0008,
+		[FLAG_RETURN]       = 0x0010,
+		[FLAG_LOG_ENABLE]   = 0x0020,
+		[FLAG_LOG_TEXT]     = 0x0040,
+		[FLAG_LOG]          = 0x0080,
+		[FLAG_VOICE_ENABLE] = 0x0100,
+		[FLAG_AUDIO_ENABLE] = FLAG_ALWAYS_ON,
 		[FLAG_LOG_SYS]      = 0x1000,
 		[FLAG_WAIT_KEYUP]   = FLAG_ALWAYS_ON,
 	}

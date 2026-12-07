@@ -41,6 +41,7 @@ enum config_stick_behavior {
 struct config {
 	// [CONFIG]
 	string title;
+	string start_def;
 	string start_mes;
 	bool voice;
 	bool voicesub;
@@ -59,6 +60,10 @@ struct config {
 		struct config_arcfile voice2;
 		struct config_arcfile voice3;
 		struct config_arcfile voice4;
+		struct config_arcfile voice5;
+		struct config_arcfile voice6;
+		struct config_arcfile voice7;
+		struct config_arcfile voice8;
 		struct config_arcfile voicesub;
 		struct config_arcfile effect;
 		struct config_arcfile data;
@@ -75,6 +80,7 @@ struct config {
 	struct {
 		bool mes_type;
 		bool mes_type_set;
+		uint8_t xor_key;
 	} mes;
 
 	// [DATA]

@@ -95,11 +95,11 @@ static void create_save(const char *save_path)
 		WARNING("fopen(\"%s\"): %s", save_path, strerror(errno));
 		return;
 	}
-	uint8_t buf[MEMORY_MEM16_MAX_SIZE];
-	size_t sz = min((size_t)game->mem16_size, sizeof(buf));
-	memset(buf, 0, sz);
+	size_t sz = min((size_t)game->mem16_size, (size_t)MEMORY_MEM16_MAX_SIZE);
+	uint8_t *buf = xcalloc(1, sz ? sz : 1);
 	if (sz > 0 && fwrite(buf, sz, 1, f) != 1)
 		WARNING("fwrite: %s", strerror(errno));
+	free(buf);
 	close_save(f);
 }
 
@@ -277,22 +277,23 @@ bool savedata_resume_load(const char *save_name)
 		return false;
 	}
 	size_t sz = min((size_t)game->mem16_size, (size_t)MEMORY_MEM16_MAX_SIZE);
-	uint8_t tmp[MEMORY_MEM16_MAX_SIZE];
-	memset(tmp, 0, sz);
+	uint8_t *tmp = xcalloc(1, sz ? sz : 1);
 
 	FILE *f = open_save(save_name, "rb");
 	if (!f) {
 		WARNING("Resume load failed to open \"%s\": %s", save_name, strerror(errno));
+		free(tmp);
 		return false;
 	}
 	size_t n = fread(tmp, 1, sz, f);
 	close_save(f);
 
-	size_t max_name = game_is_aiwin() ? 32 : 128;
+	size_t max_name = game_is_aiwin() ? 32 : (ai5_target_game == GAME_DATSUIJAN2 ? 64 : 128);
 	if (max_name > sz)
 		max_name = sz;
 	if (n == 0 || max_name == 0 || tmp[0] == '\0') {
 		WARNING("Save file \"%s\" has empty MES name; ignoring resume load", save_name);
+		free(tmp);
 		return false;
 	}
 	if (n < sz)
@@ -301,9 +302,11 @@ bool savedata_resume_load(const char *save_name)
 	if (!asset_mes_exists((const char *)tmp)) {
 		WARNING("Save file \"%s\" references missing MES \"%s\"; ignoring resume load",
 				save_name, (const char *)tmp);
+		free(tmp);
 		return false;
 	}
 	memcpy(memory_raw, tmp, sz);
+	free(tmp);
 	if (game->mem_restore)
 		game->mem_restore();
 	vm_load_mes(mem_mes_name());
@@ -324,12 +327,14 @@ void savedata_load(const char *save_name, unsigned start)
 		return;
 	}
 	// load except mes name into temp buffer so failed reads don't wipe live VM memory
-	uint8_t tmp[MEMORY_MEM16_MAX_SIZE];
+	uint8_t *tmp = xmalloc(sz);
 	if (!savedata_read(save_name, tmp, start, sz - start)) {
 		WARNING("savedata_load(\"%s\") failed; preserving live VM memory", save_name);
+		free(tmp);
 		return;
 	}
 	memcpy(memory_raw + start, tmp + start, sz - start);
+	free(tmp);
 	if (game->mem_restore)
 		game->mem_restore();
 }
@@ -354,12 +359,14 @@ void savedata_load_var4(const char *save_name)
 		WARNING("savedata_load_var4: range out of bounds (%zu + %zu)", var4_off, var4_sz);
 		return;
 	}
-	uint8_t tmp[MEMORY_MEM16_MAX_SIZE];
+	uint8_t *tmp = xmalloc(var4_off + var4_sz);
 	if (!savedata_read(save_name, tmp, (uint32_t)var4_off, var4_sz)) {
 		WARNING("savedata_load_var4(\"%s\") failed; preserving live var4", save_name);
+		free(tmp);
 		return;
 	}
 	memcpy(memory_raw + var4_off, tmp + var4_off, var4_sz);
+	free(tmp);
 }
 
 void savedata_load_var4_restore(const char *save_name)
@@ -372,12 +379,14 @@ void savedata_load_var4_restore(const char *save_name)
 		WARNING("savedata_load_var4_restore: range out of bounds (%zu + %zu)", var4_off, var4_sz);
 		return;
 	}
-	uint8_t tmp[MEMORY_MEM16_MAX_SIZE];
+	uint8_t *tmp = xmalloc(var4_off + var4_sz);
 	if (!savedata_read(save_name, tmp, (uint32_t)var4_off, var4_sz)) {
 		WARNING("savedata_load_var4_restore(\"%s\") failed; preserving live var4", save_name);
+		free(tmp);
 		return;
 	}
 	memcpy(memory_raw + var4_off, tmp + var4_off, var4_sz);
+	free(tmp);
 	if (game->mem_restore)
 		game->mem_restore();
 }
@@ -393,11 +402,12 @@ void savedata_save_union_var4(const char *save_name)
 {
 	if (!memory_ptr.var4 || game->var4_size > MEMORY_VAR4_MAX_SIZE)
 		return;
-	uint8_t buf[MEMORY_VAR4_MAX_SIZE];
+	uint8_t *buf = xmalloc(game->var4_size ? game->var4_size : 1);
 	const size_t var4_off = memory_ptr.var4 - memory_raw;
 	FILE *f = open_save(save_name, "r+b");
 	if (!f) {
 		WARNING("Failed to open save file \"%s\": %s", save_name, strerror(errno));
+		free(buf);
 		return;
 	}
 	if (fseek(f, var4_off, SEEK_SET) < 0) {
@@ -421,6 +431,7 @@ void savedata_save_union_var4(const char *save_name)
 		WARNING("fwrite: %s", strerror(errno));
 end:
 	close_save(f);
+	free(buf);
 }
 
 void savedata_load_var4_slice(const char *save_name, unsigned from, unsigned to)
@@ -435,12 +446,14 @@ void savedata_load_var4_slice(const char *save_name, unsigned from, unsigned to)
 		WARNING("savedata_load_var4_slice: range out of bounds (%zu + %zu)", off, len);
 		return;
 	}
-	uint8_t tmp[MEMORY_MEM16_MAX_SIZE];
+	uint8_t *tmp = xmalloc(off + len);
 	if (!savedata_read(save_name, tmp, (uint32_t)off, len)) {
 		WARNING("savedata_load_var4_slice(\"%s\") failed; preserving live var4", save_name);
+		free(tmp);
 		return;
 	}
 	memcpy(memory_raw + off, tmp + off, len);
+	free(tmp);
 }
 
 void savedata_save_var4_slice(const char *save_name, unsigned from, unsigned to)
@@ -456,12 +469,14 @@ void savedata_save_var4_slice(const char *save_name, unsigned from, unsigned to)
 void savedata_copy(const char *src_save, const char *dst_save)
 {
 	size_t sz = min((size_t)game->mem16_size, (size_t)MEMORY_MEM16_MAX_SIZE);
-	uint8_t buf[MEMORY_MEM16_MAX_SIZE];
+	uint8_t *buf = xmalloc(sz ? sz : 1);
 	if (!savedata_read(src_save, buf, 0, sz)) {
 		WARNING("savedata_copy(\"%s\" -> \"%s\"): read failed; aborting copy", src_save, dst_save);
+		free(buf);
 		return;
 	}
 	savedata_write(dst_save, buf, 0, sz);
+	free(buf);
 }
 
 void savedata_set_mes_name(const char *save_name, const char *mes_name)
@@ -480,16 +495,20 @@ void savedata_load_variables(const char *save_name, const char *vars)
 		WARNING("savedata_load_variables: var16 offset %u out of bounds", var16_off);
 		return;
 	}
-	uint8_t save[MEMORY_MEM16_MAX_SIZE];
-	if (!savedata_read(save_name, save, var16_off, 26 * 2))
+	uint8_t *save = xmalloc(var16_off + 26 * 2);
+	if (!savedata_read(save_name, save, var16_off, 26 * 2)) {
+		free(save);
 		return;
+	}
 
 	for (const char *str = vars; *str; str++) {
 		if (*str < 'A' || *str > 'Z') {
 			WARNING("Invalid variable name: %c", *str);
+			free(save);
 			return;
 		}
 		unsigned varno = *str - 'A';
 		mem_set_var16(varno, le_get16(save, var16_off + varno * 2));
 	}
+	free(save);
 }

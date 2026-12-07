@@ -73,7 +73,10 @@ extern struct mes_path_component mes_util_yuno;
 	[MES_STMT_1B]             = MES_CODE_INVALID, \
 	[MES_STMT_DEF_SUB]        = MES_CODE_INVALID, \
 	[MES_STMT_CALL_SUB]       = MES_CODE_INVALID, \
+	[MES_STMT_1E]             = MES_CODE_INVALID, \
 	[MES_STMT_1F]             = MES_CODE_INVALID, \
+	[MES_STMT_LINE_MARK]      = MES_CODE_INVALID, \
+	[MES_STMT_MES_POINT]      = MES_CODE_INVALID, \
 }
 
 #define DEFAULT_INT_TO_STMT_OP { \
@@ -486,7 +489,10 @@ struct mes_code_tables beyond_tables = {
 	[MES_STMT_1B]             = MES_CODE_INVALID, \
 	[MES_STMT_DEF_SUB]        = MES_CODE_INVALID, \
 	[MES_STMT_CALL_SUB]       = MES_CODE_INVALID, \
+	[MES_STMT_1E]             = MES_CODE_INVALID, \
 	[MES_STMT_1F]             = MES_CODE_INVALID, \
+	[MES_STMT_LINE_MARK]      = MES_CODE_INVALID, \
+	[MES_STMT_MES_POINT]      = MES_CODE_INVALID, \
 }
 
 #define CLASSICS_INT_TO_STMT_OP { \
@@ -954,7 +960,10 @@ struct mes_code_tables kawarazakike_tables = {
 	[MES_STMT_1B]             = 0x1b, \
 	[MES_STMT_DEF_SUB]        = 0x1c, \
 	[MES_STMT_CALL_SUB]       = 0x1d, \
+	[MES_STMT_1E]             = 0x1e, \
 	[MES_STMT_1F]             = 0x1f, \
+	[MES_STMT_LINE_MARK]      = MES_CODE_INVALID, \
+	[MES_STMT_MES_POINT]      = MES_CODE_INVALID, \
 }
 
 #define NONOMURA_INT_TO_STMT_OP { \
@@ -988,6 +997,7 @@ struct mes_code_tables kawarazakike_tables = {
 	[0x1b] = MES_STMT_1B, \
 	[0x1c] = MES_STMT_DEF_SUB, \
 	[0x1d] = MES_STMT_CALL_SUB, \
+	[0x1e] = MES_STMT_1E, \
 	[0x1f] = MES_STMT_1F, \
 }
 
@@ -1147,6 +1157,87 @@ struct mes_code_tables mes_code_tables = {
 	.util = &mes_util_none,
 };
 
+struct mes_code_tables yukinojou2_tables = {
+	.stmt_op_to_int = {
+		[MES_STMT_END]            = 0x00,
+		[MES_STMT_ZENKAKU]        = 0x01,
+		[MES_STMT_HANKAKU]        = 0x02,
+		[MES_STMT_SET_FLAG_CONST] = 0x03,
+		[MES_STMT_SET_VAR16]      = 0x04,
+		[MES_STMT_SET_FLAG_EXPR]  = 0x05,
+		[MES_STMT_PTR16_SET8]     = 0x06,
+		[MES_STMT_PTR16_SET16]    = 0x07,
+		[MES_STMT_PTR32_SET32]    = 0x08,
+		[MES_STMT_PTR32_SET16]    = MES_CODE_INVALID,
+		[MES_STMT_PTR32_SET8]     = MES_CODE_INVALID,
+		[MES_STMT_SET_ARG_CONST]  = MES_CODE_INVALID,
+		[MES_STMT_SET_ARG_EXPR]   = MES_CODE_INVALID,
+		[MES_STMT_JZ]             = 0x09,
+		[MES_STMT_JMP]            = 0x0A,
+		[MES_STMT_SYS]            = 0x0B,
+		[MES_STMT_JMP_MES]        = 0x0C,
+		[MES_STMT_CALL_MES]       = 0x0D,
+		[MES_STMT_DEF_MENU]       = 0x0E,
+		[MES_STMT_CALL_PROC]      = 0x0F,
+		[MES_STMT_UTIL]           = 0x10,
+		[MES_STMT_LINE]           = 0x11,
+		[MES_STMT_DEF_PROC]       = 0x12,
+		[MES_STMT_MENU_EXEC]      = 0x13,
+		[MES_STMT_SET_VAR32]      = 0x14,
+		[MES_STMT_LINE_MARK]      = 0x15,
+		[MES_STMT_MES_POINT]      = 0x16,
+		[MES_STMT_17]             = MES_CODE_INVALID,
+		[MES_STMT_18]             = MES_CODE_INVALID,
+		[MES_STMT_19]             = MES_CODE_INVALID,
+		[MES_STMT_1A]             = MES_CODE_INVALID,
+		[MES_STMT_1B]             = MES_CODE_INVALID,
+		[MES_STMT_DEF_SUB]        = MES_CODE_INVALID,
+		[MES_STMT_CALL_SUB]       = MES_CODE_INVALID,
+		[MES_STMT_1E]             = MES_CODE_INVALID,
+		[MES_STMT_1F]             = MES_CODE_INVALID,
+	},
+	.int_to_stmt_op = {
+		[0x00] = MES_STMT_END,
+		[0x01] = MES_STMT_ZENKAKU,
+		[0x02] = MES_STMT_HANKAKU,
+		[0x03] = MES_STMT_SET_FLAG_CONST,
+		[0x04] = MES_STMT_SET_VAR16,
+		[0x05] = MES_STMT_SET_FLAG_EXPR,
+		[0x06] = MES_STMT_PTR16_SET8,
+		[0x07] = MES_STMT_PTR16_SET16,
+		[0x08] = MES_STMT_PTR32_SET32,
+		[0x09] = MES_STMT_JZ,
+		[0x0A] = MES_STMT_JMP,
+		[0x0B] = MES_STMT_SYS,
+		[0x0C] = MES_STMT_JMP_MES,
+		[0x0D] = MES_STMT_CALL_MES,
+		[0x0E] = MES_STMT_DEF_MENU,
+		[0x0F] = MES_STMT_CALL_PROC,
+		[0x10] = MES_STMT_UTIL,
+		[0x11] = MES_STMT_LINE,
+		[0x12] = MES_STMT_DEF_PROC,
+		[0x13] = MES_STMT_MENU_EXEC,
+		[0x14] = MES_STMT_SET_VAR32,
+		[0x15] = MES_STMT_LINE_MARK,
+		[0x16] = MES_STMT_MES_POINT,
+		[0x17] = MES_CODE_INVALID,
+		[0x18] = MES_CODE_INVALID,
+		[0x19] = MES_CODE_INVALID,
+		[0x1a] = MES_CODE_INVALID,
+		[0x1b] = MES_CODE_INVALID,
+		[0x1c] = MES_CODE_INVALID,
+		[0x1d] = MES_CODE_INVALID,
+	},
+	.expr_op_to_int = DEFAULT_EXPR_OP_TO_INT,
+	.int_to_expr_op = DEFAULT_INT_TO_EXPR_OP,
+	.sysvar16_to_int = AI_SHIMAI_SYSVAR16_TO_INT,
+	.int_to_sysvar16 = AI_SHIMAI_INT_TO_SYSVAR16,
+	.sysvar32_to_int = DEFAULT_SYSVAR32_TO_INT,
+	.int_to_sysvar32 = DEFAULT_INT_TO_SYSVAR32,
+	.system = &mes_sys_ai_shimai,
+	.util = &mes_util_none,
+};
+
 static struct mes_code_tables *get_code_tables(enum ai5_game_id id)
 {
 	switch (id) {
@@ -1156,8 +1247,14 @@ static struct mes_code_tables *get_code_tables(enum ai5_game_id id)
 		return &elf_classics_tables;
 	case GAME_AI_SHIMAI:
 	case GAME_REFRAIN_BLUE:
+	case GAME_YUKINOJOU:
 		return &ai_shimai_tables;
+	case GAME_YUKINOJOU2:
+		return &yukinojou2_tables;
 	case GAME_ALLSTARS:
+	case GAME_DATSUIJAN2:
+	case GAME_ELLE:
+	case GAME_KOIHIME:
 		return &allstars_tables;
 	case GAME_BEYOND:
 		return &beyond_tables;
@@ -1168,12 +1265,18 @@ static struct mes_code_tables *get_code_tables(enum ai5_game_id id)
 		return &kakyuusei_tables;
 	case GAME_SHUUSAKU:
 	case GAME_KISAKU:
+	case GAME_HAGESAKU:
 		return &shuusaku_tables;
 	case GAME_KAWARAZAKIKE:
 		return &kawarazakike_tables;
 	case GAME_NONOMURA:
-		return &nonomura_tables;
 	case GAME_DOUKYUUSEI_2008:
+	case GAME_DRAGON_KNIGHT4:
+	case GAME_KAKYUUSEI2:
+	case GAME_HANATOHEBI:
+	case GAME_DATSUIJAN3:
+	case GAME_RAIMUIRO_SENKITAN:
+	case GAME_RAIMUIRO_RYUUKITAN_X:
 		return &doukyuusei_2008_tables;
 	default:
 		return &default_tables;
@@ -1188,14 +1291,20 @@ static mes_namespace_t get_system_namespace(enum ai5_game_id id)
 	case GAME_DOUKYUUSEI2:
 	case GAME_DOUKYUUSEI2_DL: return &mes_sys_doukyuusei2;
 	case GAME_KAKYUUSEI:    return &mes_sys_kakyuusei;
-	case GAME_ALLSTARS:     return &mes_sys_allstars;
-	case GAME_AI_SHIMAI:    return &mes_sys_ai_shimai;
+	case GAME_ALLSTARS:
+	case GAME_DATSUIJAN2:   return &mes_sys_allstars;
+	case GAME_AI_SHIMAI:
+	case GAME_ELLE:
+	case GAME_KOIHIME:
+	case GAME_YUKINOJOU:
+	case GAME_YUKINOJOU2:   return &mes_sys_ai_shimai;
 	case GAME_BEYOND:       return &mes_sys_beyond;
 	case GAME_SHANGRLIA:
 	case GAME_SHANGRLIA2:   return &mes_sys_classics;
 	case GAME_YUNO:         return &mes_sys_classics;
 	case GAME_SHUUSAKU:
-	case GAME_KISAKU:       return &mes_sys_shuusaku;
+	case GAME_KISAKU:
+	case GAME_HAGESAKU:     return &mes_sys_shuusaku;
 	case GAME_KAWARAZAKIKE: return &mes_sys_kawarazakike;
 	default:                return &mes_sys_none;
 	}

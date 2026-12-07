@@ -2,15 +2,20 @@
  * Replaces iconv and nulib's Shift-JIS-only utfsjis.c with zero external dependencies.
  */
 
+#include <ctype.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <zlib.h>
 
 #include "nulib.h"
+#include "nulib/file.h"
+#include "nulib/little_endian.h"
 #include "nulib/string.h"
 #include "nulib/utfsjis.h"
 
@@ -20,6 +25,159 @@
 static atomic_int g_user_enc = AI5_ENC_AUTO;
 static atomic_int g_auto_enc = AI5_ENC_CP932;
 static atomic_bool g_auto_locked = false;
+
+/* Optional BMP Unicode -> Unicode remap table (used by Yukinojou Ai5win_CHS.cpk) */
+static uint16_t *g_cp932_remap = NULL;
+static bool g_cp932_remap_active = false;
+
+static uint32_t fnv1a_32(const char *s)
+{
+	uint32_t h = 0x811c9dc5u;
+	for (; *s; s++) {
+		h ^= (uint8_t)tolower((unsigned char)*s);
+		h *= 0x01000193u;
+	}
+	return h;
+}
+
+void ai5_encoding_clear_remap(void)
+{
+	free(g_cp932_remap);
+	g_cp932_remap = NULL;
+	g_cp932_remap_active = false;
+}
+
+static size_t decode_utf8_one(const uint8_t *p, size_t rem, uint32_t *cp)
+{
+	if (rem == 0)
+		return 0;
+	uint8_t b0 = p[0];
+	if (b0 < 0x80) {
+		*cp = b0;
+		return 1;
+	}
+	if ((b0 & 0xE0) == 0xC0 && rem >= 2) {
+		*cp = ((uint32_t)(b0 & 0x1F) << 6) | (p[1] & 0x3F);
+		return 2;
+	}
+	if ((b0 & 0xF0) == 0xE0 && rem >= 3) {
+		*cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+		return 3;
+	}
+	if ((b0 & 0xF8) == 0xF0 && rem >= 4) {
+		*cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12)
+				| ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+		return 4;
+	}
+	*cp = b0;
+	return 1;
+}
+
+bool ai5_encoding_load_cpk_remap(const char *path)
+{
+	ai5_encoding_clear_remap();
+	if (!path || !path[0])
+		return false;
+
+	size_t file_sz = 0;
+	uint8_t *raw = file_read(path, &file_sz);
+	if (!raw || file_sz < 8) {
+		free(raw);
+		return false;
+	}
+	if (memcmp(raw, "CPK\0", 4) != 0) {
+		free(raw);
+		return false;
+	}
+	uint32_t count = le_get32(raw, 4);
+	if (count == 0 || count > 64 || 8ULL + (uint64_t)count * 44ULL > file_sz) {
+		free(raw);
+		return false;
+	}
+
+	uint32_t base_hash = fnv1a_32("jyxjyx1234");
+	for (uint32_t idx = 0; idx < count; idx++) {
+		size_t ent_off = 8 + (size_t)idx * 44;
+		char name[33];
+		memcpy(name, raw + ent_off, 32);
+		name[32] = '\0';
+		uint32_t off = le_get32(raw, ent_off + 32);
+		uint32_t csz = le_get32(raw, ent_off + 36);
+		uint32_t usz = le_get32(raw, ent_off + 40);
+		if (strcasecmp(name, "data2.bin") != 0 && count > 1)
+			continue;
+		if ((uint64_t)off + csz > file_sz || usz == 0 || usz > 4 * 1024 * 1024)
+			continue;
+
+		uint32_t key = base_hash ^ fnv1a_32(name);
+		uint8_t key_bytes[4] = {
+			(uint8_t)(key & 0xFF),
+			(uint8_t)((key >> 8) & 0xFF),
+			(uint8_t)((key >> 16) & 0xFF),
+			(uint8_t)((key >> 24) & 0xFF),
+		};
+		uint8_t *comp = malloc(csz);
+		uint8_t *uncomp = malloc(usz + 1);
+		if (!comp || !uncomp) {
+			free(comp);
+			free(uncomp);
+			free(raw);
+			return false;
+		}
+		for (uint32_t i = 0; i < csz; i++)
+			comp[i] = raw[off + i] ^ key_bytes[i & 3];
+
+		uLongf dest_len = (uLongf)usz;
+		int zrc = uncompress(uncomp, &dest_len, comp, (uLong)csz);
+		free(comp);
+		if (zrc != Z_OK || dest_len == 0) {
+			free(uncomp);
+			continue;
+		}
+		uncomp[dest_len] = '\0';
+
+		uint16_t *tbl = calloc(65536, sizeof(uint16_t));
+		if (!tbl) {
+			free(uncomp);
+			free(raw);
+			return false;
+		}
+		size_t pos = 0;
+		unsigned pairs = 0;
+		while (pos < dest_len) {
+			uint32_t src_cp = 0, dst_cp = 0;
+			size_t n1 = decode_utf8_one(uncomp + pos, dest_len - pos, &src_cp);
+			if (!n1 || pos + n1 >= dest_len)
+				break;
+			pos += n1;
+			size_t n2 = decode_utf8_one(uncomp + pos, dest_len - pos, &dst_cp);
+			if (!n2)
+				break;
+			pos += n2;
+			if (src_cp < 65536 && dst_cp < 65536) {
+				tbl[src_cp] = (uint16_t)dst_cp;
+				pairs++;
+			}
+		}
+		free(uncomp);
+		free(raw);
+		if (pairs > 0) {
+			g_cp932_remap = tbl;
+			g_cp932_remap_active = true;
+			if (atomic_load(&g_user_enc) == AI5_ENC_AUTO) {
+				atomic_store(&g_auto_enc, AI5_ENC_CP932);
+				atomic_store(&g_auto_locked, true);
+			}
+			NOTICE("Loaded CPK glyph remap table \"%s\": %u pairs", path, pairs);
+			return true;
+		}
+		free(tbl);
+		return false;
+	}
+
+	free(raw);
+	return false;
+}
 
 void ai5_encoding_set(enum ai5_encoding enc)
 {
@@ -72,6 +230,7 @@ void ai5_encoding_reset_auto(void)
 {
 	atomic_store(&g_auto_enc, AI5_ENC_CP932);
 	atomic_store(&g_auto_locked, false);
+	ai5_encoding_clear_remap();
 }
 
 static inline bool is_sjis_lead(uint8_t b)
@@ -328,6 +487,8 @@ static char *decode_char_cp932(const uint8_t *src, size_t max_len, int *dst)
 		return (char *)(src + 1);
 	}
 	uint16_t cp = lookup_cp932(b0, b1);
+	if (cp && g_cp932_remap_active && g_cp932_remap[cp])
+		cp = g_cp932_remap[cp];
 	*dst = cp ? cp : '?';
 	return (char *)(src + 2);
 }

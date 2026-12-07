@@ -26,7 +26,7 @@
 #include "memory.h"
 
 #define VM_STACK_SIZE 1024
-#define VM_MAX_PROCEDURES 150
+#define VM_MAX_PROCEDURES 256
 
 struct archive_data;
 
@@ -77,11 +77,13 @@ void vm_reset_for_restart(void);
 void vm_request_restart(void);
 bool vm_restart_requested(void);
 void vm_install_nonomura_ops(struct game *g);
+bool vm_exec_statement(void);
 void vm_exec(void);
 void vm_exec_aiw(void);
 void vm_peek(void);
 void vm_load_file(struct archive_data *file, uint32_t offset);
 void vm_load_mes(char *name);
+void vm_load_resident_mes(const char *name, uint32_t file_data_offset);
 void vm_call_procedure(unsigned no);
 
 uint32_t vm_eval(void);

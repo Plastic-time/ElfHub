@@ -101,7 +101,25 @@ static bool vm_allow_missing_call(void)
 #ifdef __ANDROID__
 	return true;
 #else
-	return (game && (game->is_generic || game->id == GAME_REFRAIN_BLUE));
+	if (!game)
+		return false;
+	if (game->is_generic || game_is_cai5(game->id))
+		return true;
+	switch (game->id) {
+	case GAME_REFRAIN_BLUE:
+	case GAME_BEYOND:
+	case GAME_ELLE:
+	case GAME_KOIHIME:
+	case GAME_DATSUIJAN2:
+	case GAME_YUKINOJOU:
+	case GAME_YUKINOJOU2:
+	case GAME_KISAKU:
+	case GAME_HAGESAKU:
+	case GAME_KAWARAZAKIKE:
+		return true;
+	default:
+		return false;
+	}
 #endif
 }
 
@@ -313,7 +331,7 @@ void vm_load_mes(char *name)
 {
 	char *mem_name = mem_mes_name();
 	if (name != mem_name) {
-		size_t max_name = game_is_aiwin() ? 32 : 128;
+		size_t max_name = game_is_aiwin() ? 32 : (ai5_target_game == GAME_DATSUIJAN2 ? 64 : 128);
 		snprintf(mem_name, max_name, "%s", name);
 	}
 	for (int i = 0; mem_name[i]; i++) {
@@ -323,8 +341,8 @@ void vm_load_mes(char *name)
 	if (!file)
 		VM_ERROR("Failed to load MES file \"%s\"", name);
 	struct archive_data slice = *file;
-	if (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_NONOMURA
-			|| ai5_target_game == GAME_DOUKYUUSEI_2008) {
+	if (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_YUKINOJOU2
+			|| ai5_target_game == GAME_HYAKKI || game_is_cai5(ai5_target_game)) {
 		size_t table_size = 0;
 		if (mes_has_valid_address_table(slice.data, slice.size, &table_size)) {
 			slice.data += table_size;
@@ -338,6 +356,42 @@ void vm_load_mes(char *name)
 	vm_mes_size = (uint32_t)slice.size;
 	vm_mes_loaded = true;
 	archive_data_release(file);
+}
+
+void vm_load_resident_mes(const char *name, uint32_t file_data_offset)
+{
+	if (!name || !name[0])
+		return;
+	struct archive_data *file = asset_mes_load(name);
+	if (!file) {
+		WARNING("Failed to load resident MES \"%s\"", name);
+		return;
+	}
+	struct archive_data slice = *file;
+	if (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_YUKINOJOU2
+			|| ai5_target_game == GAME_HYAKKI || game_is_cai5(ai5_target_game)) {
+		size_t table_size = 0;
+		if (mes_has_valid_address_table(slice.data, slice.size, &table_size)) {
+			slice.data += table_size;
+			slice.size -= table_size;
+		}
+	}
+	ai5_encoding_probe_buffer(slice.data, slice.size);
+	if (file_data_offset > MEMORY_FILE_DATA_SIZE || slice.size > MEMORY_FILE_DATA_SIZE - file_data_offset) {
+		WARNING("Resident MES \"%s\" (%zuB) out of bounds at offset 0x%x",
+				name, slice.size, file_data_offset);
+		archive_data_release(file);
+		return;
+	}
+	vm_load_file(&slice, file_data_offset);
+	archive_data_release(file);
+
+	struct vm_pointer saved_ip = vm.ip;
+	vm.ip.code = memory.file_data + file_data_offset;
+	vm.ip.ptr = 0;
+	game->vm.exec();
+	if (!vm_restart_pending)
+		vm.ip = saved_ip;
 }
 
 void vm_expr_var16(void)
@@ -380,11 +434,18 @@ void vm_expr_ptr16_get16(void)
 
 void vm_expr_ptr16_get8(void)
 {
-	uint32_t i = vm_stack_pop();
+	int32_t i = vm_stack_pop();
 	uint8_t var = vm_read_byte();
-	uint8_t *p = vm_checked_mem_off((uint64_t)mem_get_var16(var), (int64_t)(uint64_t)i, 1);
-	if (unlikely(!p))
+	uint8_t *p = vm_checked_mem_off((uint64_t)mem_get_var16(var), (int64_t)i, 1);
+	if (unlikely(!p)) {
+		if (vm_allow_missing_call()) {
+			WARNING("Out of bounds ptr16_get8 read: var=%u base=0x%x idx=%d",
+					var, mem_get_var16(var), i);
+			vm_stack_push(0);
+			return;
+		}
 		VM_ERROR("Out of bounds read");
+	}
 	vm_stack_push(*p);
 }
 
@@ -866,7 +927,8 @@ unterminated:
 
 void vm_read_text_aiw(char *str, uint8_t term)
 {
-	if (term == 0xff && (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_KISAKU))
+	if (term == 0xff && (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_KISAKU
+			|| ai5_target_game == GAME_HAGESAKU))
 		term = 0;
 	uint8_t c;
 	int str_i = 0;
@@ -1656,6 +1718,8 @@ static void vm_perform_restart(void)
 		game->mem_init();
 	if (game && game->init)
 		game->init();
+	if (config.start_def && config.start_def[0])
+		vm_load_resident_mes(config.start_def, 0x580000);
 	if (config.start_mes)
 		vm_load_mes(config.start_mes);
 	vm.ip.code = memory.file_data;
@@ -1705,7 +1769,15 @@ void vm_stmt_mescall_aiw(void)
 {
 	struct param_list params = {0};
 	game->vm.read_params(&params);
-	vm_string_param(&params, 0);
+	const char *target = vm_string_param(&params, 0);
+
+	/* 2-arg MESCALL(name, offset): load resident script (e.g. define.mes at 0x40000 / 0x30000)
+	 * so its DEFPROC pointers remain valid across subsequent MESJMP calls. */
+	if (params.nr_params >= 2 && params.params[1].type == MES_PARAM_EXPRESSION
+			&& params.params[1].val > 0) {
+		vm_load_resident_mes(target, params.params[1].val);
+		return;
+	}
 
 	if (unlikely(vm.mes_call_stack_ptr >= ARRAY_SIZE(vm.mes_call_stack)))
 		VM_ERROR("MES call stack overflow");

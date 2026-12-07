@@ -151,7 +151,7 @@ static inline SDL_Color _gfx_decode_direct(uint32_t color, const char *func)
 	if (game->bpp == 16)
 		return gfx_decode_bgr555(color);
 	if (game->bpp == 24)
-		return game->id == GAME_DOUKYUUSEI_2008 ? gfx_decode_rgb(color) : gfx_decode_bgr(color);
+		return game_is_cai5(game->id) ? gfx_decode_rgb(color) : gfx_decode_bgr(color);
 	VM_ERROR("Invalid bpp for %s", func);
 }
 
@@ -471,7 +471,7 @@ static void gfx_init_window(void)
 		}
 
 		gfx.surface[i].s = gfx_create_surface(w, h, 0, 0, 0);
-		if (game->id == GAME_DOUKYUUSEI_2008) {
+		if (game_is_cai5(game->id)) {
 			gfx.surface[i].alpha = xmalloc((size_t)w * h);
 			memset(gfx.surface[i].alpha, 0xff, (size_t)w * h);
 		} else {

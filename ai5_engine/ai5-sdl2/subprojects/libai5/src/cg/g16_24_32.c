@@ -21,6 +21,7 @@
 #include "nulib.h"
 #include "nulib/little_endian.h"
 #include "ai5/cg.h"
+#include "ai5/game.h"
 #include "ai5/lzss.h"
 
 static unsigned gxx_stride(struct cg_metrics *metrics)
@@ -40,9 +41,11 @@ static uint8_t *bgr555_to_rgba(uint8_t *data, size_t size, struct cg_metrics *me
 
 	uint8_t *out = xmalloc(metrics->w * metrics->h * 4);
 	uint8_t *out_p = out;
-	for (int row = metrics->h - 1; row >= 0; row--) {
+	bool top_down = (ai5_target_game == GAME_ELLE || ai5_target_game == GAME_KOIHIME);
+	for (int y = 0; y < (int)metrics->h; y++) {
+		int row = top_down ? y : ((int)metrics->h - 1 - y);
 		uint8_t *px = data + stride * row;
-		for (int col = 0; col < metrics->w; col++) {
+		for (int col = 0; col < (int)metrics->w; col++) {
 			uint16_t c = le_get16(px, col * 2);
 			*out_p++ = (c & 0x7c00) >> 7;
 			*out_p++ = (c & 0x03e0) >> 2;

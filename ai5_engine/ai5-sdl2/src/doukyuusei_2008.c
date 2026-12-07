@@ -79,15 +79,28 @@ _Static_assert(D2008_SYSVAR16_OFF == 0x10b8);
 _Static_assert(D2008_VAR32_OFF == 0x10ec);
 _Static_assert(D2008_SYSVAR32_OFF == 0x1154);
 
-/* Full memory_raw buffer layout (inside memory.file_data >= 0x2000) */
-#define D2008_LIB_RAW_OFF       0x080000u  /* 512 KB: LIBLARY.LIB */
-#define D2008_LIB2_RAW_OFF      0x0c0000u  /* 256 KB: secondary .LIB */
-#define D2008_ANIM_RAW_OFF      0x100000u  /* 512 KB: .A animation data */
-#define D2008_A6_RAW_OFF        0x180000u  /* 512 KB: .A6 hotspot data */
-#define D2008_FILEDATA_RAW_OFF  0x200000u  /* 1 MB: .mpx/.ccd/.eve/.bin */
-#define D2008_CG_RAW_OFF        0x300000u  /* 2 MB: cg buffer (sv32[4] + 0x100000) */
-#define D2008_SCRATCH_RAW_OFF   0x500000u  /* 512 KB: scratch */
-#define D2008_MAPDATA_RAW_OFF   0x580000u  /* 512 KB: map_data */
+/* Dynamic layout helpers shared across all 8 Cai5* games (var4 = 0x1000 / 0x2000 / 0x6000) */
+static inline uint32_t cai5_var4_size(void)    { return (game && game->var4_size) ? game->var4_size : D2008_VAR4_SIZE; }
+static inline uint32_t cai5_mem16_size(void)   { return (game && game->mem16_size) ? game->mem16_size : D2008_MEM16_SIZE; }
+static inline uint32_t cai5_sv16_ptr_off(void) { return D2008_VAR4_OFF + cai5_var4_size(); }
+static inline uint32_t cai5_var16_off(void)    { return cai5_sv16_ptr_off() + 4u; }
+static inline uint32_t cai5_sv16_off(void)     { return cai5_var16_off() + 26u * 2u; }
+static inline uint32_t cai5_var32_off(void)    { return cai5_sv16_off() + 26u * 2u; }
+static inline uint32_t cai5_sv32_off(void)     { return cai5_var32_off() + 26u * 4u; }
+static inline uint32_t cai5_extra_off(void)    { return cai5_sv32_off() + 11u * 4u; }
+static inline uint32_t cai5_heap_off(void)     { return cai5_extra_off() + 0xc8u; }
+static inline unsigned cai5_view_w(void)       { return (gfx_view.w > 0) ? gfx_view.w : ((game && game->view.w) ? game->view.w : 640u); }
+static inline unsigned cai5_view_h(void)       { return (gfx_view.h > 0) ? gfx_view.h : ((game && game->view.h) ? game->view.h : 480u); }
+
+/* Full memory_raw buffer layout (inside memory.file_data >= 0x12000) */
+#define D2008_LIB_RAW_OFF       0x100000u  /* 512 KB: LIBLARY.LIB */
+#define D2008_LIB2_RAW_OFF      0x180000u  /* 512 KB: secondary .LIB */
+#define D2008_ANIM_RAW_OFF      0x200000u  /* 512 KB: .A / .AX animation data */
+#define D2008_A6_RAW_OFF        0x280000u  /* 512 KB: .A6 hotspot data */
+#define D2008_FILEDATA_RAW_OFF  0x300000u  /* 1 MB: .mpx/.ccd/.eve/.bin */
+#define D2008_CG_RAW_OFF        0x400000u  /* 2 MB: cg buffer (sv32[4] + 0x100000) */
+#define D2008_SCRATCH_RAW_OFF   0x600000u  /* 512 KB: scratch */
+#define D2008_MAPDATA_RAW_OFF   0x680000u  /* 512 KB: map_data */
 
 /* Flags bits in sysvar16[2] */
 #define D2008_FLAG_ANIM_ENABLE    0x0002u
@@ -304,8 +317,8 @@ static bool d2008_disp_effect_enabled(void)
 
 static void d2008_mem_restore(void)
 {
-	mem_set_sysvar16_ptr(D2008_SYSVAR16_OFF);
-	mem_set_sysvar16(0, D2008_HEAP_OFF);
+	mem_set_sysvar16_ptr(cai5_sv16_off());
+	mem_set_sysvar16(0, (uint16_t)cai5_heap_off());
 	mem_set_sysvar16(23, 10); /* staging surface index */
 
 	mem_set_sysvar32(0, 0);
@@ -324,11 +337,11 @@ static void d2008_mem_init(void)
 {
 	memory_ptr.mes_name = memory_raw;
 	memory_ptr.var4 = memory_raw + D2008_VAR4_OFF;
-	memory_ptr.system_var16_ptr = memory_raw + D2008_SV16_PTR_OFF;
-	memory_ptr.var16 = memory_raw + D2008_VAR16_OFF;
-	memory_ptr.system_var16 = memory_raw + D2008_SYSVAR16_OFF;
-	memory_ptr.var32 = memory_raw + D2008_VAR32_OFF;
-	memory_ptr.system_var32 = memory_raw + D2008_SYSVAR32_OFF;
+	memory_ptr.system_var16_ptr = memory_raw + cai5_sv16_ptr_off();
+	memory_ptr.var16 = memory_raw + cai5_var16_off();
+	memory_ptr.system_var16 = memory_raw + cai5_sv16_off();
+	memory_ptr.var32 = memory_raw + cai5_var32_off();
+	memory_ptr.system_var32 = memory_raw + cai5_sv32_off();
 
 	uint16_t flags = D2008_FLAG_ANIM_ENABLE | D2008_FLAG_ANIM_AUTO_HALT
 			| D2008_FLAG_DISP_EFFECT | 0x8000u;
@@ -338,8 +351,8 @@ static void d2008_mem_init(void)
 	mem_set_sysvar16(mes_sysvar16_dst_surface, 0);
 	mem_set_sysvar16(mes_sysvar16_text_start_x, 0);
 	mem_set_sysvar16(mes_sysvar16_text_start_y, 0);
-	mem_set_sysvar16(mes_sysvar16_text_end_x, 640);
-	mem_set_sysvar16(mes_sysvar16_text_end_y, 480);
+	mem_set_sysvar16(mes_sysvar16_text_end_x, (uint16_t)cai5_view_w());
+	mem_set_sysvar16(mes_sysvar16_text_end_y, (uint16_t)cai5_view_h());
 	mem_set_sysvar16(mes_sysvar16_font_width, 16);
 	mem_set_sysvar16(mes_sysvar16_font_height, 16);
 	mem_set_sysvar16(mes_sysvar16_font_weight, 0);
@@ -381,7 +394,7 @@ static void d2008_init(void)
 	text_antialias = true;
 	gfx_text_set_colors(0x000000, 0xffffff);
 	gfx_text_set_size(16, 0);
-	gfx_alpha_fill(0, 0, 640, 480, 1, 0x00);
+	gfx_alpha_fill(0, 0, (int)cai5_view_w(), (int)cai5_view_h(), 1, 0x00);
 	gfx_overlay_disable(0);
 }
 
@@ -1308,23 +1321,25 @@ static void d2008_sys_anim(struct param_list *params)
 	}
 }
 
-static bool d2008_read_flag_file(unsigned slot, uint8_t buf[D2008_MEM16_SIZE])
+static bool d2008_read_flag_file(unsigned slot, uint8_t *buf)
 {
+	uint32_t msz = cai5_mem16_size();
 	char fname[32];
 	snprintf(fname, sizeof(fname), "FLAG%02u", slot);
 	char *path = d2008_save_file_path(fname, false);
-	memset(buf, 0, D2008_MEM16_SIZE);
+	memset(buf, 0, msz);
 	FILE *f = file_open_utf8(path, "rb");
 	free(path);
 	if (!f)
 		return false;
-	size_t n = fread(buf, 1, D2008_MEM16_SIZE, f);
+	size_t n = fread(buf, 1, msz, f);
 	fclose(f);
 	return n > 0;
 }
 
-static bool d2008_write_flag_file(unsigned slot, const uint8_t buf[D2008_MEM16_SIZE])
+static bool d2008_write_flag_file(unsigned slot, const uint8_t *buf)
 {
+	uint32_t msz = cai5_mem16_size();
 	char fname[32];
 	snprintf(fname, sizeof(fname), "FLAG%02u", slot);
 	char *path = d2008_save_file_path(fname, true);
@@ -1334,7 +1349,7 @@ static bool d2008_write_flag_file(unsigned slot, const uint8_t buf[D2008_MEM16_S
 		WARNING("Failed to write %s: %s", fname, strerror(errno));
 		return false;
 	}
-	bool ok = (fwrite(buf, 1, D2008_MEM16_SIZE, f) == D2008_MEM16_SIZE);
+	bool ok = (fwrite(buf, 1, msz, f) == msz);
 	fclose(f);
 	return ok;
 }
@@ -1342,14 +1357,18 @@ static bool d2008_write_flag_file(unsigned slot, const uint8_t buf[D2008_MEM16_S
 static void d2008_sys_savedata(struct param_list *params)
 {
 	uint32_t sub = vm_expr_param(params, 0);
-	uint8_t buf[D2008_MEM16_SIZE];
+	uint32_t msz = cai5_mem16_size();
+	uint32_t v4sz = cai5_var4_size();
+	uint32_t xoff = cai5_extra_off();
+	uint32_t hoff = cai5_heap_off();
+	uint8_t *buf = xcalloc(1, msz);
 
 	switch (sub) {
 	case 0: { // Load full save & resume mes
 		unsigned slot = vm_expr_param(params, 1);
 		if (!d2008_read_flag_file(slot, buf))
-			return;
-		memcpy(memory_raw, buf, D2008_MEM16_SIZE);
+			break;
+		memcpy(memory_raw, buf, msz);
 		d2008_mem_restore();
 		char mes[129];
 		memcpy(mes, memory_raw, 128);
@@ -1360,22 +1379,22 @@ static void d2008_sys_savedata(struct param_list *params)
 		}
 		break;
 	}
-	case 1: { // Save full memory_raw[0..0x2000]
+	case 1: { // Save full memory_raw[0..msz]
 		unsigned slot = vm_expr_param(params, 1);
 		d2008_write_flag_file(slot, memory_raw);
 		break;
 	}
-	case 2: { // Load var4[0..4096]
+	case 2: { // Load var4
 		unsigned slot = vm_expr_param(params, 1);
 		if (d2008_read_flag_file(slot, buf)) {
-			memcpy(memory_raw + D2008_VAR4_OFF, buf + D2008_VAR4_OFF, D2008_VAR4_SIZE);
+			memcpy(memory_raw + D2008_VAR4_OFF, buf + D2008_VAR4_OFF, v4sz);
 		}
 		break;
 	}
-	case 3: { // Merge-max var4[0..4096] and save
+	case 3: { // Merge-max var4 and save
 		unsigned slot = vm_expr_param(params, 1);
 		d2008_read_flag_file(slot, buf);
-		for (unsigned i = 0; i < D2008_VAR4_SIZE; i++) {
+		for (unsigned i = 0; i < v4sz; i++) {
 			uint8_t cur = memory_raw[D2008_VAR4_OFF + i];
 			if (cur > buf[D2008_VAR4_OFF + i])
 				buf[D2008_VAR4_OFF + i] = cur;
@@ -1384,59 +1403,62 @@ static void d2008_sys_savedata(struct param_list *params)
 		break;
 	}
 	case 4: { // Clear var4, extra_vars, and HEAP
-		memset(memory_raw + D2008_VAR4_OFF, 0, D2008_VAR4_SIZE);
-		memset(memory_raw + D2008_EXTRA_OFF, 0, 0xc8);
-		memset(memory_raw + D2008_HEAP_OFF, 0, D2008_MEM16_SIZE - D2008_HEAP_OFF);
+		memset(memory_raw + D2008_VAR4_OFF, 0, v4sz);
+		memset(memory_raw + xoff, 0, 0xc8);
+		if (msz > hoff)
+			memset(memory_raw + hoff, 0, msz - hoff);
 		break;
 	}
-	case 5: { // Load extra_vars (u16 at +0x1180)
+	case 5: { // Load extra_vars (u16 at xoff)
 		unsigned slot = vm_expr_param(params, 1);
 		unsigned start = vm_expr_param(params, 2);
 		unsigned count = vm_expr_param(params, 3);
 		if (d2008_read_flag_file(slot, buf)) {
 			for (unsigned i = 0; i < count; i++) {
-				unsigned off = D2008_EXTRA_OFF + (start + i) * 2;
-				if (off + 2 <= D2008_HEAP_OFF)
+				unsigned off = xoff + (start + i) * 2;
+				if (off + 2 <= hoff)
 					memcpy(memory_raw + off, buf + off, 2);
 			}
 		}
 		break;
 	}
-	case 6: { // Save extra_vars (u16 at +0x1180)
+	case 6: { // Save extra_vars (u16 at xoff)
 		unsigned slot = vm_expr_param(params, 1);
 		unsigned start = vm_expr_param(params, 2);
 		unsigned count = vm_expr_param(params, 3);
 		d2008_read_flag_file(slot, buf);
 		for (unsigned i = 0; i < count; i++) {
-			unsigned off = D2008_EXTRA_OFF + (start + i) * 2;
-			if (off + 2 <= D2008_HEAP_OFF)
+			unsigned off = xoff + (start + i) * 2;
+			if (off + 2 <= hoff)
 				memcpy(buf + off, memory_raw + off, 2);
 		}
 		d2008_write_flag_file(slot, buf);
 		break;
 	}
-	case 7: { // Load HEAP bytes (+0x1248 + start, count)
+	case 7: { // Load HEAP bytes (hoff + start, count)
 		unsigned slot = vm_expr_param(params, 1);
 		unsigned start = vm_expr_param(params, 2);
 		unsigned count = vm_expr_param(params, 3);
-		if (d2008_read_flag_file(slot, buf)) {
-			unsigned max_n = D2008_MEM16_SIZE - D2008_HEAP_OFF;
+		if (d2008_read_flag_file(slot, buf) && msz > hoff) {
+			unsigned max_n = msz - hoff;
 			if (start < max_n) {
 				if (count > max_n - start) count = max_n - start;
-				memcpy(memory_raw + D2008_HEAP_OFF + start, buf + D2008_HEAP_OFF + start, count);
+				memcpy(memory_raw + hoff + start, buf + hoff + start, count);
 			}
 		}
 		break;
 	}
-	case 8: { // Save HEAP bytes (+0x1248 + start, count)
+	case 8: { // Save HEAP bytes (hoff + start, count)
 		unsigned slot = vm_expr_param(params, 1);
 		unsigned start = vm_expr_param(params, 2);
 		unsigned count = vm_expr_param(params, 3);
 		d2008_read_flag_file(slot, buf);
-		unsigned max_n = D2008_MEM16_SIZE - D2008_HEAP_OFF;
-		if (start < max_n) {
-			if (count > max_n - start) count = max_n - start;
-			memcpy(buf + D2008_HEAP_OFF + start, memory_raw + D2008_HEAP_OFF + start, count);
+		if (msz > hoff) {
+			unsigned max_n = msz - hoff;
+			if (start < max_n) {
+				if (count > max_n - start) count = max_n - start;
+				memcpy(buf + hoff + start, memory_raw + hoff + start, count);
+			}
 		}
 		d2008_write_flag_file(slot, buf);
 		break;
@@ -1445,6 +1467,7 @@ static void d2008_sys_savedata(struct param_list *params)
 		WARNING("d2008 SYS[4](%u) not implemented", sub);
 		break;
 	}
+	free(buf);
 }
 
 static void d2008_sys_bgm(struct param_list *params)
@@ -1607,10 +1630,10 @@ static void d2008_sys_file(struct param_list *params)
 		break;
 	}
 	case 2: // Persistent library (LIBLARY.LIB) at sv32[5]
-		d2008_load_and_exec_lib(vm_string_param(params, 1), mem_get_sysvar32(5), 0x40000);
+		d2008_load_and_exec_lib(vm_string_param(params, 1), mem_get_sysvar32(5), 0x80000);
 		break;
 	case 3: // Secondary library
-		d2008_load_and_exec_lib(vm_string_param(params, 1), D2008_LIB2_RAW_OFF, 0x40000);
+		d2008_load_and_exec_lib(vm_string_param(params, 1), D2008_LIB2_RAW_OFF, 0x80000);
 		break;
 	default:
 		WARNING("d2008 SYS[8](%u) not implemented", sub);
@@ -1644,27 +1667,38 @@ static void d2008_sys_load_image(struct param_list *params)
 
 static void d2008_run_crossfade(unsigned step_val)
 {
-	// Snapshot surface 0 -> surface 11, then blend surface 11 -> surface 10 onto surface 0
-	gfx_copy(0, 0, 640, 480, 0, 0, 0, 11);
+	int vw = (int)cai5_view_w();
+	int vh = (int)cai5_view_h();
+	unsigned staging = mem_get_sysvar16(23);
+	if (staging == 0 || staging >= GFX_NR_SURFACES)
+		staging = 10;
+	// Snapshot surface 0 -> surface 11, then blend surface 11 -> staging onto surface 0
+	gfx_copy(0, 0, vw, vh, 0, 0, 0, 11);
 	if (!d2008_disp_effect_enabled() || step_val == 0 || step_val >= 256) {
-		gfx_copy(0, 0, 640, 480, 10, 0, 0, 0);
+		gfx_copy(0, 0, vw, vh, staging, 0, 0, 0);
 		gfx_update();
 		return;
 	}
 	vm_timer_t timer = vm_timer_create();
 	for (unsigned a = step_val; a < 256; a += step_val) {
-		gfx_direct_crossfade(11, 10, 0, (uint8_t)a);
+		gfx_direct_crossfade(11, staging, 0, (uint8_t)a);
 		vm_peek();
-		if (input_down(INPUT_CTRL))
+		if (input_down(INPUT_CTRL) || vm_restart_requested())
 			break;
 		vm_timer_tick(&timer, (unsigned)(16.0 * config.transition_speed));
 	}
-	gfx_copy(0, 0, 640, 480, 10, 0, 0, 0);
+	gfx_copy(0, 0, vw, vh, staging, 0, 0, 0);
 	gfx_update();
 }
 
 static void d2008_sys_display(struct param_list *params)
 {
+	int vw = (int)cai5_view_w();
+	int vh = (int)cai5_view_h();
+	unsigned staging = mem_get_sysvar16(23);
+	if (staging == 0 || staging >= GFX_NR_SURFACES)
+		staging = 10;
+
 	uint16_t saved_flags = mem_get_sysvar16(mes_sysvar16_flags);
 	mem_set_sysvar16(mes_sysvar16_flags, saved_flags & ~D2008_FLAG_ANIM_ENABLE);
 	d2008_anim_halt_all();
@@ -1675,17 +1709,17 @@ static void d2008_sys_display(struct param_list *params)
 
 	switch (sub) {
 	case 0:
-		gfx_copy(0, 0, 640, 480, 0, 0, 0, 11);
+		gfx_copy(0, 0, vw, vh, 0, 0, 0, 11);
 		if (has_color) {
-			gfx_fill(0, 0, 640, 480, 0, color);
+			gfx_fill(0, 0, vw, vh, 0, color);
 		} else {
-			gfx_copy(0, 0, 640, 480, 10, 0, 0, 0);
+			gfx_copy(0, 0, vw, vh, staging, 0, 0, 0);
 		}
 		gfx_update();
 		break;
 	case 1:
 		if (has_color) {
-			gfx_fill(0, 0, 640, 480, 10, color);
+			gfx_fill(0, 0, vw, vh, staging, color);
 		}
 		d2008_run_crossfade(32);
 		break;
@@ -1744,6 +1778,82 @@ static void d2008_sys_graphics(struct param_list *params)
 		gfx_fill(x1, y1, x2 - x1 + 1, y2 - y1 + 1, dst, bg);
 		if (dst == 1 && d2008_meswnd.mes_visible)
 			d2008_meswnd.overlay_dirty = true;
+		break;
+	}
+	case 3: { // copy_swap
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		unsigned src = vm_expr_param(params, 5);
+		int dx = (int)vm_expr_param(params, 6);
+		int dy = (int)vm_expr_param(params, 7);
+		unsigned dst = vm_expr_param(params, 8);
+		gfx_copy_swap(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst);
+		break;
+	}
+	case 4: { // swap_colors
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		uint32_t c1 = vm_expr_param(params, 5);
+		uint32_t c2 = vm_expr_param(params, 6);
+		gfx_swap_colors(x1, y1, x2 - x1 + 1, y2 - y1 + 1,
+				mem_get_sysvar16(mes_sysvar16_dst_surface), c1, c2);
+		break;
+	}
+	case 5: { // blend
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		unsigned src = vm_expr_param(params, 5);
+		int dx = (int)vm_expr_param(params, 6);
+		int dy = (int)vm_expr_param(params, 7);
+		unsigned dst = vm_expr_param(params, 8);
+		uint32_t a = (params->nr_params > 9) ? vm_expr_param(params, 9) : 128;
+		gfx_blend(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst,
+				(uint8_t)min(a, 255u));
+		break;
+	}
+	case 6: { // blend_fill (7 params) OR 3-surface alpha crossfade (13 params: kakyuusei2 / raimuiro_ryuukitan_x)
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		int w = x2 - x1 + 1;
+		int h = y2 - y1 + 1;
+		if (params->nr_params >= 13) {
+			unsigned fg_i = vm_expr_param(params, 5);
+			int bg_x = (int)vm_expr_param(params, 6);
+			int bg_y = (int)vm_expr_param(params, 7);
+			unsigned bg_i = vm_expr_param(params, 8);
+			int dst_x = (int)vm_expr_param(params, 9);
+			int dst_y = (int)vm_expr_param(params, 10);
+			unsigned dst_i = vm_expr_param(params, 11);
+			uint32_t a = vm_expr_param(params, 12);
+			if (w > 0 && h > 0) {
+				if (a >= 255) {
+					gfx_copy(x1, y1, w, h, fg_i, dst_x, dst_y, dst_i);
+				} else if (a == 0) {
+					if (dst_i != bg_i || dst_x != bg_x || dst_y != bg_y)
+						gfx_copy(bg_x, bg_y, w, h, bg_i, dst_x, dst_y, dst_i);
+				} else {
+					if (dst_i != bg_i || dst_x != bg_x || dst_y != bg_y)
+						gfx_copy(bg_x, bg_y, w, h, bg_i, dst_x, dst_y, dst_i);
+					gfx_blend(x1, y1, w, h, fg_i, dst_x, dst_y, dst_i, (uint8_t)a);
+				}
+				if (dst_i == 0)
+					gfx_update();
+			}
+		} else {
+			uint32_t col = (params->nr_params > 5) ? vm_expr_param(params, 5) : 0;
+			uint32_t a = (params->nr_params > 6) ? vm_expr_param(params, 6) : 128;
+			gfx_blend_fill(x1, y1, w, h,
+					mem_get_sysvar16(mes_sysvar16_dst_surface), col,
+					(uint8_t)min(a, 255u));
+		}
 		break;
 	}
 	case 7: { // alpha-blended blit
@@ -2128,26 +2238,107 @@ static void d2008_sys_time(struct param_list *params)
 	mem_set_var32(18, SDL_GetTicks());
 }
 
+static void cai5_sys_display_number(struct param_list *params)
+{
+	uint32_t val = params->nr_params > 0 ? vm_expr_param(params, 0) : 0;
+	unsigned digits = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+	d2008_draw_text_common(_sys_number_to_string(val, digits, false));
+}
+
+static void cai5_sys_msgbox(struct param_list *params)
+{
+	/* Shared Cai5* SYS[21]: overlay / message-window rect setup & show/hide */
+	(void)params;
+}
+
+static void cai5_sys_ime_cursor(struct param_list *params)
+{
+	if (params->nr_params == 0)
+		return;
+	uint32_t sub = vm_expr_param(params, 0);
+	if (sub == 0 || sub == 1) {
+		unsigned x = 0, y = 0;
+		cursor_get_pos(&x, &y);
+		mem_set_sysvar16(mes_sysvar16_cursor_x, (uint16_t)x);
+		mem_set_sysvar16(mes_sysvar16_cursor_y, (uint16_t)y);
+	}
+}
+
+static void cai5_sys_load_cg_ext(struct param_list *params)
+{
+	/* SYS[25]: nonomura / Cai5* CG loader wrapper: (mode, "name.gcc" [, x, y, ...]) or ("name.gcc" [, x, y]) */
+	if (params->nr_params == 0)
+		return;
+	const char *name = NULL;
+	unsigned name_idx = 0;
+	if (params->params[0].type == MES_PARAM_STRING) {
+		name = vm_string_param(params, 0);
+		name_idx = 0;
+	} else if (params->nr_params > 1 && params->params[1].type == MES_PARAM_STRING) {
+		name = vm_string_param(params, 1);
+		name_idx = 1;
+	} else {
+		return;
+	}
+	if (!name || !name[0])
+		return;
+	unsigned dst_i = mem_get_sysvar16(mes_sysvar16_dst_surface);
+	struct cg *cg = asset_cg_load(name);
+	if (!cg) {
+		WARNING("Cai5 SYS[25]: failed to load CG \"%s\"", name);
+		return;
+	}
+	int dx = (params->nr_params >= name_idx + 3) ? (int)vm_expr_param(params, name_idx + 1) : (int)cg->metrics.x;
+	int dy = (params->nr_params >= name_idx + 3) ? (int)vm_expr_param(params, name_idx + 2) : (int)cg->metrics.y;
+	gfx_draw_cg_at(dst_i, cg, dx, dy);
+	mem_set_sysvar16(mes_sysvar16_cg_x, (uint16_t)dx);
+	mem_set_sysvar16(mes_sysvar16_cg_y, (uint16_t)dy);
+	mem_set_sysvar16(mes_sysvar16_cg_w, (uint16_t)cg->metrics.w);
+	mem_set_sysvar16(mes_sysvar16_cg_h, (uint16_t)cg->metrics.h);
+	cg_free(cg);
+}
+
+static void cai5_sys_speaker(struct param_list *params)
+{
+	/* dragon_knight4 SYS[33]("［エト］"): speaker name plate */
+	if (params->nr_params > 0 && params->params[0].type == MES_PARAM_STRING) {
+		const char *s = vm_string_param(params, 0);
+		if (s && s[0])
+			texthook_push(s);
+	}
+}
+
+static void cai5_sys_noop(struct param_list *params)
+{
+	(void)params;
+	mem_set_var16(18, 0);
+	mem_set_var32(18, 0);
+}
+
 /* ======================== UTIL[0..15] Handlers ======================== */
 
 static void d2008_util_shake(struct param_list *params)
 {
+	int vw = (int)cai5_view_w();
+	int vh = (int)cai5_view_h();
 	int count = params->nr_params > 1 ? (int)vm_expr_param(params, 1) : 4;
 	int amp = params->nr_params > 2 ? (int)vm_expr_param(params, 2) : 6;
 	if (count <= 0) count = 4;
+	if (count > 30) count = 30;
 	if (amp <= 0) amp = 6;
-	gfx_copy(0, 0, 640, 480, 0, 0, 0, 11);
-	for (int i = 0; i < count; i++) {
+	if (amp >= vh) amp = 8;
+	gfx_copy(0, 0, vw, vh, 0, 0, 0, 11);
+	for (int i = 0; i < count && !vm_restart_requested(); i++) {
 		int dy = (i & 1) ? amp : -amp;
-		gfx_fill(0, 0, 640, 480, 0, 0);
+		gfx_fill(0, 0, vw, vh, 0, 0);
 		if (dy > 0)
-			gfx_copy(0, 0, 640, 480 - dy, 11, 0, dy, 0);
+			gfx_copy(0, 0, vw, vh - dy, 11, 0, dy, 0);
 		else
-			gfx_copy(0, -dy, 640, 480 + dy, 11, 0, 0, 0);
+			gfx_copy(0, -dy, vw, vh + dy, 11, 0, 0, 0);
 		vm_peek();
 		vm_delay(30);
 	}
-	gfx_copy(0, 0, 640, 480, 11, 0, 0, 0);
+	gfx_copy(0, 0, vw, vh, 11, 0, 0, 0);
 	gfx_update();
 }
 
@@ -2198,9 +2389,14 @@ static void d2008_util_crossfade(struct param_list *params)
 
 static void d2008_util_pattern_wipe(struct param_list *params)
 {
-	// UTIL(3, x, y, w, h, pattern_no) — crossfade/dissolve from surf 10 to surf 0
+	(void)params;
+	int vw = (int)cai5_view_w();
+	int vh = (int)cai5_view_h();
+	unsigned staging = mem_get_sysvar16(23);
+	if (staging == 0 || staging >= GFX_NR_SURFACES)
+		staging = 10;
 	if (!d2008_disp_effect_enabled()) {
-		gfx_copy(0, 0, 640, 480, 10, 0, 0, 0);
+		gfx_copy(0, 0, vw, vh, staging, 0, 0, 0);
 		gfx_update();
 		return;
 	}
@@ -2210,6 +2406,7 @@ static void d2008_util_pattern_wipe(struct param_list *params)
 /* UTIL[4]: CNormalSelect — modal 4/page choice box from menu_groups[100] */
 static void d2008_util_normal_select(struct param_list *params)
 {
+	(void)params;
 	struct d2008_menu_group *g = &d2008_menu_groups[100];
 	if (g->count == 0) {
 		mem_set_var16(13, 0);
@@ -2218,8 +2415,9 @@ static void d2008_util_normal_select(struct param_list *params)
 
 	// Capture text labels for each menu entry by running its DEFMENU body in capture mode
 	char labels[D2008_MAX_MENU_ITEMS][256];
-	uint8_t saved_mem[D2008_MEM16_SIZE];
-	memcpy(saved_mem, memory_raw, D2008_MEM16_SIZE);
+	uint32_t msz = cai5_mem16_size();
+	uint8_t *saved_mem = xmalloc(msz);
+	memcpy(saved_mem, memory_raw, msz);
 	uint16_t saved_flags = mem_get_sysvar16(mes_sysvar16_flags);
 
 	for (unsigned i = 0; i < g->count; i++) {
@@ -2237,7 +2435,8 @@ static void d2008_util_normal_select(struct param_list *params)
 		snprintf(labels[i], sizeof(labels[i]), "%s", d2008_captured_text);
 	}
 
-	memcpy(memory_raw, saved_mem, D2008_MEM16_SIZE);
+	memcpy(memory_raw, saved_mem, msz);
+	free(saved_mem);
 	mem_set_sysvar16(mes_sysvar16_flags, saved_flags);
 
 	bool prev_ov0 = gfx.overlay[0].enabled;
@@ -2596,21 +2795,23 @@ static void d2008_util_clear_params(struct param_list *params)
 static void d2008_util_scroll_wipe(struct param_list *params)
 {
 	(void)params;
+	int vw = (int)cai5_view_w();
+	int vh = (int)cai5_view_h();
 	int step = (d2008_ini_get("DispEffect", "IsPlay", config.d2008.disp_effect) == 1) ? 4 : 2;
 	if (!d2008_disp_effect_enabled()) {
-		gfx_copy(0, 0, 640, 480, 7, 0, 0, 0);
+		gfx_copy(0, 0, vw, vh, 7, 0, 0, 0);
 		gfx_update();
 		return;
 	}
 	vm_timer_t timer = vm_timer_create();
-	for (int sy = 480 - step; sy >= 0; sy -= step) {
-		gfx_copy(0, sy, 640, 480, 7, 0, 0, 0);
+	for (int sy = vh - step; sy >= 0; sy -= step) {
+		gfx_copy(0, sy, vw, vh, 7, 0, 0, 0);
 		vm_peek();
-		if (input_down(INPUT_CTRL) || input_down(INPUT_ACTIVATE))
+		if (input_down(INPUT_CTRL) || input_down(INPUT_ACTIVATE) || vm_restart_requested())
 			break;
 		vm_timer_tick(&timer, (unsigned)(16.0 * config.transition_speed));
 	}
-	gfx_copy(0, 0, 640, 480, 7, 0, 0, 0);
+	gfx_copy(0, 0, vw, vh, 7, 0, 0, 0);
 	gfx_update();
 }
 
@@ -2800,10 +3001,11 @@ static void d2008_util_input_name(struct param_list *params)
 	memcpy(memory_raw + D2008_NAME_OFF, cur_raw, 19);
 
 	// Persist name into FLAG00 at offset 0x1248
-	uint8_t flag00[D2008_MEM16_SIZE];
+	uint8_t *flag00 = xcalloc(1, cai5_mem16_size());
 	d2008_read_flag_file(0, flag00);
 	memcpy(flag00 + D2008_NAME_OFF, memory_raw + D2008_NAME_OFF, 20);
 	d2008_write_flag_file(0, flag00);
+	free(flag00);
 }
 
 /* UTIL[10] (Save) & UTIL[11] (Load) modal diary dialog */
@@ -2821,19 +3023,21 @@ static void d2008_saveload_dialog(bool is_load)
 		uint16_t money;
 	} slots[8];
 	memset(slots, 0, sizeof(slots));
+	uint8_t *buf = xcalloc(1, cai5_mem16_size());
+	uint32_t v16off = cai5_var16_off();
 	for (unsigned i = 0; i < 8; i++) {
-		uint8_t buf[D2008_MEM16_SIZE];
 		if (d2008_read_flag_file(i + 1, buf)) {
 			// A valid save has non-empty mes_name at offset 0
 			if (buf[0] != 0) {
 				slots[i].exists = true;
-				slots[i].date  = le_get16(buf, D2008_VAR16_OFF + 7 * 2);
-				slots[i].hhmm  = le_get16(buf, D2008_VAR16_OFF + 19 * 2);
-				slots[i].wd    = le_get16(buf, D2008_VAR16_OFF + 4 * 2);
-				slots[i].money = le_get16(buf, D2008_VAR16_OFF + 12 * 2);
+				slots[i].date  = le_get16(buf, v16off + 7 * 2);
+				slots[i].hhmm  = le_get16(buf, v16off + 19 * 2);
+				slots[i].wd    = le_get16(buf, v16off + 4 * 2);
+				slots[i].money = le_get16(buf, v16off + 12 * 2);
 			}
 		}
 	}
+	free(buf);
 
 	bool prev_ov0 = gfx.overlay[0].enabled;
 	gfx_overlay_disable(0);
@@ -2984,11 +3188,12 @@ static void d2008_util_confirm_quit(struct param_list *params)
 static void d2008_util_load_name(struct param_list *params)
 {
 	(void)params;
-	uint8_t buf[D2008_MEM16_SIZE];
+	uint8_t *buf = xcalloc(1, cai5_mem16_size());
 	if (d2008_read_flag_file(0, buf)) {
 		if (buf[D2008_NAME_OFF] != 0)
 			memcpy(memory_raw + D2008_NAME_OFF, buf + D2008_NAME_OFF, 20);
 	}
+	free(buf);
 }
 
 static void d2008_util_warp_cursor(struct param_list *params)
@@ -3060,10 +3265,221 @@ static void d2008_util_noop(struct param_list *params)
 	(void)params;
 }
 
-/* ======================== Game Descriptor ======================== */
+/* Custom Cai5* UTIL dispatcher supporting IDs up to 65535 across all 8 Cai5* games */
+static void cai5_stmt_util(void)
+{
+	struct param_list params = {0};
+	game->vm.read_params(&params);
+	if (params.nr_params == 0)
+		return;
+	uint32_t no = vm_expr_param(&params, 0);
+
+	/* Doukyuusei 2008 uses its exact game->util[] table */
+	if (game->id == GAME_DOUKYUUSEI_2008) {
+		if (no < GAME_MAX_UTIL && game->util[no]) {
+			game->util[no](&params);
+		} else {
+			WARNING("d2008 UTIL[%u] not implemented", no);
+		}
+		return;
+	}
+
+	/* Nonomura 2008: UTIL[0..10] */
+	if (game->id == GAME_NONOMURA) {
+		switch (no) {
+		case 0:
+			d2008_util_shake(&params);
+			return;
+		case 1: {
+			if (params.nr_params >= 6) {
+				unsigned src = vm_expr_param(&params, 1);
+				int x1 = (int)vm_expr_param(&params, 2);
+				int y1 = (int)vm_expr_param(&params, 3);
+				int x2 = (int)vm_expr_param(&params, 4);
+				int y2 = (int)vm_expr_param(&params, 5);
+				if (src < GFX_NR_SURFACES)
+					gfx_copy(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, x1, y1, 0);
+				gfx_update();
+			} else {
+				d2008_run_crossfade(32);
+			}
+			return;
+		}
+		case 2:
+			d2008_util_crossfade(&params);
+			return;
+		case 3:
+		case 4:
+		case 6:
+		case 7:
+		case 8:
+			d2008_util_pattern_wipe(&params);
+			return;
+		case 5:
+		case 9:
+		case 10:
+			return;
+		default:
+			WARNING("nonomura UTIL[%u] not implemented", no);
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
+			return;
+		}
+	}
+
+	/* Dragon Knight 4 (2008): ADV/Title UTILs + graceful SRPG battle stubs */
+	if (game->id == GAME_DRAGON_KNIGHT4) {
+		switch (no) {
+		case 0:
+			d2008_util_shake(&params);
+			return;
+		case 2: {
+			if (params.nr_params >= 4) {
+				unsigned start = vm_expr_param(&params, 1);
+				unsigned end = vm_expr_param(&params, 2);
+				uint8_t val = (uint8_t)vm_expr_param(&params, 3);
+				uint32_t v4sz = cai5_var4_size();
+				for (unsigned i = start; i <= end && i < v4sz; i++)
+					mem_set_var4(i, val);
+			}
+			return;
+		}
+		case 20: {
+			/* Load sprite .mmo if string arg present */
+			if (params.nr_params >= 3 && params.params[2].type == MES_PARAM_STRING) {
+				const char *nm = vm_string_param(&params, 2);
+				if (nm && nm[0]) {
+					struct cg *cg = asset_cg_load(nm);
+					if (cg) {
+						gfx_draw_cg_at(mem_get_sysvar16(mes_sysvar16_dst_surface), cg,
+								(int)cg->metrics.x, (int)cg->metrics.y);
+						cg_free(cg);
+					}
+				}
+			}
+			return;
+		}
+		case 200:
+		case 201:
+		case 202:
+		case 203:
+		case 204:
+		case 205:
+			d2008_run_crossfade(32);
+			return;
+		case 10:
+		case 11:
+		case 13:
+		case 31:
+		case 32:
+		case 41:
+		case 10000:
+		case 11000:
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
+			return;
+		default:
+			WARNING("dragon_knight4 UTIL[%u] not implemented", no);
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
+			return;
+		}
+	}
+
+	/* Shared Cai5* (kakyuusei2, hanatohebi, datsuijan3, raimuiro_senkitan, raimuiro_ryuukitan_x) */
+	switch (no) {
+	case 0:
+		d2008_util_shake(&params);
+		break;
+	case 2:
+		if (params.nr_params > 1 && params.params[1].type == MES_PARAM_EXPRESSION) {
+			d2008_util_crossfade(&params);
+		} else {
+			/* raimuiro_senkitan passes a string parameter to UTIL[2] */
+			d2008_run_crossfade(32);
+		}
+		break;
+	case 3:
+		d2008_util_pattern_wipe(&params);
+		break;
+	case 23:
+		/* kakyuusei2 & raimuiro_ryuukitan_x crossfade step init (var16[5]) */
+		if (mem_get_var16(5) == 0)
+			mem_set_var16(5, 16);
+		break;
+	case 50:
+		/* kakyuusei2 & raimuiro_ryuukitan_x transition prep (actual fade runs via 13-param SYS[11](6)) */
+		break;
+	case 501:
+		/* kakyuusei2 UTIL[501](x, y, w, h, surf, alpha): message window composite onto screen */
+		if (params.nr_params >= 6) {
+			int x = (int)vm_expr_param(&params, 1);
+			int y = (int)vm_expr_param(&params, 2);
+			int w = (int)vm_expr_param(&params, 3);
+			int h = (int)vm_expr_param(&params, 4);
+			unsigned src = vm_expr_param(&params, 5);
+			if (w > 0 && h > 0 && src > 0 && src < GFX_NR_SURFACES) {
+				gfx_copy_alpha(0, 0, w, h, src, x, y, 0);
+				gfx_update();
+			}
+		}
+		break;
+	case 1100: {
+		/* kakyuusei2 UTIL[1100]: protagonist name input (0=init, 1=modal wait, 2=close, 3=copy out) */
+		uint32_t sub = params.nr_params > 1 ? vm_expr_param(&params, 1) : 0;
+		if (sub == 0) {
+			unsigned src = params.nr_params > 2 ? vm_expr_param(&params, 2) : 10;
+			if (src > 0 && src < GFX_NR_SURFACES) {
+				gfx_copy(0, 0, (int)cai5_view_w(), (int)cai5_view_h(), src, 0, 0, 0);
+				gfx_update();
+			}
+		} else if (sub == 1) {
+			/* Display default protagonist name ("织屋 隆行" in GBK) on namebase.gcc and wait for confirm */
+			gfx_update();
+			_input_wait_until_up(INPUT_ACTIVATE);
+			while (!vm_restart_requested()) {
+				vm_peek();
+				if (input_down(INPUT_ACTIVATE) || input_down(INPUT_CANCEL) || input_down(INPUT_CTRL)) {
+					_input_wait_until_up(INPUT_ACTIVATE);
+					break;
+				}
+				vm_delay(16);
+			}
+		} else if (sub == 3) {
+			/* Write default protagonist surname & given name (GBK: 织屋 / 隆行) into heap targets */
+			static const uint8_t def_sei[] = { 0xd6, 0xaf, 0xce, 0xdd, 0x00 }; /* 织屋 */
+			static const uint8_t def_mei[] = { 0xc2, 0xa1, 0xd0, 0xd0, 0x00 }; /* 隆行 */
+			if (params.nr_params >= 3) {
+				uint32_t off1 = vm_expr_param(&params, 2);
+				uint8_t *p1 = d2008_raw_ptr(off1, 14);
+				if (p1 && p1[0] == 0)
+					memcpy(p1, def_sei, sizeof(def_sei));
+			}
+			if (params.nr_params >= 4) {
+				uint32_t off2 = vm_expr_param(&params, 3);
+				uint8_t *p2 = d2008_raw_ptr(off2, 14);
+				if (p2 && p2[0] == 0)
+					memcpy(p2, def_mei, sizeof(def_mei));
+			}
+		}
+		break;
+	}
+	case 65535:
+		break;
+	default:
+		WARNING("Cai5(%d) UTIL[%u] not implemented (nr_params=%u)",
+				game->id, no, params.nr_params);
+		mem_set_var16(18, 0);
+		mem_set_var32(18, 0);
+		break;
+	}
+}
+
+/* ======================== Game Descriptors ======================== */
 
 struct game game_doukyuusei_2008 = {
 	.id = GAME_DOUKYUUSEI_2008,
+	.view = { 640, 480 },
 	.surface_sizes = {
 		{  640,  480 }, // 0: main display
 		{  640,  480 }, // 1: message text (with alpha)
@@ -3139,7 +3555,7 @@ struct game game_doukyuusei_2008 = {
 		[0x0f] = vm_stmt_mescall,
 		[0x10] = d2008_stmt_defmenu,
 		[0x11] = vm_stmt_call,
-		[0x12] = vm_stmt_util,
+		[0x12] = cai5_stmt_util,
 		[0x13] = vm_stmt_line,
 		[0x14] = vm_stmt_defproc,
 		[0x15] = d2008_stmt_menuexec,
@@ -3151,10 +3567,12 @@ struct game game_doukyuusei_2008 = {
 		[0x1b] = d2008_stmt_set_menugroup,
 		[0x1c] = d2008_stmt_defsub,
 		[0x1d] = d2008_stmt_callsub,
+		[0x1e] = d2008_stmt_line_u32,
 		[0x1f] = d2008_stmt_line_u32,
 	},
 	.sys = {
 		[0]  = d2008_sys_set_font_size,
+		[1]  = cai5_sys_display_number,
 		[2]  = d2008_sys_cursor,
 		[3]  = d2008_sys_anim,
 		[4]  = d2008_sys_savedata,
@@ -3173,9 +3591,22 @@ struct game game_doukyuusei_2008 = {
 		[18] = d2008_sys_check_input,
 		[19] = d2008_sys_backlog,
 		[20] = d2008_sys_strlen,
+		[21] = cai5_sys_msgbox,
+		[22] = cai5_sys_ime_cursor,
+		[23] = cai5_sys_noop,
+		[24] = cai5_sys_noop,
+		[25] = cai5_sys_load_cg_ext,
 		[26] = d2008_sys_messkip,
 		[27] = d2008_sys_ini,
+		[28] = cai5_sys_noop,
 		[29] = d2008_sys_time,
+		[30] = cai5_sys_noop,
+		[31] = cai5_sys_noop,
+		[32] = cai5_sys_noop,
+		[33] = cai5_sys_speaker,
+		[40] = cai5_sys_noop,
+		[41] = cai5_sys_noop,
+		[42] = cai5_sys_noop,
 	},
 	.util = {
 		[0]   = d2008_util_shake,
@@ -3209,3 +3640,87 @@ struct game game_doukyuusei_2008 = {
 		[FLAG_WAIT_KEYUP]  = FLAG_ALWAYS_ON,
 	},
 };
+
+static struct game cai5_variant_game;
+
+struct game *cai5_get_game(enum ai5_game_id id)
+{
+	if (id == GAME_DOUKYUUSEI_2008)
+		return &game_doukyuusei_2008;
+
+	cai5_variant_game = game_doukyuusei_2008;
+	cai5_variant_game.id = id;
+
+	/* Generous default surfaces for Cai5* 640x480 / panoramic CGs */
+	const struct { uint16_t w, h; } default_surfs[16] = {
+		[0]  = {  640,  480 },
+		[1]  = {  640,  480 },
+		[2]  = { 1920,  600 },
+		[3]  = {  800,  600 },
+		[4]  = {  992,  816 },
+		[5]  = {  800,  600 },
+		[6]  = {  800,  600 },
+		[7]  = { 1920, 1280 },
+		[8]  = {  640,  480 },
+		[9]  = {  800,  600 },
+		[10] = {  800,  600 },
+		[11] = {  800,  600 },
+		[12] = {  640,  480 },
+		[13] = {  640,  480 },
+		[14] = {  640,  480 },
+		[15] = {  640,  480 },
+	};
+	for (int i = 0; i < 16; i++) {
+		cai5_variant_game.surface_sizes[i].w = default_surfs[i].w;
+		cai5_variant_game.surface_sizes[i].h = default_surfs[i].h;
+	}
+
+	switch (id) {
+	case GAME_NONOMURA:
+		cai5_variant_game.var4_size = 0x1000;
+		cai5_variant_game.mem16_size = 0x2000;
+		break;
+	case GAME_DRAGON_KNIGHT4:
+		cai5_variant_game.view.w = 800;
+		cai5_variant_game.view.h = 600;
+		cai5_variant_game.var4_size = 0x2000;
+		cai5_variant_game.mem16_size = 0x3000;
+		for (int i = 0; i < 16; i++) {
+			if (cai5_variant_game.surface_sizes[i].w < 800)
+				cai5_variant_game.surface_sizes[i].w = 800;
+			if (cai5_variant_game.surface_sizes[i].h < 600)
+				cai5_variant_game.surface_sizes[i].h = 600;
+		}
+		break;
+	case GAME_HANATOHEBI:
+		cai5_variant_game.var4_size = 0x2000;
+		cai5_variant_game.mem16_size = 0x4000;
+		break;
+	case GAME_DATSUIJAN3:
+		cai5_variant_game.view.w = 800;
+		cai5_variant_game.view.h = 600;
+		cai5_variant_game.var4_size = 0x2000;
+		cai5_variant_game.mem16_size = 0x4000;
+		for (int i = 0; i < 16; i++) {
+			if (cai5_variant_game.surface_sizes[i].w < 800)
+				cai5_variant_game.surface_sizes[i].w = 800;
+			if (cai5_variant_game.surface_sizes[i].h < 600)
+				cai5_variant_game.surface_sizes[i].h = 600;
+		}
+		break;
+	case GAME_RAIMUIRO_SENKITAN:
+		cai5_variant_game.var4_size = 0x1000;
+		cai5_variant_game.mem16_size = 0x2000;
+		break;
+	case GAME_KAKYUUSEI2:
+	case GAME_RAIMUIRO_RYUUKITAN_X:
+		cai5_variant_game.var4_size = 0x6000;
+		cai5_variant_game.mem16_size = 0x8000;
+		break;
+	default:
+		cai5_variant_game.var4_size = 0x2000;
+		cai5_variant_game.mem16_size = 0x4000;
+		break;
+	}
+	return &cai5_variant_game;
+}

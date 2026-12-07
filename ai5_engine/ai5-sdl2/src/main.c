@@ -178,10 +178,68 @@ static int cfg_handler(void *user, const char *section, const char *name, const 
 		config->screen = atoi(value);
 	} else if (MATCH("CONFIG", "bNOTIFY")) {
 		config->notify = atoi(value);
-	} else if (MATCH("CONFIG", "DUNGEON")) {
+	} else if (MATCH("CONFIG", "DUNGEON") || MATCH("CONFIG", "bDEBUG")
+			|| MATCH("CONFIG", "MOVE") || MATCH("CONFIG", "SUBMAP")
+			|| MATCH("CONFIG", "SoundType") || MATCH("CONFIG", "TITLE1")
+			|| MATCH("CONFIG", "Mode")) {
 		// ignore
-	} else if (MATCH("CONFIG", "bDEBUG")) {
-		// ignore
+	// [GAME] (datsuijan2, AppSetup, Cai5*)
+	} else if (MATCH("GAME", "APPTITLE")) {
+		free(config_title_raw);
+		config_title_raw = strdup(value);
+		if (config->title)
+			string_free(config->title);
+		config->title = sjis_cstring_to_utf8(value, strlen(value));
+	} else if (MATCH("GAME", "STARTDEF")) {
+		string cleaned = ini_clean_string(value);
+		if (cleaned) {
+			if (config->start_def)
+				string_free(config->start_def);
+			config->start_def = cleaned;
+		}
+	} else if (MATCH("GAME", "STARTMES")) {
+		string cleaned = ini_clean_string(value);
+		if (cleaned) {
+			if (config->start_mes)
+				string_free(config->start_mes);
+			config->start_mes = cleaned;
+			ini_start_mes_set = true;
+		}
+	// [FILES] (datsuijan2)
+	} else if (MATCH("FILES", "bCOMMES")) {
+		config->mes.mes_type = atoi(value);
+		config->mes.mes_type_set = true;
+	} else if (MATCH("FILES", "bCOMDAT")) {
+		config->data.data_type = atoi(value);
+		config->data.data_type_set = true;
+	} else if (MATCH("FILES", "bARCMES")) {
+		config->file.mes.arc = atoi(value);
+		ini_mes_arc_set = true;
+	} else if (MATCH("FILES", "bARCDAT") || MATCH("FILES", "bARCDATA")) {
+		config->file.data.arc = atoi(value);
+		ini_data_arc_set = true;
+	} else if (MATCH("FILES", "bARCPIC") || MATCH("FILES", "bARCBG")) {
+		config->file.bg.arc = atoi(value);
+		ini_bg_arc_set = true;
+	} else if (MATCH("FILES", "bARCBGM")) {
+		config->file.bgm.arc = atoi(value);
+		ini_bgm_arc_set = true;
+	} else if (MATCH("FILES", "bARCVOC") || MATCH("FILES", "bARCVOICE")) {
+		config->file.voice.arc = atoi(value);
+		ini_voice_arc_set = true;
+	} else if (MATCH("FILES", "MESARCNAME")) {
+		ini_set_arc_name(&config->file.mes, value, false);
+	} else if (MATCH("FILES", "DATARCNAME") || MATCH("FILES", "DATAARCNAME")) {
+		ini_set_arc_name(&config->file.data, value, false);
+	} else if (MATCH("FILES", "PICARCNAME") || MATCH("FILES", "BGARCNAME")) {
+		ini_set_arc_name(&config->file.bg, value, false);
+	} else if (MATCH("FILES", "BGMARCNAME")) {
+		ini_set_arc_name(&config->file.bgm, value, false);
+	} else if (MATCH("FILES", "VOCARCNAME")) {
+		ini_set_arc_name(&config->file.voice, value, false);
+	// [SYSTEM] (AIWIN kisaku/hagesaku/kawarazakike + datsuijan2)
+	} else if (MATCH("SYSTEM", "ARCDECODE")) {
+		config->mes.xor_key = atoi(value) ? 0x55 : 0;
 	// [Common] (2008 Elf Original / Reissue editions: Doukyuusei Original, Kakyuusei Original, etc.)
 	} else if (MATCH("Common", "StartMes")) {
 		string cleaned = ini_clean_string(value);
@@ -240,7 +298,12 @@ static int cfg_handler(void *user, const char *section, const char *name, const 
 		ini_voice_arc_set = true;
 		ini_has_arc_section = true;
 	} else if (MATCH("ARC", "ArcVoiceName")) {
-		ini_set_arc_name(&config->file.voice, value, false);
+		if (config->file.voice.name && config->file.voice.name[0]) {
+			/* e.g. hyakki has a second ArcVoiceName=Rapidfire.Arc */
+			ini_set_arc_name(&config->file.voice2, value, true);
+		} else {
+			ini_set_arc_name(&config->file.voice, value, false);
+		}
 		ini_has_arc_section = true;
 	} else if (MATCH("Music", "IsMusic")) {
 		config->soundinfo.music = !!atoi(value);
@@ -299,14 +362,23 @@ static int cfg_handler(void *user, const char *section, const char *name, const 
 		ini_set_arc_name(&config->file.bgm, value, false);
 	} else if (MATCH("FILE", "bCDROM")) {
 		// ignore
-	} else if (MATCH("FILE", "ARCVOICENAME")) {
+	} else if (MATCH("FILE", "ARCVOICENAME") || MATCH("FILE", "ARCVOICENAME0")
+			|| MATCH("FILE", "ARCVOICENAME1")) {
 		ini_set_arc_name(&config->file.voice, value, false);
-	} else if (MATCH("FILE", "ARCVOICENAME1")) {
-		ini_set_arc_name(&config->file.voice, value, false);
-	} else if (MATCH("FILE", "ARCVOICENAME2")) {
+	} else if (MATCH("FILE", "ARCVOICENAME2") || MATCH("FILE", "ARCVOICE2NAME")) {
 		ini_set_arc_name(&config->file.voice2, value, false);
-	} else if (MATCH("FILE", "ARCVOICENAME3")) {
+	} else if (MATCH("FILE", "ARCVOICENAME3") || MATCH("FILE", "ARCVOICE3NAME")) {
 		ini_set_arc_name(&config->file.voice3, value, false);
+	} else if (MATCH("FILE", "ARCVOICENAME4") || MATCH("FILE", "ARCVOICE4NAME")) {
+		ini_set_arc_name(&config->file.voice4, value, false);
+	} else if (MATCH("FILE", "STARTMES")) {
+		string cleaned = ini_clean_string(value);
+		if (cleaned) {
+			if (config->start_mes)
+				string_free(config->start_mes);
+			config->start_mes = cleaned;
+			ini_start_mes_set = true;
+		}
 	} else if (MATCH("FILE", "ARCVOICESUBNAME")) {
 		ini_set_arc_name(&config->file.voicesub, value, false);
 	} else if (MATCH("FILE", "ARCEFFECTNAME")) {
@@ -512,6 +584,24 @@ static int cfg_handler(void *user, const char *section, const char *name, const 
 				parse_input_event_type(value));
 	} else if (MATCH("CONTROLLER", "UI")) {
 		config->controller.ui = !!atoi(value);
+	} else if (!strcasecmp(section, "SYSTEM") || !strcasecmp(section, "SYSTEMSTATE")
+			|| !strcasecmp(section, "MULTIMEDIA") || !strcasecmp(section, "EASDJ2")
+			|| !strcasecmp(section, "MEDIATYPE") || !strcasecmp(section, "MsgMode")
+			|| !strcasecmp(section, "Msg") || !strcasecmp(section, "Mes")
+			|| !strcasecmp(section, "Wheel") || !strcasecmp(section, "DispEffect")
+			|| !strcasecmp(section, "ManVoice") || !strcasecmp(section, "WomanVoice")
+			|| !strcasecmp(section, "SOUND") || !strcasecmp(section, "MESSAGE")
+			|| !strcasecmp(section, "SELECT") || !strcasecmp(section, "WEEK_DATA")
+			|| !strcasecmp(section, "WEEKEND_DATA") || !strcasecmp(section, "3DCONFIG")
+			|| !strcasecmp(section, "Effect2") || !strcasecmp(section, "Se")
+			|| !strcasecmp(section, "OPTION") || !strcasecmp(section, "Movie")
+			|| !strcasecmp(section, "VOICE") || !strcasecmp(section, "Common")
+			|| !strcasecmp(section, "ARC") || !strcasecmp(section, "DirectDraw")
+			|| !strcasecmp(section, "DirectSound") || !strcasecmp(section, "Font")
+			|| !strcasecmp(section, "CONFIG") || !strcasecmp(section, "VOLUME")
+			|| !strcasecmp(section, "Battle") || !strcasecmp(section, "SYSTEMWND")
+			|| !strcasecmp(section, "Map") || !strncasecmp(section, "FACEWINDOW", 10)) {
+		// Silently ignore harmless game-specific Windows INI settings
 	} else {
 		WARNING("Unknown INI value: %s.%s", section, name);
 		return 0;
@@ -560,7 +650,18 @@ static _Noreturn void _usage_error(const char *fmt, ...)
 
 static bool dir_has_icase(const char *name)
 {
-	char *p = path_get_icase(name);
+	if (!name || !*name)
+		return false;
+	size_t len = strlen(name);
+	char *norm = xmalloc(len + 1);
+	for (size_t i = 0; i < len; i++)
+		norm[i] = (name[i] == '\\') ? '/' : name[i];
+	norm[len] = '\0';
+	const char *q = norm;
+	while (q[0] == '.' && q[1] == '/')
+		q += 2;
+	char *p = path_get_icase(q);
+	free(norm);
 	if (!p)
 		return false;
 	free(p);
@@ -650,8 +751,10 @@ static const char *game_description_for_id(enum ai5_game_id id)
 static bool has_aiwin_structure(void)
 {
 	return dir_has_icase("aiwin.ini") || dir_has_icase("syuusaku.ini")
-		|| dir_has_icase("shuusaku.ini") || dir_has_icase("syuusaku.exe")
-		|| dir_has_icase("shuusaku.exe")
+		|| dir_has_icase("syuusak2.ini") || dir_has_icase("shuusaku.ini")
+		|| dir_has_icase("syuusaku.exe") || dir_has_icase("shuusaku.exe")
+		|| dir_has_icase("hagesaku.ini") || dir_has_icase("kisakudvd.ini")
+		|| dir_has_icase("script.arc") || dir_has_icase("scriph.arc")
 		|| dir_has_ext("awd") || dir_has_ext("awf")
 		|| (dir_has_icase("mes.dat") && dir_has_icase("pic.dat"));
 }
@@ -937,12 +1040,23 @@ static const struct game_media_probe *probe_game_media(void)
 		config.file.data.name,
 		config.file.mes.name,
 		"BG.ARC",
+		"BGCHN.ARC",
+		"BG.CHS",
+		"BITMAP.ARC",
+		"GCC.ARC",
+		"MMO.ARC",
 		"PIC.DAT",
 		"GRP.ARC",
 		"CG.ARC",
 		"BG.DAT",
 		"DATA.ARC",
+		"DATA.CHS",
+		"SEQUENCE.ARC",
 		"MES.ARC",
+		"MESCHN.ARC",
+		"MES.CHS",
+		"SCRIPH.ARC",
+		"SCRIPT.ARC",
 		"MES.DAT",
 	};
 	for (unsigned i = 0; i < ARRAY_SIZE(candidates); i++) {
@@ -1124,6 +1238,39 @@ static bool set_game(const char *name)
 		game->id = GAME_ALLSTARS;
 		return true;
 	}
+	if (!strcasecmp(name, "kakyuusei2") || !strcasecmp(name, "kakyusei2")) {
+		NOTICE("Booting \"%s\" with Cai5* (kakyuusei2) profile", name);
+		ai5_set_game("kakyuusei2");
+		game = cai5_get_game(GAME_KAKYUUSEI2);
+		if (!config.data.data_type_set)
+			config.data.data_type = 1;
+		return true;
+	}
+	if (!strcasecmp(name, "hanatohebi") || !strcasecmp(name, "hanahebi")) {
+		NOTICE("Booting \"%s\" with Cai5* (hanatohebi 2D) profile", name);
+		ai5_set_game("hanatohebi");
+		game = cai5_get_game(GAME_HANATOHEBI);
+		if (!config.data.data_type_set)
+			config.data.data_type = 1;
+		return true;
+	}
+	if (!strcasecmp(name, "datsuijan3")) {
+		NOTICE("Booting \"%s\" with Cai5* (datsuijan3 800x600) profile", name);
+		ai5_set_game("datsuijan3");
+		game = cai5_get_game(GAME_DATSUIJAN3);
+		if (!config.data.data_type_set)
+			config.data.data_type = 1;
+		return true;
+	}
+	if (!strcasecmp(name, "raimuiro_ryuukitan_x") || !strcasecmp(name, "raimuiro-ryuukitan-x")
+			|| !strcasecmp(name, "raimuiro_ryuukitan")) {
+		NOTICE("Booting \"%s\" with Cai5* (raimuiro_ryuukitan_x) profile", name);
+		ai5_set_game("raimuiro_ryuukitan_x");
+		game = cai5_get_game(GAME_RAIMUIRO_RYUUKITAN_X);
+		if (!config.data.data_type_set)
+			config.data.data_type = 1;
+		return true;
+	}
 	if (!strcasecmp(name, "kakyuusei") || !strcasecmp(name, "kakyusei")) {
 		ai5_set_game("kakyuusei");
 		game = &game_kakyuusei;
@@ -1159,7 +1306,9 @@ static bool set_game(const char *name)
 		return true;
 	}
 	if (!strcasecmp(name, "doushuusei")) {
-		select_generic_profile_from_media(name, false, true);
+		NOTICE("Booting \"%s\" with Doukyuusei (1999 Win95) profile", name);
+		ai5_set_game("doukyuusei");
+		game = &game_doukyuusei;
 		return true;
 	}
 	if (!strcasecmp(name, "generic-24bit") || !strcasecmp(name, "generic_24bit")) {
@@ -1184,15 +1333,31 @@ static bool set_game(const char *name)
 	/* Related AI5WIN / AIWIN titles: boot with best-matching runtime profile */
 	if (!strcasecmp(name, "kawarazaki") || !strcasecmp(name, "kawarazakike")
 			|| !strcasecmp(name, "kawarazaki-ke")) {
-		NOTICE("Booting \"%s\" with AIWIN (shuusaku) profile", name);
+		NOTICE("Booting \"%s\" with 24-bit AIWIN (kawarazakike) profile", name);
 		ai5_set_game("kawarazakike");
-		game = use_generic_profile(&game_shuusaku);
+		game = &game_aiwin_24;
+		if (!config.mes.mes_type_set)
+			config.mes.mes_type = 0;
+		if (!config.data.data_type_set)
+			config.data.data_type = 0;
+		if (!config.start_mes)
+			config.start_mes = string_new("STARTUP.MES");
 		return true;
 	}
 	if (!strcasecmp(name, "kisaku")) {
-		NOTICE("Booting \"%s\" with AIWIN (shuusaku) profile", name);
+		NOTICE("Booting \"%s\" with 16-bit AIWIN (kisaku) profile", name);
 		ai5_set_game("kisaku");
-		game = use_generic_profile(&game_shuusaku);
+		game = &game_aiwin_16;
+		game->id = GAME_KISAKU;
+		if (!config.mes.mes_type_set)
+			config.mes.mes_type = 0;
+		if (!config.data.data_type_set)
+			config.data.data_type = 0;
+		if (!config.start_mes)
+			config.start_mes = string_new("STARTUP.MES");
+		if (config.mes.xor_key == 0 && (dir_has_icase("kisakudvd.ini")
+				|| dir_has_icase("scriph.arc") || dir_has_icase("kisakudvd.exe")))
+			config.mes.xor_key = 0x55;
 		return true;
 	}
 	if (!strcasecmp(name, "kisaku-anim") || !strcasecmp(name, "kisaku_anim")) {
@@ -1205,6 +1370,14 @@ static bool set_game(const char *name)
 	}
 	if (!strcasecmp(name, "nonomura")) {
 		const struct game_media_probe *m = probe_game_media();
+		if (is_doukyuusei_2008_dir() || m->has_24bit) {
+			NOTICE("Booting \"%s\" with Cai5* (2008 nonomura) profile", name);
+			ai5_set_game("nonomura");
+			game = cai5_get_game(GAME_NONOMURA);
+			if (!config.data.data_type_set)
+				config.data.data_type = 1;
+			return true;
+		}
 		const struct game *base;
 		enum ai5_game_id anim_gid;
 		if (m->has_s4_gp4) {
@@ -1213,9 +1386,6 @@ static bool set_game(const char *name)
 		} else if (m->has_gp8) {
 			base = &game_doukyuusei2;
 			anim_gid = GAME_DOUKYUUSEI2;
-		} else if (m->has_24bit) {
-			base = &game_generic_24bit;
-			anim_gid = GAME_AI_SHIMAI;
 		} else if (m->has_g16) {
 			base = &game_isaku;
 			anim_gid = GAME_ISAKU;
@@ -1223,7 +1393,7 @@ static bool set_game(const char *name)
 			base = &game_doukyuusei2;
 			anim_gid = GAME_DOUKYUUSEI2;
 		}
-		NOTICE("Booting \"%s\" with Nonomura opcodes (base %dbpp)", name, base->bpp);
+		NOTICE("Booting \"%s\" with classic Nonomura opcodes (base %dbpp)", name, base->bpp);
 		ai5_set_game("nonomura");
 		anim_set_game(anim_gid);
 		game = use_generic_profile(base);
@@ -1234,14 +1404,12 @@ static bool set_game(const char *name)
 					game->surface_sizes[i].h = 480;
 			}
 		}
-		if (base != &game_generic_24bit) {
-			game->mem_init = nonomura_mem_init;
-			game->mem_restore = nonomura_mem_restore;
-			game->var4_size = NONOMURA_VAR4_SIZE;
-			game->mem16_size = NONOMURA_MEM16_SIZE;
-			if (base == &game_yuno)
-				game->sys[4] = nonomura_savedata;
-		}
+		game->mem_init = nonomura_mem_init;
+		game->mem_restore = nonomura_mem_restore;
+		game->var4_size = NONOMURA_VAR4_SIZE;
+		game->mem16_size = NONOMURA_MEM16_SIZE;
+		if (base == &game_yuno)
+			game->sys[4] = nonomura_savedata;
 		vm_install_nonomura_ops(game);
 		return true;
 	}
@@ -1254,20 +1422,23 @@ static bool set_game(const char *name)
 			anim_set_game(GAME_AI_SHIMAI);
 			game = use_generic_profile(&game_generic_24bit);
 		} else {
-			NOTICE("Booting \"%s\" with 16-bit AI5WIN (isaku) fallback profile", name);
-			ai5_target_game = GAME_KOIHIME;
-			mes_set_game(GAME_ISAKU);
-			anim_set_game(GAME_ISAKU);
-			game = use_generic_profile(&game_isaku);
+			NOTICE("Booting \"%s\" with 16-bit AI5WIN (elle/koihime) profile", name);
+			ai5_set_game("koihime");
+			game = &game_elle_koihime;
+			game->id = GAME_KOIHIME;
 		}
 		return true;
 	}
-	if (!strcasecmp(name, "yukinojou") || !strcasecmp(name, "yukinojou2")) {
-		NOTICE("Booting \"%s\" with generic 24-bit AI5WIN profile", name);
-		ai5_target_game = GAME_YUKINOJOU;
-		mes_set_game(GAME_YUKINOJOU);
-		anim_set_game(GAME_AI_SHIMAI);
-		game = use_generic_profile(&game_generic_24bit);
+	if (!strcasecmp(name, "yukinojou")) {
+		NOTICE("Booting \"%s\" with dedicated 24-bit Yukinojou profile", name);
+		ai5_set_game("yukinojou");
+		game = &game_yukinojou;
+		return true;
+	}
+	if (!strcasecmp(name, "yukinojou2")) {
+		NOTICE("Booting \"%s\" with dedicated 24-bit Yukinojou 2 profile", name);
+		ai5_set_game("yukinojou2");
+		game = &game_yukinojou2;
 		return true;
 	}
 	if (!strcasecmp(name, "refrain_blue") || !strcasecmp(name, "refrainblue")
@@ -1316,28 +1487,49 @@ static bool set_game(const char *name)
 	}
 	if (!strcasecmp(name, "raimuiro_senkitan") || !strcasecmp(name, "raimuiro-senkitan")
 			|| !strcasecmp(name, "raimuiro")) {
-		NOTICE("Booting \"%s\" with generic 24-bit AI5WIN profile", name);
-		ai5_target_game = GAME_YUKINOJOU;
-		mes_set_game(GAME_YUKINOJOU);
-		anim_set_game(GAME_AI_SHIMAI);
-		game = use_generic_profile(&game_generic_24bit);
+		NOTICE("Booting \"%s\" with Cai5* (raimuiro_senkitan) profile", name);
+		ai5_set_game("raimuiro_senkitan");
+		game = cai5_get_game(GAME_RAIMUIRO_SENKITAN);
+		if (!config.data.data_type_set)
+			config.data.data_type = 1;
 		return true;
 	}
 	if (!strcasecmp(name, "dragon_knight4") || !strcasecmp(name, "dragonknight4")
 			|| !strcasecmp(name, "dragon-knight4") || !strcasecmp(name, "dk4")) {
-		select_generic_profile_from_media(name, false, false);
-		return true;
-	}
-	if (!strcasecmp(name, "hyakki")) {
-		select_generic_profile_from_media(name, false, true);
+		NOTICE("Booting \"%s\" with Cai5* (dragon_knight4) profile", name);
+		ai5_set_game("dragon_knight4");
+		game = cai5_get_game(GAME_DRAGON_KNIGHT4);
+		if (!config.data.data_type_set)
+			config.data.data_type = 1;
 		return true;
 	}
 	if (!strcasecmp(name, "hagesaku")) {
-		select_generic_profile_from_media(name, false, true);
+		NOTICE("Booting \"%s\" with 16-bit AIWIN (hagesaku) profile", name);
+		ai5_set_game("hagesaku");
+		game = &game_aiwin_16;
+		game->id = GAME_HAGESAKU;
+		if (!config.mes.mes_type_set)
+			config.mes.mes_type = 0;
+		if (!config.data.data_type_set)
+			config.data.data_type = 0;
+		if (!config.start_mes)
+			config.start_mes = string_new("STARTUP.MES");
 		return true;
 	}
 	if (!strcasecmp(name, "datsuijan2") || !strcasecmp(name, "allstars2")) {
-		select_generic_profile_from_media(name, true, false);
+		NOTICE("Booting \"%s\" with dedicated Datsuijan 2 profile", name);
+		ai5_set_game("datsuijan2");
+		game = &game_datsuijan2;
+		if (!config.data.data_type_set)
+			config.data.data_type = 1;
+		return true;
+	}
+	if (!strcasecmp(name, "hyakki")) {
+		NOTICE("Booting \"%s\" with dedicated 16-bit Hyakki profile", name);
+		ai5_set_game("hyakki");
+		game = &game_hyakki;
+		if (!config.data.data_type_set)
+			config.data.data_type = 1;
 		return true;
 	}
 	if (!strcasecmp(name, "words_worth") || !strcasecmp(name, "wordsworth")
@@ -1351,7 +1543,12 @@ static bool set_game(const char *name)
 	}
 	if (!strcasecmp(name, "elle")) {
 		const struct game_media_probe *m = probe_game_media();
-		if (m->has_24bit || m->has_g16 || m->has_gp8) {
+		if (m->has_g16 || (dir_has_icase("DATA.ARC") && dir_has_icase("BG.ARC") && !m->has_s4_gp4)) {
+			NOTICE("Booting \"%s\" with 16-bit AI5WIN (elle/koihime) profile", name);
+			ai5_set_game("elle");
+			game = &game_elle_koihime;
+			game->id = GAME_ELLE;
+		} else if (m->has_24bit || m->has_gp8) {
 			select_generic_profile_from_media(name, false, false);
 		} else {
 			NOTICE("Booting \"%s\" with classics (yuno) fallback profile", name);
@@ -1407,9 +1604,15 @@ static const char *match_game_from_title_str(const char *t)
 	if (strstr(t, "同級生") || strstr(t, "同级生")
 			|| str_contains_icase(t, "DOUKYUSEI") || str_contains_icase(t, "DOUKYUUSEI"))
 		return "doukyuusei";
+	if (strstr(t, "下級生2") || strstr(t, "下級生２") || strstr(t, "下级生2") || strstr(t, "下级生２")
+			|| str_contains_icase(t, "KAKYUUSEI2") || str_contains_icase(t, "KAKYUSEI2"))
+		return "kakyuusei2";
 	if (strstr(t, "下級生") || strstr(t, "下级生")
 			|| str_contains_icase(t, "KAKYUUSEI") || str_contains_icase(t, "KAKYUSEI"))
 		return "kakyuusei";
+	if (strstr(t, "花と蛇") || strstr(t, "花与蛇") || str_contains_icase(t, "HANATOHEBI")
+			|| str_contains_icase(t, "HANAHEBI"))
+		return "hanatohebi";
 	if (str_contains_icase(t, "BE-YOND") || str_contains_icase(t, "BEYOND") || strstr(t, "ヨンド"))
 		return "beyond";
 	if (strstr(t, "野々村") || strstr(t, "野野村") || str_contains_icase(t, "NONOMURA"))
@@ -1423,6 +1626,8 @@ static const char *match_game_from_title_str(const char *t)
 	if (strstr(t, "リフレイン") || strstr(t, "蓝色乐章") || strstr(t, "藍色樂章")
 			|| str_contains_icase(t, "REFRAIN"))
 		return "refrain_blue";
+	if (strstr(t, "流奇譚") || strstr(t, "流奇谭") || str_contains_icase(t, "RYUUKITAN"))
+		return "raimuiro_ryuukitan_x";
 	if (strstr(t, "らいむいろ") || strstr(t, "莱姆色") || strstr(t, "萊姆色")
 			|| strstr(t, "礼武战奇谭") || strstr(t, "禮武戰奇譚")
 			|| str_contains_icase(t, "RAIMUIRO"))
@@ -1438,6 +1643,9 @@ static const char *match_game_from_title_str(const char *t)
 		return "yukinojou2";
 	if (strstr(t, "雪之丞") || str_contains_icase(t, "YUKINO"))
 		return "yukinojou";
+	if (strstr(t, "脱衣雀3") || strstr(t, "脱衣雀３") || strstr(t, "脫衣雀3") || strstr(t, "脫衣雀３")
+			|| str_contains_icase(t, "DATSUIJAN3") || str_contains_icase(t, "DATSUIJAN 3"))
+		return "datsuijan3";
 	if (strstr(t, "脱衣雀2") || strstr(t, "脱衣雀２") || strstr(t, "脫衣雀2") || strstr(t, "脫衣雀２")
 			|| str_contains_icase(t, "DATSUIJAN2") || str_contains_icase(t, "DATSUIJAN 2"))
 		return "datsuijan2";
@@ -1462,7 +1670,9 @@ static const char *match_game_from_keyword(const char *s)
 	if (str_contains_icase(s, "doukyuusei2") || str_contains_icase(s, "doukyusei2")
 			|| str_contains_icase(s, "dou2")) return "doukyuusei2";
 	if (str_contains_icase(s, "doukyuusei") || str_contains_icase(s, "doukyusei")) return "doukyuusei";
+	if (str_contains_icase(s, "kakyuusei2") || str_contains_icase(s, "kakyusei2")) return "kakyuusei2";
 	if (str_contains_icase(s, "kakyuusei") || str_contains_icase(s, "kakyusei")) return "kakyuusei";
+	if (str_contains_icase(s, "hanatohebi") || str_contains_icase(s, "hanahebi")) return "hanatohebi";
 	if (str_contains_icase(s, "shuusaku") || str_contains_icase(s, "syuusaku")) return "shuusaku";
 	if (str_contains_icase(s, "kisaku-anim") || str_contains_icase(s, "kisaku_anim")) return "kisaku-anim";
 	if (str_contains_icase(s, "kisaku")) return "kisaku";
@@ -1476,6 +1686,7 @@ static const char *match_game_from_keyword(const char *s)
 	if (str_contains_icase(s, "koihime")) return "koihime";
 	if (str_contains_icase(s, "beyond") || str_contains_icase(s, "be-yond")) return "beyond";
 	if (str_contains_icase(s, "refrain")) return "refrain_blue";
+	if (str_contains_icase(s, "ryuukitan")) return "raimuiro_ryuukitan_x";
 	if (str_contains_icase(s, "raimuiro")) return "raimuiro_senkitan";
 	if (str_contains_icase(s, "dragon_knight") || str_contains_icase(s, "dragonknight")
 			|| str_contains_icase(s, "dk4")) return "dragon_knight4";
@@ -1484,6 +1695,7 @@ static const char *match_game_from_keyword(const char *s)
 	if (str_contains_icase(s, "yukino")) return "yukinojou";
 	if (str_contains_icase(s, "shangrlia2")) return "shangrlia2";
 	if (str_contains_icase(s, "shangrlia")) return "shangrlia";
+	if (str_contains_icase(s, "datsuijan3")) return "datsuijan3";
 	if (str_contains_icase(s, "datsuijan2") || str_contains_icase(s, "allstars2")) return "datsuijan2";
 	if (str_contains_icase(s, "allstars") || str_contains_icase(s, "datsuijan")) return "allstars";
 	if (stem_equals_icase(s, "elle")) return "elle";
@@ -1607,9 +1819,13 @@ static bool ini_looks_like_ai5_config(const char *path)
 	fclose(fp);
 	buf[n] = '\0';
 	return str_contains_icase(buf, "[FILE]")
+		|| str_contains_icase(buf, "[FILES]")
+		|| str_contains_icase(buf, "[GAME]")
 		|| str_contains_icase(buf, "[CONFIG]")
 		|| str_contains_icase(buf, "[ARC]")
 		|| str_contains_icase(buf, "[Common]")
+		|| str_contains_icase(buf, "[SYSTEM]")
+		|| str_contains_icase(buf, "[SYSTEMSTATE]")
 		|| str_contains_icase(buf, "[ENV]")
 		|| str_contains_icase(buf, "[MES]")
 		|| str_contains_icase(buf, "[GRAPHICS]");
@@ -1617,6 +1833,31 @@ static bool ini_looks_like_ai5_config(const char *path)
 
 static char *find_any_game_ini(void)
 {
+	bool allow_cn = (ai5_encoding_get() != AI5_ENC_CP932);
+	if (allow_cn) {
+		/* Localized CN INIs — only pick when their referenced CN archive exists */
+		if (dir_has_icase("CHS.ARC") || dir_has_icase("HATA.ARC")) {
+			char *ini = path_get_icase("AI5HAN.INI");
+			if (ini) return ini;
+		}
+		if (dir_has_icase("MSG2CHS.ARC")) {
+			char *ini = path_get_icase("syuusak2.ini");
+			if (ini) return ini;
+		}
+		if (dir_has_icase("CHS.ARC")) {
+			char *ini = path_get_icase("Hanclub.ini");
+			if (ini) return ini;
+		}
+		{
+			char *ini = path_get_icase("AI5CHN.INI");
+			if (ini) return ini;
+		}
+		if (dir_has_icase("MES.CHS") || dir_has_icase("BG.CHS")) {
+			char *ini = path_get_icase("Ai5win.CINI");
+			if (ini) return ini;
+		}
+	}
+
 	static const char *const preferred[] = {
 		"AI5WIN_CHS.INI",
 		"AI5WIN_CN.INI",
@@ -1628,6 +1869,10 @@ static char *find_any_game_ini(void)
 		"syuusaku.ini",
 		"shuusaku.ini",
 		"aiwin.ini",
+		"kisakudvd.ini",
+		"HAGESAKU.INI",
+		"AI.INI",
+		"Fanclub.ini",
 	};
 	for (unsigned i = 0; i < ARRAY_SIZE(preferred); i++) {
 		char *ini = path_get_icase(preferred[i]);
@@ -1635,7 +1880,7 @@ static char *find_any_game_ini(void)
 			return ini;
 	}
 
-	/* Fallback: look for any AI5WIN/AIWIN *.ini in game directory */
+	/* Fallback: look for any AI5WIN/AIWIN *.ini or *.cini in game directory */
 	DIR *d = opendir(".");
 	if (!d)
 		return NULL;
@@ -1643,15 +1888,15 @@ static char *find_any_game_ini(void)
 	char *found = NULL;
 	while ((ent = readdir(d)) != NULL) {
 		const char *ext = file_extension(ent->d_name);
-		if (!ext || strcasecmp(ext, "ini") != 0)
+		if (!ext || (strcasecmp(ext, "ini") != 0 && strcasecmp(ext, "cini") != 0))
 			continue;
 		if (!strcasecmp(ent->d_name, "AI5SDL2.INI")
 				|| !strcasecmp(ent->d_name, "desktop.ini")
 				|| !strcasecmp(ent->d_name, "id.ini")
-				|| !strcasecmp(ent->d_name, "uninst.ini")
-				|| !strcasecmp(ent->d_name, "uninstall.ini")
-				|| !strcasecmp(ent->d_name, "setup.ini")
-				|| !strcasecmp(ent->d_name, "install.ini")
+				|| str_contains_icase(ent->d_name, "uninst")
+				|| str_contains_icase(ent->d_name, "setup")
+				|| str_contains_icase(ent->d_name, "install")
+				|| str_contains_icase(ent->d_name, "mahjong")
 				|| !strcasecmp(ent->d_name, "autorun.ini"))
 			continue;
 		if (!ini_looks_like_ai5_config(ent->d_name))
@@ -1665,39 +1910,50 @@ static char *find_any_game_ini(void)
 
 static void synthesize_default_archives(void)
 {
-	struct { struct config_arcfile *dst; bool skip; const char *names[6]; } probes[] = {
+	bool allow_cn = (ai5_encoding_get() != AI5_ENC_CP932);
+	struct { struct config_arcfile *dst; bool skip; const char *names[10]; } probes[] = {
 		{ &config.file.mes,
 		  ini_mes_arc_set && !config.file.mes.arc,
-		  { "MES_CHS.ARC", "MES_CN.ARC", "MES.ARC", "MES.DAT", "SCRIPT.ARC", NULL } },
+		  { allow_cn ? "MES_CHS.ARC" : NULL,
+		    allow_cn ? "MES_CN.ARC" : NULL,
+		    allow_cn ? "MESCHN.ARC" : NULL,
+		    allow_cn ? "MES.CHS" : NULL,
+		    allow_cn ? "SCRIPH.ARC" : NULL,
+		    "MES.ARC", "MES.DAT", "SCRIPT.ARC", NULL, NULL } },
 		{ &config.file.bg,
 		  ini_bg_arc_set && !config.file.bg.arc,
-		  { "BG.ARC", "PIC.DAT", "GRP.ARC", "CG.ARC", "BG.DAT", NULL } },
+		  { allow_cn ? "BGCHN.ARC" : NULL,
+		    allow_cn ? "BG.CHS" : NULL,
+		    "BG.ARC", "PIC.DAT", "BITMAP.ARC", "GCC.ARC", "MMO.ARC", "GRP.ARC", "CG.ARC", "BG.DAT" } },
 		{ &config.file.bgm,
 		  ini_bgm_arc_set && !config.file.bgm.arc,
-		  { "BGM.ARC", "BGM.AWD", "BGM.AWF", "MUSIC.ARC", NULL, NULL } },
+		  { "BGM.ARC", "BGM.AWD", "BGM.AWF", "MUSIC.ARC", "SOUND.ARC", NULL, NULL, NULL, NULL, NULL } },
 		{ &config.file.voice,
 		  ini_voice_arc_set && !config.file.voice.arc,
-		  { "VOICEMEN.ARC", "VOICE3.ARC", "VOICE.ARC", "VOICE.AWD", "VOICE.AWF", "EVENT.ARC" } },
+		  { "VOICEMEN.ARC", "VOICE3.ARC", "VOICE.ARC", "VOICE_A.ARC", "VOICE.AWD", "VOICE.AWF", "EVENT.ARC", NULL, NULL, NULL } },
 		{ &config.file.voice2,
 		  ini_voice_arc_set && !config.file.voice.arc,
-		  { "VOICEGIRLS.ARC", "VOICE1.ARC", "EVERY.ARC", NULL, NULL, NULL } },
+		  { "VOICEGIRLS.ARC", "VOICE1.ARC", "EVERY.ARC", NULL, NULL, NULL, NULL, NULL, NULL, NULL } },
 		{ &config.file.voice3,
 		  ini_voice_arc_set && !config.file.voice.arc,
-		  { "VOICEOTHER.ARC", "VOICE2.ARC", NULL, NULL, NULL, NULL } },
+		  { "VOICEOTHER.ARC", "VOICE2.ARC", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL } },
 		{ &config.file.voicesub,
 		  ini_voicesub_arc_set && !config.file.voicesub.arc,
-		  { "VOICESUB.ARC", NULL, NULL, NULL, NULL, NULL } },
+		  { "VOICESUB.ARC", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL } },
 		{ &config.file.effect,
 		  ini_effect_arc_set && !config.file.effect.arc,
-		  { "SE.ARC", "SE.AWD", "SE.AWF", "EFFECT.ARC", NULL, NULL } },
-		{ &config.file.sysse,  false, { "SYSSE.AWD", "SYSSE.AWF", "SYSSE.ARC", NULL, NULL, NULL } },
-		{ &config.file.movie,  false, { "MOVIE.DAT", "MOVIE.ARC", NULL, NULL, NULL, NULL } },
+		  { "SE.ARC", "SE.AWD", "SE.AWF", "EFFECT.ARC", "EFFECT.AWF", NULL, NULL, NULL, NULL, NULL } },
+		{ &config.file.sysse,  false, { "SYSSE.AWD", "SYSSE.AWF", "SYSSE.ARC", NULL, NULL, NULL, NULL, NULL, NULL, NULL } },
+		{ &config.file.movie,  false, { "MOVIE.DAT", "MOVIE.ARC", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL } },
 		{ &config.file.data,
 		  ini_data_arc_set && !config.file.data.arc,
-		  { "DATA_CHS.ARC", "DATA_CN.ARC", "DATA.ARC", "DATA.DAT", "SEQ.DAT", NULL } },
+		  { allow_cn ? "DATA_CHS.ARC" : NULL,
+		    allow_cn ? "DATA_CN.ARC" : NULL,
+		    allow_cn ? "DATA.CHS" : NULL,
+		    "DATA.ARC", "DATA.DAT", "SEQUENCE.ARC", "SEQ.DAT", NULL, NULL, NULL } },
 		{ &config.file.priv,
 		  ini_priv_arc_set && !config.file.priv.arc,
-		  { "PRIV.ARC", NULL, NULL, NULL, NULL, NULL } },
+		  { "PRIV.ARC", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL } },
 	};
 	for (unsigned i = 0; i < ARRAY_SIZE(probes); i++) {
 		if (probes[i].skip)
@@ -1708,7 +1964,9 @@ static void synthesize_default_archives(void)
 			probes[i].dst->arc = true;
 			continue;
 		}
-		for (unsigned j = 0; j < 6 && probes[i].names[j]; j++) {
+		for (unsigned j = 0; j < 10; j++) {
+			if (!probes[i].names[j])
+				continue;
 			if (dir_has_icase(probes[i].names[j])) {
 				probes[i].dst->arc = true;
 				if (probes[i].dst->name)
@@ -1777,6 +2035,7 @@ void restart(void)
 static void ai5_free_config_strings(void)
 {
 	if (config.title) string_free(config.title);
+	if (config.start_def) string_free(config.start_def);
 	if (config.start_mes) string_free(config.start_mes);
 	if (config.file.bg.name) string_free(config.file.bg.name);
 	if (config.file.mes.name) string_free(config.file.mes.name);
@@ -1785,6 +2044,10 @@ static void ai5_free_config_strings(void)
 	if (config.file.voice2.name) string_free(config.file.voice2.name);
 	if (config.file.voice3.name) string_free(config.file.voice3.name);
 	if (config.file.voice4.name) string_free(config.file.voice4.name);
+	if (config.file.voice5.name) string_free(config.file.voice5.name);
+	if (config.file.voice6.name) string_free(config.file.voice6.name);
+	if (config.file.voice7.name) string_free(config.file.voice7.name);
+	if (config.file.voice8.name) string_free(config.file.voice8.name);
 	if (config.file.voicesub.name) string_free(config.file.voicesub.name);
 	if (config.file.effect.name) string_free(config.file.effect.name);
 	if (config.file.data.name) string_free(config.file.data.name);
@@ -2108,7 +2371,7 @@ SDLMAIN_DECLSPEC int main(int argc, char *argv[])
 	asset_init();
 	if (!ini_start_mes_set && !asset_mes_exists(config.start_mes)) {
 		static const char *const start_candidates[] = {
-			"START.MES", "MAIN.MES", "TITLE.MES", "OPENING.MES", "OP.MES", "SYS.MES", "INIT.MES"
+			"STARTUP.MES", "START.MES", "MAIN.MES", "TITLE.MES", "OPENING.MES", "OP.MES", "SYS.MES", "INIT.MES"
 		};
 		for (unsigned i = 0; i < ARRAY_SIZE(start_candidates); i++) {
 			if (asset_mes_exists(start_candidates[i])) {
@@ -2131,6 +2394,10 @@ SDLMAIN_DECLSPEC int main(int argc, char *argv[])
 
 	if (game->init)
 		game->init();
+
+	// Load & execute persistent definition script (e.g. datsuijan2 SYSTEMDEFINE.MES)
+	if (config.start_def && config.start_def[0])
+		vm_load_resident_mes(config.start_def, 0x580000);
 
 	// execute start mes file
 	vm_load_mes(config.start_mes);

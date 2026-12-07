@@ -444,6 +444,7 @@ static struct mes_statement *_mes_parse_statement(struct buffer *mes)
 		break;
 	case MES_STMT_JMP:
 	case MES_STMT_17:
+	case MES_STMT_1E:
 	case MES_STMT_1F:
 		stmt->JMP.addr = buffer_read_u32(mes);
 		break;
@@ -461,6 +462,8 @@ static struct mes_statement *_mes_parse_statement(struct buffer *mes)
 	case MES_STMT_UTIL:
 	case MES_STMT_CALL_SUB:
 	case MES_STMT_1B:
+	case MES_STMT_LINE_MARK:
+	case MES_STMT_MES_POINT:
 		if (!mes_parse_parameter_list(mes, &stmt->CALL.params))
 			goto error;
 		break;
@@ -479,7 +482,7 @@ static struct mes_statement *_mes_parse_statement(struct buffer *mes)
 		stmt->DEF_PROC.skip_addr = buffer_read_u32(mes);
 		break;
 	case MES_STMT_MENU_EXEC:
-		if (ai5_target_game == GAME_NONOMURA) {
+		if (game_is_cai5(ai5_target_game)) {
 			if (!mes_parse_parameter_list(mes, &stmt->DEF_MENU.params))
 				goto error;
 		}
@@ -694,6 +697,8 @@ void mes_statement_free(struct mes_statement *stmt)
 	case MES_STMT_UTIL:
 	case MES_STMT_CALL_SUB:
 	case MES_STMT_1B:
+	case MES_STMT_LINE_MARK:
+	case MES_STMT_MES_POINT:
 		mes_parameter_list_free(stmt->CALL.params);
 		break;
 	case MES_STMT_DEF_MENU:
@@ -709,10 +714,11 @@ void mes_statement_free(struct mes_statement *stmt)
 	case MES_STMT_17:
 	case MES_STMT_19:
 	case MES_STMT_1A:
+	case MES_STMT_1E:
 	case MES_STMT_1F:
 		break;
 	case MES_STMT_MENU_EXEC:
-		if (ai5_target_game == GAME_NONOMURA)
+		if (game_is_cai5(ai5_target_game))
 			mes_parameter_list_free(stmt->DEF_MENU.params);
 		break;
 	case MES_STMT_18:

@@ -229,7 +229,7 @@ void map_load_palette(const char *name, unsigned which)
  */
 static void update_map_data(void)
 {
-	if (game->id == GAME_DOUKYUUSEI_2008) {
+	if (game_is_cai5(game->id)) {
 		map.screen.tx  = 0;
 		map.screen.ty  = 0;
 		map.screen.tw  = 40;
@@ -248,7 +248,7 @@ static void update_map_data(void)
 
 static uint32_t map_get_mpx_off(void)
 {
-	if (game->id == GAME_DOUKYUUSEI_2008) {
+	if (game_is_cai5(game->id)) {
 		uint32_t raw = mem_get_sysvar32(4);
 		if (raw < offsetof(struct memory, file_data))
 			return MEMORY_FILE_DATA_SIZE;
@@ -538,7 +538,7 @@ void map_draw_tiles(void)
 
 static uint8_t *get_ccd(void)
 {
-	if (game->id == GAME_DOUKYUUSEI_2008) {
+	if (game_is_cai5(game->id)) {
 		uint32_t raw = mem_get_sysvar32(4) + 64000;
 		if (raw < offsetof(struct memory, file_data))
 			return NULL;
@@ -1405,7 +1405,7 @@ static struct ccd_sprite *get_player(void)
 static uint16_t get_sprite_location(struct ccd_sprite *sp)
 {
 	uint32_t eve_off;
-	if (game->id == GAME_DOUKYUUSEI_2008) {
+	if (game_is_cai5(game->id)) {
 		uint32_t raw = mem_get_sysvar32(4) + 81000;
 		if (raw < offsetof(struct memory, file_data))
 			return NO_LOCATION;

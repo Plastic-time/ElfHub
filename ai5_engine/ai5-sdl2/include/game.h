@@ -139,7 +139,12 @@ struct game {
 
 extern struct game game_ai_shimai;
 extern struct game game_generic_24bit;
+extern struct game game_elle_koihime;
+extern struct game game_yukinojou;
+extern struct game game_yukinojou2;
 extern struct game game_beyond;
+extern struct game game_datsuijan2;
+extern struct game game_hyakki;
 extern struct game game_doukyuusei;
 extern struct game game_doukyuusei_2008;
 extern struct game game_doukyuusei2;
@@ -148,7 +153,13 @@ extern struct game game_kakyuusei;
 extern struct game game_refrain_blue;
 extern struct game game_shangrlia;
 extern struct game game_shuusaku;
+extern struct game game_aiwin_16;
+extern struct game game_aiwin_24;
 extern struct game game_yuno;
+
+/* Configure shared Cai5* game descriptor (nonomura, dragon_knight4, kakyuusei2, hanatohebi,
+ * datsuijan3, raimuiro_senkitan, raimuiro_ryuukitan_x) and return &game_doukyuusei_2008. */
+struct game *cai5_get_game(enum ai5_game_id id);
 
 extern struct game *game;
 

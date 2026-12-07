@@ -2,6 +2,7 @@
 #define AI6_RUNTIME_H
 
 #include "ai6_arc.h"
+#include "ai6_mb4.h"
 #include "ai6_rmt.h"
 #include "ai6_area.h"
 #include "ai6_ax.h"
@@ -23,8 +24,23 @@
 #define AI6_MAX_INI_KV 128
 #define AI6_MAX_BACKLOG 64
 #define AI6_MAX_CHOICES 32
-#define AI6_ONEMES_BITS 50600
+#define AI6_ONEMES_BITS 131072
 #define AI6_ONEMES_BYTES ((AI6_ONEMES_BITS + 7) / 8)
+
+typedef enum {
+    AI6_PROFILE_GENERIC = 0,
+    AI6_PROFILE_BINIKU,
+    AI6_PROFILE_BINIKU_GAIDEN,
+    AI6_PROFILE_KAWA2,
+    AI6_PROFILE_DEBRIS,
+    AI6_PROFILE_GATENKEI,
+    AI6_PROFILE_MARO1,
+    AI6_PROFILE_MARO2,
+    AI6_PROFILE_MARO3,
+    AI6_PROFILE_OTTO,
+    AI6_PROFILE_ELF_WONDERLAND,
+    AI6_PROFILE_WORDS_WORTH
+} Ai6Profile;
 
 typedef enum {
     AI6_MODE_RUNNING = 0,
@@ -56,13 +72,16 @@ typedef struct {
     char speaker[64];
     char text[512];
     char voice[64];
+    Ai6Encoding enc;
 } Ai6BacklogItem;
 
 typedef struct {
     char label[256];
+    char str_val[64];
     int32_t value;
     int module;
     size_t ip;
+    Ai6Encoding enc;
 } Ai6ChoiceItem;
 
 typedef struct {
@@ -92,6 +111,7 @@ typedef struct {
     char save_dir[512];
     char game_id[64];
     char startup_script[64];
+    Ai6Profile profile;
     int is_biniku;
     int is_biniku_gaiden;
     int has_explicit_res;
@@ -118,6 +138,9 @@ typedef struct {
     int        extra_arc_count;
     Ai6ZipOverlay zip_overlay; /* xermaoarchive.bin */
     int has_zip_overlay;
+    Ai6Mb4Kyuu      mb4_kyuu;  /* debris_chs.exe (.kyuu string table) */
+    Ai6Mb4Vfs       mb4_vfs;   /* debris_chs.dat (75 .akb overlay) */
+    Ai6Mb4SfExpress mb4_sf;    /* gatenkei SF-Express.exe (STELPACK VFS + strtable) */
 
     /* Persistent SC 26 INI key-value store */
     Ai6IniKv ini_store[AI6_MAX_INI_KV];
@@ -188,6 +211,7 @@ typedef struct {
     char cur_speaker[64];
     char cur_text[2048];
     size_t cur_text_len;
+    Ai6Encoding cur_text_enc;
     float text_reveal_chars;
     float auto_timer;
     char cur_voice[64];
@@ -213,17 +237,26 @@ typedef struct {
 
     /* Title */
     int title_page;      /* 0=main, 1=extra */
+    int title_subpage;   /* multi-page CTitle state (kawa2/debris/maro1..3/ww) */
     int title_hover;
     int title_has_extra;
     int title_arg0;
+    int title_is_omake;  /* 1 for gatenkei COmake / otto CExTitle */
     Ai6Image title_btn1; /* title_p1.rmt */
     Ai6Image title_btn2; /* title_p2.rmt */
     Ai6Image title_btn_gaiden; /* biniku_gaiden title_p.rmt (568x720) */
+    Ai6Image title_btn_sheet;  /* debris/maro1..3/otto title button sheet */
+    Ai6Image kawa2_top_bg;     /* kawarazakike2 top_bg.rmt */
+    Ai6Image kawa2_top_parts;  /* kawarazakike2 top.rmt (608x660) */
+    Ai6Image gatenkei_title_bg[4]; /* gatenkei title1..4.akb */
+    Ai6Image gatenkei_title_icon;  /* gatenkei title_icon.akb */
+    char     otto_prefix[16];  /* "", "waka/", or "otto/" */
 
     /* Choices */
     Ai6ChoiceItem choices[AI6_MAX_CHOICES];
     int choice_count;
     int choice_hover;
+    int choice_pushes_str; /* 1 for elf_wonderland Katakana verb/menu selector */
 
     /* Area select */
     int area_slot;

@@ -171,7 +171,7 @@ static void init_ui_font(void)
 static void init_fonts_standard(void)
 {
 	const char *fb = find_fallback_font_path();
-	if (game && game->id == GAME_DOUKYUUSEI_2008 && fb) {
+	if (game && game_is_cai5(game->id) && fb) {
 		int face = 0;
 		const char *base = path_basename(fb);
 		if (base && !strcasecmp(base, "NotoSansCJK-Regular.ttc"))
@@ -285,7 +285,7 @@ void gfx_text_set_colors(uint32_t bg, uint32_t fg)
 		gfx.text.fg_color = gfx_decode_bgr555(fg);
 	}
 	else if (game->bpp == 24) {
-		if (game->id == GAME_DOUKYUUSEI_2008) {
+		if (game_is_cai5(game->id)) {
 			gfx.text.bg_color = gfx_decode_rgb(bg);
 			gfx.text.fg_color = gfx_decode_rgb(fg);
 		} else {

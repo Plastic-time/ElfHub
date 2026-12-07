@@ -155,7 +155,14 @@ static void sanitize_ini_filename(const char *src, char *dst, size_t dst_cap) {
         const char *last = (bslash && (!slash || bslash > slash)) ? bslash : slash;
         if (last && last[1]) p = last + 1;
     }
-    snprintf(dst, dst_cap, "%s", p);
+    /* Normalize backslashes to '/' and collapse repeated separators (e.g. ELFIMAGE\\mes.arc, data\mes.arc) */
+    size_t n = 0;
+    for (; *p && n + 1 < dst_cap; p++) {
+        char c = (*p == '\\') ? '/' : *p;
+        if (c == '/' && n > 0 && dst[n - 1] == '/') continue;
+        dst[n++] = c;
+    }
+    dst[n] = 0;
 }
 
 /* Reads an INI file as UTF-8/ANSI text, decoding UTF-16LE if detected. */
@@ -601,6 +608,45 @@ static void detect_ini_and_encoding(Ai6Runtime *rt, Ai6Encoding req_enc, int ini
             }
         }
     }
+    /* Mount native MoleBox 4 CN patch overlays (debris_chs.exe/.dat and gatenkei SF-Express.exe) */
+    if (ai6_find_file_ci(rt->game_dir, "debris_chs.exe", p, sizeof(p)) == 0) {
+        if (ai6_mb4_kyuu_open(&rt->mb4_kyuu, p) == 0) {
+            log_msg("[ai6] Loaded MoleBox4 .kyuu CN string table: %s (%u entries)",
+                    p, rt->mb4_kyuu.entry_count);
+        }
+    }
+    if (ai6_find_file_ci(rt->game_dir, "debris_chs.dat", p, sizeof(p)) == 0) {
+        if (ai6_mb4_vfs_open(&rt->mb4_vfs, p) == 0) {
+            log_msg("[ai6] Loaded MoleBox4 VFS overlay: %s (%u files)",
+                    p, rt->mb4_vfs.entry_count);
+        }
+    }
+    if (ai6_find_file_ci(rt->game_dir, "SF-Express.exe", p, sizeof(p)) == 0) {
+        if (ai6_mb4_sf_open(&rt->mb4_sf, p) == 0) {
+            log_msg("[ai6] Loaded MoleBox4 STELPACK overlay: %s (%u files, %u CN strings)",
+                    p, rt->mb4_sf.file_count, rt->mb4_sf.str_entry_count);
+        }
+    }
+
+    int has_hook_cf = (ai6_find_file_ci(rt->game_dir, "HookCreatFileA.dll", p, sizeof(p)) == 0 ||
+                       ai6_find_file_ci(rt->game_dir, "xermaohook.dll", p, sizeof(p)) == 0);
+    if (!has_hook_cf) {
+        const char *sl = strrchr(rt->game_dir, '/');
+        if (sl && sl > rt->game_dir && strcasecmp(sl + 1, "ELFIMAGE") == 0) {
+            char parent_dir[512];
+            size_t plen = (size_t)(sl - rt->game_dir);
+            if (plen > 0 && plen < sizeof(parent_dir)) {
+                memcpy(parent_dir, rt->game_dir, plen);
+                parent_dir[plen] = 0;
+                if (ai6_find_file_ci(parent_dir, "HookCreatFileA.dll", p, sizeof(p)) == 0 ||
+                    ai6_find_file_ci(parent_dir, "xermaohook.dll", p, sizeof(p)) == 0 ||
+                    ai6_find_file_ci(parent_dir, "AI6WIN_CN.exe", p, sizeof(p)) == 0) {
+                    has_hook_cf = 1;
+                }
+            }
+        }
+    }
+
     if (req_enc == AI6_ENC_AUTO) {
         if (cfg->has_ini_enc) {
             rt->encoding = cfg->ini_enc;
@@ -611,6 +657,8 @@ static void detect_ini_and_encoding(Ai6Runtime *rt, Ai6Encoding req_enc, int ini
         } else if (cfg->codepage == 65001) {
             rt->encoding = AI6_ENC_UTF8;
         } else if (rt->has_zip_overlay || has_cn_ini ||
+            rt->mb4_kyuu.loaded || has_hook_cf ||
+            (rt->game_id[0] && strcasecmp(rt->game_id, "kawarazakike2") == 0) ||
             ai6_find_file_ci(rt->game_dir, "AI6WIN_CN.exe", p, sizeof(p)) == 0 ||
             ai6_find_file_ci(rt->game_dir, "AI6WIN_CHS.exe", p, sizeof(p)) == 0 ||
             ai6_find_file_ci(rt->game_dir, "AI6WIN_SC.exe", p, sizeof(p)) == 0 ||
@@ -621,6 +669,7 @@ static void detect_ini_and_encoding(Ai6Runtime *rt, Ai6Encoding req_enc, int ini
             ai6_find_file_ci(rt->game_dir, "mes_sc.arc", p, sizeof(p)) == 0) {
             rt->encoding = AI6_ENC_CP936;
         } else {
+            /* Note: gatenkei with SF-Express.exe intentionally keeps CP932 base encoding for unmatched Ep2-4 strings */
             rt->encoding = AI6_ENC_CP932;
         }
     } else {
@@ -634,9 +683,9 @@ static int is_standard_canvas_size(int w, int h) {
            (w == 640 && h == 400);
 }
 
-static int rt_vfs_read_ex(Ai6Runtime *rt, Ai6Archive *primary, Ai6Archive *secondary,
-                          const char *name, uint8_t **out_data, size_t *out_size,
-                          Ai6Archive **out_arc, int *out_arc_idx, int *out_decompressed) {
+static int rt_vfs_read_single(Ai6Runtime *rt, Ai6Archive *primary, Ai6Archive *secondary,
+                              const char *name, uint8_t **out_data, size_t *out_size,
+                              Ai6Archive **out_arc, int *out_arc_idx, int *out_decompressed) {
     *out_data = NULL;
     *out_size = 0;
     if (out_arc) *out_arc = NULL;
@@ -644,15 +693,32 @@ static int rt_vfs_read_ex(Ai6Runtime *rt, Ai6Archive *primary, Ai6Archive *secon
     if (out_decompressed) *out_decompressed = 0;
     if (!rt || !name || !name[0]) return -1;
 
-    /* 1. Loose files FIRST (game_dir/<stem>/name and game_dir/name) */
+    /* 1. Loose files FIRST (game_dir/<stem>/name, game_dir/name, AND primary->dir/<stem>/name for nested dirs like ELFIMAGE/rmt/) */
     const char *stem = (primary && primary->stem[0]) ? primary->stem : "";
     if (ai6_arc_read_loose(rt->game_dir, stem, name, out_data, out_size) == 0) {
         return 0;
+    }
+    if (primary && primary->dir[0] && strcmp(primary->dir, rt->game_dir) != 0) {
+        if (ai6_arc_read_loose(primary->dir, stem, name, out_data, out_size) == 0) {
+            return 0;
+        }
     }
 
     /* 2. ZIP overlay SECOND */
     if (rt->has_zip_overlay && rt->zip_overlay.fp) {
         if (ai6_zip_read_name(&rt->zip_overlay, name, out_data, out_size) == 0) {
+            return 0;
+        }
+    }
+
+    /* 2b. Mounted MoleBox 4 VFS overlays (debris_chs.dat 75 .akbs & SF-Express.exe 6 *_b.akbs) */
+    if (rt->mb4_vfs.loaded) {
+        if (ai6_mb4_vfs_read(&rt->mb4_vfs, name, out_data, out_size) == 0) {
+            return 0;
+        }
+    }
+    if (rt->mb4_sf.loaded) {
+        if (ai6_mb4_sf_vfs_read(&rt->mb4_sf, name, out_data, out_size) == 0) {
             return 0;
         }
     }
@@ -719,6 +785,30 @@ static int rt_vfs_read_ex(Ai6Runtime *rt, Ai6Archive *primary, Ai6Archive *secon
     return -1;
 }
 
+static int rt_vfs_read_ex(Ai6Runtime *rt, Ai6Archive *primary, Ai6Archive *secondary,
+                          const char *name, uint8_t **out_data, size_t *out_size,
+                          Ai6Archive **out_arc, int *out_arc_idx, int *out_decompressed) {
+    if (!rt || !name || !name[0]) {
+        *out_data = NULL;
+        *out_size = 0;
+        return -1;
+    }
+    /* AI6_PROFILE_OTTO sub-game directory prefix ("waka/" when bytes[4095]==1, "otto/" when ==2) */
+    if (rt->profile == AI6_PROFILE_OTTO && rt->vm &&
+        (rt->vm->bytes[4095] == 1 || rt->vm->bytes[4095] == 2) &&
+        !strchr(name, '/') && !strchr(name, '\\')) {
+        char prefixed[320];
+        const char *pfx = (rt->vm->bytes[4095] == 1) ? "waka" : "otto";
+        snprintf(prefixed, sizeof(prefixed), "%s/%s", pfx, name);
+        if (rt_vfs_read_single(rt, primary, secondary, prefixed, out_data, out_size,
+                               out_arc, out_arc_idx, out_decompressed) == 0) {
+            return 0;
+        }
+    }
+    return rt_vfs_read_single(rt, primary, secondary, name, out_data, out_size,
+                              out_arc, out_arc_idx, out_decompressed);
+}
+
 int ai6_runtime_read_data(Ai6Runtime *rt, const char *name, uint8_t **out_data, size_t *out_size) {
     return rt_vfs_read_ex(rt, &rt->data_arc, &rt->layer_arc, name, out_data, out_size, NULL, NULL, NULL);
 }
@@ -741,28 +831,57 @@ static int rt_movie_file_reader(void *ctx, const char *name, uint8_t **out_data,
 
 int ai6_runtime_load_script(Ai6Runtime *rt, const char *name) {
     if (!rt || !rt->vm || !name || !name[0]) return -1;
-    int existing = ai6_vm_find_module(rt->vm, name);
+
+    /* For otto_no_mae, disambiguate waka/<name> vs otto/<name> in the VM module cache */
+    char lookup_name[320];
+    snprintf(lookup_name, sizeof(lookup_name), "%.319s", name);
+    int tried_otto_prefix = 0;
+    if (rt->profile == AI6_PROFILE_OTTO &&
+        (rt->vm->bytes[4095] == 1 || rt->vm->bytes[4095] == 2) &&
+        !strchr(name, '/') && !strchr(name, '\\')) {
+        const char *pfx = (rt->vm->bytes[4095] == 1) ? "waka" : "otto";
+        char pref[320];
+        snprintf(pref, sizeof(pref), "%s/%s", pfx, name);
+        int existing_p = ai6_vm_find_module(rt->vm, pref);
+        if (existing_p >= 0) return existing_p;
+        if (ai6_arc_find(&rt->mes_arc, pref) >= 0) {
+            snprintf(lookup_name, sizeof(lookup_name), "%.319s", pref);
+            tried_otto_prefix = 1;
+        }
+    }
+
+    int existing = ai6_vm_find_module(rt->vm, lookup_name);
     if (existing >= 0) return existing;
     uint8_t *buf = NULL;
     size_t sz = 0;
     Ai6Archive *src_arc = NULL;
     int src_idx = -1;
     int was_decompressed = 0;
-    if (rt_vfs_read_ex(rt, &rt->mes_arc, NULL, name, &buf, &sz, &src_arc, &src_idx, &was_decompressed) != 0) {
-        log_msg("[ai6] Failed to load script: %s", name);
-        return -1;
+    if (rt_vfs_read_ex(rt, &rt->mes_arc, NULL, lookup_name, &buf, &sz, &src_arc, &src_idx, &was_decompressed) != 0) {
+        if (tried_otto_prefix) {
+            snprintf(lookup_name, sizeof(lookup_name), "%.319s", name);
+            existing = ai6_vm_find_module(rt->vm, lookup_name);
+            if (existing >= 0) return existing;
+            if (rt_vfs_read_single(rt, &rt->mes_arc, NULL, lookup_name, &buf, &sz, &src_arc, &src_idx, &was_decompressed) != 0) {
+                log_msg("[ai6] Failed to load script: %s", name);
+                return -1;
+            }
+        } else {
+            log_msg("[ai6] Failed to load script: %s", name);
+            return -1;
+        }
     }
-    int id = ai6_vm_add_module(rt->vm, name, buf, sz);
+    int id = ai6_vm_add_module(rt->vm, lookup_name, buf, sz);
 
     /* Fallback 1: repacked uncompressed archive whose INI still has Encode=1 */
     if (id < 0 && src_arc && src_idx >= 0 && was_decompressed) {
         uint8_t *raw = NULL;
         size_t rsz = 0;
         if (ai6_arc_read_index_raw(src_arc, (uint32_t)src_idx, &raw, &rsz) == 0) {
-            id = ai6_vm_add_module(rt->vm, name, raw, rsz);
+            id = ai6_vm_add_module(rt->vm, lookup_name, raw, rsz);
             free(raw);
             if (id >= 0) {
-                log_msg("[ai6] Auto-detected uncompressed script archive (switching Encode=0) on %s", name);
+                log_msg("[ai6] Auto-detected uncompressed script archive (switching Encode=0) on %s", lookup_name);
                 ai6_arc_set_encode_mode(src_arc, 0);
             }
         }
@@ -777,10 +896,10 @@ int ai6_runtime_load_script(Ai6Runtime *rt, const char *name) {
             size_t written = 0;
             if (ai6_lzss_decompress_ex(buf, sz, dec, cap, &written) == 0 && written >= 4u) {
                 dec[written] = 0;
-                id = ai6_vm_add_module(rt->vm, name, dec, written);
+                id = ai6_vm_add_module(rt->vm, lookup_name, dec, written);
                 if (id >= 0) {
                     log_msg("[ai6] Loaded LZSS-decompressed script fallback: %s (%zu -> %zu bytes)",
-                            name, sz, written);
+                            lookup_name, sz, written);
                 }
             }
             free(dec);
@@ -788,7 +907,7 @@ int ai6_runtime_load_script(Ai6Runtime *rt, const char *name) {
     }
     free(buf);
 
-    if (id < 0) log_msg("[ai6] Failed to parse script %s: %s", name, rt->vm->error);
+    if (id < 0) log_msg("[ai6] Failed to parse script %s: %s", lookup_name, rt->vm->error);
     return id;
 }
 
@@ -1278,12 +1397,14 @@ static void char_select_expr(Ai6Runtime *rt, int bank, int cell) {
     rt->frame_dirty = 1;
 }
 
-static void push_backlog(Ai6Runtime *rt, const char *speaker, const char *text, const char *voice) {
+static void push_backlog(Ai6Runtime *rt, const char *speaker, const char *text,
+                         const char *voice, Ai6Encoding enc) {
     if (!text || !text[0]) return;
     Ai6BacklogItem *it = &rt->backlog[rt->backlog_head];
     snprintf(it->speaker, sizeof(it->speaker), "%.63s", speaker ? speaker : "");
     snprintf(it->text, sizeof(it->text), "%.511s", text);
     snprintf(it->voice, sizeof(it->voice), "%.63s", voice ? voice : "");
+    it->enc = enc;
     rt->backlog_head = (rt->backlog_head + 1) % AI6_MAX_BACKLOG;
     if (rt->backlog_count < AI6_MAX_BACKLOG) rt->backlog_count++;
 }
@@ -1939,6 +2060,9 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
                     log_msg("[ai6] Mounted ZIP-format .arc overlay: %s (%u files)", disc_names[i], rt->zip_overlay.count);
                 } else {
                     ai6_zip_close(&rt->zip_overlay);
+    ai6_mb4_kyuu_close(&rt->mb4_kyuu);
+    ai6_mb4_vfs_close(&rt->mb4_vfs);
+    ai6_mb4_sf_close(&rt->mb4_sf);
                     append_failed_arc_diag(failed_arcs_diag, sizeof(failed_arcs_diag), disc_names[i], fullp);
                 }
             } else {
@@ -1947,27 +2071,71 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
         }
     }
 
-    /* Detect Biniku no Kaori vs Biniku Gaiden (mutually exclusive!) */
+    /* Detect exact AI6WIN game profile (from game_id first, then archive signatures) */
+    rt->profile = AI6_PROFILE_GENERIC;
     if (rt->game_id[0]) {
-        rt->is_biniku_gaiden = (strcasecmp(rt->game_id, "biniku_gaiden") == 0) ? 1 : 0;
-        rt->is_biniku = (!rt->is_biniku_gaiden &&
-                         (strcasecmp(rt->game_id, "biniku") == 0 ||
-                          strcasecmp(rt->game_id, "biniku_no_kaori") == 0)) ? 1 : 0;
-    } else {
+        if (strcasecmp(rt->game_id, "biniku_gaiden") == 0) rt->profile = AI6_PROFILE_BINIKU_GAIDEN;
+        else if (strcasecmp(rt->game_id, "biniku") == 0 || strcasecmp(rt->game_id, "biniku_no_kaori") == 0) rt->profile = AI6_PROFILE_BINIKU;
+        else if (strcasecmp(rt->game_id, "kawarazakike2") == 0) rt->profile = AI6_PROFILE_KAWA2;
+        else if (strcasecmp(rt->game_id, "ningen_debris") == 0) rt->profile = AI6_PROFILE_DEBRIS;
+        else if (strcasecmp(rt->game_id, "gatenkei") == 0) rt->profile = AI6_PROFILE_GATENKEI;
+        else if (strcasecmp(rt->game_id, "maro1") == 0) rt->profile = AI6_PROFILE_MARO1;
+        else if (strcasecmp(rt->game_id, "maro2") == 0) rt->profile = AI6_PROFILE_MARO2;
+        else if (strcasecmp(rt->game_id, "maro3") == 0) rt->profile = AI6_PROFILE_MARO3;
+        else if (strcasecmp(rt->game_id, "otto_no_mae") == 0) rt->profile = AI6_PROFILE_OTTO;
+        else if (strcasecmp(rt->game_id, "elf_wonderland") == 0 || strcasecmp(rt->game_id, "elf_wonderland2") == 0) rt->profile = AI6_PROFILE_ELF_WONDERLAND;
+        else if (strcasecmp(rt->game_id, "words_worth") == 0) rt->profile = AI6_PROFILE_WORDS_WORTH;
+    }
+    if (rt->profile == AI6_PROFILE_GENERIC) {
+        char probe[768];
         if (ai6_arc_find(&rt->data_arc, "heya.area") >= 0 &&
             ai6_arc_find(&rt->layer_arc, "book_p.rmt") >= 0 &&
             ai6_arc_find(&rt->data_arc, "title_02.area") >= 0) {
-            rt->is_biniku_gaiden = 1;
-            rt->is_biniku = 0;
-        } else {
-            char probe[768];
-            if (ai6_find_file_ci(rt->game_dir, "ev132a.vsd", probe, sizeof(probe)) == 0 ||
-                (ai6_arc_find(&rt->layer_arc, "cgmode_p.rmt") >= 0 &&
-                 ai6_arc_find(&rt->data_arc, "floor01.3dm") >= 0)) {
-                rt->is_biniku = 1;
-            }
+            rt->profile = AI6_PROFILE_BINIKU_GAIDEN;
+        } else if (ai6_find_file_ci(rt->game_dir, "ev132a.vsd", probe, sizeof(probe)) == 0 ||
+                   (ai6_arc_find(&rt->layer_arc, "cgmode_p.rmt") >= 0 &&
+                    ai6_arc_find(&rt->data_arc, "floor01.3dm") >= 0)) {
+            rt->profile = AI6_PROFILE_BINIKU;
+        } else if (ai6_arc_find(&rt->mes_arc, "nawatuna.mes") >= 0) {
+            rt->profile = AI6_PROFILE_KAWA2;
+        } else if (ai6_arc_find(&rt->mes_arc, "waka/open.mes") >= 0) {
+            rt->profile = AI6_PROFILE_OTTO;
+        } else if (ai6_arc_find(&rt->data_arc, "title00.area") >= 0 &&
+                   ai6_arc_find(&rt->data_arc, "movie.area") >= 0) {
+            rt->profile = AI6_PROFILE_DEBRIS;
+        } else if (ai6_arc_find(&rt->data_arc, "omake.area") >= 0 &&
+                   (ai6_arc_find(&rt->layer_arc, "title1.akb") >= 0 ||
+                    ai6_arc_find(&rt->data_arc, "end_mode.area") >= 0 ||
+                    rt->mb4_sf.loaded)) {
+            rt->profile = AI6_PROFILE_GATENKEI;
+        } else if (ai6_arc_find(&rt->layer_arc, "title2_p.akb") >= 0 ||
+                   (ai6_arc_find(&rt->data_arc, "title.area") >= 0 &&
+                    ai6_arc_find(&rt->data_arc, "title01.area") >= 0 &&
+                    ai6_arc_find(&rt->data_arc, "closetmode.area") >= 0)) {
+            rt->profile = AI6_PROFILE_MARO3;
+        } else if (ai6_arc_find(&rt->data_arc, "title.area") >= 0 &&
+                   ai6_arc_find(&rt->mes_arc, "stage13.mes") >= 0) {
+            rt->profile = AI6_PROFILE_MARO2;
+        } else if (ai6_arc_find(&rt->data_arc, "title.area") >= 0 &&
+                   ai6_arc_find(&rt->mes_arc, "stage00.mes") >= 0 &&
+                   rt->screen_w == 1024 && rt->screen_h == 768) {
+            rt->profile = AI6_PROFILE_MARO1;
+        } else if (ai6_arc_find(&rt->data_arc, "3DMAP.X") >= 0 &&
+                   ai6_arc_find(&rt->mes_arc, "FLOOR05.mes") >= 0) {
+            rt->profile = AI6_PROFILE_WORDS_WORTH;
+        } else if (rt->screen_w == 800 && rt->screen_h == 500 &&
+                   (strcasecmp(ini.mes_arc, "data/mes.arc") == 0 ||
+                    ai6_arc_find(&rt->mes_arc, "s01_00.mes") >= 0)) {
+            rt->profile = AI6_PROFILE_ELF_WONDERLAND;
         }
     }
+    rt->is_biniku_gaiden = (rt->profile == AI6_PROFILE_BINIKU_GAIDEN) ? 1 : 0;
+    rt->is_biniku        = (rt->profile == AI6_PROFILE_BINIKU) ? 1 : 0;
+    if (enc == AI6_ENC_AUTO && rt->profile == AI6_PROFILE_KAWA2) {
+        rt->encoding = AI6_ENC_CP936;
+    }
+    log_msg("[ai6] Detected profile=%d encoding=%d res=%dx%d",
+            (int)rt->profile, (int)rt->encoding, rt->screen_w, rt->screen_h);
 
     if (!rt->mes_arc.fp && rt->patch_arc_count == 0) {
         log_msg("[ai6] Note: script archive not found in %s; attempting loose-file fallback", rt->game_dir);
@@ -2147,6 +2315,11 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
     ai6_image_free(&rt->title_btn1);
     ai6_image_free(&rt->title_btn2);
     ai6_image_free(&rt->title_btn_gaiden);
+    ai6_image_free(&rt->title_btn_sheet);
+    ai6_image_free(&rt->kawa2_top_bg);
+    ai6_image_free(&rt->kawa2_top_parts);
+    for (int i = 0; i < 4; i++) ai6_image_free(&rt->gatenkei_title_bg[i]);
+    ai6_image_free(&rt->gatenkei_title_icon);
     ai6_image_free(&rt->gallery_img);
     ai6_image_free(&rt->cg_parts);
     ai6_image_free(&rt->cg_thumbs);
@@ -2176,6 +2349,9 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
     ai6_area_free(&rt->title_area[2]);
     ai6_area_free(&rt->map_area);
     ai6_zip_close(&rt->zip_overlay);
+    ai6_mb4_kyuu_close(&rt->mb4_kyuu);
+    ai6_mb4_vfs_close(&rt->mb4_vfs);
+    ai6_mb4_sf_close(&rt->mb4_sf);
     for (int i = 0; i < rt->patch_arc_count; i++) ai6_arc_close(&rt->patch_arcs[i]);
     for (int i = 0; i < rt->extra_arc_count; i++) ai6_arc_close(&rt->extra_arcs[i]);
     ai6_arc_close(&rt->mes_arc);
@@ -2580,9 +2756,37 @@ static void pop_s(Ai6Vm *v, char *dst, size_t cap) {
     ai6_val_free(&val);
 }
 
+static const char *rt_translate_text(const Ai6Runtime *rt, const char *raw,
+                                     uint32_t str_ip, int is_text_op,
+                                     Ai6Encoding *out_enc) {
+    if (!raw) {
+        if (out_enc) *out_enc = rt ? rt->encoding : AI6_ENC_CP932;
+        return "";
+    }
+    if (rt && rt->mb4_kyuu.loaded && is_text_op) {
+        const char *tr = ai6_mb4_kyuu_lookup(&rt->mb4_kyuu, raw, str_ip);
+        if (tr && tr[0]) {
+            if (out_enc) *out_enc = AI6_ENC_CP936;
+            return tr;
+        }
+    }
+    if (rt && rt->mb4_sf.loaded && rt->mb4_sf.has_str_table) {
+        const char *tr = ai6_mb4_sf_lookup(&rt->mb4_sf, raw);
+        if (tr && tr[0]) {
+            if (out_enc) *out_enc = AI6_ENC_CP936;
+            return tr;
+        }
+    }
+    if (out_enc) {
+        *out_enc = ai6_detect_text_encoding(raw, strlen(raw), rt ? rt->encoding : AI6_ENC_CP932);
+    }
+    return raw;
+}
+
 static void collect_choices_from_list(Ai6Runtime *rt, int32_t list_id) {
     rt->choice_count = 0;
     rt->choice_hover = 0;
+    rt->choice_pushes_str = 0;
     Ai6ListGroup *lg = ai6_vm_list_find(rt->vm, list_id);
     if (!lg) return;
     for (unsigned i = 0; i < lg->count && rt->choice_count < AI6_MAX_CHOICES; i++) {
@@ -2592,6 +2796,7 @@ static void collect_choices_from_list(Ai6Runtime *rt, int32_t list_id) {
         ci->value = it->value;
         ci->module = it->module;
         ci->ip = it->ip;
+        ci->enc = rt->encoding;
         /* Scan the choice body for the first PUSH_STR / TEXT string */
         if (it->module >= 0 && (unsigned)it->module < rt->vm->module_count) {
             const Ai6Module *m = &rt->vm->modules[it->module];
@@ -2603,7 +2808,10 @@ static void collect_choices_from_list(Ai6Runtime *rt, int32_t list_id) {
                     if (!nul) break;
                     const char *s = (const char *)(m->code + p);
                     if (s[0] && ci->label[0] == 0) {
-                        snprintf(ci->label, sizeof(ci->label), "%s", s);
+                        Ai6Encoding c_enc = rt->encoding;
+                        const char *tr = rt_translate_text(rt, s, (uint32_t)p, (op == 0x0a || op == 0x0b), &c_enc);
+                        snprintf(ci->label, sizeof(ci->label), "%s", tr);
+                        ci->enc = c_enc;
                         break;
                     }
                     p = (size_t)(nul - m->code) + 1u;
@@ -2618,7 +2826,10 @@ static void collect_choices_from_list(Ai6Runtime *rt, int32_t list_id) {
                 }
             }
         }
-        if (!ci->label[0]) snprintf(ci->label, sizeof(ci->label), "Option %d", rt->choice_count);
+        if (!ci->label[0]) {
+            snprintf(ci->label, sizeof(ci->label), "Option %d", rt->choice_count);
+            ci->enc = AI6_ENC_UTF8;
+        }
     }
 }
 
@@ -2816,7 +3027,7 @@ static void handle_3dmap_cmd(Ai6Runtime *rt) {
     }
 }
 
-static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
+static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
     Ai6Vm *v = rt->vm;
     switch (sub) {
     case 0: case 1: { /* CMesWait / read-message mark (DEFLIB 8/9: SC 31 sub 0/1(msg_id) -> 0=continue, 1=abort) */
@@ -3307,6 +3518,777 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
     }
 }
 
+/* ---- Profile-Specific SC 31 Dispatchers ---- */
+
+static void pop_discard(Ai6Vm *v, int n) {
+    for (int i = 0; i < n; i++) {
+        Ai6Value tmp;
+        if (ai6_vm_pop(v, &tmp) == 0) ai6_val_free(&tmp);
+    }
+}
+
+static void handle_exec_common_basic(Ai6Runtime *rt, int sub) {
+    Ai6Vm *v = rt->vm;
+    switch (sub) {
+    case 0: case 1: {
+        int msg_id = pop_i(v);
+        if (msg_id >= 0 && msg_id < AI6_ONEMES_BITS) {
+            rt->onemes[msg_id >> 3] |= (uint8_t)(1u << (msg_id & 7));
+        }
+        ai6_vm_push_int(v, 0);
+        break;
+    }
+    case 2: {
+        int a = pop_i(v);
+        if (a == 0) {
+            int b = pop_i(v);
+            rt->shake_x = b; rt->shake_y = 0; rt->shake_frames = b ? 8 : 0;
+        } else if (a == 1) {
+            int b = pop_i(v), c = pop_i(v);
+            rt->shake_x = c; rt->shake_y = b; rt->shake_frames = (b || c) ? 12 : 0;
+        }
+        break;
+    }
+    case 3:
+        if (!is_overlay_mode(rt->mode)) rt->prev_mode = rt->mode;
+        rt->mode = AI6_MODE_CONFIRM_EXIT;
+        break;
+    case 4:
+        rt->mode = AI6_MODE_QUIT;
+        break;
+    case 10: {
+        int mcmd = pop_i(v);
+        switch (mcmd) {
+        case 0: rt->cur_text[0] = 0; rt->cur_text_len = 0; rt->text_reveal_chars = 0.0f; break;
+        case 1: rt->msg_visible = 0; break;
+        case 2: rt->msg_visible = 1; break;
+        case 3: pop_discard(v, 3); break;
+        case 4: case 5: case 6: pop_discard(v, 1); break;
+        default: break;
+        }
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 11: {
+        int lid = (v->current_list >= 0) ? v->lists[v->current_list].id : 0;
+        collect_choices_from_list(rt, lid);
+        if (rt->choice_count > 0) rt->mode = AI6_MODE_CHOICE;
+        else ai6_vm_push_int(v, 0);
+        break;
+    }
+    case 12: {
+        int op = pop_i(v);
+        if (op == 0) rt->msg_visible = 1;
+        else if (op == 1) rt->msg_visible = 0;
+        else { rt->cur_text[0] = 0; rt->cur_text_len = 0; }
+        rt->frame_dirty = 1;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* 1. AI6_PROFILE_KAWA2 (kawarazakike2: 30 SC 31 sub-commands) */
+static void handle_exec_syscall_kawa2(Ai6Runtime *rt, int sub) {
+    Ai6Vm *v = rt->vm;
+    switch (sub) {
+    case 0: case 1: case 2: case 3: case 4:
+        handle_exec_common_basic(rt, sub);
+        break;
+    case 10: { /* CMesWnd (cmd 0..4; cmd 4 pops 2) */
+        int mcmd = pop_i(v);
+        if (mcmd == 0) { rt->cur_text[0] = 0; rt->cur_text_len = 0; rt->text_reveal_chars = 0.0f; }
+        else if (mcmd == 1) rt->msg_visible = 0;
+        else if (mcmd == 2) rt->msg_visible = 1;
+        else if (mcmd == 4) pop_discard(v, 2);
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 11: { /* CMamDataCtrl */
+        int cmd = pop_i(v);
+        if (cmd == 0 || cmd == 1 || cmd == 2 || cmd == 5) pop_discard(v, 1);
+        break;
+    }
+    case 12: { /* CTitle: top_bg.rmt + top.rmt -> pushes 0..4 */
+        if (!rt->kawa2_top_bg.bgra) ai6_runtime_load_image(rt, "top_bg.rmt", &rt->kawa2_top_bg);
+        if (!rt->kawa2_top_parts.bgra) ai6_runtime_load_image(rt, "top.rmt", &rt->kawa2_top_parts);
+        rt->title_subpage = 0;
+        rt->title_hover = 0;
+        rt->title_is_omake = 0;
+        rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        rt->mode = AI6_MODE_TITLE;
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 13: { /* CMesFadeSprite */
+        int cmd = pop_i(v);
+        if (cmd == 0 || cmd == 1) rt->msg_visible = 0;
+        else if (cmd == 2) rt->msg_visible = 1;
+        else if (cmd == 3) pop_discard(v, 3);
+        else if (cmd == 4) pop_discard(v, 1);
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 14: { /* CNormalSelect */
+        int lid = (v->current_list >= 0) ? v->lists[v->current_list].id : 0;
+        collect_choices_from_list(rt, lid);
+        if (rt->choice_count > 0) rt->mode = AI6_MODE_CHOICE;
+        else ai6_vm_push_int(v, 0);
+        break;
+    }
+    case 15: /* Scroll/pan transition */
+        pop_discard(v, 4);
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        start_transition(rt, 0, 0.2f);
+        break;
+    case 16: /* Wipe transition */
+        pop_discard(v, 3);
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        start_transition(rt, 0, 0.2f);
+        break;
+    case 17:
+        rt->frame_dirty = 1;
+        break;
+    case 18: { /* NVL fullscreen message wait/control */
+        int cmd = pop_i(v);
+        if (cmd == 1) {
+            int msg_id = pop_i(v);
+            if (msg_id >= 0 && msg_id < AI6_ONEMES_BITS) {
+                rt->onemes[msg_id >> 3] |= (uint8_t)(1u << (msg_id & 7));
+            }
+            ai6_vm_push_int(v, 0);
+        }
+        break;
+    }
+    case 20: /* Credits */
+        ai6_vm_push_int(v, 0);
+        break;
+    case 21: /* CNaviWindow */
+        pop_discard(v, 1);
+        break;
+    case 22: /* pop 0 */
+        break;
+    case 23: { /* CNaviMap: pop 4 total when mode==1 else pop 3 total */
+        int mode = pop_i(v);
+        pop_discard(v, (mode == 1) ? 3 : 2);
+        break;
+    }
+    case 24: /* elf logo */
+        break;
+    case 25: case 26: case 27: case 28: /* Music / Nawatuna / Scene / CG galleries */
+        ai6_vm_push_int(v, 0);
+        break;
+    case 29: /* CFlagDlg */
+        ai6_vm_push_int(v, 0);
+        break;
+    case 30: /* CDialog2 */
+        ai6_vm_push_int(v, 1);
+        break;
+    case 60: { /* CAreaSelect / 52_* sprite helper */
+        Ai6Value a0;
+        if (ai6_vm_pop(v, &a0) == 0) {
+            if (a0.str && a0.str[0]) {
+                load_area_file(rt, &rt->areas[0], a0.str);
+                rt->area_slot = 0;
+                rt->area_hover = -1;
+                rt->mode = AI6_MODE_AREA_SELECT;
+            } else if (!a0.str && a0.number == 0) {
+                char fn[128];
+                pop_s(v, fn, sizeof(fn));
+                pop_discard(v, 3);
+                size_t fl = strlen(fn);
+                if (fl >= 5 && strcasecmp(fn + fl - 5, ".area") == 0) {
+                    load_area_file(rt, &rt->areas[0], fn);
+                    rt->area_slot = 0;
+                    rt->area_hover = -1;
+                    rt->mode = AI6_MODE_AREA_SELECT;
+                }
+            }
+            ai6_val_free(&a0);
+        }
+        break;
+    }
+    case 66: { /* CAreaSelectEx(area_filename) */
+        char fn[128];
+        pop_s(v, fn, sizeof(fn));
+        if (fn[0]) load_area_file(rt, &rt->areas[0], fn);
+        rt->area_slot = 0;
+        rt->area_hover = -1;
+        rt->mode = AI6_MODE_AREA_SELECT;
+        break;
+    }
+    case 62: pop_discard(v, 3); break;
+    case 63: pop_discard(v, 1); break;
+    case 64: pop_discard(v, 1); ai6_vm_push_int(v, 0); break;
+    case 65: pop_discard(v, 3); break;
+    case 67: pop_discard(v, 1); break;
+    default: break;
+    }
+}
+
+/* 2. Late AI6WIN games: DEBRIS, GATENKEI, MARO1, MARO2, MARO3 */
+static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
+    Ai6Vm *v = rt->vm;
+    switch (sub) {
+    case 0: case 1: case 2: case 3: case 4:
+    case 10: case 11: case 12:
+        handle_exec_common_basic(rt, sub);
+        break;
+    case 13: { /* CScriptAnime + acmd 10 push 0 for GATENKEI/MARO1..3 */
+        int acmd = pop_i(v);
+        if (acmd == 10) {
+            ai6_vm_push_int(v, 0);
+        } else {
+            /* Push acmd back and delegate to standard CScriptAnime logic */
+            ai6_vm_push_int(v, acmd);
+            handle_exec_syscall_biniku(rt, 13);
+        }
+        break;
+    }
+    case 14:
+        rt->area_slot = 0;
+        rt->area_hover = -1;
+        rt->mode = AI6_MODE_AREA_SELECT;
+        break;
+    case 15: { /* DEBRIS C3DMap exact stack counts; no-op for GATENKEI/MARO1..3 */
+        int cmd = pop_i(v);
+        if (rt->profile == AI6_PROFILE_DEBRIS) {
+            switch (cmd) {
+            case 0: pop_discard(v, 2); break;
+            case 1: pop_discard(v, 1); ai6_vm_push_int(v, 1); break;
+            case 3: pop_discard(v, 5); break;
+            case 8: case 9: case 19: case 22: case 23: case 24: case 25:
+                pop_discard(v, 1); break;
+            case 10: pop_discard(v, 6); break;
+            case 11: pop_discard(v, 5); break;
+            case 12: pop_discard(v, 4); ai6_vm_push_int(v, 1); break;
+            case 13: ai6_vm_push_int(v, 1); break;
+            default: break;
+            }
+        }
+        break;
+    }
+    case 16: /* CLoadDialog from Title */
+        rt->sl_is_save = 0;
+        rt->sl_from_title = 1;
+        rt->sl_cache_valid = 0;
+        rt->prev_mode = AI6_MODE_RUNNING;
+        rt->mode = AI6_MODE_SAVE_LOAD;
+        break;
+    case 17:
+    case 20:
+        handle_exec_syscall_biniku(rt, sub);
+        break;
+    case 18: { /* CTitle for DEBRIS / GATENKEI / MARO1..3 */
+        rt->title_is_omake = 0;
+        rt->title_hover = 0;
+        rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        if (rt->profile == AI6_PROFILE_DEBRIS) {
+            int page = pop_i(v);
+            rt->title_subpage = (page != 0) ? 1 : 0;
+            if (rt->title_area[0].count == 0) load_area_file(rt, &rt->title_area[0], "title00.area");
+            if (rt->title_area[1].count == 0) load_area_file(rt, &rt->title_area[1], "title01.area");
+            if (!rt->title_btn_sheet.bgra) ai6_runtime_load_image(rt, "title_p.akb", &rt->title_btn_sheet);
+            if (!rt->layer_loaded[0] || !rt->layers[0].bgra) {
+                ai6_runtime_load_rmt_to_layer(rt, 0, "title.akb");
+            }
+        } else if (rt->profile == AI6_PROFILE_GATENKEI) {
+            /* pop 0 */
+            for (int i = 0; i < 4; i++) {
+                if (!rt->gatenkei_title_bg[i].bgra) {
+                    char fn[32];
+                    snprintf(fn, sizeof(fn), "title%d.akb", i + 1);
+                    ai6_runtime_load_image(rt, fn, &rt->gatenkei_title_bg[i]);
+                }
+            }
+            if (!rt->gatenkei_title_icon.bgra) {
+                ai6_runtime_load_image(rt, "title_icon.akb", &rt->gatenkei_title_icon);
+            }
+            rt->title_subpage = 0;
+        } else if (rt->profile == AI6_PROFILE_MARO1 || rt->profile == AI6_PROFILE_MARO2) {
+            int page = pop_i(v);
+            rt->title_subpage = (page != 0) ? 1 : 0;
+            if (rt->title_area[0].count == 0) load_area_file(rt, &rt->title_area[0], "title.area");
+            if (!rt->title_btn_sheet.bgra) ai6_runtime_load_image(rt, "title_p.akb", &rt->title_btn_sheet);
+            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+                ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+            }
+        } else if (rt->profile == AI6_PROFILE_MARO3) {
+            int page = pop_i(v);
+            rt->title_subpage = (page != 0) ? 1 : 0;
+            if (rt->title_area[0].count == 0) load_area_file(rt, &rt->title_area[0], "title.area");
+            if (rt->title_area[1].count == 0) load_area_file(rt, &rt->title_area[1], "title01.area");
+            if (!rt->title_btn_sheet.bgra) {
+                if (ai6_runtime_load_image(rt, "title2_p.akb", &rt->title_btn_sheet) != 0) {
+                    ai6_runtime_load_image(rt, "title_p.akb", &rt->title_btn_sheet);
+                }
+            }
+            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+                ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+            }
+        }
+        rt->mode = AI6_MODE_TITLE;
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 19: /* DEBRIS pop 0 push 0; GATENKEI pop 0 push 0 (cancel) */
+        if (rt->profile == AI6_PROFILE_GATENKEI || rt->profile == AI6_PROFILE_DEBRIS) {
+            if (rt->profile == AI6_PROFILE_GATENKEI) ai6_vm_push_int(v, 0);
+        }
+        break;
+    case 21: {
+        int scmd = pop_i(v);
+        if (scmd == 0) pop_discard(v, 1);
+        break;
+    }
+    case 22: case 25: /* no-op (pop 0, push 0) */
+        break;
+    case 23: pop_discard(v, 3); break;
+    case 24: pop_discard(v, 1); ai6_vm_push_int(v, 0); break;
+    case 26: /* [CONFIG] Movie flag -> push 1 */
+        ai6_vm_push_int(v, 1);
+        break;
+    case 27: /* voice/char ID -> pop 1, push 0 */
+        pop_discard(v, 1);
+        break;
+    case 28: /* DEBRIS effect / GATENKEI closet unlock -> pop 1, push 0 */
+        pop_discard(v, 1);
+        if (rt->profile == AI6_PROFILE_GATENKEI) v->bytes[3006] = 1;
+        break;
+    case 29: { /* CG unlock: pop 1 str, push 0, NEVER enter AI6_MODE_CREDITS! */
+        pop_discard(v, 1);
+        v->bytes[3002] = 1;
+        if (rt->profile == AI6_PROFILE_DEBRIS) v->bytes[3100] = 1;
+        break;
+    }
+    case 30: { /* Movie unlock: MARO2/MARO3 pop 2, DEBRIS/GATENKEI/MARO1 pop 1 */
+        if (rt->profile == AI6_PROFILE_MARO2 || rt->profile == AI6_PROFILE_MARO3) {
+            pop_discard(v, 2);
+        } else {
+            pop_discard(v, 1);
+        }
+        v->bytes[3007] = 1;
+        if (rt->profile == AI6_PROFILE_DEBRIS) v->bytes[3103] = 1;
+        break;
+    }
+    case 31: {
+        if (rt->profile == AI6_PROFILE_DEBRIS) {
+            pop_discard(v, 1);
+            rt->mode = AI6_MODE_SCENE_MODE;
+            rt->frame_dirty = 1;
+        } else if (rt->profile == AI6_PROFILE_MARO2 || rt->profile == AI6_PROFILE_MARO3) {
+            char s[128]; pop_s(v, s, sizeof(s));
+            if (s[0] == 's' || s[0] == 'S') v->bytes[3006] = 1;
+            else if (s[0] == 'y' || s[0] == 'Y') v->bytes[3012] = 1;
+            else if (s[0] == 't' || s[0] == 'T') v->bytes[3013] = 1;
+        }
+        break;
+    }
+    case 32: {
+        if (rt->profile == AI6_PROFILE_DEBRIS) {
+            rt->mode = AI6_MODE_CG_GALLERY;
+            rt->frame_dirty = 1;
+        } else if (rt->profile == AI6_PROFILE_GATENKEI) {
+            if (rt->title_area[2].count == 0) load_area_file(rt, &rt->title_area[2], "omake.area");
+            rt->title_is_omake = 1;
+            rt->title_hover = 0;
+            rt->msg_visible = 0;
+            rt->mode = AI6_MODE_TITLE;
+            rt->frame_dirty = 1;
+        }
+        break;
+    }
+    case 33: {
+        if (rt->profile == AI6_PROFILE_DEBRIS) {
+            rt->mode = AI6_MODE_BGM_MODE;
+            rt->frame_dirty = 1;
+        } else {
+            pop_discard(v, 1);
+            rt->mode = AI6_MODE_SCENE_MODE;
+            rt->frame_dirty = 1;
+        }
+        break;
+    }
+    case 34: {
+        if (rt->profile == AI6_PROFILE_DEBRIS) {
+            /* Credits pop 0 push 0 (no-op) */
+        } else {
+            rt->mode = AI6_MODE_CG_GALLERY;
+            rt->frame_dirty = 1;
+        }
+        break;
+    }
+    case 35:
+        rt->mode = AI6_MODE_BGM_MODE;
+        rt->frame_dirty = 1;
+        break;
+    case 36: {
+        if (rt->profile == AI6_PROFILE_GATENKEI) {
+            int cmd = pop_i(v);
+            if (cmd == 1) ai6_vm_push_int(v, 1);
+        }
+        break;
+    }
+    case 37:
+        if (rt->profile == AI6_PROFILE_MARO3) pop_discard(v, 1);
+        break;
+    case 38:
+        pop_discard(v, 1);
+        ai6_vm_push_int(v, -1);
+        break;
+    case 39:
+        if (rt->profile == AI6_PROFILE_MARO3) {
+            pop_discard(v, 1);
+            v->bytes[3002] = 1;
+        }
+        break;
+    case 40: {
+        if (rt->profile == AI6_PROFILE_DEBRIS) {
+            ai6_vm_push_int(v, -1);
+        } else {
+            int cmd = pop_i(v);
+            if (cmd == 1) ai6_vm_push_int(v, 1);
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+/* 3. AI6_PROFILE_OTTO (otto_no_mae) */
+static void otto_sync_prefix(Ai6Runtime *rt) {
+    if (!rt || !rt->vm) return;
+    if (rt->vm->bytes[4095] == 1) snprintf(rt->otto_prefix, sizeof(rt->otto_prefix), "waka/");
+    else if (rt->vm->bytes[4095] == 2) snprintf(rt->otto_prefix, sizeof(rt->otto_prefix), "otto/");
+    else rt->otto_prefix[0] = 0;
+}
+
+static void handle_exec_syscall_otto(Ai6Runtime *rt, int sub) {
+    Ai6Vm *v = rt->vm;
+    switch (sub) {
+    case 0: case 1: case 2: case 3: case 4:
+    case 10: case 11:
+        handle_exec_common_basic(rt, sub);
+        break;
+    case 12: pop_discard(v, 4); break;
+    case 13: { /* CTitleTop / CTitleWaka(arg) */
+        int arg = pop_i(v);
+        otto_sync_prefix(rt);
+        int sg = (int)v->bytes[4095];
+        if (arg == 1) {
+            /* Composite base title background onto layer 0 and return immediately (push 0) */
+            if (sg == 0) {
+                ai6_runtime_load_rmt_to_layer(rt, 0, "top.akb");
+                if (rt->layers[0].bgra && rt->layers[1].bgra) {
+                    ai6_image_blit(&rt->layers[1], 0, 0, &rt->layers[0], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+                }
+            } else {
+                if (ai6_runtime_load_rmt_to_layer(rt, 0, "title.akb") != 0 && rt->layer_loaded[2] && rt->layers[2].bgra) {
+                    ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+                }
+            }
+            rt->frame_dirty = 1;
+            break;
+        }
+        /* arg == 0: interactive CTitleTop (sg==0) or CTitleWaka/Otto (sg==1|2) */
+        load_area_file(rt, &rt->title_area[0], "title00.area");
+        ai6_image_free(&rt->title_btn_sheet);
+        if (sg == 0) {
+            ai6_runtime_load_image(rt, "top_p.akb", &rt->title_btn_sheet);
+            if (!rt->layer_loaded[0]) ai6_runtime_load_rmt_to_layer(rt, 0, "top.akb");
+        } else if (sg == 1) {
+            if (ai6_runtime_load_image(rt, "waka_title_p.akb", &rt->title_btn_sheet) != 0) {
+                ai6_runtime_load_image(rt, "title_p.akb", &rt->title_btn_sheet);
+            }
+            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+                ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+            }
+        } else {
+            if (ai6_runtime_load_image(rt, "otto_title_p.akb", &rt->title_btn_sheet) != 0) {
+                ai6_runtime_load_image(rt, "title_p.akb", &rt->title_btn_sheet);
+            }
+            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+                ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+            }
+        }
+        rt->title_is_omake = 0;
+        rt->title_subpage = sg;
+        rt->title_hover = 0;
+        rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        rt->mode = AI6_MODE_TITLE;
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 14: pop_discard(v, 5); break;
+    case 15: { /* timed wait pop 1 push 0 */
+        int ms = pop_i(v);
+        if (ms > 0 && ms <= 5000 && !rt->skip_mode) {
+            rt->wait_timer_sec = (float)ms / 1000.0f;
+            rt->mode = AI6_MODE_WAIT_TIMER;
+        }
+        break;
+    }
+    case 16: case 17: break; /* pop 0 */
+    case 18: { /* CExTitle(arg) -> push -1 or id */
+        (void)pop_i(v);
+        load_area_file(rt, &rt->title_area[1], "title01.area");
+        ai6_image_free(&rt->title_btn_sheet);
+        ai6_runtime_load_image(rt, "top_sel_p.akb", &rt->title_btn_sheet);
+        rt->title_is_omake = 1;
+        rt->title_hover = 0;
+        rt->msg_visible = 0;
+        rt->mode = AI6_MODE_TITLE;
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 19: {
+        int cmd = pop_i(v);
+        if (cmd == 0 || cmd == 1) pop_discard(v, 2);
+        break;
+    }
+    case 20: pop_discard(v, 1); v->bytes[3002] = 1; break;
+    case 21: pop_discard(v, 1); v->bytes[3003] = 1; break;
+    case 30: rt->mode = AI6_MODE_CG_GALLERY; rt->frame_dirty = 1; break;
+    case 31: pop_discard(v, 1); ai6_vm_push_int(v, -1); break;
+    case 32: ai6_vm_push_int(v, -1); break;
+    case 33: ai6_vm_push_int(v, 0); break;
+    case 34: v->bytes[4090] = 1; break; /* pop 0, push 0 */
+    case 40: { /* Sub-game switch + mirror unlock flags */
+        int sg = pop_i(v);
+        v->bytes[4095] = (uint8_t)sg;
+        otto_sync_prefix(rt);
+        if (v->bytes[3001]) { for (int k = 4030; k <= 4034; k++) v->bytes[k] = 1; }
+        if (v->bytes[3002]) { for (int k = 4035; k <= 4039; k++) v->bytes[k] = 1; }
+        if (v->bytes[3003]) { for (int k = 4040; k <= 4043; k++) v->bytes[k] = 1; }
+        break;
+    }
+    default: break;
+    }
+}
+
+/* 4. AI6_PROFILE_ELF_WONDERLAND (retro Katakana command AVG) */
+static void elfw_add_cmd_choice(Ai6Runtime *rt, const char *display_utf8, const char *cp932_val) {
+    if (rt->choice_count >= AI6_MAX_CHOICES) return;
+    Ai6ChoiceItem *ci = &rt->choices[rt->choice_count++];
+    memset(ci, 0, sizeof(*ci));
+    snprintf(ci->label, sizeof(ci->label), "%s", display_utf8);
+    snprintf(ci->str_val, sizeof(ci->str_val), "%s", cp932_val);
+    ci->enc = AI6_ENC_UTF8;
+    ci->value = rt->choice_count - 1;
+}
+
+static void handle_exec_syscall_elfw(Ai6Runtime *rt, int sub) {
+    Ai6Vm *v = rt->vm;
+    switch (sub) {
+    case 0: case 1: case 2: case 3: case 4: case 10:
+        handle_exec_common_basic(rt, sub);
+        break;
+    case 12: {
+        int cmd = pop_i(v);
+        if (cmd == 2) pop_discard(v, 2);
+        break;
+    }
+    case 13: { /* Katakana command input/selector */
+        int cmd = pop_i(v);
+        if (cmd == 0) {
+            rt->choice_count = 0;
+            rt->choice_hover = 0;
+            rt->choice_pushes_str = 1;
+            const char *cur_mod = (v->module >= 0 && (unsigned)v->module < v->module_count)
+                                  ? v->modules[v->module].name : "";
+            /* Check if we are in the startup title prompt (main.mes -> ﾊｼﾞﾒｶﾗ / ﾄﾁｭｳｶﾗ) */
+            if (strcasecmp(cur_mod, "main.mes") == 0 ||
+                (v->depth > 0 && v->frames[0].module >= 0 &&
+                 strcasecmp(v->modules[v->frames[0].module].name, "main.mes") == 0)) {
+                elfw_add_cmd_choice(rt, "ﾊｼﾞﾒｶﾗ  (开始游戏)", "\xCA\xBC\xDE\xD2\xB6\xD7");
+                elfw_add_cmd_choice(rt, "ﾄﾁｭｳｶﾗ  (继续游戏)", "\xC4\xC1\xAD\xB3\xB6\xD7");
+            } else {
+                elfw_add_cmd_choice(rt, "ﾐﾙ  (看)",       "\xD0\xD9");
+                elfw_add_cmd_choice(rt, "ｼﾗﾍﾞﾙ  (调查)",  "\xBC\xD7\xCD\xDE\xD9");
+                elfw_add_cmd_choice(rt, "ﾊﾅｽ  (交谈)",    "\xCA\xC5\xBD");
+                elfw_add_cmd_choice(rt, "ｲﾄﾞｳ  (移动)",   "\xB2\xC4\xDE\xB3");
+                elfw_add_cmd_choice(rt, "ﾄﾙ  (拿取)",     "\xC4\xD9");
+                elfw_add_cmd_choice(rt, "ﾓﾁﾓﾉ  (道具)",   "\xD3\xC1\xD3\xC9");
+                elfw_add_cmd_choice(rt, "ｾｰﾌﾞ  (存档)",   "\xBE\xB0\xCC\xDE");
+                elfw_add_cmd_choice(rt, "ﾛｰﾄﾞ  (读档)",   "\xDB\xB0\xC4\xDE");
+            }
+            rt->mode = AI6_MODE_CHOICE;
+            rt->frame_dirty = 1;
+        } else if (cmd == 1) {
+            pop_discard(v, 1);
+        } else if (cmd == 2) {
+            pop_discard(v, 2);
+        }
+        break;
+    }
+    case 14: {
+        int cmd = pop_i(v);
+        if (cmd == 1) pop_discard(v, 1);
+        else if (cmd == 2) { pop_discard(v, 1); ai6_vm_push_int(v, 0); }
+        break;
+    }
+    case 15: { /* cmd 0: pop 1 total (cmd); cmd 1: pop 2 total (cmd + speed) */
+        int cmd = pop_i(v);
+        if (cmd == 1) pop_discard(v, 1);
+        break;
+    }
+    case 16: { /* NO-OP (NEVER Biniku CLoadDialog!): cmd 0 pop 2, cmd 1 pop 1, cmd 2 pop 0, cmd 3 pop 3 */
+        int cmd = pop_i(v);
+        if (cmd == 0) pop_discard(v, 2);
+        else if (cmd == 1) pop_discard(v, 1);
+        else if (cmd == 3) pop_discard(v, 3);
+        break;
+    }
+    case 17: { /* Timed interruptible wait: pop 2, push 0/1 */
+        int a = pop_i(v), b = pop_i(v);
+        (void)a; (void)b;
+        ai6_vm_push_int(v, 0);
+        break;
+    }
+    default: break;
+    }
+}
+
+/* 5. AI6_PROFILE_WORDS_WORTH (Win10 AI6WIN) */
+static void handle_exec_syscall_ww(Ai6Runtime *rt, int sub) {
+    Ai6Vm *v = rt->vm;
+    switch (sub) {
+    case 0: case 1: case 4: case 11:
+        handle_exec_common_basic(rt, sub);
+        break;
+    case 10: pop_discard(v, 2); break;
+    case 12: case 13: pop_discard(v, 1); break;
+    case 14: { /* Inline protagonist name (アストラル in CP932) */
+        pop_discard(v, 1);
+        static const char k_ww_name[] = "\x83\x41\x83\x58\x83\x67\x83\x89\x83\x8b";
+        size_t n = sizeof(k_ww_name) - 1u;
+        if (rt->cur_text_len + n < sizeof(rt->cur_text)) {
+            if (rt->cur_text_len == 0) rt->cur_text_enc = AI6_ENC_CP932;
+            memcpy(rt->cur_text + rt->cur_text_len, k_ww_name, n);
+            rt->cur_text_len += n;
+            rt->cur_text[rt->cur_text_len] = 0;
+            rt->inline_value_appended = 1;
+            rt->msg_visible = 1;
+            rt->frame_dirty = 1;
+        }
+        break;
+    }
+    case 15: {
+        int cmd = pop_i(v);
+        if (cmd == 0) pop_discard(v, 3);
+        break;
+    }
+    case 16: pop_discard(v, 1); break;
+    case 17: case 18: pop_discard(v, 2); break;
+    case 19: case 24: case 25: case 29:
+    case 31: case 32: case 33: case 34: case 35: case 36:
+        break;
+    case 26:
+        if (!is_overlay_mode(rt->mode)) rt->prev_mode = rt->mode;
+        rt->mode = AI6_MODE_CONFIRM_EXIT;
+        break;
+    case 20: case 21: case 30: pop_discard(v, 1); break;
+    case 22: case 23: case 39: ai6_vm_push_int(v, 1); break;
+    case 27: pop_discard(v, 1); ai6_vm_push_int(v, 1); break;
+    case 28: pop_discard(v, 3); break;
+    case 37: case 38:
+        pop_discard(v, 2);
+        ai6_val_free(&v->globals[0][15]);
+        v->globals[0][15] = ai6_val_int(-1);
+        if (v->global_count[0] <= 15u) v->global_count[0] = 16u;
+        break;
+    case 40: { /* CTitle(mode): 0=Main (1..5), 1=Extra (1..4) */
+        int mode = pop_i(v);
+        rt->title_subpage = (mode != 0) ? 1 : 0;
+        rt->title_is_omake = 0;
+        rt->title_hover = 0;
+        rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        ai6_image_free(&rt->title_btn_sheet);
+        ai6_runtime_load_image(rt, "title_bt.akb", &rt->title_btn_sheet);
+        if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+            ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+        } else if (!rt->layer_loaded[0]) {
+            ai6_runtime_load_rmt_to_layer(rt, 0, "title.akb");
+        }
+        rt->mode = AI6_MODE_TITLE;
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 110: { /* 3D dungeon dispatcher: exact stack pop/push counts */
+        int cmd = pop_i(v);
+        switch (cmd) {
+        case 0: pop_discard(v, 2); break;
+        case 3: case 10: case 13: case 24: pop_discard(v, 3); break;
+        case 4: ai6_vm_push_int(v, 0); break;
+        case 5: case 6: case 7: case 8: case 9:
+        case 22: case 23: case 25: case 26:
+            pop_discard(v, 1); break;
+        case 20: pop_discard(v, 2); break;
+        default: break;
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+/* 6. Safe generic SC 31 (never falls into Biniku-only 15/16/26..33/36) */
+static void handle_exec_syscall_generic(Ai6Runtime *rt, int sub) {
+    switch (sub) {
+    case 0: case 1: case 2: case 3: case 4:
+    case 10: case 11: case 12:
+        handle_exec_common_basic(rt, sub);
+        break;
+    case 13: case 14: case 17: case 20: case 21: case 22: case 23: case 24: case 25:
+        handle_exec_syscall_biniku(rt, sub);
+        break;
+    default:
+        break;
+    }
+}
+
+static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
+    switch (rt->profile) {
+    case AI6_PROFILE_BINIKU:
+    case AI6_PROFILE_BINIKU_GAIDEN:
+        handle_exec_syscall_biniku(rt, sub);
+        break;
+    case AI6_PROFILE_KAWA2:
+        handle_exec_syscall_kawa2(rt, sub);
+        break;
+    case AI6_PROFILE_DEBRIS:
+    case AI6_PROFILE_GATENKEI:
+    case AI6_PROFILE_MARO1:
+    case AI6_PROFILE_MARO2:
+    case AI6_PROFILE_MARO3:
+        handle_exec_syscall_late(rt, sub);
+        break;
+    case AI6_PROFILE_OTTO:
+        handle_exec_syscall_otto(rt, sub);
+        break;
+    case AI6_PROFILE_ELF_WONDERLAND:
+        handle_exec_syscall_elfw(rt, sub);
+        break;
+    case AI6_PROFILE_WORDS_WORTH:
+        handle_exec_syscall_ww(rt, sub);
+        break;
+    default:
+        handle_exec_syscall_generic(rt, sub);
+        break;
+    }
+}
+
 static void dispatch_syscall(Ai6Runtime *rt) {
     Ai6Vm *v = rt->vm;
     int sc = v->syscall_id;
@@ -3417,8 +4399,10 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         }
         case 11: { int slot = pop_i(v); ai6_save_read_flag(rt->save_dir, slot, v, NULL, 0, 1); break; }
         case 12: { (void)pop_i(v); ai6_save_merge_global(rt->save_dir, v); break; }
-        case 13: { /* clear game variables (preserving g0) */
+        case 13: { /* clear game variables (preserving g0; otto preserves sub-game flag bytes[4095]) */
+            uint8_t saved_otto_sg = v->bytes[4095];
             memset(v->bytes, 0, sizeof(v->bytes));
+            if (rt->profile == AI6_PROFILE_OTTO) v->bytes[4095] = saved_otto_sg;
             memset(v->words, 0, sizeof(v->words));
             for (int i = 0; i < AI6_VM_GLOBALS_CAP; i++) {
                 ai6_val_free(&v->globals[1][i]);
@@ -3757,6 +4741,39 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         break;
     }
     case 24: { /* CFuncMovie (.mov / .vsd) */
+        if (rt->profile == AI6_PROFILE_KAWA2) {
+            switch (sub) {
+            case 0: pop_discard(v, 1); break; /* .vsd */
+            case 1: pop_discard(v, 2); break; /* (.mov, mode) */
+            case 2:
+                ai6_movie_stop(&rt->movie);
+                ai6_audio_se_stop(rt->audio, 2);
+                break;
+            case 3: /* wait + push 0 */
+                if (rt->movie.active && !rt->skip_mode) rt->mode = AI6_MODE_MOVIE_WAIT;
+                ai6_vm_push_int(v, 0);
+                break;
+            case 4: rt->movie.paused = 1; break;
+            case 5: rt->movie.paused = 0; break;
+            case 6: pop_discard(v, 1); break;
+            default: break;
+            }
+            break;
+        }
+        if (rt->profile == AI6_PROFILE_WORDS_WORTH) {
+            switch (sub) {
+            case 0: pop_discard(v, 1); break; /* .vsd */
+            case 2:
+                ai6_movie_stop(&rt->movie);
+                ai6_audio_se_stop(rt->audio, 2);
+                break;
+            case 3: /* wait/play (pop 0) */
+                if (rt->movie.active && !rt->skip_mode) rt->mode = AI6_MODE_MOVIE_WAIT;
+                break;
+            default: break;
+            }
+            break;
+        }
         switch (sub) {
         case 0: { /* Load .mov */
             char fn[128]; pop_s(v, fn, sizeof(fn));
@@ -3997,6 +5014,11 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         handle_exec_syscall(rt, sub);
         break;
     case 32: { /* CFunc3D overlay fade */
+        if (rt->profile == AI6_PROFILE_WORDS_WORTH) {
+            if (sub == 1) { rt->frame_dirty = 1; }
+            else if (sub == 2) { pop_discard(v, 1); rt->frame_dirty = 1; }
+            break;
+        }
         if (sub == 0) { rt->fade_alpha = 0.0f; rt->frame_dirty = 1; }
         else if (sub == 1) { rt->fade_alpha = 1.0f; rt->fade_r = rt->fade_g = rt->fade_b = 0; rt->frame_dirty = 1; }
         else if (sub == 2 || sub == 3) {
@@ -4052,18 +5074,22 @@ static int vm_next_is_text(const Ai6Vm *v) {
 }
 
 static void handle_vm_text(Ai6Runtime *rt) {
-    const char *txt = rt->vm->text_ptr;
+    const char *raw_txt = rt->vm->text_ptr;
+    if (!raw_txt || !raw_txt[0]) return;
+
+    Ai6Encoding tenc = rt->encoding;
+    const char *txt = rt_translate_text(rt, raw_txt, (uint32_t)(rt->vm->instruction_ip + 1u), 1, &tenc);
     if (!txt || !txt[0]) return;
     size_t tlen = strlen(txt);
 
-    /* Parse optional 【...】 or 〈...〉 speaker prefix cleanly without eating following text */
-    Ai6Encoding tenc = ai6_detect_text_encoding(txt, tlen, rt->encoding);
+    /* Parse optional 【...】, 〈...〉, or ［...］ speaker prefix cleanly without eating following text */
     int standalone_speaker = 0;
     {
         size_t p = 0;
         uint32_t first_cp = ai6_decode_next(txt, tlen, &p, tenc);
-        if (first_cp == 0x3010u || first_cp == 0x3008u) { /* '【' or '〈' */
-            uint32_t close_cp = (first_cp == 0x3010u) ? 0x3011u : 0x3009u;
+        if (first_cp == 0x3010u || first_cp == 0x3008u || first_cp == 0xFF3Bu) { /* '【', '〈', or '［' */
+            uint32_t close_cp = (first_cp == 0x3010u) ? 0x3011u
+                              : (first_cp == 0x3008u) ? 0x3009u : 0xFF3Du;
             size_t inner_start = p;
             size_t inner_end = 0;
             size_t close_end = 0;
@@ -4073,7 +5099,7 @@ static void handle_vm_text(Ai6Runtime *rt) {
                 size_t before = p;
                 uint32_t cp = ai6_decode_next(txt, tlen, &p, tenc);
                 if (cp == 0) break;
-                if (cp == close_cp) { /* '】' or '〉' */
+                if (cp == close_cp) { /* '】', '〉', or '］' */
                     inner_end = before;
                     close_end = p;
                     found_close = 1;
@@ -4105,6 +5131,26 @@ static void handle_vm_text(Ai6Runtime *rt) {
         }
     }
 
+    /* Handle encoding consistency when appending multiple lines (e.g. gatenkei SF-Express mixed lines) */
+    char utf8_in[2048];
+    const char *append_ptr = txt;
+    size_t append_len = tlen;
+    if (rt->cur_text_len == 0) {
+        rt->cur_text_enc = tenc;
+    } else if (rt->cur_text_enc != tenc) {
+        if (rt->cur_text_enc != AI6_ENC_UTF8) {
+            char tmp_u8[2048];
+            size_t n0 = ai6_to_utf8(rt->cur_text, rt->cur_text_len, rt->cur_text_enc, tmp_u8, sizeof(tmp_u8));
+            memcpy(rt->cur_text, tmp_u8, n0 + 1u);
+            rt->cur_text_len = n0;
+            rt->cur_text_enc = AI6_ENC_UTF8;
+        }
+        if (tenc != AI6_ENC_UTF8) {
+            append_len = ai6_to_utf8(txt, tlen, tenc, utf8_in, sizeof(utf8_in));
+            append_ptr = utf8_in;
+        }
+    }
+
     /* Append to current message buffer (never eating speaker or dialogue text) */
     if (rt->cur_text_len > 0 && !rt->inline_value_appended && rt->cur_text_len + 2 < sizeof(rt->cur_text)) {
         rt->cur_text[rt->cur_text_len++] = '\n';
@@ -4112,8 +5158,8 @@ static void handle_vm_text(Ai6Runtime *rt) {
     }
     rt->inline_value_appended = 0;
     size_t avail = sizeof(rt->cur_text) - 1 - rt->cur_text_len;
-    size_t cp_len = tlen < avail ? tlen : avail;
-    memcpy(rt->cur_text + rt->cur_text_len, txt, cp_len);
+    size_t cp_len = append_len < avail ? append_len : avail;
+    memcpy(rt->cur_text + rt->cur_text_len, append_ptr, cp_len);
     rt->cur_text_len += cp_len;
     rt->cur_text[rt->cur_text_len] = 0;
 
@@ -4124,7 +5170,7 @@ static void handle_vm_text(Ai6Runtime *rt) {
         return;
     }
 
-    push_backlog(rt, rt->cur_speaker, rt->cur_text, rt->cur_voice);
+    push_backlog(rt, rt->cur_speaker, rt->cur_text, rt->cur_voice, rt->cur_text_enc);
     rt->cur_voice[0] = 0;
     rt->msg_visible = 1;
     rt->text_reveal_chars = (rt->skip_mode || rt->msg_speed >= 95) ? 99999.0f : 0.0f;
@@ -4159,8 +5205,12 @@ static void step_vm(Ai6Runtime *rt) {
              * that terminate via OP_END from losing flags when startup clears game variables). */
             ai6_save_merge_global(rt->save_dir, rt->vm);
             ai6_onemes_save(rt->save_dir, rt->onemes, sizeof(rt->onemes));
-            /* Script ended -> return to main.mes or startup script */
-            int m = ai6_runtime_load_script(rt, "main.mes");
+            /* Script ended -> return to open.mes (kawa2), main.mes, or startup script */
+            int m = -1;
+            if (rt->profile == AI6_PROFILE_KAWA2 && ai6_vm_find_module(rt->vm, "liblary.lib") >= 0) {
+                m = ai6_runtime_load_script(rt, "open.mes");
+            }
+            if (m < 0) m = ai6_runtime_load_script(rt, "main.mes");
             if (m < 0 && rt->startup_script[0]) m = ai6_runtime_load_script(rt, rt->startup_script);
             if (m >= 0) ai6_vm_start(rt->vm, m);
             else rt->mode = AI6_MODE_QUIT;
@@ -4437,7 +5487,11 @@ void ai6_runtime_return_title(Ai6Runtime *rt) {
     rt->last_ckpt_valid = 0;
     rt->last_ckpt_id = 0;
     rt->last_ckpt_script[0] = 0;
-    int m = ai6_runtime_load_script(rt, "main.mes");
+    int m = -1;
+    if (rt->profile == AI6_PROFILE_KAWA2 && ai6_vm_find_module(rt->vm, "liblary.lib") >= 0) {
+        m = ai6_runtime_load_script(rt, "open.mes");
+    }
+    if (m < 0) m = ai6_runtime_load_script(rt, "main.mes");
     if (m < 0 && rt->startup_script[0]) m = ai6_runtime_load_script(rt, rt->startup_script);
     if (m >= 0) {
         ai6_vm_start(rt->vm, m);

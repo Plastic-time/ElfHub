@@ -63,11 +63,12 @@ static off_t get_file_size(FILE *fp)
 static bool get_offset_and_size_key(
 		uint32_t off_enc, uint32_t off_next_enc, uint32_t off_next2_enc,
 		uint32_t size_enc, uint32_t size_next_enc, uint32_t size_next2_enc,
+		bool has_4th, uint32_t off_next3_enc, uint32_t size_next3_enc,
 		uint32_t off_guess, struct arc_metadata *meta)
 {
 	uint32_t off_key = off_enc ^ off_guess;
 	uint32_t off_next = off_next_enc ^ off_key;
-	if (off_next <= off_guess)
+	if (off_next < off_guess)
 		return false;
 
 	uint32_t size_guess = off_next - off_guess;
@@ -84,6 +85,23 @@ static bool get_offset_and_size_key(
 	if ((uint64_t)off_next2 + size_next2 > (uint64_t)meta->arc_size)
 		return false;
 
+	// If leading entries are 0-byte directory entries (e.g. "." and ".." in kakyuusei2/mes.arc),
+	// verify the 4th entry as well so we don't false-match on identical encrypted fields.
+	if (off_next == off_guess) {
+		if (has_4th) {
+			uint32_t off_next3 = off_next3_enc ^ off_key;
+			uint32_t size_next3 = size_next3_enc ^ size_key;
+			if (off_next2 + size_next2 != off_next3)
+				return false;
+			if ((uint64_t)off_next3 + size_next3 > (uint64_t)meta->arc_size)
+				return false;
+			if (size_next == 0 && size_next2 == 0 && size_next3 == 0)
+				return false;
+		} else if (size_next == 0 && size_next2 == 0) {
+			return false;
+		}
+	}
+
 	meta->offset_key = off_key;
 	meta->size_key = size_key;
 	return true;
@@ -96,13 +114,15 @@ static bool get_offset_and_size_key_2(
 {
 	uint32_t off_key = off_enc ^ off_guess;
 	uint32_t off_next = off_next_enc ^ off_key;
-	if (off_next <= off_guess)
+	if (off_next < off_guess)
 		return false;
 
 	uint32_t size_guess = off_next - off_guess;
 	uint32_t size_key = size_enc ^ size_guess;
 	uint32_t size_next = size_next_enc ^ size_key;
 	if ((uint64_t)off_next + size_next != (uint64_t)meta->arc_size)
+		return false;
+	if (size_guess == 0 && size_next == 0)
 		return false;
 
 	meta->offset_key = off_key;
@@ -148,15 +168,15 @@ static bool arc_try_typical_metadata(FILE *fp, struct arc_metadata *meta_out)
 		return false;
 	}
 
-	// read up to 3 entries (archives may contain fewer than 3 files)
-	uint8_t entry[0x318];
+	// read up to 4 entries (4th entry disambiguates leading 0-byte "."/".." dir entries)
+	uint8_t entry[0x420];
 	size_t avail = fread(entry, 1, sizeof(entry), fp);
 	if (avail < 20) {
 		WARNING("fread: short archive index (%zu bytes)", avail);
 		return false;
 	}
 
-	const unsigned name_lengths[] = { 0xc, 0x10, 0x14, 0x1e, 0x20, 0x100 };
+	const unsigned name_lengths[] = { 0xc, 0x10, 0x14, 0x18, 0x1e, 0x20, 0x100 };
 	for (int i = 0; i < ARRAY_SIZE(name_lengths); i++) {
 		const unsigned len = name_lengths[i];
 		const unsigned esz = len + 8;
@@ -186,9 +206,13 @@ static bool arc_try_typical_metadata(FILE *fp, struct arc_metadata *meta_out)
 			uint8_t *entry3 = entry + esz * 2;
 			uint32_t thd_a = le_get32(entry3, len);
 			uint32_t thd_b = le_get32(entry3, len + 4);
+			bool has_4th = (meta.nr_files >= 4 && avail >= esz * 4);
+			uint32_t fth_a = has_4th ? le_get32(entry + esz * 3, len) : 0;
+			uint32_t fth_b = has_4th ? le_get32(entry + esz * 3, len + 4) : 0;
 
 			// name / size / offset
-			if (get_offset_and_size_key(fst_b, snd_b, thd_b, fst_a, snd_a, thd_a, off_guess, &meta)) {
+			if (get_offset_and_size_key(fst_b, snd_b, thd_b, fst_a, snd_a, thd_a,
+					has_4th, fth_b, fth_a, off_guess, &meta)) {
 				meta.name_length = len;
 				meta.name_key = name_key;
 				meta.offset_off = len + 4;
@@ -197,7 +221,8 @@ static bool arc_try_typical_metadata(FILE *fp, struct arc_metadata *meta_out)
 				break;
 			}
 			// name / offset / size
-			if (get_offset_and_size_key(fst_a, snd_a, thd_a, fst_b, snd_b, thd_b, off_guess, &meta)) {
+			if (get_offset_and_size_key(fst_a, snd_a, thd_a, fst_b, snd_b, thd_b,
+					has_4th, fth_a, fth_b, off_guess, &meta)) {
 				meta.name_length = len;
 				meta.name_key = name_key;
 				meta.offset_off = len;
@@ -309,6 +334,14 @@ static bool arc_try_game_specific_metadata(FILE *fp, enum ai5_game_id gid, struc
 		meta.entry_size = 39;
 		meta.name_length = 31;
 		break;
+	case GAME_DATSUIJAN2:
+		meta.entry_size = 40;
+		meta.name_length = 32;
+		break;
+	case GAME_YUKINOJOU2:
+		meta.entry_size = 32;
+		meta.name_length = 24;
+		break;
 	case GAME_KAKYUUSEI:
 		meta.entry_size = 20;
 		meta.name_length = 12;
@@ -330,6 +363,8 @@ static bool arc_try_game_specific_metadata(FILE *fp, enum ai5_game_id gid, struc
 static bool arc_get_metadata(FILE *fp, struct arc_metadata *meta_out)
 {
 	if (ai5_target_game == GAME_DOUKYUUSEI2_DL
+			|| ai5_target_game == GAME_DATSUIJAN2
+			|| ai5_target_game == GAME_YUKINOJOU2
 			|| ai5_target_game == GAME_KAKYUUSEI
 			|| ai5_target_game == GAME_KISAKU_ANIM) {
 		if (arc_try_game_specific_metadata(fp, ai5_target_game, meta_out))
@@ -447,6 +482,8 @@ static void create_index(struct archive *arc)
 	for (int i = 0; i < vector_length(arc->files); i++) {
 		// upcase filename
 		char *name = vector_A(arc->files, i).name;
+		if (!name || !name[0] || !strcmp(name, ".") || !strcmp(name, ".."))
+			continue;
 		for (int j = 0; name[j]; j++) {
 			name[j] = toupper((unsigned char)name[j]);
 		}
@@ -745,6 +782,90 @@ static bool kisaku_anim_read_index(FILE *fp, struct archive *arc)
 	return true;
 }
 
+static const uint8_t datsuijan2_sbox_dec[256] = {
+	0x55,0xc0,0xc4,0xa4,0x50,0x40,0x2c,0xc7,0x86,0x5c,0x2b,0x74,0x76,0x53,0x05,0x54,
+	0xdd,0x24,0xa5,0x0a,0x2a,0xdc,0x1c,0x31,0x46,0x4f,0xb2,0x21,0xa3,0x5d,0xef,0x77,
+	0x5f,0xf4,0x78,0xdf,0x36,0x06,0xa7,0x0d,0xbd,0xd1,0x82,0x4c,0xe5,0x70,0xda,0x57,
+	0x0b,0x89,0x16,0xfe,0x26,0x37,0x49,0xeb,0xa6,0x98,0xd9,0x09,0xf8,0x32,0xff,0xe8,
+	0x0c,0xba,0x33,0xac,0x4b,0x8e,0x6f,0xb8,0xb5,0x1d,0xd8,0xbc,0xb1,0xb9,0xad,0xee,
+	0x39,0xc5,0xb7,0xd2,0xb0,0x01,0x72,0xf9,0x34,0x2e,0x6e,0x9c,0x8f,0x79,0xc6,0x19,
+	0x3c,0x07,0x35,0xd3,0x8c,0x52,0x63,0xf0,0x04,0x59,0x17,0xc9,0xd5,0xf3,0x6d,0xe3,
+	0x83,0x61,0x1b,0xcd,0xf2,0xa2,0x71,0xa9,0x3f,0xed,0x92,0xc2,0x18,0x9d,0xec,0x14,
+	0x02,0x67,0xb6,0x5e,0xe2,0x97,0x58,0xce,0x65,0xa8,0x44,0xe4,0x9a,0x69,0x3e,0x30,
+	0x3d,0x23,0x88,0x3a,0x6a,0xf1,0x60,0x66,0x7c,0x00,0x4e,0x4a,0x42,0xfc,0xf7,0x73,
+	0x47,0x12,0x8a,0x2f,0xbf,0x2d,0x91,0x6c,0xc3,0x90,0x96,0xfa,0x7d,0xa1,0x7a,0x64,
+	0x10,0x7e,0xe7,0x6b,0x7b,0xd7,0xfb,0x1a,0x9b,0xae,0xaf,0xbb,0x13,0x87,0xbe,0x5b,
+	0x29,0x4d,0xea,0x9f,0x95,0xb4,0x94,0x85,0xe6,0xe0,0x22,0x7f,0xab,0xca,0x62,0xde,
+	0x0f,0x84,0xfd,0x11,0x03,0x45,0x28,0x75,0x20,0x15,0x0e,0x81,0x48,0xe1,0x68,0x27,
+	0x3b,0xb3,0xf5,0xcf,0x8d,0x08,0x43,0xcb,0x38,0x8b,0xd6,0x1e,0x51,0xc8,0xcc,0x25,
+	0x41,0x80,0x99,0x93,0xf6,0xc1,0xd4,0x9e,0xdb,0xd0,0x5a,0xa0,0xe9,0x56,0xaa,0x1f,
+};
+
+static bool datsuijan2_read_entry(struct archive *arc, struct archive_data *file,
+		uint8_t *entry)
+{
+	for (int i = 0; i < 40; i++) {
+		uint8_t sbox_i = (uint8_t)(0x22 - entry[i]);
+		entry[i] = datsuijan2_sbox_dec[sbox_i];
+	}
+	if (entry[39]) {
+		WARNING("datsuijan2 entry name is not null-terminated");
+		return false;
+	}
+
+	file->offset = le_get32(entry, 0);
+	file->raw_size = le_get32(entry, 4);
+	uint64_t hdr_end = (uint64_t)arc->meta.index_off + (uint64_t)arc->meta.nr_files * 40;
+	if ((uint64_t)file->offset + (uint64_t)file->raw_size > (uint64_t)arc->meta.arc_size
+			|| (file->raw_size > 0 && file->offset < hdr_end)) {
+		WARNING("datsuijan2 entry @ %x + %x out of bounds (%x)",
+				file->offset, file->raw_size, (unsigned)arc->meta.arc_size);
+		return false;
+	}
+	size_t nlen = strnlen((const char*)entry + 8, 31);
+	if (!validate_entry_name(entry + 8, nlen)) {
+		WARNING("datsuijan2 entry has invalid filename");
+		return false;
+	}
+	file->name = sjis_cstring_to_utf8((char*)entry + 8, 0);
+	return true;
+}
+
+static const uint8_t yukinojou2_key[8] = {
+	0x51, 0x92, 0xAB, 0xF1, 0x6E, 0x30, 0x7D, 0x48
+};
+
+static bool yukinojou2_read_entry(struct archive *arc, struct archive_data *file,
+		uint8_t *entry)
+{
+	uint8_t name[25];
+	for (int j = 0; j < 24; j++)
+		name[j] = entry[j] ^ yukinojou2_key[j & 7];
+	name[24] = '\0';
+
+	uint32_t x = le_get32(entry, 24) ^ 0x7D306EF1u;
+	uint32_t size = ((x & 0x00FF00FFu) << 8) | ((x >> 8) & 0x00FF00FFu);
+	uint32_t y = le_get32(entry, 28) ^ 0x6EF1AB92u;
+	uint32_t off = ((y & 0x00FF00FFu) << 8) | ((y >> 8) & 0x00FF00FFu);
+
+	uint64_t hdr_end = (uint64_t)arc->meta.index_off + (uint64_t)arc->meta.nr_files * 32;
+	if ((uint64_t)off + (uint64_t)size > (uint64_t)arc->meta.arc_size
+			|| (size > 0 && off < hdr_end)) {
+		WARNING("yukinojou2 entry @ %x + %x out of bounds (%x)",
+				off, size, (unsigned)arc->meta.arc_size);
+		return false;
+	}
+	size_t nlen = strnlen((const char*)name, 24);
+	if (!validate_entry_name(name, nlen)) {
+		WARNING("yukinojou2 entry has invalid filename");
+		return false;
+	}
+	file->offset = off;
+	file->raw_size = size;
+	file->name = sjis_cstring_to_utf8((const char*)name, nlen);
+	return true;
+}
+
 static bool arc_read_index_for_game(FILE *fp, struct archive *arc, enum ai5_game_id gid)
 {
 	if (fseek(fp, arc->meta.index_off, SEEK_SET)) {
@@ -756,6 +877,10 @@ static bool arc_read_index_for_game(FILE *fp, struct archive *arc, enum ai5_game
 		switch (gid) {
 		case GAME_DOUKYUUSEI2_DL:
 			return read_index(fp, arc, doukyuusei_2_dl_read_entry);
+		case GAME_DATSUIJAN2:
+			return read_index(fp, arc, datsuijan2_read_entry);
+		case GAME_YUKINOJOU2:
+			return read_index(fp, arc, yukinojou2_read_entry);
 		case GAME_KAKYUUSEI:
 			return kakyuusei_read_index(fp, arc);
 		case GAME_KISAKU_ANIM:
@@ -801,9 +926,11 @@ static bool archive_load_index(FILE *fp, struct archive *arc, const char *path)
 	memset(&arc->meta, 0, sizeof(arc->meta));
 
 	// Automatic cipher fallback:
-	// - Kakyuusei / Doukyuusei2-DL / Kisaku-Anim repacked or DMM editions using standard XOR
+	// - Kakyuusei / Doukyuusei2-DL / Kisaku-Anim / Datsuijan2 / Yukinojou2 repacked using standard XOR
 	if (ai5_target_game == GAME_KAKYUUSEI
 			|| ai5_target_game == GAME_DOUKYUUSEI2_DL
+			|| ai5_target_game == GAME_DATSUIJAN2
+			|| ai5_target_game == GAME_YUKINOJOU2
 			|| ai5_target_game == GAME_KISAKU_ANIM) {
 		if (arc_try_typical_metadata(fp, &arc->meta) && arc_read_index(fp, arc)) {
 			NOTICE("Opened \"%s\" with standard AI5WIN XOR archive fallback", path);
@@ -818,6 +945,62 @@ static bool archive_load_index(FILE *fp, struct archive *arc, const char *path)
 				&& arc_read_index_for_game(fp, arc, GAME_DOUKYUUSEI2_DL)) {
 			NOTICE("Opened \"%s\" with Doukyuusei 2 DL archive cipher fallback", path);
 			return true;
+		}
+		arc_clear_files(arc);
+		memset(&arc->meta, 0, sizeof(arc->meta));
+	}
+	// - Auto-probe Datsuijan 2 (40-byte S-box cipher) so probe_game_media() & generic callers open it
+	if (ai5_target_game != GAME_DATSUIJAN2
+			&& arc_try_game_specific_metadata(fp, GAME_DATSUIJAN2, &arc->meta)) {
+		uint8_t probe[40];
+		if (fseek(fp, arc->meta.index_off, SEEK_SET) == 0
+				&& fread(probe, 1, sizeof(probe), fp) == sizeof(probe)) {
+			for (int i = 0; i < 40; i++)
+				probe[i] = datsuijan2_sbox_dec[(uint8_t)(0x22 - probe[i])];
+			uint32_t off0 = le_get32(probe, 0);
+			uint32_t sz0 = le_get32(probe, 4);
+			uint32_t hdr_end = 4 + arc->meta.nr_files * 40;
+			if (probe[39] == 0 && off0 == hdr_end
+					&& (uint64_t)off0 + sz0 <= (uint64_t)arc->meta.arc_size
+					&& validate_entry_name(probe + 8, strnlen((const char*)probe + 8, 31))) {
+				if (arc_read_index_for_game(fp, arc, GAME_DATSUIJAN2)) {
+					NOTICE("Opened \"%s\" with Datsuijan 2 S-box archive cipher", path);
+					return true;
+				}
+			}
+		}
+		arc_clear_files(arc);
+		memset(&arc->meta, 0, sizeof(arc->meta));
+	}
+	// - Auto-probe Yukinojou 2 (32-byte 8B-XOR + byte-pair swap cipher)
+	if (ai5_target_game != GAME_YUKINOJOU2
+			&& arc_try_game_specific_metadata(fp, GAME_YUKINOJOU2, &arc->meta)) {
+		uint8_t probe[64];
+		size_t need = arc->meta.nr_files >= 2 ? 64 : 32;
+		if (fseek(fp, arc->meta.index_off, SEEK_SET) == 0
+				&& fread(probe, 1, need, fp) == need) {
+			uint8_t n0[25];
+			for (int j = 0; j < 24; j++)
+				n0[j] = probe[j] ^ yukinojou2_key[j & 7];
+			n0[24] = '\0';
+			uint32_t x0 = le_get32(probe, 24) ^ 0x7D306EF1u;
+			uint32_t sz0 = ((x0 & 0x00FF00FFu) << 8) | ((x0 >> 8) & 0x00FF00FFu);
+			uint32_t y0 = le_get32(probe, 28) ^ 0x6EF1AB92u;
+			uint32_t off0 = ((y0 & 0x00FF00FFu) << 8) | ((y0 >> 8) & 0x00FF00FFu);
+			uint32_t hdr_end = 4 + arc->meta.nr_files * 32;
+			bool ok = (off0 == hdr_end
+					&& (uint64_t)off0 + sz0 <= (uint64_t)arc->meta.arc_size
+					&& validate_entry_name(n0, strnlen((const char*)n0, 24)));
+			if (ok && arc->meta.nr_files >= 2) {
+				uint32_t y1 = le_get32(probe, 32 + 28) ^ 0x6EF1AB92u;
+				uint32_t off1 = ((y1 & 0x00FF00FFu) << 8) | ((y1 >> 8) & 0x00FF00FFu);
+				if (off1 != off0 + sz0)
+					ok = false;
+			}
+			if (ok && arc_read_index_for_game(fp, arc, GAME_YUKINOJOU2)) {
+				NOTICE("Opened \"%s\" with Yukinojou 2 archive cipher", path);
+				return true;
+			}
 		}
 		arc_clear_files(arc);
 		memset(&arc->meta, 0, sizeof(arc->meta));

@@ -20,9 +20,11 @@
 
 #include "nulib.h"
 #include "nulib/file.h"
+#include "nulib/little_endian.h"
 #include "nulib/queue.h"
 #include "ai5/arc.h"
 #include "ai5/cg.h"
+#include "ai5/lzss.h"
 
 #include "ai5.h"
 #include "asset.h"
@@ -125,7 +127,8 @@ void asset_init(void)
 	ARC_OPEN(ASSET_MES,      mes,      mes_flags,  WARNING);
 	if (config.file.mes.arc && !arc[ASSET_MES]) {
 		static const char *const mes_fallbacks[] = {
-			"MES_CHS.ARC", "MES_CN.ARC", "MES.ARC", "MES.DAT", "SCRIPT.ARC"
+			"MES_CHS.ARC", "MES_CN.ARC", "MESCHN.ARC", "MES.CHS",
+			"SCRIPH.ARC", "MES.ARC", "MES.DAT", "SCRIPT.ARC"
 		};
 		for (unsigned i = 0; i < ARRAY_SIZE(mes_fallbacks); i++) {
 			if (config.file.mes.name && !strcasecmp(config.file.mes.name, mes_fallbacks[i]))
@@ -142,6 +145,10 @@ void asset_init(void)
 	ARC_OPEN(ASSET_VOICE2,   voice2,   typ_flags,  WARNING);
 	ARC_OPEN(ASSET_VOICE3,   voice3,   typ_flags,  WARNING);
 	ARC_OPEN(ASSET_VOICE4,   voice4,   typ_flags,  WARNING);
+	ARC_OPEN(ASSET_VOICE5,   voice5,   typ_flags,  WARNING);
+	ARC_OPEN(ASSET_VOICE6,   voice6,   typ_flags,  WARNING);
+	ARC_OPEN(ASSET_VOICE7,   voice7,   typ_flags,  WARNING);
+	ARC_OPEN(ASSET_VOICE8,   voice8,   typ_flags,  WARNING);
 	ARC_OPEN(ASSET_VOICESUB, voicesub, typ_flags,  WARNING);
 	ARC_OPEN(ASSET_EFFECT,   effect,   typ_flags,  WARNING);
 	ARC_OPEN(ASSET_DATA,     data,     data_flags, WARNING);
@@ -149,6 +156,23 @@ void asset_init(void)
 	ARC_OPEN(ASSET_MOVIE,    movie,    typ_flags,  WARNING);
 	ARC_OPEN(ASSET_SYSSE,    sysse,    typ_flags,  WARNING);
 #undef ARC_OPEN
+
+	/* Auto-expand split voice_a.arc .. voice_h.arc (datsuijan2, yukinojou2) */
+	bool want_split_voice = (ai5_target_game == GAME_DATSUIJAN2 || ai5_target_game == GAME_YUKINOJOU2);
+	if (!want_split_voice && config.file.voice.name) {
+		const char *base = path_basename(config.file.voice.name);
+		if (base && !strcasecmp(base, "voice_a.arc"))
+			want_split_voice = true;
+	}
+	if (want_split_voice) {
+		for (int i = 0; i < 8; i++) {
+			if (arc[ASSET_VOICE + i])
+				continue;
+			char vname[32];
+			snprintf(vname, sizeof(vname), "voice_%c.arc", 'a' + i);
+			arc[ASSET_VOICE + i] = open_arc(vname, typ_flags);
+		}
+	}
 
 	cg_cache_init();
 }
@@ -269,13 +293,64 @@ bool asset_mes_exists(const char *name)
 	return false;
 }
 
+static bool loose_mes_looks_uncompressed(const uint8_t *data, size_t size)
+{
+	if (!data || size < 4)
+		return true;
+	if (game_is_cai5(ai5_target_game) || ai5_target_game == GAME_YUKINOJOU2) {
+		uint32_t count = le_get32(data, 0);
+		if (count == 0)
+			return size >= 5 && data[4] <= 0x1f;
+		uint64_t tbl = 4ULL + (uint64_t)count * 4ULL;
+		if (tbl >= size)
+			return false;
+		for (uint32_t i = 0; i < count; i++) {
+			if (le_get32(data, 4 + (size_t)i * 4) >= size)
+				return false;
+		}
+		return data[tbl] <= 0x1f;
+	}
+	return data[0] <= 0x1f;
+}
+
 struct archive_data *asset_mes_load(const char *name)
 {
+	bool from_fs = false;
 	struct archive_data *file = arc[ASSET_MES] ? archive_get(arc[ASSET_MES], name) : NULL;
-	if (!file)
+	if (!file) {
 		file = asset_fs_load(name);
+		from_fs = (file != NULL);
+	}
 	if (!file)
 		return NULL;
+	/* Loose compressed .LIB / .MES on disk (e.g. kakyuusei2 LIBLARY.LIB when MesType=1) */
+	if (from_fs && config.mes.mes_type && !game_is_aiwin()
+			&& !loose_mes_looks_uncompressed(file->data, file->size)) {
+		size_t dec_sz = 0;
+		uint8_t *dec = lzss_decompress(file->data, file->size, &dec_sz);
+		if (dec && dec_sz > 0) {
+			free(file->data);
+			file->data = dec;
+			file->size = dec_sz;
+		} else {
+			free(dec);
+		}
+	}
+	/* Optional per-byte XOR decryption (e.g. kisaku [SYSTEM] ARCDECODE=1 -> 0x55) */
+	if (config.mes.xor_key != 0 && file->data && file->size > 0) {
+		struct archive_data *copy = xcalloc(1, sizeof(struct archive_data));
+		copy->size = file->size;
+		copy->raw_size = file->size;
+		copy->name = string_new(file->name ? file->name : name);
+		copy->data = xmalloc(file->size);
+		uint8_t k = config.mes.xor_key;
+		for (size_t i = 0; i < file->size; i++)
+			copy->data[i] = file->data[i] ^ k;
+		copy->ref = 1;
+		copy->allocated = true;
+		archive_data_release(file);
+		file = copy;
+	}
 	free(asset_mes_name);
 	asset_mes_name = xstrdup(name);
 	return file;
@@ -337,18 +412,48 @@ struct archive_data *asset_load(enum asset_type t, const char *name)
 	return asset_fs_load(name);
 }
 
+static struct archive_data *cg_load_with_ext(const char *name, const char *new_ext)
+{
+	const char *ext = file_extension(name);
+	char alt[256];
+	if (ext && ext > name) {
+		size_t base_len = (size_t)(ext - name);
+		if (base_len >= sizeof(alt) - 16)
+			return NULL;
+		memcpy(alt, name, base_len);
+		snprintf(alt + base_len, sizeof(alt) - base_len, "%s", new_ext);
+	} else {
+		snprintf(alt, sizeof(alt), "%s.%s", name, new_ext);
+	}
+	struct archive_data *file = arc[ASSET_BG] ? archive_get(arc[ASSET_BG], alt) : NULL;
+	if (!file)
+		file = asset_fs_load(alt);
+	return file;
+}
+
 struct archive_data *_asset_cg_load(const char *name)
 {
 	struct archive_data *file = arc[ASSET_BG] ? archive_get(arc[ASSET_BG], name) : NULL;
 	if (!file)
 		file = asset_fs_load(name);
-	if (!file && game && game->id == GAME_DOUKYUUSEI_2008 && name && !file_extension(name)) {
-		char mmo_name[256];
-		snprintf(mmo_name, sizeof(mmo_name), "%s.mmo", name);
-		if (arc[ASSET_BG])
-			file = archive_get(arc[ASSET_BG], mmo_name);
-		if (!file)
-			file = asset_fs_load(mmo_name);
+	if (!file && name && name[0]) {
+		const char *ext = file_extension(name);
+		if (!ext || !strcasecmp(ext, "bmp")) {
+			static const char *const aiwin16_exts[] = { "gpr", "g16", "gpx", NULL };
+			static const char *const aiwin24_exts[] = { "gcc", "g24", "gpr", NULL };
+			static const char *const cai5_exts[]    = { "mmo", "gcc", "g24", "gpr", NULL };
+			const char *const *try_exts = NULL;
+			if (ai5_target_game == GAME_KISAKU || ai5_target_game == GAME_HAGESAKU)
+				try_exts = aiwin16_exts;
+			else if (ai5_target_game == GAME_KAWARAZAKIKE)
+				try_exts = aiwin24_exts;
+			else if (game && game_is_cai5(game->id))
+				try_exts = cai5_exts;
+			else if (ext && !strcasecmp(ext, "bmp"))
+				try_exts = cai5_exts;
+			for (int i = 0; try_exts && try_exts[i] && !file; i++)
+				file = cg_load_with_ext(name, try_exts[i]);
+		}
 	}
 	if (!file)
 		return NULL;
@@ -493,14 +598,10 @@ struct archive_data *asset_effect_load(const char *name)
 struct archive_data *asset_voice_load(const char *name)
 {
 	struct archive_data *file;
-	if (arc[ASSET_VOICE] && (file = archive_get_audio(arc[ASSET_VOICE], name)))
-		goto found;
-	if (arc[ASSET_VOICE2] && (file = archive_get_audio(arc[ASSET_VOICE2], name)))
-		goto found;
-	if (arc[ASSET_VOICE3] && (file = archive_get_audio(arc[ASSET_VOICE3], name)))
-		goto found;
-	if (arc[ASSET_VOICE4] && (file = archive_get_audio(arc[ASSET_VOICE4], name)))
-		goto found;
+	for (int v = ASSET_VOICE; v <= ASSET_VOICE8; v++) {
+		if (arc[v] && (file = archive_get_audio(arc[v], name)))
+			goto found;
+	}
 	return asset_fs_load(name);
 found:
 	free(asset_voice_name);

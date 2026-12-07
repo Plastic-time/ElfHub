@@ -663,8 +663,21 @@ void _mes_statement_print(struct mes_statement *stmt, struct port *out, int inde
 		mes_parameter_list_print(stmt->CALL.params, out);
 		port_puts(out, ";\n");
 		break;
+	case MES_STMT_1E:
+		port_printf(out, "OP_0x1E %u;\n", stmt->JMP.addr);
+		break;
 	case MES_STMT_1F:
 		port_printf(out, "OP_0x1F %u;\n", stmt->JMP.addr);
+		break;
+	case MES_STMT_LINE_MARK:
+		port_puts(out, "LINE_MARK");
+		mes_parameter_list_print(stmt->CALL.params, out);
+		port_puts(out, ";\n");
+		break;
+	case MES_STMT_MES_POINT:
+		port_puts(out, "MES_POINT");
+		mes_parameter_list_print(stmt->CALL.params, out);
+		port_puts(out, ";\n");
 		break;
 	case MES_STMT_SET_ARG_CONST:
 		port_printf(out, "arg[%d] = ", (unsigned)stmt->SET_VAR_CONST.var_no);

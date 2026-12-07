@@ -20,26 +20,37 @@
 #include <stdbool.h>
 
 enum ai5_game_id {
-	GAME_KISAKU_ANIM,      // 2011-04-28 release (animated complete edition)
-	GAME_DOUKYUUSEI_2008,  // 2008-05-30 release (Original rewrite)
-	GAME_DOUKYUUSEI2_DL,   // 2007-07-06 release
-	GAME_KAWARAZAKIKE,   // 2003-10-24 release (AIWIN engine)
-	GAME_NONOMURA,       // 2003-10-24 release
-	GAME_KISAKU,         // 2001-09-28 release (DVD-ROM edition)
-	GAME_YUKINOJOU,      // 2001-08-31 release
-	GAME_YUNO,           // 2000-12-22 release (elf classics)
-	GAME_SHANGRLIA,      // 2000-12-22 release (elf classics)
-	GAME_SHANGRLIA2,     // 2000-12-22 release (elf classics)
-	GAME_BEYOND,         // 2000-07-19 release
-	GAME_AI_SHIMAI,      // 2000-05-26 release (windows 98/2k version)
-	GAME_ALLSTARS,       // 2000-03-30 release
-	GAME_KOIHIME,        // 1999-12-24 release
-	GAME_REFRAIN_BLUE,   // 1999-11-26 release
-	GAME_DOUKYUUSEI,     // 1999-08-27 release (windows edition)
-	GAME_ISAKU,          // 1999-02-26 release (renewal version)
-	GAME_KAKYUUSEI,      // 1998-06-26 release
-	GAME_SHUUSAKU,       // 1998-03-27/2001-10-26 release (AIWIN engine)
-	GAME_DOUKYUUSEI2,    // 1997-08-29 release (windows CD version)
+	GAME_KISAKU_ANIM,        // 2011-04-28 release (animated complete edition)
+	GAME_DOUKYUUSEI_2008,    // 2008-05-30 release (Original rewrite)
+	GAME_DRAGON_KNIGHT4,     // 2008 release (Cai5 rewrite)
+	GAME_DOUKYUUSEI2_DL,     // 2007-07-06 release
+	GAME_DATSUIJAN3,         // 2006 release (Cai5)
+	GAME_HANATOHEBI,         // 2005 release (Cai5)
+	GAME_KAKYUUSEI2,         // 2004 release (Cai5)
+	GAME_RAIMUIRO_RYUUKITAN_X, // 2004 release (Cai5)
+	GAME_KAWARAZAKIKE,       // 2003-10-24 release (AIWIN engine)
+	GAME_NONOMURA,           // 2003-10-24 / 2008 release (Cai5)
+	GAME_RAIMUIRO_SENKITAN,  // 2002 release (Cai5)
+	GAME_YUKINOJOU2,         // 2002 release
+	GAME_KISAKU,             // 2001-09-28 release (DVD-ROM edition)
+	GAME_HAGESAKU,           // 2001 release (AIWIN 16bpp)
+	GAME_YUKINOJOU,          // 2001-08-31 release
+	GAME_DATSUIJAN2,         // 2001 release (Cai5 16bpp)
+	GAME_HYAKKI,             // 2001 release (16bpp .GPR)
+	GAME_YUNO,               // 2000-12-22 release (elf classics)
+	GAME_SHANGRLIA,          // 2000-12-22 release (elf classics)
+	GAME_SHANGRLIA2,         // 2000-12-22 release (elf classics)
+	GAME_BEYOND,             // 2000-07-19 release
+	GAME_AI_SHIMAI,          // 2000-05-26 release (windows 98/2k version)
+	GAME_ALLSTARS,           // 2000-03-30 release
+	GAME_KOIHIME,            // 1999-12-24 release
+	GAME_REFRAIN_BLUE,       // 1999-11-26 release
+	GAME_ELLE,               // 1999 release (Win95 remake)
+	GAME_DOUKYUUSEI,         // 1999-08-27 release (windows edition)
+	GAME_ISAKU,              // 1999-02-26 release (renewal version)
+	GAME_KAKYUUSEI,          // 1998-06-26 release
+	GAME_SHUUSAKU,           // 1998-03-27/2001-10-26 release (AIWIN engine)
+	GAME_DOUKYUUSEI2,        // 1997-08-29 release (windows CD version)
 };
 #define AI5_NR_GAME_IDS (GAME_DOUKYUUSEI2+1)
 
@@ -57,6 +68,24 @@ static inline bool game_is_aiwin(void)
 	case GAME_KAWARAZAKIKE:
 	case GAME_SHUUSAKU:
 	case GAME_KISAKU:
+	case GAME_HAGESAKU:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static inline bool game_is_cai5(enum ai5_game_id id)
+{
+	switch (id) {
+	case GAME_DOUKYUUSEI_2008:
+	case GAME_NONOMURA:
+	case GAME_DRAGON_KNIGHT4:
+	case GAME_KAKYUUSEI2:
+	case GAME_HANATOHEBI:
+	case GAME_DATSUIJAN3:
+	case GAME_RAIMUIRO_SENKITAN:
+	case GAME_RAIMUIRO_RYUUKITAN_X:
 		return true;
 	default:
 		return false;

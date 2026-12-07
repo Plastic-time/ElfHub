@@ -7,6 +7,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CORE_SOURCES
     ai6_lzss.c
     ai6_arc.c
+    ai6_mb4.c
     ai6_rmt.c
     ai6_area.c
     ai6_ax.c

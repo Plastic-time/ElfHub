@@ -27,6 +27,7 @@
 #include "cursor.h"
 #include "game.h"
 #include "gfx.h"
+#include "gfx_private.h"
 #include "input.h"
 #include "memory.h"
 #include "savedata.h"
@@ -53,6 +54,7 @@ _Static_assert(HEAP_SIZE == 3516);
 
 static char beyond_prepared_voice[STRING_PARAM_SIZE] = {0};
 static bool beyond_have_prepared_voice = false;
+static unsigned beyond_overlay_surf[16] = {0};
 
 static void beyond_mem_restore(void)
 {
@@ -494,15 +496,15 @@ static void beyond_graphics_blend_masked(struct param_list *params)
 	int dst_y = vm_expr_param(params, 10);
 	unsigned dst_i = vm_expr_param(params, 11);
 	uint32_t mask_off = vm_expr_param(params, 12);
-	if (mask_off > sizeof(struct memory) - 4) {
+	if (mask_off > MEMORY_FILE_DATA_SIZE - 4) {
 		WARNING("Invalid mask offset in System.Graphics.blend_masked: 0x%x", mask_off);
 		return;
 	}
-	uint8_t *mask = memory_raw + mask_off;
+	uint8_t *mask = memory.file_data + mask_off;
 	uint16_t mw = le_get16(mask, 0);
 	uint16_t mh = le_get16(mask, 2);
 	size_t mask_bytes = (size_t)mw * (size_t)mh;
-	if (mw == 0 || mh == 0 || mask_bytes > sizeof(struct memory) - mask_off - 4) {
+	if (mw == 0 || mh == 0 || mask_bytes > MEMORY_FILE_DATA_SIZE - mask_off - 4) {
 		WARNING("Mask out of bounds in System.Graphics.blend_masked: off=0x%x (%ux%u)",
 				mask_off, mw, mh);
 		return;
@@ -569,9 +571,135 @@ static void beyond_backlog(struct param_list *params)
 static void beyond_overlay(struct param_list *params)
 {
 	switch (vm_expr_param(params, 0)) {
-	default: WARNING("System.Overlay.function[%u] not implemented",
-				 vm_expr_param(params, 0));
+	case 0:
+		if (params->nr_params >= 3) {
+			unsigned slot = vm_expr_param(params, 1);
+			unsigned surf = vm_expr_param(params, 2);
+			if (slot < ARRAY_SIZE(beyond_overlay_surf))
+				beyond_overlay_surf[slot] = surf;
+		}
+		break;
+	case 1:
+	case 3:
+		if (params->nr_params >= 6) {
+			unsigned slot = vm_expr_param(params, 1);
+			int x = (int)vm_expr_param(params, 2);
+			int y = (int)vm_expr_param(params, 3);
+			int w = (int)vm_expr_param(params, 4);
+			int h = (int)vm_expr_param(params, 5);
+			if (slot < GFX_NR_OVERLAYS && beyond_overlay_surf[slot] != 0
+					&& beyond_overlay_surf[slot] < GFX_NR_SURFACES) {
+				SDL_Surface *ov = gfx_get_overlay((int)slot);
+				if (ov) {
+					gfx_masked_blit_to_rgba32(x, y, w, h, beyond_overlay_surf[slot],
+							x, y, ov, mem_get_sysvar16(mes_sysvar16_mask_color));
+					gfx_overlay_enable((int)slot);
+				}
+			}
+			gfx_screen_dirty();
+		}
+		break;
+	case 2:
+		if (params->nr_params >= 2) {
+			unsigned slot = vm_expr_param(params, 1);
+			if (slot < GFX_NR_OVERLAYS && beyond_overlay_surf[slot] != 0) {
+				SDL_Surface *ov = gfx_get_overlay((int)slot);
+				if (ov) {
+					if (params->nr_params >= 6) {
+						SDL_Rect r = {
+							(int)vm_expr_param(params, 2),
+							(int)vm_expr_param(params, 3),
+							(int)vm_expr_param(params, 4),
+							(int)vm_expr_param(params, 5),
+						};
+						SDL_FillRect(ov, &r, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+					} else {
+						SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+					}
+				}
+				gfx_overlay_disable((int)slot);
+			}
+			gfx_screen_dirty();
+		}
+		break;
+	default:
+		WARNING("System.Overlay.function[%u] not implemented",
+				vm_expr_param(params, 0));
+		break;
 	}
+}
+
+static void beyond_util_scroll(struct param_list *params)
+{
+	int dx = params->nr_params > 1 ? (int32_t)vm_expr_param(params, 1) : 0;
+	int dy = params->nr_params > 2 ? (int32_t)vm_expr_param(params, 2) : 0;
+	if (gfx_render_begin()) {
+		if (gfx.texture) {
+			SDL_Rect src_r = { 0, 0, SCREEN_W, SCREEN_H };
+			SDL_Rect dst_r = { dx, dy, SCREEN_W, SCREEN_H };
+			SDL_RenderClear(gfx.renderer);
+			SDL_RenderCopy(gfx.renderer, gfx.texture, &src_r, &dst_r);
+			SDL_RenderPresent(gfx.renderer);
+		}
+		gfx_render_end();
+	}
+	vm_delay(16);
+}
+
+static void beyond_util_refresh(struct param_list *params)
+{
+	(void)params;
+	gfx_screen_dirty();
+	gfx_update();
+}
+
+static void beyond_util_wait_ms_skippable(struct param_list *params)
+{
+	uint32_t ms = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+	if (ms == 0) {
+		vm_peek();
+		return;
+	}
+	if (config.transition_speed <= 0.0)
+		ms = 16;
+	uint32_t start = vm_get_ticks();
+	while (vm_get_ticks() - start < ms) {
+		if (vm_restart_requested())
+			return;
+		if (input_down(INPUT_ACTIVATE) || input_down(INPUT_CANCEL) || input_down(INPUT_CTRL))
+			break;
+		vm_peek();
+		vm_delay(16);
+	}
+}
+
+static void beyond_util_get_ticks(struct param_list *params)
+{
+	(void)params;
+	mem_set_var32(18, vm_get_ticks());
+}
+
+static void beyond_util_movie_play(struct param_list *params)
+{
+	if (params->nr_params > 1 && params->params[1].type == MES_PARAM_STRING)
+		NOTICE("Be-Yond UTIL[30] movie skipped: \"%s\"", params->params[1].str);
+	mem_set_var16(18, 0);
+	mem_set_var32(18, 0);
+}
+
+static void beyond_util_movie_stop(struct param_list *params)
+{
+	(void)params;
+	mem_set_var16(18, 0);
+	mem_set_var32(18, 0);
+}
+
+static void beyond_util_check_input(struct param_list *params)
+{
+	(void)params;
+	uint32_t down = (input_down(INPUT_ACTIVATE) || input_down(INPUT_CTRL)) ? 1u : 0u;
+	mem_set_var16(18, (uint16_t)down);
+	mem_set_var32(18, down);
 }
 
 static void util_6(struct param_list *params)
@@ -643,6 +771,7 @@ static void beyond_fini(void)
 {
 	beyond_have_prepared_voice = false;
 	memset(beyond_prepared_voice, 0, sizeof(beyond_prepared_voice));
+	memset(beyond_overlay_surf, 0, sizeof(beyond_overlay_surf));
 }
 
 static void beyond_get_ini_values(struct param_list *params)
@@ -711,9 +840,20 @@ struct game game_beyond = {
 		[23] = util_warn_unimplemented, // IME
 	},
 	.util = {
+		[0]  = beyond_util_scroll,
+		[1]  = beyond_util_refresh,
 		[6]  = util_6,
 		[11] = beyond_set_volume,
 		[12] = beyond_get_ini_values,
+		[13] = util_noop,
+		[20] = beyond_util_wait_ms_skippable,
+		[22] = beyond_util_get_ticks,
+		[25] = util_noop,
+		[30] = beyond_util_movie_play,
+		[31] = beyond_util_movie_stop,
+		[34] = beyond_util_get_ticks,
+		[35] = beyond_util_wait_ms_skippable,
+		[36] = beyond_util_check_input,
 	},
 	.flags = {
 		[FLAG_ANIM_ENABLE]  = 0x0004,

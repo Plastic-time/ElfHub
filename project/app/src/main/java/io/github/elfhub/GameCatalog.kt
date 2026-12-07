@@ -276,8 +276,8 @@ object GameCatalog {
             titleZh = "下级生2",
             titleJa = "下級生2",
             year = 2004,
-            engine = ElfEngine.AI6WIN,
-            ai5GameId = null,
+            engine = ElfEngine.AI5WIN,
+            ai5GameId = "kakyuusei2",
             width = 640,
             height = 480,
             coverResName = "cover_kakyuusei2",
@@ -302,8 +302,8 @@ object GameCatalog {
             titleZh = "花与蛇",
             titleJa = "花と蛇",
             year = 2005,
-            engine = ElfEngine.AI6WIN,
-            ai5GameId = null,
+            engine = ElfEngine.AI5WIN,
+            ai5GameId = "hanatohebi",
             width = 640,
             height = 480,
             coverResName = "cover_hanatohebi",
@@ -349,8 +349,8 @@ object GameCatalog {
             titleZh = "らいむいろ流奇譚Ⅹ ～恋、教ヘテクダサイ。～",
             titleJa = "らいむいろ流奇譚Ⅹ ～恋、教ヘテクダサイ。～",
             year = 2004,
-            engine = ElfEngine.AI6WIN,
-            ai5GameId = null,
+            engine = ElfEngine.AI5WIN,
+            ai5GameId = "raimuiro_ryuukitan_x",
             width = 640,
             height = 480,
             coverResName = "cover_raimuiro_ryuukitan_x",
@@ -418,8 +418,8 @@ object GameCatalog {
             titleZh = "エルフオールスターズ脱衣雀3",
             titleJa = "エルフオールスターズ脱衣雀3",
             year = 2006,
-            engine = ElfEngine.AI6WIN,
-            ai5GameId = null,
+            engine = ElfEngine.AI5WIN,
+            ai5GameId = "datsuijan3",
             width = 800,
             height = 600,
             coverResName = "cover_datsuijan3",
@@ -447,7 +447,7 @@ object GameCatalog {
             engine = ElfEngine.AI6WIN,
             ai5GameId = null,
             width = 800,
-            height = 600,
+            height = 500,
             coverResName = "cover_elf_wonderland",
             summaryZh = "汇聚多款Elf经典名作角色的复古怀旧指令输入式文字冒险游戏，致敬80年代PC冒险游戏的独特游玩体验。",
             tags = listOf("全明星", "复古AVG", "指令输入", "合集"),
@@ -909,8 +909,8 @@ object GameCatalog {
             titleZh = "光与影的传说",
             titleJa = "WORDS・WORTH",
             year = 1993,
-            engine = ElfEngine.AI5WIN,
-            ai5GameId = "words_worth",
+            engine = ElfEngine.AI6WIN,
+            ai5GameId = null,
             width = 640,
             height = 480,
             coverResName = "cover_words_worth",
@@ -959,8 +959,8 @@ object GameCatalog {
             year = 1994,
             engine = ElfEngine.AI5WIN,
             ai5GameId = "dragon_knight4",
-            width = 640,
-            height = 480,
+            width = 800,
+            height = 600,
             coverResName = "cover_dragon_knight4",
             summaryZh = "竹井正树名作《龙骑士》系列集大成之战棋SRPG。勇者武尊之子大和翔临危启程，在残酷战争与伙伴羁绊中成长并直面魔王军团。",
             tags = listOf("SRPG", "奇幻战棋", "龙骑士系列", "经典神作", "官方中文"),
@@ -1207,11 +1207,15 @@ object GameCatalog {
         "ai5eng.exe",
         "ai5win_cn.exe",
         "ai5win_chs.exe",
+        "ai5chn.exe",
         "ai5win.ini",
         "ai5eng.ini",
         "ai5sdl2.ini",
         "ai5win_cn.ini",
         "ai5win_chs.ini",
+        "ai5chn.ini",
+        "hagesaku.ini",
+        "kisakudvd.ini",
         "syuusaku.ini",
         "shuusaku.ini",
         "syuusaku.exe",
@@ -1228,6 +1232,13 @@ object GameCatalog {
         "bgm.awf",
         "se.awf",
         "voice.awf",
+        "meschn.arc",
+        "bgchn.arc",
+        "script.arc",
+        "scriph.arc",
+        "bitmap.arc",
+        "gcc.arc",
+        "sequence.arc",
         "priv.arc",
         "event.arc",
         "every.arc",
@@ -1250,6 +1261,10 @@ object GameCatalog {
 
     private val CHINESE_EXACT_FILENAMES = setOf(
         "xermaoarchive.bin",
+        "debris_chs.dat",
+        "debris_chs.exe",
+        "sf-express.exe",
+        "hanclub.ini",
         "ai6win_cn.ini",
         "ai6win_chs.ini",
         "ai6win_sc.ini",
@@ -1265,6 +1280,10 @@ object GameCatalog {
         "ai5win_chs.exe",
         "ai5chs.ini",
         "ai5cn.ini",
+        "ai5chn.ini",
+        "meschn.arc",
+        "bgchn.arc",
+        "scriph.arc",
         "mes_cn.arc",
         "mes_chs.arc",
         "mes_sc.arc",
@@ -1452,7 +1471,12 @@ object GameCatalog {
             return ElfEngine.AI5WIN
         }
 
-        if ("music.arc" in namesLower && "effect.arc" in namesLower) {
+        if ("music.arc" in namesLower && "effect.arc" in namesLower &&
+            "rapidfire.arc" !in namesLower &&
+            namesLower.none { it.startsWith("ai5win") } &&
+            ("layer.arc" in namesLower ||
+                files.any { it.name.lowercase(Locale.ROOT).endsWith(".arc") && looksLikeAi6Archive(it) == true })
+        ) {
             return ElfEngine.AI6WIN
         }
 
@@ -2500,7 +2524,7 @@ object GameCatalog {
                 val countU = readLe32(buf, 0)
                 if (countU !in 1L..200_000L) return@use false
                 val avail = readLen - 4
-                val nameLengths = intArrayOf(0x0C, 0x10, 0x14, 0x1E, 0x20, 0x100)
+                val nameLengths = intArrayOf(0x0C, 0x10, 0x14, 0x18, 0x1E, 0x20, 0x100)
                 for (nameLen in nameLengths) {
                     val esz = nameLen + 8
                     val hdrEnd = 4L + countU * esz.toLong()

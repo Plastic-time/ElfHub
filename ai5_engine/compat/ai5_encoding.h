@@ -29,4 +29,8 @@ char *ai5_char2unicode_enc(const char *src, int *dst, enum ai5_encoding enc);
 /* Convert a C string using a specific encoding into a nulib string (UTF-8). */
 char *ai5_cstring_to_utf8_enc(const char *src, size_t len, enum ai5_encoding enc);
 
+/* Load optional CN glyph substitution table (e.g. Yukinojou Ai5win_CHS.cpk). */
+bool ai5_encoding_load_cpk_remap(const char *path);
+void ai5_encoding_clear_remap(void);
+
 #endif /* AI5_COMPAT_ENCODING_H */

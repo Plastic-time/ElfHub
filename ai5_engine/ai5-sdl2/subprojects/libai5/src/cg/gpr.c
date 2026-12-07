@@ -66,9 +66,9 @@ static struct { int x, y; } point_offset_v[] = {
 
 static void write_bgr555(uint8_t *dst, uint16_t px)
 {
-	dst[0] = (((px >> 10) & 0x1f) / 31.f) * 255;
-	dst[1] = (((px >> 5) & 0x1f) / 31.f) * 255;
-	dst[2] = ((px & 0x1f) / 31.f) * 255;
+	dst[0] = (px & 0x7c00) >> 7;
+	dst[1] = (px & 0x03e0) >> 2;
+	dst[2] = (px & 0x001f) << 3;
 	dst[3] = 255;
 }
 

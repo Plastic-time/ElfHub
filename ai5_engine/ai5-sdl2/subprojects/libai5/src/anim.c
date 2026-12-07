@@ -33,10 +33,17 @@ void anim_set_game(enum ai5_game_id game)
 	case GAME_AI_SHIMAI:
 	case GAME_REFRAIN_BLUE:
 	case GAME_ALLSTARS:
+	case GAME_DATSUIJAN2:
+	case GAME_HYAKKI:
 	case GAME_BEYOND:
 	case GAME_KISAKU_ANIM:
 	case GAME_KOIHIME:
+	case GAME_ELLE:
 	case GAME_YUKINOJOU:
+	case GAME_YUKINOJOU2:
+	case GAME_KISAKU:
+	case GAME_HAGESAKU:
+	case GAME_KAWARAZAKIKE:
 		anim_draw_call_size = 17;
 		anim_type = ANIM_A;
 		break;
@@ -44,12 +51,17 @@ void anim_set_game(enum ai5_game_id game)
 	case GAME_DOUKYUUSEI2_DL:
 	case GAME_KAKYUUSEI:
 	case GAME_SHUUSAKU:
-	case GAME_KAWARAZAKIKE:
-	case GAME_KISAKU:
 		anim_draw_call_size = 17;
 		anim_type = ANIM_A8;
 		break;
 	case GAME_DOUKYUUSEI_2008:
+	case GAME_NONOMURA:
+	case GAME_DRAGON_KNIGHT4:
+	case GAME_KAKYUUSEI2:
+	case GAME_HANATOHEBI:
+	case GAME_DATSUIJAN3:
+	case GAME_RAIMUIRO_SENKITAN:
+	case GAME_RAIMUIRO_RYUUKITAN_X:
 		anim_draw_call_size = 28;
 		anim_type = ANIM_A_2008;
 		anim_a_src = 7;

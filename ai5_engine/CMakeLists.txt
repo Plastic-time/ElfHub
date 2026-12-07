@@ -64,6 +64,7 @@ set(LIBAI5_SOURCES
 
 set(AI5_SDL2_SOURCES
     "${AI5_SRC_DIR}/src/aishimai.c"
+    "${AI5_SRC_DIR}/src/aiwin_modern.c"
     "${AI5_SRC_DIR}/src/anim.c"
     "${AI5_SRC_DIR}/src/asset.c"
     "${AI5_SRC_DIR}/src/audio.c"
@@ -73,6 +74,7 @@ set(AI5_SDL2_SOURCES
     "${AI5_SRC_DIR}/src/classics.c"
     "${AI5_SRC_DIR}/src/cmdline.c"
     "${AI5_SRC_DIR}/src/cursor.c"
+    "${AI5_SRC_DIR}/src/datsuijan2.c"
     "${AI5_SRC_DIR}/src/debug.c"
     "${AI5_SRC_DIR}/src/doukyuusei.c"
     "${AI5_SRC_DIR}/src/doukyuusei_2008.c"

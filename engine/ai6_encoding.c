@@ -217,13 +217,12 @@ Ai6Encoding ai6_detect_text_encoding(const char *s, size_t len, Ai6Encoding defa
     }
 
     if (default_enc == AI6_ENC_CP932) {
-        /* Keep CP932 by default (including pure-kanji .3dm labels like 玄関 / 書斎 / 風呂場);
-         * only switch to UTF-8 or CP936 when bytes clearly belong to a translated .3dm asset. */
+        /* Keep CP932 by default (including pure-kanji .3dm labels like 玄関 / 書斎 / 風呂場
+         * and CP932 half-width Katakana like elf_wonderland); only switch to UTF-8 or CP936
+         * when bytes are strictly invalid CP932. */
         if (invalid_932 > 0) {
             if (is_strict_multibyte_utf8(u, n)) return AI6_ENC_UTF8;
             if (invalid_936 == 0 && gb2312_pairs > 0) return AI6_ENC_CP936;
-        } else if (gb2312_pairs > 0 && sj_kana == 0 && sj_hw_kana > 0 && invalid_936 == 0) {
-            return AI6_ENC_CP936;
         }
         return AI6_ENC_CP932;
     }

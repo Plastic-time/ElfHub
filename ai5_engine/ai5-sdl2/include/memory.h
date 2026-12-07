@@ -24,10 +24,10 @@
 #include "nulib.h"
 #include "nulib/little_endian.h"
 
-#define MEMORY_FILE_DATA_SIZE 0x630d40
+#define MEMORY_FILE_DATA_SIZE 0x810000
 
-#define MEMORY_MEM16_MAX_SIZE 0x2000
-#define MEMORY_VAR4_MAX_SIZE 0x1000
+#define MEMORY_MEM16_MAX_SIZE 0x12000
+#define MEMORY_VAR4_MAX_SIZE 0x6000
 
 #define MEMORY_MENU_ENTRY_MAX 200
 

@@ -713,12 +713,46 @@ fail:
     return -1;
 }
 
+static void normalize_arc_relpath(const char *src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return;
+    dst[0] = 0;
+    if (!src) return;
+    const char *p = src;
+    while (*p == '/' || *p == '\\' || (p[0] == '.' && (p[1] == '/' || p[1] == '\\'))) {
+        if (p[0] == '.') p += 2;
+        else p += 1;
+    }
+    size_t n = 0;
+    for (; *p && n + 1 < dst_cap; p++) {
+        char c = (*p == '\\') ? '/' : *p;
+        if (c == '/' && n > 0 && dst[n - 1] == '/') continue;
+        dst[n++] = c;
+    }
+    dst[n] = 0;
+}
+
 int ai6_arc_find(const Ai6Archive *arc, const char *name) {
-    if (!arc || !name) return -1;
-    const char *bn = base_name(name);
+    if (!arc || !name || !name[0]) return -1;
+    char norm_q[264];
+    normalize_arc_relpath(name, norm_q, sizeof(norm_q));
+    if (!norm_q[0]) return -1;
+
+    /* Pass 1: exact normalized relative path match (preserves subdirs like waka/ vs otto/) */
     for (uint32_t i = 0; i < arc->count; i++) {
-        if (eq_ci(arc->entries[i].name, bn) || eq_ci(base_name(arc->entries[i].name), bn)) {
+        char norm_e[264];
+        normalize_arc_relpath(arc->entries[i].name, norm_e, sizeof(norm_e));
+        if (eq_ci(norm_e, norm_q)) {
             return (int)i;
+        }
+    }
+
+    /* Pass 2: fallback to basename match ONLY when query has no path separator */
+    if (!strchr(name, '/') && !strchr(name, '\\')) {
+        const char *bn = base_name(norm_q);
+        for (uint32_t i = 0; i < arc->count; i++) {
+            if (eq_ci(base_name(arc->entries[i].name), bn)) {
+                return (int)i;
+            }
         }
     }
     return -1;
