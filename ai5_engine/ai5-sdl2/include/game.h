@@ -141,6 +141,7 @@ extern struct game game_ai_shimai;
 extern struct game game_generic_24bit;
 extern struct game game_beyond;
 extern struct game game_doukyuusei;
+extern struct game game_doukyuusei_2008;
 extern struct game game_doukyuusei2;
 extern struct game game_isaku;
 extern struct game game_kakyuusei;

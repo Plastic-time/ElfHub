@@ -133,7 +133,47 @@ object OnlineInstaller {
 
     /** Seed map so known uploaded games show up immediately before catalog.json finishes fetching. */
     val DEFAULT_ONLINE_GAMES: Map<String, Long> = mapOf(
-        "biniku" to 2_155_179_159L
+        "aishimai" to 317_374_787L,
+        "beyond" to 1_154_304_289L,
+        "biniku" to 2_155_179_159L,
+        "biniku_gaiden" to 312_081_147L,
+        "datsuijan" to 512_299_930L,
+        "datsuijan2" to 1_276_217_739L,
+        "datsuijan3" to 3_229_502_265L,
+        "doukyuusei" to 713_818_902L,
+        "doukyuusei2" to 1_035_104_538L,
+        "doushuusei" to 73_725_737L,
+        "dragon_knight4" to 2_679_238_701L,
+        "elf_wonderland" to 25_374_150L,
+        "elle" to 613_339_530L,
+        "gatenkei" to 1_737_907_110L,
+        "hagesaku" to 163_133_015L,
+        "hanatohebi" to 2_019_765_413L,
+        "hyakki" to 1_021_892_875L,
+        "isaku" to 477_873_033L,
+        "kakyuusei" to 924_617_576L,
+        "kakyuusei2" to 2_741_523_522L,
+        "kawarazakike" to 567_289_820L,
+        "kawarazakike2" to 2_495_534_079L,
+        "kisaku" to 1_809_900_314L,
+        "koihime" to 497_257_781L,
+        "maro1" to 1_117_277_989L,
+        "maro2" to 1_394_388_810L,
+        "maro3" to 1_963_687_028L,
+        "ningen_debris" to 2_763_351_667L,
+        "nonomura" to 633_695_757L,
+        "otto_no_mae" to 1_918_590_206L,
+        "raimuiro_jankitan" to 2_101_842_793L,
+        "raimuiro_ryuukitan_x" to 2_179_344_617L,
+        "raimuiro_senkitan" to 2_139_887_423L,
+        "refrain_blue" to 1_535_666_266L,
+        "shangrlia" to 29_695_050L,
+        "shuusaku" to 969_432_795L,
+        "tousaku" to 477_873_033L,
+        "words_worth" to 1_775_701_972L,
+        "yukinojou" to 1_828_773_153L,
+        "yukinojou2" to 1_532_367_821L,
+        "yuno" to 1_169_761_781L
     )
 
     @Volatile

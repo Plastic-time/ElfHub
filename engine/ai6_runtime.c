@@ -579,6 +579,28 @@ static void detect_ini_and_encoding(Ai6Runtime *rt, Ai6Encoding req_enc, int ini
             closedir(zd);
         }
     }
+    /* Defense-in-depth: if launched directly inside ELFIMAGE/ or data/, check parent dir for xermaoarchive.bin */
+    if (!rt->has_zip_overlay) {
+        const char *sl = strrchr(rt->game_dir, '/');
+        if (sl && sl > rt->game_dir &&
+            (strcasecmp(sl + 1, "ELFIMAGE") == 0 || strcasecmp(sl + 1, "data") == 0)) {
+            char parent_dir[512];
+            size_t plen = (size_t)(sl - rt->game_dir);
+            if (plen > 0 && plen < sizeof(parent_dir)) {
+                memcpy(parent_dir, rt->game_dir, plen);
+                parent_dir[plen] = 0;
+                if (ai6_find_file_ci(parent_dir, "xermaoarchive.bin", p, sizeof(p)) == 0 &&
+                    ai6_zip_open(&rt->zip_overlay, p) == 0) {
+                    if (ai6_zip_has_game_assets(&rt->zip_overlay)) {
+                        rt->has_zip_overlay = 1;
+                        log_msg("[ai6] Loaded parent Chinese patch overlay: %s (%u files)", p, rt->zip_overlay.count);
+                    } else {
+                        ai6_zip_close(&rt->zip_overlay);
+                    }
+                }
+            }
+        }
+    }
     if (req_enc == AI6_ENC_AUTO) {
         if (cfg->has_ini_enc) {
             rt->encoding = cfg->ini_enc;
@@ -919,13 +941,31 @@ int ai6_runtime_resize_screen(Ai6Runtime *rt, int w, int h) {
 static void char_clear_all(Ai6Runtime *rt) {
     if (!rt) return;
     ai6_ax_free(&rt->ax);
+    rt->ax_is_char = 0;
     ai6_image_free(&rt->char_base);
     ai6_image_free(&rt->char_anim);
     ai6_image_free(&rt->char_composed);
+    rt->char_base_name[0] = 0;
+    rt->char_anim_name[0] = 0;
+    rt->char_ax_name[0] = 0;
     rt->char_visible = 0;
     rt->char_dirty = 0;
     rt->char_expr_valid = 0;
     rt->char_blink_valid = 0;
+}
+
+static void blit_char_ax_desc(Ai6Image *dst, const Ai6Image *src, const Ai6AxDesc *d) {
+    if (!dst || !dst->bgra || !src || !src->bgra || !d) return;
+    int sx = d->sx - src->x;
+    int sy = d->sy - src->y;
+    if (d->kind == 0 || d->kind == 3 || d->kind == 4) {
+        /* Raw BGRA+Alpha replacement (AI6WIN.exe 0x457a50 -> 0x4587f0) so shifted/tilted
+         * expression cells cleanly overwrite and erase stale char_base pixels underneath. */
+        ai6_image_blit_copy(dst, d->dx, d->dy, src, sx, sy, d->sw, d->sh, 1);
+    } else if (d->kind == 1) {
+        ai6_image_blit_colorkey(dst, d->dx, d->dy, src, sx, sy, d->sw, d->sh, 0x00FF00u);
+    }
+    /* kind == 2 or other: no-op */
 }
 
 static void char_rebuild_composed(Ai6Runtime *rt) {
@@ -936,10 +976,10 @@ static void char_rebuild_composed(Ai6Runtime *rt) {
         }
         return;
     }
-    int cw = rt->char_base.w;
-    int ch = rt->char_base.h;
     int bx = rt->char_base.x;
     int by = rt->char_base.y;
+    int cw = (bx > 0 ? bx : 0) + rt->char_base.w;
+    int ch = (by > 0 ? by : 0) + rt->char_base.h;
     if (bx != 0 || by != 0 || cw < rt->screen_w || ch < rt->screen_h) {
         if (rt->screen_w > cw) cw = rt->screen_w;
         if (rt->screen_h > ch) ch = rt->screen_h;
@@ -952,21 +992,145 @@ static void char_rebuild_composed(Ai6Runtime *rt) {
     } else {
         memset(rt->char_composed.bgra, 0, (size_t)cw * (size_t)ch * 4u);
     }
-    ai6_image_blit(&rt->char_composed, bx, by, &rt->char_base, 0, 0,
-                   rt->char_base.w, rt->char_base.h, 0, 255);
+    ai6_image_blit_copy(&rt->char_composed, bx, by, &rt->char_base, 0, 0,
+                        rt->char_base.w, rt->char_base.h, 1);
     if (rt->char_anim.bgra) {
         if (rt->char_expr_valid) {
-            const Ai6AxDesc *d = &rt->char_expr_desc;
-            ai6_image_blit(&rt->char_composed, d->dx, d->dy, &rt->char_anim,
-                           d->sx, d->sy, d->sw, d->sh, 1, 255);
+            blit_char_ax_desc(&rt->char_composed, &rt->char_anim, &rt->char_expr_desc);
         }
         if (rt->char_blink_valid) {
-            const Ai6AxDesc *d = &rt->char_blink_desc;
-            ai6_image_blit(&rt->char_composed, d->dx, d->dy, &rt->char_anim,
-                           d->sx, d->sy, d->sw, d->sh, 1, 255);
+            blit_char_ax_desc(&rt->char_composed, &rt->char_anim, &rt->char_blink_desc);
         }
     }
     rt->char_dirty = 0;
+}
+
+static int biniku_is_no_anim_stem(const char *stem) {
+    if (!stem || !stem[0]) return 0;
+    return strcasecmp(stem, "matutarou5") == 0 ||
+           strcasecmp(stem, "matutarou6") == 0 ||
+           strcasecmp(stem, "matutarou7") == 0 ||
+           strcasecmp(stem, "matutarou10") == 0 ||
+           strcasecmp(stem, "matutarou11") == 0;
+}
+
+static int biniku_fmt_simple_stem(const char *base, unsigned w, char *out, size_t cap) {
+    if (w == 0u) return snprintf(out, cap, "%s", base) > 0;
+    return snprintf(out, cap, "%s%u", base, w + 1u) > 0;
+}
+
+/* Exact Biniku standing portrait outfit remapping (AI6WIN.exe 0x420c00).
+ * Returns 1 and writes remapped stem to out_stem if filename is a Dresser-managed portrait;
+ * returns 0 if unchanged / fallback to original filename. */
+static int biniku_remap_dresser_stem(const Ai6Vm *vm, const char *filename,
+                                     char *out_stem, size_t out_cap) {
+    if (!vm || !filename || !filename[0] || !out_stem || out_cap < 16) return 0;
+    const char *fn = filename;
+    const char *sl = strrchr(fn, '/');
+    const char *bs = strrchr(fn, '\\');
+    if (bs && (!sl || bs > sl)) sl = bs;
+    if (sl && sl[1]) fn = sl + 1;
+
+    char lc[64];
+    size_t n = 0;
+    while (fn[n] && fn[n] != '.' && n + 1 < sizeof(lc)) {
+        char c = fn[n];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+        lc[n++] = c;
+    }
+    lc[n] = 0;
+    if (n == 0) return 0;
+
+    int orig_slot = 0;
+    char base[64];
+    memcpy(base, lc, n + 1);
+    if (n >= 2 && base[n - 1] >= '0' && base[n - 1] <= '9') {
+        orig_slot = (int)(base[n - 1] - '1');
+        base[n - 1] = 0;
+    }
+    if (orig_slot < 0) return 0;
+
+    if (strcmp(base, "akihiko") == 0) {
+        if (orig_slot >= 1) return 0;
+        unsigned w = vm->words[0];
+        if (w >= 3u) w = 0u;
+        return biniku_fmt_simple_stem("akihiko", w, out_stem, out_cap);
+    }
+    if (strcmp(base, "kaori") == 0) {
+        if (orig_slot >= 7) return 0;
+        unsigned w = vm->words[10 + orig_slot];
+        if (w >= 9u) return 0;
+        return biniku_fmt_simple_stem("kaori", w, out_stem, out_cap);
+    }
+    if (strcmp(base, "otoha") == 0) {
+        if (orig_slot >= 5) return 0;
+        unsigned w = vm->words[30 + orig_slot];
+        if (w >= 8u) return 0;
+        return biniku_fmt_simple_stem("otoha", w, out_stem, out_cap);
+    }
+    if (strcmp(base, "saya") == 0) {
+        if (orig_slot >= 5) return 0;
+        unsigned w = vm->words[50 + orig_slot];
+        if (w >= 8u) return 0;
+        return biniku_fmt_simple_stem("saya", w, out_stem, out_cap);
+    }
+    if (strcmp(base, "takasi") == 0) {
+        if (orig_slot >= 2) return 0;
+        unsigned w = vm->words[60 + orig_slot];
+        if (w >= 4u) return 0;
+        return biniku_fmt_simple_stem("takasi", w, out_stem, out_cap);
+    }
+    if (strcmp(base, "tokie") == 0) {
+        if (orig_slot >= 1) return 0;
+        unsigned w = vm->words[70 + orig_slot];
+        if (w >= 2u) return 0;
+        return biniku_fmt_simple_stem("tokie", w, out_stem, out_cap);
+    }
+    if (strcmp(base, "rituko") == 0) {
+        static const char *k_rituko[5] = { "rituko", "rituko2", "rituko4", "rituko5", "rituko6" };
+        if (orig_slot == 2) {
+            snprintf(out_stem, out_cap, "rituko3");
+            return 1;
+        }
+        if (orig_slot >= 2) return 0;
+        unsigned w = vm->words[40 + orig_slot];
+        if (w >= 5u) return 0;
+        snprintf(out_stem, out_cap, "%s", k_rituko[w]);
+        return 1;
+    }
+    if (strcmp(base, "yuki") == 0) {
+        static const char *k_yuki[6] = { "yuki", "yuki2", "yuki3", "yuki5", "yuki6", "yuki7" };
+        if (orig_slot == 3) {
+            snprintf(out_stem, out_cap, "yuki4");
+            return 1;
+        }
+        if (orig_slot >= 3) return 0;
+        unsigned w = vm->words[80 + orig_slot];
+        if (w >= 6u) return 0;
+        snprintf(out_stem, out_cap, "%s", k_yuki[w]);
+        return 1;
+    }
+    if (strcmp(base, "matutarou") == 0) {
+        unsigned w;
+        if (orig_slot == 0 || orig_slot == 1 || orig_slot == 4) w = vm->words[20];
+        else if (orig_slot == 2 || orig_slot == 5) w = vm->words[21];
+        else if (orig_slot == 3 || orig_slot == 6) w = vm->words[22];
+        else return 0;
+        if (w >= 5u) return 0;
+        const char *res = NULL;
+        int is_alt = (orig_slot >= 4);
+        switch (w) {
+        case 0u: res = is_alt ? "matutarou5" : (orig_slot == 1 ? "matutarou2" : "matutarou"); break;
+        case 1u: res = is_alt ? "matutarou6"  : "matutarou3"; break;
+        case 2u: res = is_alt ? "matutarou7"  : "matutarou4"; break;
+        case 3u: res = is_alt ? "matutarou10" : "matutarou8"; break;
+        case 4u: res = is_alt ? "matutarou11" : "matutarou9"; break;
+        default: return 0;
+        }
+        snprintf(out_stem, out_cap, "%s", res);
+        return 1;
+    }
+    return 0;
 }
 
 void ai6_runtime_composite_char(Ai6Runtime *rt, Ai6Image *dst, int off_x, int off_y) {
@@ -1066,7 +1230,10 @@ static void load_area_file(Ai6Runtime *rt, Ai6Area *dst, const char *name) {
 static void ax_draw_callback(const Ai6AxDesc *desc, unsigned cell_idx, void *ctx) {
     Ai6Runtime *rt = (Ai6Runtime *)ctx;
     if (!rt || !desc) return;
-    if (rt->char_anim.bgra && rt->char_base.bgra) {
+    if (rt->ax_is_char && rt->char_anim.bgra && rt->char_base.bgra) {
+        if (desc->kind != 0 && desc->kind != 1 && desc->kind != 3 && desc->kind != 4) {
+            return;
+        }
         unsigned bank = cell_idx / AI6_AX_CELLS_PER_BANK;
         if (bank == 0u) {
             rt->char_expr_desc = *desc;
@@ -1079,17 +1246,27 @@ static void ax_draw_callback(const Ai6AxDesc *desc, unsigned cell_idx, void *ctx
         rt->frame_dirty = 1;
         return;
     }
-    int src_layer = desc->kind;
-    if (src_layer >= 0 && src_layer < AI6_MAX_LAYERS && rt->layers[src_layer].bgra && rt->layers[1].bgra) {
-        ai6_image_blit(&rt->layers[1], desc->dx, desc->dy, &rt->layers[src_layer],
-                       desc->sx, desc->sy, desc->sw, desc->sh, 1, 255);
-        rt->frame_dirty = 1;
+    /* SC 13 CAnimeManager (AI6WIN.exe 0x411c70 / 0x411d50) & SC 31 sub 37 (kind==5): layers[5] -> layers[0] */
+    if (rt->layers[5].bgra && rt->layers[0].bgra) {
+        if (desc->kind == 0 || desc->kind == 5) {
+            ai6_image_blit_copy(&rt->layers[0], desc->dx, desc->dy, &rt->layers[5],
+                                desc->sx, desc->sy, desc->sw, desc->sh, 1);
+            rt->frame_dirty = 1;
+        } else if (desc->kind == 1) {
+            ai6_image_blit_colorkey(&rt->layers[0], desc->dx, desc->dy, &rt->layers[5],
+                                    desc->sx, desc->sy, desc->sw, desc->sh, 0x00FF00u);
+            rt->frame_dirty = 1;
+        }
+        /* kind >= 2 (other than 5): no-op */
     }
 }
 
 static void char_select_expr(Ai6Runtime *rt, int bank, int cell) {
-    if (!rt || !rt->ax.data || bank < 0 || cell < 0) return;
+    if (!rt || !rt->ax.data || !rt->ax_is_char || bank < 0 || cell < 0) return;
     ai6_ax_control(&rt->ax, 10, 0, 0);
+    if (bank == 0) {
+        rt->char_expr_valid = 0;
+    }
     rt->char_blink_valid = 0;
     ai6_ax_first_frame(&rt->ax, (unsigned)bank, (unsigned)cell, ax_draw_callback, rt);
     ai6_ax_control(&rt->ax, 1, (unsigned)bank, (unsigned)cell);
@@ -1447,7 +1624,7 @@ static int score_ai6_asset_dir(const char *dir) {
                  strcasecmp(de->d_name + nl - 4, ".ini") == 0) inis++;
     }
     closedir(d);
-    if (arcs == 0 && mes == 0) return 0;
+    if (arcs == 0 && mes == 0 && inis == 0) return 0;
     return arcs * 10 + mes * 4 + inis * 2;
 }
 
@@ -1594,7 +1771,13 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     rt->sc_thumbs_page = -1;
     rt->sc_hover = -1;
     rt->ng_view_idx = -1;
+    rt->heya_hover = -1;
     rt->bgm_playing_idx = -1;
+    rt->dr_loaded_char = -1;
+    rt->dr_char_hover = -1;
+    rt->dr_reset_hover = -1;
+    rt->dr_sel_slot = -1;
+    rt->dr_hover = -1;
 
     /* If game_dir has no .arc/.mes files at root (e.g., outer launcher dir with assets in a child folder),
      * descend 1..2 levels to locate the actual AI6WIN asset directory. */
@@ -1764,16 +1947,25 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
         }
     }
 
-    /* Detect Biniku no Kaori for Biniku-specific gallery tables & save-restore conventions */
+    /* Detect Biniku no Kaori vs Biniku Gaiden (mutually exclusive!) */
     if (rt->game_id[0]) {
-        rt->is_biniku = (strcasecmp(rt->game_id, "biniku") == 0 ||
-                         strcasecmp(rt->game_id, "biniku_no_kaori") == 0) ? 1 : 0;
+        rt->is_biniku_gaiden = (strcasecmp(rt->game_id, "biniku_gaiden") == 0) ? 1 : 0;
+        rt->is_biniku = (!rt->is_biniku_gaiden &&
+                         (strcasecmp(rt->game_id, "biniku") == 0 ||
+                          strcasecmp(rt->game_id, "biniku_no_kaori") == 0)) ? 1 : 0;
     } else {
-        char probe[768];
-        if (ai6_find_file_ci(rt->game_dir, "ev132a.vsd", probe, sizeof(probe)) == 0 ||
-            (ai6_arc_find(&rt->layer_arc, "cgmode_p.rmt") >= 0 &&
-             ai6_arc_find(&rt->data_arc, "floor01.3dm") >= 0)) {
-            rt->is_biniku = 1;
+        if (ai6_arc_find(&rt->data_arc, "heya.area") >= 0 &&
+            ai6_arc_find(&rt->layer_arc, "book_p.rmt") >= 0 &&
+            ai6_arc_find(&rt->data_arc, "title_02.area") >= 0) {
+            rt->is_biniku_gaiden = 1;
+            rt->is_biniku = 0;
+        } else {
+            char probe[768];
+            if (ai6_find_file_ci(rt->game_dir, "ev132a.vsd", probe, sizeof(probe)) == 0 ||
+                (ai6_arc_find(&rt->layer_arc, "cgmode_p.rmt") >= 0 &&
+                 ai6_arc_find(&rt->data_arc, "floor01.3dm") >= 0)) {
+                rt->is_biniku = 1;
+            }
         }
     }
 
@@ -1824,14 +2016,19 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     /* Preload UI areas & title button sprites */
     load_area_file(rt, &rt->title_area[0], "title_00.area");
     load_area_file(rt, &rt->title_area[1], "title_01.area");
+    load_area_file(rt, &rt->title_area[2], "title_02.area");
     load_area_file(rt, &rt->map_area, "map.area");
 
-    ai6_runtime_load_image(rt, "title_p1.rmt", &rt->title_btn1);
-    ai6_runtime_load_image(rt, "title_p2.rmt", &rt->title_btn2);
+    if (rt->is_biniku_gaiden) {
+        ai6_runtime_load_image(rt, "title_p.rmt", &rt->title_btn_gaiden);
+    } else {
+        ai6_runtime_load_image(rt, "title_p1.rmt", &rt->title_btn1);
+        ai6_runtime_load_image(rt, "title_p2.rmt", &rt->title_btn2);
+    }
 
     /* Load existing global flags, read bitset, persistent SC 26 INI store & user config */
     ai6_save_load_global(rt->save_dir, rt->vm);
-    if (rt->is_biniku) {
+    if (rt->is_biniku || rt->is_biniku_gaiden) {
         ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
     }
     ai6_onemes_load(rt->save_dir, rt->onemes, sizeof(rt->onemes));
@@ -1949,19 +2146,34 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
     ai6_image_free(&rt->char_composed);
     ai6_image_free(&rt->title_btn1);
     ai6_image_free(&rt->title_btn2);
+    ai6_image_free(&rt->title_btn_gaiden);
     ai6_image_free(&rt->gallery_img);
     ai6_image_free(&rt->cg_parts);
     ai6_image_free(&rt->cg_thumbs);
     ai6_image_free(&rt->sc_parts);
     ai6_image_free(&rt->sc_thumbs);
     ai6_image_free(&rt->ng_thumbs);
+    ai6_image_free(&rt->heya_parts);
+    ai6_image_free(&rt->option_parts);
+    ai6_image_free(&rt->dr_kigae_p);
+    ai6_image_free(&rt->dr_dialog05);
+    ai6_image_free(&rt->dr_ui);
+    ai6_image_free(&rt->dr_char_sheet);
     ai6_area_free(&rt->cg_area);
+    ai6_area_free(&rt->cg_area_gaiden[0]);
+    ai6_area_free(&rt->cg_area_gaiden[1]);
     ai6_area_free(&rt->sc_area[0]);
     ai6_area_free(&rt->sc_area[1]);
+    ai6_area_free(&rt->heya_area);
+    ai6_area_free(&rt->option_area);
+    ai6_area_free(&rt->dr_char_area);
+    ai6_area_free(&rt->dr_dlg_area);
+    ai6_area_free(&rt->dr_8_area);
     free(rt->trans_mask);
     for (int i = 0; i < 4; i++) ai6_area_free(&rt->areas[i]);
     ai6_area_free(&rt->title_area[0]);
     ai6_area_free(&rt->title_area[1]);
+    ai6_area_free(&rt->title_area[2]);
     ai6_area_free(&rt->map_area);
     ai6_zip_close(&rt->zip_overlay);
     for (int i = 0; i < rt->patch_arc_count; i++) ai6_arc_close(&rt->patch_arcs[i]);
@@ -2086,6 +2298,12 @@ int ai6_runtime_save_slot(Ai6Runtime *rt, int slot) {
             rt->sl_cache_valid = 0;
         }
     }
+    if (rc == 0 && slot != 0 && rt->vm && AI6_VM_GLOBALS_CAP > 53u) {
+        /* Match AI6WIN.exe CSaveDialog (0x4693a7): mark has-saved-game flag in g1[53] */
+        ai6_val_free(&rt->vm->globals[1][53]);
+        rt->vm->globals[1][53] = ai6_val_int(1);
+        if (rt->vm->global_count[1] <= 53u) rt->vm->global_count[1] = 54u;
+    }
     if (slot != 0) ai6_save_merge_global(rt->save_dir, rt->vm);
     return rc;
 }
@@ -2120,7 +2338,8 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
 
     /* Re-merge persistent FLAG000 global flags (incl. Biniku bytes[2000..4095] CG/Scene/BE unlocks)
      * so loading older slots never loses CG/BGM/Scene/BE unlocks. */
-    ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, rt->is_biniku ? 2000 : -1);
+    ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm,
+                                       (rt->is_biniku || rt->is_biniku_gaiden) ? 2000 : -1);
 
     int mod = ai6_runtime_load_script(rt, sname);
     if (mod < 0) return -1;
@@ -2254,20 +2473,43 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
             size_t g0len = strlen(g0s);
             if (g1s && strstr(g1s, ".ax") && g0len > 6 &&
                 strcasecmp(g0s + g0len - 6, "an.rmt") == 0) {
-                char base_name[160];
+                char base_name[160], load_base[160], load_anim[160], load_ax[160];
                 size_t stem = g0len - 6;
                 if (stem > sizeof(base_name) - 5) stem = sizeof(base_name) - 5;
                 memcpy(base_name, g0s, stem);
                 memcpy(base_name + stem, ".rmt", 5);
+                snprintf(load_base, sizeof(load_base), "%.159s", base_name);
+                snprintf(load_anim, sizeof(load_anim), "%.159s", g0s);
+                snprintf(load_ax, sizeof(load_ax), "%.159s", g1s);
+                int skip_anim = 0;
+                char mapped[64];
+                if (biniku_remap_dresser_stem(rt->vm, base_name, mapped, sizeof(mapped))) {
+                    snprintf(load_base, sizeof(load_base), "%.150s.rmt", mapped);
+                    if (biniku_is_no_anim_stem(mapped)) {
+                        skip_anim = 1;
+                    } else {
+                        snprintf(load_anim, sizeof(load_anim), "%.148san.rmt", mapped);
+                        snprintf(load_ax, sizeof(load_ax), "%.150s.ax", mapped);
+                    }
+                }
                 Ai6Image dec;
-                if (load_rmt_decoded(rt, base_name, &dec) == 0) {
+                if (load_rmt_decoded(rt, load_base, &dec) == 0) {
                     rt->char_base = dec;
-                    if (load_rmt_decoded(rt, g0s, &dec) == 0) rt->char_anim = dec;
-                    uint8_t *raw = NULL; size_t sz = 0;
-                    if (ai6_runtime_read_data(rt, g1s, &raw, &sz) == 0) {
-                        ai6_ax_load(&rt->ax, g1s, raw, sz);
-                        free(raw);
-                        char_select_expr(rt, 0, rt->vm->globals[1][2].number);
+                    snprintf(rt->char_base_name, sizeof(rt->char_base_name), "%.127s", load_base);
+                    if (!skip_anim) {
+                        if (load_rmt_decoded(rt, load_anim, &dec) == 0) {
+                            rt->char_anim = dec;
+                            snprintf(rt->char_anim_name, sizeof(rt->char_anim_name), "%.127s", load_anim);
+                        }
+                        uint8_t *raw = NULL; size_t sz = 0;
+                        if (ai6_runtime_read_data(rt, load_ax, &raw, &sz) == 0) {
+                            if (ai6_ax_load(&rt->ax, load_ax, raw, sz) == 0) {
+                                rt->ax_is_char = 1;
+                                snprintf(rt->char_ax_name, sizeof(rt->char_ax_name), "%.127s", load_ax);
+                                char_select_expr(rt, 0, rt->vm->globals[1][2].number);
+                            }
+                            free(raw);
+                        }
                     }
                     rt->char_visible = 1;
                     rt->char_dirty = 1;
@@ -2656,12 +2898,34 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         int acmd = pop_i(v);
         if (acmd == 8) { /* Load base character standing portrait .rmt (1 arg: filename in layer.arc) */
             char fn[128]; pop_s(v, fn, sizeof(fn));
+            /* Stop/free any prior .ax & anim sheet so an old character's blink timer can never paste onto new char_base */
+            ai6_ax_free(&rt->ax);
+            rt->ax_is_char = 0;
+            ai6_image_free(&rt->char_anim);
+            rt->char_anim_name[0] = 0;
+            rt->char_ax_name[0] = 0;
+            rt->char_expr_valid = 0;
+            rt->char_blink_valid = 0;
+
+            char load_fn[128];
+            snprintf(load_fn, sizeof(load_fn), "%.127s", fn);
+            if (rt->is_biniku && v) {
+                char mapped[64];
+                if (biniku_remap_dresser_stem(v, fn, mapped, sizeof(mapped))) {
+                    snprintf(load_fn, sizeof(load_fn), "%.120s.rmt", mapped);
+                }
+            }
             Ai6Image dec;
-            if (load_rmt_decoded(rt, fn, &dec) == 0) {
+            const char *loaded_name = load_fn;
+            int ok = (load_rmt_decoded(rt, load_fn, &dec) == 0);
+            if (!ok && strcasecmp(load_fn, fn) != 0) {
+                loaded_name = fn;
+                ok = (load_rmt_decoded(rt, fn, &dec) == 0);
+            }
+            if (ok) {
                 ai6_image_free(&rt->char_base);
                 rt->char_base = dec;
-                rt->char_expr_valid = 0;
-                rt->char_blink_valid = 0;
+                snprintf(rt->char_base_name, sizeof(rt->char_base_name), "%.127s", loaded_name);
                 rt->char_dirty = 1;
                 rt->frame_dirty = 1;
             } else {
@@ -2674,7 +2938,10 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
             }
         } else if (acmd == 0) { /* Reset animation/expression sheet (keep char_base loaded by acmd 8) */
             ai6_ax_free(&rt->ax);
+            rt->ax_is_char = 0;
             ai6_image_free(&rt->char_anim);
+            rt->char_anim_name[0] = 0;
+            rt->char_ax_name[0] = 0;
             rt->char_expr_valid = 0;
             rt->char_blink_valid = 0;
             rt->char_dirty = 1;
@@ -2684,21 +2951,69 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
             pop_s(v, anim_rmt, sizeof(anim_rmt));
             int bank = pop_i(v);
             int cell = pop_i(v);
-            if (anim_rmt[0]) {
-                Ai6Image dec;
-                if (load_rmt_decoded(rt, anim_rmt, &dec) == 0) {
-                    ai6_image_free(&rt->char_anim);
-                    rt->char_anim = dec;
+            /* Always clear previous .ax/anim state BEFORE loading new sheet */
+            ai6_ax_free(&rt->ax);
+            rt->ax_is_char = 0;
+            ai6_image_free(&rt->char_anim);
+            rt->char_anim_name[0] = 0;
+            rt->char_ax_name[0] = 0;
+            rt->char_expr_valid = 0;
+            rt->char_blink_valid = 0;
+            rt->char_dirty = 1;
+
+            char load_ax[128], load_anim[128];
+            snprintf(load_ax, sizeof(load_ax), "%.127s", ax_fn);
+            snprintf(load_anim, sizeof(load_anim), "%.127s", anim_rmt);
+            int skip_anim = 0;
+            if (rt->is_biniku && v) {
+                char mapped[64];
+                int remapped = 0;
+                if (ax_fn[0] && biniku_remap_dresser_stem(v, ax_fn, mapped, sizeof(mapped))) {
+                    remapped = 1;
+                } else if (anim_rmt[0]) {
+                    size_t alen = strlen(anim_rmt);
+                    if (alen > 6 && strcasecmp(anim_rmt + alen - 6, "an.rmt") == 0) {
+                        char tmp_fn[128];
+                        size_t slen = alen - 6;
+                        if (slen > sizeof(tmp_fn) - 5) slen = sizeof(tmp_fn) - 5;
+                        memcpy(tmp_fn, anim_rmt, slen);
+                        memcpy(tmp_fn + slen, ".rmt", 5);
+                        if (biniku_remap_dresser_stem(v, tmp_fn, mapped, sizeof(mapped))) {
+                            remapped = 1;
+                        }
+                    }
+                }
+                if (remapped) {
+                    if (biniku_is_no_anim_stem(mapped)) {
+                        skip_anim = 1;
+                    } else {
+                        if (ax_fn[0]) snprintf(load_ax, sizeof(load_ax), "%.120s.ax", mapped);
+                        if (anim_rmt[0]) snprintf(load_anim, sizeof(load_anim), "%.118san.rmt", mapped);
+                    }
                 }
             }
-            if (ax_fn[0]) {
-                uint8_t *raw = NULL; size_t sz = 0;
-                if (ai6_runtime_read_data(rt, ax_fn, &raw, &sz) == 0) {
-                    ai6_ax_load(&rt->ax, ax_fn, raw, sz);
-                    free(raw);
+            if (!skip_anim) {
+                if (load_anim[0]) {
+                    Ai6Image dec;
+                    if (load_rmt_decoded(rt, load_anim, &dec) == 0) {
+                        rt->char_anim = dec;
+                        snprintf(rt->char_anim_name, sizeof(rt->char_anim_name), "%.127s", load_anim);
+                    }
                 }
+                if (load_ax[0]) {
+                    uint8_t *raw = NULL; size_t sz = 0;
+                    if (ai6_runtime_read_data(rt, load_ax, &raw, &sz) == 0) {
+                        if (ai6_ax_load(&rt->ax, load_ax, raw, sz) == 0) {
+                            rt->ax_is_char = 1;
+                            snprintf(rt->char_ax_name, sizeof(rt->char_ax_name), "%.127s", load_ax);
+                            char_select_expr(rt, bank, cell);
+                        }
+                        free(raw);
+                    }
+                }
+            } else {
+                rt->frame_dirty = 1;
             }
-            char_select_expr(rt, bank, cell);
         } else if (acmd == 6 || acmd == 7) { /* Expression change: top->bot: bank, cell */
             int bank = pop_i(v);
             int cell = pop_i(v);
@@ -2709,7 +3024,14 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
             rt->frame_dirty = 1;
         } else if (acmd == 2) { /* Hide character immediately */
             rt->char_visible = 0;
-            ai6_ax_control(&rt->ax, 10, 0, 0);
+            rt->char_expr_valid = 0;
+            rt->char_blink_valid = 0;
+            rt->ax_is_char = 0;
+            ai6_ax_free(&rt->ax);
+            ai6_image_free(&rt->char_anim);
+            rt->char_anim_name[0] = 0;
+            rt->char_ax_name[0] = 0;
+            rt->char_dirty = 1;
             rt->frame_dirty = 1;
         } else if (acmd == 3) { /* Show character with smooth crossfade */
             rt->char_visible = 1;
@@ -2717,7 +3039,14 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
             start_char_transition(rt, 0.22f);
         } else if (acmd == 4) { /* Hide character with smooth crossfade */
             rt->char_visible = 0;
-            ai6_ax_control(&rt->ax, 10, 0, 0);
+            rt->char_expr_valid = 0;
+            rt->char_blink_valid = 0;
+            rt->ax_is_char = 0;
+            ai6_ax_free(&rt->ax);
+            ai6_image_free(&rt->char_anim);
+            rt->char_anim_name[0] = 0;
+            rt->char_ax_name[0] = 0;
+            rt->char_dirty = 1;
             start_char_transition(rt, 0.22f);
         }
         break;
@@ -2789,10 +3118,7 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
     case 26: { /* CDresser (Biniku-only; AI6WIN.exe 0x446390: pops 1, pushes 0) */
         int ch = pop_i(v);
         if (rt->is_biniku) {
-            rt->dresser_char = ch;
-            rt->dresser_outfit = 0;
-            rt->dresser_push_ret = 0;
-            rt->mode = AI6_MODE_DRESSER;
+            ai6_ui_enter_dresser(rt, ch);
         } else {
             rt->frame_dirty = 1;
         }
@@ -2800,19 +3126,28 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
     }
     case 27: /* CDrChar (Biniku-only; AI6WIN.exe 0x4464a0: pops 0, pushes 1) */
         if (rt->is_biniku) {
-            rt->dresser_char = 0;
-            rt->dresser_push_ret = 1;
-            rt->mode = AI6_MODE_DRESSER;
+            ai6_ui_enter_dresser_char(rt);
         } else {
             ai6_vm_push_int(v, 0);
         }
         break;
-    case 28: /* CMovieView */
+    case 28: /* CMovieView (base biniku) / Bookshelf room (biniku_gaiden heya.area + book_p.rmt) */
         rt->gallery_page = 0;
-        if (rt->is_biniku) {
+        if (rt->is_biniku || rt->is_biniku_gaiden) {
             ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
         }
+        if (rt->is_biniku_gaiden) {
+            if (rt->heya_area.count == 0) {
+                load_area_file(rt, &rt->heya_area, "heya.area");
+            }
+            ai6_image_free(&rt->heya_parts);
+            ai6_runtime_load_image(rt, "book_p.rmt", &rt->heya_parts);
+            rt->heya_hover = -1;
+            rt->msg_visible = 0;
+            rt->char_visible = 0;
+        }
         rt->mode = AI6_MODE_MOVIE_VIEW;
+        rt->frame_dirty = 1;
         break;
     case 29: /* Credits (staff2.rmt + ev*_end.rmt) */
         rt->credits_scroll = 0.0f;
@@ -2828,16 +3163,25 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         ai6_image_free(&rt->gallery_img);
         ai6_image_free(&rt->cg_parts);
         ai6_image_free(&rt->cg_thumbs);
-        if (rt->is_biniku) {
+        if (rt->is_biniku || rt->is_biniku_gaiden) {
             ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
+        }
+        if (rt->is_biniku) {
             if (rt->cg_area.count == 0) {
                 load_area_file(rt, &rt->cg_area, "cgmode.area");
             }
             if (ai6_runtime_load_image(rt, "cgmode_p.rmt", &rt->cg_parts) == 0 && rt->cg_parts.bgra) {
                 ai6_runtime_load_rmt_to_layer(rt, 0, "omake.rmt");
             }
+        } else if (rt->is_biniku_gaiden) {
+            if (rt->cg_area_gaiden[0].count == 0) load_area_file(rt, &rt->cg_area_gaiden[0], "cgmode_00.area");
+            if (rt->cg_area_gaiden[1].count == 0) load_area_file(rt, &rt->cg_area_gaiden[1], "cgmode_01.area");
+            ai6_runtime_load_image(rt, "cgmode_p.rmt", &rt->cg_parts);
+            rt->msg_visible = 0;
+            rt->char_visible = 0;
         }
         rt->mode = AI6_MODE_CG_GALLERY;
+        rt->frame_dirty = 1;
         break;
     case 31: /* CBGMMode */
         rt->mode = AI6_MODE_BGM_MODE;
@@ -2848,10 +3192,13 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         rt->title_arg0 = arg0;
         rt->title_has_extra = (arg1 != 0) ? 1 : 0;
         /* arg0==0: main title (title_00 + title_p1 left), arg0==1: extra (title_00 + title_p1 right),
-         * arg0==2: bangai menu (title_01 + title_p2) */
+         * arg0==2: bangai menu (title_01 + title_p2) — biniku_gaiden uses title_p.rmt + title_00/01/02.area */
         rt->title_page = (arg0 == 2) ? 1 : 0;
         rt->title_hover = -1;
         rt->msg_visible = 0;
+        if (rt->is_biniku_gaiden && !rt->title_btn_gaiden.bgra) {
+            ai6_runtime_load_image(rt, "title_p.rmt", &rt->title_btn_gaiden);
+        }
         /* AI6-P1-1: main.mes loads title1.rmt into layers[2] when returning from CG Gallery (omake.rmt);
          * blit layers[2] onto layers[0..1] if layers[2] was populated. */
         if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
@@ -2865,23 +3212,29 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         rt->frame_dirty = 1;
         break;
     }
-    case 33: { /* CScMode(page) -> pushes (page << 8) | slot, or -1 on exit (AI6WIN.exe 0x4709d0..0x472020) */
+    case 33: { /* CScMode(page) -> pushes (page << 8) | slot, or -1 on exit */
         int arg = pop_i(v);
-        rt->gallery_page = (arg >= 0 && arg < 7) ? arg : 0;
+        int max_pages = rt->is_biniku_gaiden ? 2 : 7;
+        rt->gallery_page = (arg >= 0 && arg < max_pages) ? arg : 0;
         rt->sc_thumbs_page = -1;
         rt->sc_hover = -1;
         rt->msg_visible = 0;
         rt->char_visible = 0;
         ai6_image_free(&rt->sc_parts);
         ai6_image_free(&rt->sc_thumbs);
-        if (rt->is_biniku) {
-            /* Ensure latest persisted FLAG000 unlocks (incl. BE scenes bytes[2644..2661]) are visible */
+        if (rt->is_biniku || rt->is_biniku_gaiden) {
             ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
+        }
+        if (rt->is_biniku) {
             if (rt->sc_area[0].count == 0) load_area_file(rt, &rt->sc_area[0], "scmode_00.area");
             if (rt->sc_area[1].count == 0) load_area_file(rt, &rt->sc_area[1], "scmode_01.area");
             if (ai6_runtime_load_image(rt, "scmode_p.rmt", &rt->sc_parts) == 0 && rt->sc_parts.bgra) {
                 ai6_runtime_load_rmt_to_layer(rt, 0, "omake.rmt");
             }
+        } else if (rt->is_biniku_gaiden) {
+            if (rt->sc_area[0].count == 0) load_area_file(rt, &rt->sc_area[0], "scmode_00.area");
+            if (rt->sc_area[1].count == 0) load_area_file(rt, &rt->sc_area[1], "scmode_01.area");
+            ai6_runtime_load_image(rt, "scmode_p.rmt", &rt->sc_parts);
         }
         rt->mode = AI6_MODE_SCENE_MODE;
         rt->frame_dirty = 1;
@@ -2902,6 +3255,52 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
             ai6_runtime_load_image(rt, "ng_thumbs.rmt", &rt->ng_thumbs);
         }
         rt->mode = AI6_MODE_NG_GALLERY;
+        break;
+    case 37: { /* BG/Event .ax Animation (AI6WIN.exe 0x4437c0) */
+        int cmd = pop_i(v);
+        if (cmd == 0) {
+            char stem[128];
+            pop_s(v, stem, sizeof(stem));
+            if (stem[0]) {
+                size_t slen = strlen(stem);
+                if (slen > 4 && (strcasecmp(stem + slen - 4, ".rmt") == 0 ||
+                                 strcasecmp(stem + slen - 4, ".ax") == 0)) {
+                    stem[slen - 4] = 0;
+                }
+                char anim_fn[140], ax_fn[140];
+                snprintf(anim_fn, sizeof(anim_fn), "%.120san.rmt", stem);
+                snprintf(ax_fn, sizeof(ax_fn), "%.120s.ax", stem);
+                ai6_runtime_load_rmt_to_layer(rt, 5, anim_fn);
+                uint8_t *raw = NULL; size_t sz = 0;
+                if (ai6_runtime_read_data(rt, ax_fn, &raw, &sz) == 0) {
+                    rt->ax_is_char = 0;
+                    if (ai6_ax_load(&rt->ax, ax_fn, raw, sz) == 0) {
+                        ai6_ax_control(&rt->ax, 1, 0, 0);
+                    }
+                    free(raw);
+                }
+            }
+        } else if (cmd == 1) {
+            if (!rt->ax_is_char) ai6_ax_free(&rt->ax);
+        } else if (cmd == 2) {
+            (void)pop_i(v);
+        }
+        break;
+    }
+    case 38: { /* COption first-boot notice button (AI6WIN.exe 0x443910: etc.rmt + etc_p.rmt + option.area) */
+        if (rt->option_area.count == 0) {
+            load_area_file(rt, &rt->option_area, "option.area");
+        }
+        ai6_image_free(&rt->option_parts);
+        ai6_runtime_load_image(rt, "etc_p.rmt", &rt->option_parts);
+        rt->msg_visible = 0;
+        rt->char_visible = 0;
+        rt->mode = AI6_MODE_OPTION;
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 39: /* Startup check (AI6WIN.exe 0x4439e0): pops 0, unconditionally pushes 1 */
+        ai6_vm_push_int(v, 1);
         break;
     default:
         break;
@@ -2970,6 +3369,7 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         if (sub == 0) {
             char fn[128];
             pop_s(v, fn, sizeof(fn));
+            rt->ax_is_char = 0;
             uint8_t *raw = NULL;
             size_t sz = 0;
             if (fn[0] && ai6_runtime_read_data(rt, fn, &raw, &sz) == 0) {
@@ -3015,7 +3415,7 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             ai6_save_write_range(rt->save_dir, slot, v, sub, start, cnt);
             break;
         }
-        case 11: { (void)pop_i(v); ai6_save_merge_global(rt->save_dir, v); break; }
+        case 11: { int slot = pop_i(v); ai6_save_read_flag(rt->save_dir, slot, v, NULL, 0, 1); break; }
         case 12: { (void)pop_i(v); ai6_save_merge_global(rt->save_dir, v); break; }
         case 13: { /* clear game variables (preserving g0) */
             memset(v->bytes, 0, sizeof(v->bytes));
@@ -3418,11 +3818,44 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         case 7: rt->movie.paused = 1; break;
         case 8: rt->movie.paused = 0; break;
         case 9: {
-            int entry = pop_i(v), slot = pop_i(v); (void)slot;
+            int entry = pop_i(v), slot = pop_i(v);
             ai6_audio_se_stop(rt->audio, 2);
             if (ai6_movie_play_entry(&rt->movie, rt->game_dir, entry) == 0) {
                 const Ai6MovEntry *e = &rt->movie.table.entries[entry];
                 if (e->wav_name[0]) ai6_audio_se_play(rt->audio, 2, e->wav_name, e->loop);
+            } else {
+                /* Defensive VSD fallback (e.g. biniku_gaiden 1巻..4巻 when external .vsd files are absent):
+                 * load matching <stem>.rmt or g1[1].str (.rmt) onto layers[0] and play entry audio if available. */
+                int loaded_cg = 0;
+                if (entry >= 0 && entry < rt->movie.table.count) {
+                    const Ai6MovEntry *e = &rt->movie.table.entries[entry];
+                    if (e->vsd_name[0]) {
+                        char stem[128], rmt_fn[140];
+                        snprintf(stem, sizeof(stem), "%.127s", e->vsd_name);
+                        char *dot = strrchr(stem, '.');
+                        if (dot) *dot = 0;
+                        snprintf(rmt_fn, sizeof(rmt_fn), "%.120s.rmt", stem);
+                        if (ai6_runtime_load_rmt_to_layer(rt, 0, rmt_fn) == 0) {
+                            loaded_cg = 1;
+                        }
+                    }
+                    if (e->wav_name[0]) ai6_audio_se_play(rt->audio, 2, e->wav_name, e->loop);
+                }
+                if (!loaded_cg && slot >= 0 && slot < 4 && rt->area_names[slot][0]) {
+                    char stem[128], rmt_fn[140];
+                    snprintf(stem, sizeof(stem), "%.127s", rt->area_names[slot]);
+                    char *dot = strrchr(stem, '.');
+                    if (dot) *dot = 0;
+                    snprintf(rmt_fn, sizeof(rmt_fn), "%.120s.rmt", stem);
+                    if (ai6_runtime_load_rmt_to_layer(rt, 0, rmt_fn) == 0) loaded_cg = 1;
+                }
+                if (!loaded_cg && v->globals[1][1].str && v->globals[1][1].str[0]) {
+                    const char *g1s = v->globals[1][1].str;
+                    size_t gl = strlen(g1s);
+                    if (gl > 4 && strcasecmp(g1s + gl - 4, ".rmt") == 0) {
+                        ai6_runtime_load_rmt_to_layer(rt, 0, g1s);
+                    }
+                }
             }
             break;
         }

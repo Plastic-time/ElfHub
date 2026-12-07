@@ -229,12 +229,32 @@ void map_load_palette(const char *name, unsigned which)
  */
 static void update_map_data(void)
 {
+	if (game->id == GAME_DOUKYUUSEI_2008) {
+		map.screen.tx  = 0;
+		map.screen.ty  = 0;
+		map.screen.tw  = 40;
+		map.screen.th  = 30;
+		map.cam_off_tx = 20;
+		map.cam_off_ty = 12;
+		return;
+	}
 	map.screen.tx  = le_get32(memory.map_data, 4);
 	map.screen.ty  = le_get32(memory.map_data, 8);
 	map.screen.tw  = le_get32(memory.map_data, 28);
 	map.screen.th  = le_get32(memory.map_data, 32);
 	map.cam_off_tx = le_get32(memory.map_data, 36);
 	map.cam_off_ty = le_get32(memory.map_data, 40);
+}
+
+static uint32_t map_get_mpx_off(void)
+{
+	if (game->id == GAME_DOUKYUUSEI_2008) {
+		uint32_t raw = mem_get_sysvar32(4);
+		if (raw < offsetof(struct memory, file_data))
+			return MEMORY_FILE_DATA_SIZE;
+		return raw - offsetof(struct memory, file_data);
+	}
+	return mem_get_sysvar32(mes_sysvar32_mpx_offset);
 }
 
 void map_load_tilemap(void)
@@ -246,7 +266,7 @@ void map_load_tilemap(void)
 	//      So we just load it into a private struct.
 	update_map_data();
 
-	uint32_t mpx_off = mem_get_sysvar32(mes_sysvar32_mpx_offset);
+	uint32_t mpx_off = map_get_mpx_off();
 	if (mpx_off > MEMORY_FILE_DATA_SIZE - 4)
 		VM_ERROR("mpx offset out of bounds: 0x%x", mpx_off);
 	map.cols = le_get16(memory.file_data, mpx_off);
@@ -518,6 +538,15 @@ void map_draw_tiles(void)
 
 static uint8_t *get_ccd(void)
 {
+	if (game->id == GAME_DOUKYUUSEI_2008) {
+		uint32_t raw = mem_get_sysvar32(4) + 64000;
+		if (raw < offsetof(struct memory, file_data))
+			return NULL;
+		uint32_t off = raw - offsetof(struct memory, file_data);
+		if (off > MEMORY_FILE_DATA_SIZE - 8)
+			return NULL;
+		return memory.file_data + off;
+	}
 	uint32_t off = mem_get_sysvar32(mes_sysvar32_ccd_offset);
 	if (off > MEMORY_FILE_DATA_SIZE - 8)
 		return NULL;
@@ -1375,7 +1404,15 @@ static struct ccd_sprite *get_player(void)
 
 static uint16_t get_sprite_location(struct ccd_sprite *sp)
 {
-	uint32_t eve_off = mem_get_sysvar32(mes_sysvar32_eve_offset);
+	uint32_t eve_off;
+	if (game->id == GAME_DOUKYUUSEI_2008) {
+		uint32_t raw = mem_get_sysvar32(4) + 81000;
+		if (raw < offsetof(struct memory, file_data))
+			return NO_LOCATION;
+		eve_off = raw - offsetof(struct memory, file_data);
+	} else {
+		eve_off = mem_get_sysvar32(mes_sysvar32_eve_offset);
+	}
 	if (eve_off >= MEMORY_FILE_DATA_SIZE)
 		return NO_LOCATION;
 	uint8_t *eve = memory.file_data + eve_off;

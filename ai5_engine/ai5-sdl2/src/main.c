@@ -101,6 +101,7 @@ static bool ini_effect_arc_set = false;
 static bool ini_data_arc_set = false;
 static bool ini_priv_arc_set = false;
 static bool ini_start_mes_set = false;
+static bool ini_has_arc_section = false;
 
 static string ini_clean_string(const char *raw)
 {
@@ -181,6 +182,90 @@ static int cfg_handler(void *user, const char *section, const char *name, const 
 		// ignore
 	} else if (MATCH("CONFIG", "bDEBUG")) {
 		// ignore
+	// [Common] (2008 Elf Original / Reissue editions: Doukyuusei Original, Kakyuusei Original, etc.)
+	} else if (MATCH("Common", "StartMes")) {
+		string cleaned = ini_clean_string(value);
+		if (cleaned) {
+			if (config->start_mes)
+				string_free(config->start_mes);
+			config->start_mes = cleaned;
+			ini_start_mes_set = true;
+		}
+	} else if (MATCH("Common", "MesType")) {
+		config->mes.mes_type = atoi(value);
+		config->mes.mes_type_set = true;
+	} else if (MATCH("Common", "DataType")) {
+		config->data.data_type = atoi(value);
+		config->data.data_type_set = true;
+	} else if (MATCH("Common", "BgType")) {
+		config->graphics.bg_type = atoi(value);
+	// [ARC] (2008 Elf Original / Reissue editions)
+	} else if (MATCH("ARC", "IsArcMes")) {
+		config->file.mes.arc = atoi(value);
+		ini_mes_arc_set = true;
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "ArcMesName")) {
+		ini_set_arc_name(&config->file.mes, value, false);
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "IsArcData")) {
+		config->file.data.arc = atoi(value);
+		ini_data_arc_set = true;
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "ArcDataName")) {
+		ini_set_arc_name(&config->file.data, value, false);
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "IsArcBg")) {
+		config->file.bg.arc = atoi(value);
+		ini_bg_arc_set = true;
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "ArcBgName")) {
+		ini_set_arc_name(&config->file.bg, value, false);
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "IsArcMusic") || MATCH("ARC", "IsArcBgm")) {
+		config->file.bgm.arc = atoi(value);
+		ini_bgm_arc_set = true;
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "ArcMusicName") || MATCH("ARC", "ArcBgmName")) {
+		ini_set_arc_name(&config->file.bgm, value, false);
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "IsArcEffect")) {
+		config->file.effect.arc = atoi(value);
+		ini_effect_arc_set = true;
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "ArcEffectName")) {
+		ini_set_arc_name(&config->file.effect, value, false);
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "IsArcVoice")) {
+		config->file.voice.arc = atoi(value);
+		ini_voice_arc_set = true;
+		ini_has_arc_section = true;
+	} else if (MATCH("ARC", "ArcVoiceName")) {
+		ini_set_arc_name(&config->file.voice, value, false);
+		ini_has_arc_section = true;
+	} else if (MATCH("Music", "IsMusic")) {
+		config->soundinfo.music = !!atoi(value);
+	} else if (MATCH("Music", "Volume")) {
+		config->volume.music = atoi(value);
+	} else if (MATCH("Effect", "IsEffect")) {
+		config->soundinfo.effect = !!atoi(value);
+	} else if (MATCH("Effect", "Volume")) {
+		config->volume.effect = atoi(value);
+	} else if (MATCH("Voice", "IsVoice")) {
+		config->soundinfo.voice = !!atoi(value);
+	} else if (MATCH("Voice", "Volume")) {
+		config->volume.voice = atoi(value);
+	} else if (MATCH("Msg", "IsOneMes")) {
+		config->d2008.is_one_mes = atoi(value);
+	} else if (MATCH("Msg", "IsAutoMes")) {
+		config->d2008.is_auto_mes = atoi(value);
+	} else if (MATCH("Msg", "AutoMesSpeed")) {
+		config->d2008.auto_mes_speed = atoi(value);
+	} else if (MATCH("DispEffect", "IsPlay")) {
+		config->d2008.disp_effect = atoi(value);
+	} else if (MATCH("FILE", "StdCDDrive") || MATCH("FILE", "IsVrCDRom")
+			|| MATCH("Font", "Mode") || MATCH("Font", "Face")
+			|| MATCH("DirectDraw", "HellMode") || MATCH("DirectSound", "PlayMode")) {
+		// ignore harmless Windows reissue UI/driver keys
 	// [FILE]
 	} else if (MATCH("FILE", "bARCBG")) {
 		config->file.bg.arc = atoi(value);
@@ -794,7 +879,7 @@ static void probe_classify_name(const char *name, struct game_media_probe *out)
 		out->has_g16 = true;
 	} else if (!strcasecmp(ext, "g24") || !strcasecmp(ext, "g32")
 			|| !strcasecmp(ext, "akb") || !strcasecmp(ext, "gcc")
-			|| !strcasecmp(ext, "gpr")) {
+			|| !strcasecmp(ext, "gpr") || !strcasecmp(ext, "mmo")) {
 		out->has_24bit = true;
 	} else if (!strcasecmp(ext, "awd") || !strcasecmp(ext, "awf")) {
 		out->has_aiwin = true;
@@ -910,6 +995,81 @@ static void select_generic_profile_from_media(const char *name, bool prefer_alls
 	}
 }
 
+static char *resolve_probe_path(const char *raw)
+{
+	if (!raw || !*raw)
+		return NULL;
+	size_t len = strlen(raw);
+	char *norm = xmalloc(len + 1);
+	for (size_t i = 0; i < len; i++)
+		norm[i] = (raw[i] == '\\') ? '/' : raw[i];
+	norm[len] = '\0';
+	const char *p = norm;
+	while (p[0] == '.' && p[1] == '/')
+		p += 2;
+	char *path = path_get_icase(p);
+	free(norm);
+	return path;
+}
+
+static bool is_doukyuusei_2008_dir(void)
+{
+	if (config.file.bg.name && str_contains_icase(config.file.bg.name, "mmo"))
+		return true;
+	char *mmo_p = path_get_icase("ELFIMAGE/mmo.arc");
+	if (!mmo_p)
+		mmo_p = path_get_icase("mmo.arc");
+	if (mmo_p) {
+		free(mmo_p);
+		return true;
+	}
+	if (ini_has_arc_section)
+		return true;
+	// Check mes.arc for LIBLARY.LIB or START.MES starting with 00 00 00 00 1f
+	const char *mes_cands[] = { config.file.mes.name, "ELFIMAGE/mes.arc", "mes.arc" };
+	for (unsigned i = 0; i < ARRAY_SIZE(mes_cands); i++) {
+		char *p = resolve_probe_path(mes_cands[i]);
+		if (!p)
+			continue;
+		struct archive *arc = archive_open(p, 0);
+		free(p);
+		if (!arc)
+			continue;
+		bool match = false;
+		if (archive_get_index(arc, "LIBLARY.LIB") >= 0) {
+			match = true;
+		} else {
+			struct archive_data *st = archive_get(arc, "START.MES");
+			if (st) {
+				if (st->size >= 5 && st->data[0] == 0x00 && st->data[1] == 0x00
+						&& st->data[2] == 0x00 && st->data[3] == 0x00
+						&& st->data[4] == 0x1f) {
+					match = true;
+				}
+				archive_data_release(st);
+			}
+		}
+		archive_close(arc);
+		if (match)
+			return true;
+	}
+	// Check loose START.MES
+	char *st_p = path_get_icase("START.MES");
+	if (st_p) {
+		FILE *fp = fopen(st_p, "rb");
+		free(st_p);
+		if (fp) {
+			uint8_t hdr[5] = {0};
+			bool match = (fread(hdr, 1, 5, fp) == 5 && hdr[0] == 0x00 && hdr[1] == 0x00
+					&& hdr[2] == 0x00 && hdr[3] == 0x00 && hdr[4] == 0x1f);
+			fclose(fp);
+			if (match)
+				return true;
+		}
+	}
+	return false;
+}
+
 static bool set_game(const char *name)
 {
 	if (!name || !*name || !strcasecmp(name, "auto"))
@@ -979,8 +1139,21 @@ static bool set_game(const char *name)
 		}
 		return true;
 	}
+	if (!strcasecmp(name, "doukyuusei-2008") || !strcasecmp(name, "doukyuusei_2008")
+			|| !strcasecmp(name, "doukyuusei2008")) {
+		NOTICE("Booting \"%s\" with Doukyuusei Original (2008) profile", name);
+		ai5_set_game("doukyuusei-2008");
+		game = &game_doukyuusei_2008;
+		return true;
+	}
 	if (!strcasecmp(name, "doukyuusei") || !strcasecmp(name, "doukyusei")
 			|| !strcasecmp(name, "doukyuusei-win")) {
+		if (is_doukyuusei_2008_dir()) {
+			NOTICE("Detected Doukyuusei Original (2008) directory; selecting doukyuusei-2008 profile");
+			ai5_set_game("doukyuusei-2008");
+			game = &game_doukyuusei_2008;
+			return true;
+		}
 		ai5_set_game("doukyuusei");
 		game = &game_doukyuusei;
 		return true;
@@ -1413,6 +1586,9 @@ static bool set_game_from_config(const char *ini_name, const char *game_dir_hint
 	}
 
 	/* 4. Structural fallback inspecting both loose files and archive contents */
+	if (!name && is_doukyuusei_2008_dir()) {
+		name = "doukyuusei-2008";
+	}
 	if (!name) {
 		select_generic_profile_from_media("auto-fallback", false, true);
 		return true;
@@ -1432,6 +1608,8 @@ static bool ini_looks_like_ai5_config(const char *path)
 	buf[n] = '\0';
 	return str_contains_icase(buf, "[FILE]")
 		|| str_contains_icase(buf, "[CONFIG]")
+		|| str_contains_icase(buf, "[ARC]")
+		|| str_contains_icase(buf, "[Common]")
 		|| str_contains_icase(buf, "[ENV]")
 		|| str_contains_icase(buf, "[MES]")
 		|| str_contains_icase(buf, "[GRAPHICS]");
@@ -1446,6 +1624,7 @@ static char *find_any_game_ini(void)
 		"AI5CN.INI",
 		"AI5ENG.INI",
 		"AI5WIN.INI",
+		"ELFIMAGE/AI5WIN.INI",
 		"syuusaku.ini",
 		"shuusaku.ini",
 		"aiwin.ini",
@@ -1613,6 +1792,7 @@ static void ai5_free_config_strings(void)
 	if (config.file.movie.name) string_free(config.file.movie.name);
 	if (config.file.sysse.name) string_free(config.file.sysse.name);
 	if (config.file.cddrv) string_free(config.file.cddrv);
+	free(config.ini_path);
 	free(config.exe_path);
 	free(config.save_dir);
 	free(config.font_path);
@@ -1647,9 +1827,11 @@ static void ai5_reset_config(void)
 	ini_data_arc_set = false;
 	ini_priv_arc_set = false;
 	ini_start_mes_set = false;
+	ini_has_arc_section = false;
 	media_probed = false;
 	memset(&media_probe, 0, sizeof(media_probe));
 	memset(&config, 0, sizeof(config));
+	config.d2008.auto_mes_speed = 5;
 	config.mes.mes_type = 1;
 	config.data.data_type = 0;
 	config.font_face = -1;
@@ -1864,6 +2046,8 @@ SDLMAIN_DECLSPEC int main(int argc, char *argv[])
 
 	// parse ini file (missing/incomplete INI is filled by synthesize_default_archives below)
 	if (ini_name) {
+		free(config.ini_path);
+		config.ini_path = strdup(ini_name);
 		if (ini_parse(ini_name, cfg_handler, &config) < 0)
 			WARNING("Failed to read INI file \"%s\"; continuing with defaults", ini_name);
 	} else {

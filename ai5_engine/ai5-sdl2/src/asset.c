@@ -342,6 +342,14 @@ struct archive_data *_asset_cg_load(const char *name)
 	struct archive_data *file = arc[ASSET_BG] ? archive_get(arc[ASSET_BG], name) : NULL;
 	if (!file)
 		file = asset_fs_load(name);
+	if (!file && game && game->id == GAME_DOUKYUUSEI_2008 && name && !file_extension(name)) {
+		char mmo_name[256];
+		snprintf(mmo_name, sizeof(mmo_name), "%s.mmo", name);
+		if (arc[ASSET_BG])
+			file = archive_get(arc[ASSET_BG], mmo_name);
+		if (!file)
+			file = asset_fs_load(mmo_name);
+	}
 	if (!file)
 		return NULL;
 	free(asset_cg_name);

@@ -58,6 +58,7 @@ static bool controller_rtrigger_mapped_explicitly = false;
 static uint32_t key_down_timestamp[INPUT_NR_INPUTS] = {0};
 static bool key_down[INPUT_NR_INPUTS] = {0};
 static bool touch_two_finger = false;
+static int wheel_delta = 0;
 static vm_timer_t controller_poll_timer = 0;
 
 uint32_t cursor_swap_event = 0;
@@ -69,6 +70,26 @@ static void input_clear_state(void)
 	memset(key_down, 0, sizeof(key_down));
 	memset(key_down_timestamp, 0, sizeof(key_down_timestamp));
 	touch_two_finger = false;
+	wheel_delta = 0;
+}
+
+int input_wheel_consume(void)
+{
+	handle_events();
+	int v = wheel_delta;
+	wheel_delta = 0;
+	return v;
+}
+
+int input_wheel_peek(void)
+{
+	handle_events();
+	return wheel_delta;
+}
+
+void input_wheel_set(int val)
+{
+	wheel_delta = val;
 }
 
 void input_reset(void)
@@ -531,6 +552,7 @@ void handle_events(void)
 		case SDL_MOUSEWHEEL:
 			if (e.wheel.windowID != 0 && e.wheel.windowID != gfx.window_id)
 				break;
+			wheel_delta += e.wheel.y * 120;
 			if (e.wheel.y > 0)
 				cursor_set_direction(CURSOR_DIR_UP);
 			else if (e.wheel.y < 0)

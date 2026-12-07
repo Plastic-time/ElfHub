@@ -56,8 +56,45 @@ object GameList {
         val hasExplicit: Boolean
     )
 
+    private fun parentIniReferencesSubdir(parent: File, subdirLower: String): Boolean {
+        val inis = parent.listFiles()?.filter { f ->
+            f.isFile && f.name.lowercase(Locale.ROOT).endsWith(".ini") && f.length() in 1L..65_536L
+        }.orEmpty()
+        val slash1 = "$subdirLower\\"
+        val slash2 = "$subdirLower/"
+        for (ini in inis) {
+            val text = runCatching { ini.readBytes().toString(Charsets.ISO_8859_1).lowercase(Locale.ROOT) }
+                .getOrDefault("")
+            if (text.contains(slash1) || text.contains(slash2)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isNestedAssetSubdirOf(parent: File, hasExplicitParent: Boolean, child: File): Boolean {
+        if (!hasExplicitParent || !child.isDirectory) return false
+        val childLower = child.name.lowercase(Locale.ROOT)
+        if (childLower != "elfimage" && childLower != "data") return false
+        val childFiles = child.listFiles()?.filter { it.isFile }.orEmpty()
+        val hasAssets = childFiles.any { f ->
+            f.name.lowercase(Locale.ROOT).substringAfterLast('.', "") in GAME_ASSET_EXTENSIONS
+        }
+        if (!hasAssets) return false
+        if (childLower == "elfimage") {
+            val parentHasIni = parent.listFiles()?.any { f ->
+                val l = f.name.lowercase(Locale.ROOT)
+                f.isFile && l.endsWith(".ini") && (l.startsWith("ai6win") || l.startsWith("ai5win") || l.startsWith("ai5eng"))
+            } == true
+            return parentHasIni || parentIniReferencesSubdir(parent, childLower)
+        }
+        return parentIniReferencesSubdir(parent, childLower)
+    }
+
     private fun scoreRootCandidate(root: File, engine: ElfEngine): RootCandidate {
-        val files = root.listFiles()?.filter { it.isFile }.orEmpty()
+        val hasExplicit = GameCatalog.hasExplicitEngineFiles(root, engine)
+        val children = root.listFiles().orEmpty()
+        val files = children.filter { it.isFile }
         var assetBytes = 0L
         var assetCount = 0
         for (f in files) {
@@ -67,28 +104,43 @@ object GameList {
                 assetBytes += f.length().coerceAtLeast(0L)
             }
         }
+        for (sub in children) {
+            if (isNestedAssetSubdirOf(root, hasExplicit, sub)) {
+                for (f in sub.listFiles()?.filter { it.isFile }.orEmpty()) {
+                    val ext = f.name.lowercase(Locale.ROOT).substringAfterLast('.', "")
+                    if (ext in GAME_ASSET_EXTENSIONS) {
+                        assetCount++
+                        assetBytes += f.length().coerceAtLeast(0L)
+                    }
+                }
+            }
+        }
         return RootCandidate(
             root = root,
             engine = engine,
             hasGameAssets = assetCount > 0,
             assetBytes = assetBytes,
             assetCount = assetCount,
-            hasExplicit = GameCatalog.hasExplicitEngineFiles(root, engine)
+            hasExplicit = hasExplicit
         )
     }
 
     private fun collectElfGameRoots(dir: File, maxDepth: Int, out: MutableList<RootCandidate>) {
         if (!dir.isDirectory) return
         val detected = GameCatalog.detectEngine(dir)
+        var hasExplicit = false
         if (detected != null) {
-            out += scoreRootCandidate(dir, detected)
+            val cand = scoreRootCandidate(dir, detected)
+            hasExplicit = cand.hasExplicit
+            out += cand
         }
         if (maxDepth <= 0) return
         val children = dir.listFiles()
             ?.filter { child ->
                 child.isDirectory &&
                     !child.name.startsWith(".") &&
-                    child.name.lowercase(Locale.ROOT) !in NON_ROOT_SUBDIRS
+                    child.name.lowercase(Locale.ROOT) !in NON_ROOT_SUBDIRS &&
+                    !(detected != null && isNestedAssetSubdirOf(dir, hasExplicit, child))
             }
             ?.sortedBy { it.name }
             ?: return

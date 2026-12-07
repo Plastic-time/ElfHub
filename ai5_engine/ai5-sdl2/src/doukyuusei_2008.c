@@ -1,0 +1,3211 @@
+/* Copyright (C) 2024 Nunuhara Cabbage <nunuhara@haniwa.technology>
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, see <http://gnu.org/licenses/>.
+ */
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <SDL.h>
+
+#include "nulib.h"
+#include "nulib/file.h"
+#include "nulib/little_endian.h"
+#include "nulib/string.h"
+#include "nulib/utfsjis.h"
+#include "ai5/anim.h"
+#include "ai5/arc.h"
+#include "ai5/cg.h"
+#include "ai5/mes.h"
+
+#include "ai5.h"
+#include "ai5_encoding.h"
+#include "asset.h"
+#include "audio.h"
+#include "cursor.h"
+#include "game.h"
+#include "gfx_private.h"
+#include "input.h"
+#include "map.h"
+#include "memory.h"
+#include "savedata.h"
+#include "sys.h"
+#include "texthook.h"
+#include "vm_private.h"
+
+/*
+ * Doukyuusei Original (2008 AI5WIN rewrite) memory layout:
+ *   0x0000..0x007F : mes_name[128]
+ *   0x0080..0x107F : var4[4096]
+ *   0x1080..0x1083 : sysvar16_ptr (= 0x10b8)
+ *   0x1084..0x10B7 : var16[26]
+ *   0x10B8..0x10EB : sysvar16[26] ([0]=HEAP=0x1248, [1]=DST_SURFACE, [2]=FLAGS, ..., [23]=10)
+ *   0x10EC..0x1153 : var32[26]
+ *   0x1154..0x117F : sysvar32[11]
+ *   0x1180..0x1247 : extra_vars (accessed via sv16[100..199])
+ *   0x1248..0x1FFF : HEAP (player name at +0x1248, save slot notes at +0x12ac..+0x14a0)
+ */
+#define D2008_MES_NAME_SIZE 128
+#define D2008_VAR4_SIZE     4096
+#define D2008_MEM16_SIZE    0x2000
+
+#define D2008_VAR4_OFF      D2008_MES_NAME_SIZE
+#define D2008_SV16_PTR_OFF  (D2008_VAR4_OFF + D2008_VAR4_SIZE)
+#define D2008_VAR16_OFF     (D2008_SV16_PTR_OFF + 4)
+#define D2008_SYSVAR16_OFF  (D2008_VAR16_OFF + 26 * 2)
+#define D2008_VAR32_OFF     (D2008_SYSVAR16_OFF + 26 * 2)
+#define D2008_SYSVAR32_OFF  (D2008_VAR32_OFF + 26 * 4)
+#define D2008_EXTRA_OFF     0x1180
+#define D2008_HEAP_OFF      0x1248
+#define D2008_NAME_OFF      0x1248
+#define D2008_SAVENOTE_OFF  0x12ac
+#define D2008_SAVELATEST_OFF 0x14a0
+
+_Static_assert(D2008_SYSVAR16_OFF == 0x10b8);
+_Static_assert(D2008_VAR32_OFF == 0x10ec);
+_Static_assert(D2008_SYSVAR32_OFF == 0x1154);
+
+/* Full memory_raw buffer layout (inside memory.file_data >= 0x2000) */
+#define D2008_LIB_RAW_OFF       0x080000u  /* 512 KB: LIBLARY.LIB */
+#define D2008_LIB2_RAW_OFF      0x0c0000u  /* 256 KB: secondary .LIB */
+#define D2008_ANIM_RAW_OFF      0x100000u  /* 512 KB: .A animation data */
+#define D2008_A6_RAW_OFF        0x180000u  /* 512 KB: .A6 hotspot data */
+#define D2008_FILEDATA_RAW_OFF  0x200000u  /* 1 MB: .mpx/.ccd/.eve/.bin */
+#define D2008_CG_RAW_OFF        0x300000u  /* 2 MB: cg buffer (sv32[4] + 0x100000) */
+#define D2008_SCRATCH_RAW_OFF   0x500000u  /* 512 KB: scratch */
+#define D2008_MAPDATA_RAW_OFF   0x580000u  /* 512 KB: map_data */
+
+/* Flags bits in sysvar16[2] */
+#define D2008_FLAG_ANIM_ENABLE    0x0002u
+#define D2008_FLAG_MENU_RETURN    0x0004u
+#define D2008_FLAG_RETURN         0x0008u
+#define D2008_FLAG_LOG_ENABLE     0x0010u
+#define D2008_FLAG_LOG_TEXT       0x0020u
+#define D2008_FLAG_LOG            0x0040u
+#define D2008_FLAG_LOG_SYS        0x0080u
+#define D2008_FLAG_ANIM_AUTO_HALT 0x0400u
+#define D2008_FLAG_STRLEN         0x0800u
+#define D2008_FLAG_DISP_EFFECT    0x2000u
+
+/* ======================== VM State ======================== */
+
+#define D2008_MAX_ARGS        4096
+#define D2008_MAX_SUBS        512
+#define D2008_MAX_MENUGROUPS  128
+#define D2008_MAX_MENU_ITEMS  64
+#define D2008_MAX_PROC_STACK  16
+
+struct d2008_sub {
+	uint8_t *code;
+	uint32_t ptr;
+};
+
+struct d2008_menu_item {
+	uint8_t *code;
+	uint32_t ptr;
+	uint32_t param0;
+};
+
+struct d2008_menu_group {
+	struct d2008_menu_item items[D2008_MAX_MENU_ITEMS];
+	unsigned count;
+};
+
+static uint32_t d2008_args[D2008_MAX_ARGS];
+static struct d2008_sub d2008_subs[D2008_MAX_SUBS];
+static struct d2008_menu_group d2008_menu_groups[D2008_MAX_MENUGROUPS];
+static struct d2008_menu_group d2008_active_menu;
+static unsigned d2008_cur_menu_group = 0;
+
+static struct vm_pointer d2008_proc_stack[D2008_MAX_PROC_STACK][VM_MAX_PROCEDURES];
+static unsigned d2008_proc_stack_ptr = 0;
+
+/* Label capture mode for CNormalSelect */
+static bool d2008_capture_text = false;
+static char d2008_captured_text[512];
+static size_t d2008_captured_len = 0;
+
+/* ======================== 2008 Backlog ======================== */
+
+#define D2008_BACKLOG_MAX     66
+#define D2008_BACKLOG_BUFSZ   2048
+#define D2008_BACKLOG_TAG     0x70000000u
+#define D2008_BACKLOG_TAGMASK 0x70000000u
+
+struct d2008_backlog_entry {
+	uint8_t code[D2008_BACKLOG_BUFSZ];
+	size_t code_len;
+	char text[D2008_BACKLOG_BUFSZ];
+	size_t text_len;
+	uint32_t voice_id;
+	bool committed;
+};
+
+static struct d2008_backlog_entry d2008_backlog[D2008_BACKLOG_MAX];
+static unsigned d2008_backlog_count = 0;
+
+/* ======================== MesSkip Bitset ======================== */
+
+#define D2008_MESSKIP_SIZE 5000
+static uint8_t d2008_messkip[D2008_MESSKIP_SIZE];
+
+/* ======================== INI Runtime Store ======================== */
+
+#define D2008_MAX_INI_KV 64
+struct d2008_ini_kv {
+	char section[64];
+	char key[64];
+	int value;
+};
+static struct d2008_ini_kv d2008_ini_kv[D2008_MAX_INI_KV];
+static unsigned d2008_ini_kv_count = 0;
+
+/* ======================== 2008 .A Animation Engine ======================== */
+
+#define D2008_ANIM_GROUPS  10
+#define D2008_ANIM_SUBS    32
+#define D2008_ANIM_SLOTS   (D2008_ANIM_GROUPS * D2008_ANIM_SUBS)
+#define D2008_ANIM_FRAME_MS 16
+
+enum d2008_anim_state {
+	D2008_ANIM_HALTED = 0,
+	D2008_ANIM_RUNNING = 1,
+	D2008_ANIM_STOPPING = 2,
+	D2008_ANIM_PAUSED = 3,
+};
+
+struct d2008_anim_stream {
+	enum d2008_anim_state state;
+	uint8_t *base;
+	uint32_t stream_off;
+	uint32_t ip;
+	uint32_t stall;
+	bool uninterruptible;
+	uint32_t loop1_start, loop1_count;
+	uint32_t loop2_start, loop2_count;
+};
+
+static struct d2008_anim_stream d2008_anims[D2008_ANIM_SLOTS];
+static uint32_t d2008_anim_last_tick = 0;
+
+/* ======================== CMesWnd Overlay State ======================== */
+
+static struct {
+	bool mes_visible;
+	bool status_visible;
+	int status_y;          /* 360 (above mes box) or 448 (bottom bar) */
+	bool status_rendered;
+	SDL_Surface *status_surf; /* 640x32 RGB24 pre-rendered statusbar */
+	bool overlay_dirty;
+} d2008_meswnd = {0};
+
+/* Forward declarations */
+static void d2008_meswnd_refresh_overlay(void);
+static void d2008_meswnd_update_statusbar(void);
+static void d2008_anim_halt_all(void);
+static void d2008_anim_tick(void);
+
+/* ======================== Helpers ======================== */
+
+static uint8_t *d2008_raw_ptr(uint32_t raw_off, size_t min_size)
+{
+	if ((uint64_t)raw_off + min_size > sizeof(struct memory))
+		return NULL;
+	return memory_raw + raw_off;
+}
+
+static char *d2008_save_file_path(const char *filename, bool for_write)
+{
+	if (config.save_dir && config.save_dir[0]) {
+		if (for_write) {
+			if (mkdir_p(config.save_dir) < 0)
+				WARNING("mkdir_p(%s) failed", config.save_dir);
+		}
+		char *p = path_join(config.save_dir, filename);
+		if (for_write)
+			return p;
+		if (file_exists(p))
+			return p;
+		free(p);
+	}
+	if (!for_write) {
+		char *p = path_get_icase(filename);
+		if (p)
+			return p;
+	}
+	return xstrdup(filename);
+}
+
+static int d2008_ini_get(const char *section, const char *key, int defval)
+{
+	for (unsigned i = 0; i < d2008_ini_kv_count; i++) {
+		if (!strcasecmp(d2008_ini_kv[i].section, section)
+				&& !strcasecmp(d2008_ini_kv[i].key, key))
+			return d2008_ini_kv[i].value;
+	}
+	if (!strcasecmp(section, "DispEffect") && !strcasecmp(key, "IsPlay"))
+		return config.d2008.disp_effect;
+	if (!strcasecmp(section, "Msg")) {
+		if (!strcasecmp(key, "IsOneMes")) return config.d2008.is_one_mes;
+		if (!strcasecmp(key, "IsAutoMes")) return config.d2008.is_auto_mes;
+		if (!strcasecmp(key, "AutoMesSpeed")) return config.d2008.auto_mes_speed;
+	}
+	return defval;
+}
+
+static void d2008_ini_set(const char *section, const char *key, int val)
+{
+	if (!strcasecmp(section, "DispEffect") && !strcasecmp(key, "IsPlay"))
+		config.d2008.disp_effect = val;
+	else if (!strcasecmp(section, "Msg")) {
+		if (!strcasecmp(key, "IsOneMes")) config.d2008.is_one_mes = val;
+		else if (!strcasecmp(key, "IsAutoMes")) config.d2008.is_auto_mes = val;
+		else if (!strcasecmp(key, "AutoMesSpeed")) config.d2008.auto_mes_speed = val;
+	}
+	for (unsigned i = 0; i < d2008_ini_kv_count; i++) {
+		if (!strcasecmp(d2008_ini_kv[i].section, section)
+				&& !strcasecmp(d2008_ini_kv[i].key, key)) {
+			d2008_ini_kv[i].value = val;
+			return;
+		}
+	}
+	if (d2008_ini_kv_count < D2008_MAX_INI_KV) {
+		struct d2008_ini_kv *kv = &d2008_ini_kv[d2008_ini_kv_count++];
+		snprintf(kv->section, sizeof(kv->section), "%s", section);
+		snprintf(kv->key, sizeof(kv->key), "%s", key);
+		kv->value = val;
+	}
+}
+
+static bool d2008_disp_effect_enabled(void)
+{
+	if (config.transition_speed <= 0.0)
+		return false;
+	if (d2008_ini_get("DispEffect", "IsPlay", config.d2008.disp_effect) == 2)
+		return false;
+	return (mem_get_sysvar16(mes_sysvar16_flags) & D2008_FLAG_DISP_EFFECT) != 0;
+}
+
+/* ======================== Memory Init & Restore ======================== */
+
+static void d2008_mem_restore(void)
+{
+	mem_set_sysvar16_ptr(D2008_SYSVAR16_OFF);
+	mem_set_sysvar16(0, D2008_HEAP_OFF);
+	mem_set_sysvar16(23, 10); /* staging surface index */
+
+	mem_set_sysvar32(0, 0);
+	mem_set_sysvar32(1, D2008_CG_RAW_OFF);
+	mem_set_sysvar32(2, D2008_ANIM_RAW_OFF);
+	mem_set_sysvar32(3, D2008_A6_RAW_OFF);
+	mem_set_sysvar32(4, D2008_FILEDATA_RAW_OFF);
+	mem_set_sysvar32(5, D2008_LIB_RAW_OFF);
+	mem_set_sysvar32(6, D2008_SCRATCH_RAW_OFF);
+	mem_set_sysvar32(7, D2008_MAPDATA_RAW_OFF);
+	if (mem_get_sysvar32(9) == 0)
+		mem_set_sysvar32(9, 0x00ff00);
+}
+
+static void d2008_mem_init(void)
+{
+	memory_ptr.mes_name = memory_raw;
+	memory_ptr.var4 = memory_raw + D2008_VAR4_OFF;
+	memory_ptr.system_var16_ptr = memory_raw + D2008_SV16_PTR_OFF;
+	memory_ptr.var16 = memory_raw + D2008_VAR16_OFF;
+	memory_ptr.system_var16 = memory_raw + D2008_SYSVAR16_OFF;
+	memory_ptr.var32 = memory_raw + D2008_VAR32_OFF;
+	memory_ptr.system_var32 = memory_raw + D2008_SYSVAR32_OFF;
+
+	uint16_t flags = D2008_FLAG_ANIM_ENABLE | D2008_FLAG_ANIM_AUTO_HALT
+			| D2008_FLAG_DISP_EFFECT | 0x8000u;
+	if (config.d2008.disp_effect == 2)
+		flags &= ~D2008_FLAG_DISP_EFFECT;
+	mem_set_sysvar16(mes_sysvar16_flags, flags);
+	mem_set_sysvar16(mes_sysvar16_dst_surface, 0);
+	mem_set_sysvar16(mes_sysvar16_text_start_x, 0);
+	mem_set_sysvar16(mes_sysvar16_text_start_y, 0);
+	mem_set_sysvar16(mes_sysvar16_text_end_x, 640);
+	mem_set_sysvar16(mes_sysvar16_text_end_y, 480);
+	mem_set_sysvar16(mes_sysvar16_font_width, 16);
+	mem_set_sysvar16(mes_sysvar16_font_height, 16);
+	mem_set_sysvar16(mes_sysvar16_font_weight, 0);
+	mem_set_sysvar16(mes_sysvar16_char_space, 16);
+	mem_set_sysvar16(mes_sysvar16_line_space, 16);
+	mem_set_sysvar32(9, 0x00ff00);
+
+	d2008_mem_restore();
+}
+
+static void d2008_init(void)
+{
+	memset(d2008_args, 0, sizeof(d2008_args));
+	memset(d2008_subs, 0, sizeof(d2008_subs));
+	memset(d2008_menu_groups, 0, sizeof(d2008_menu_groups));
+	memset(&d2008_active_menu, 0, sizeof(d2008_active_menu));
+	d2008_cur_menu_group = 0;
+	d2008_proc_stack_ptr = 0;
+	d2008_capture_text = false;
+	d2008_captured_len = 0;
+	memset(d2008_backlog, 0, sizeof(d2008_backlog));
+	d2008_backlog_count = 0;
+	memset(d2008_messkip, 0, sizeof(d2008_messkip));
+	memset(d2008_anims, 0, sizeof(d2008_anims));
+	d2008_anim_last_tick = SDL_GetTicks();
+	memset(d2008_ini_kv, 0, sizeof(d2008_ini_kv));
+	d2008_ini_kv_count = 0;
+
+	if (d2008_meswnd.status_surf) {
+		SDL_FreeSurface(d2008_meswnd.status_surf);
+	}
+	memset(&d2008_meswnd, 0, sizeof(d2008_meswnd));
+	d2008_meswnd.status_y = 360;
+	d2008_meswnd.status_surf = SDL_CreateRGBSurfaceWithFormat(0, 640, 32,
+			GFX_DIRECT_BPP, GFX_DIRECT_FORMAT);
+
+	asset_effect_is_bgm = false;
+	map_version = MAP_VERSION_NEW;
+	text_antialias = true;
+	gfx_text_set_colors(0x000000, 0xffffff);
+	gfx_text_set_size(16, 0);
+	gfx_alpha_fill(0, 0, 640, 480, 1, 0x00);
+	gfx_overlay_disable(0);
+}
+
+static void d2008_fini(void)
+{
+	d2008_anim_halt_all();
+	if (d2008_meswnd.status_surf) {
+		SDL_FreeSurface(d2008_meswnd.status_surf);
+		d2008_meswnd.status_surf = NULL;
+	}
+	d2008_meswnd.mes_visible = false;
+	d2008_meswnd.status_visible = false;
+}
+
+static void d2008_update(void)
+{
+	d2008_anim_tick();
+	if (d2008_meswnd.overlay_dirty) {
+		d2008_meswnd_refresh_overlay();
+	}
+}
+
+/* ======================== 2008 Backlog Helpers ======================== */
+
+static void d2008_backlog_append_text(const char *str)
+{
+	uint16_t flags = mem_get_sysvar16(mes_sysvar16_flags);
+	if (!(flags & D2008_FLAG_LOG_ENABLE) || !(flags & D2008_FLAG_LOG_TEXT))
+		return;
+	if (d2008_backlog_count >= D2008_BACKLOG_MAX)
+		return;
+	struct d2008_backlog_entry *e = &d2008_backlog[d2008_backlog_count];
+	size_t slen = strlen(str);
+	if (e->text_len + slen + 1 < D2008_BACKLOG_BUFSZ) {
+		memcpy(e->text + e->text_len, str, slen);
+		e->text_len += slen;
+		e->text[e->text_len] = '\0';
+	}
+	// Also append raw text opcode bytes for SYS[20] strlen farcall
+	if (e->code_len + slen + 2 < D2008_BACKLOG_BUFSZ) {
+		memcpy(e->code + e->code_len, str, slen);
+		e->code_len += slen;
+		e->code[e->code_len++] = 0x00;
+		e->code[e->code_len] = 0x00;
+	}
+}
+
+/* ======================== Text Drawing & Capturing ======================== */
+
+static void d2008_draw_text_common(const char *text)
+{
+	if (!text || !text[0])
+		return;
+
+	if (d2008_capture_text) {
+		size_t slen = strlen(text);
+		size_t avail = sizeof(d2008_captured_text) - 1 - d2008_captured_len;
+		if (slen > avail) slen = avail;
+		memcpy(d2008_captured_text + d2008_captured_len, text, slen);
+		d2008_captured_len += slen;
+		d2008_captured_text[d2008_captured_len] = '\0';
+		return;
+	}
+
+	if (mem_get_sysvar16(mes_sysvar16_flags) & D2008_FLAG_STRLEN) {
+		uint32_t cur = mem_get_var32(18);
+		mem_set_var32(18, cur + (uint32_t)strlen(text));
+		return;
+	}
+
+	d2008_backlog_append_text(text);
+
+	const uint16_t surface = mem_get_sysvar16(mes_sysvar16_dst_surface);
+	const uint16_t start_x = mem_get_sysvar16(mes_sysvar16_text_start_x);
+	const uint16_t end_x = mem_get_sysvar16(mes_sysvar16_text_end_x);
+	uint16_t char_space = mem_get_sysvar16(mes_sysvar16_char_space);
+	uint16_t line_space = mem_get_sysvar16(mes_sysvar16_line_space);
+	if (char_space == 0) char_space = 16;
+	if (line_space == 0) line_space = 16;
+
+	uint16_t x = mem_get_sysvar16(mes_sysvar16_text_cursor_x);
+	uint16_t y = mem_get_sysvar16(mes_sysvar16_text_cursor_y);
+
+	const char *p = text;
+	while (*p) {
+		int ch = 0;
+		bool zenkaku = SJIS_2BYTE(*p);
+		uint16_t step = zenkaku ? char_space : (uint16_t)max(1, char_space / 2);
+		if (end_x > start_x && x + step > end_x) {
+			x = start_x;
+			y += line_space;
+		}
+		p = sjis_char2unicode(p, &ch);
+		if (ch > 0 && ch != ' ' && ch != 0x3000) {
+			gfx_text_draw_glyph(x, y, surface, (uint32_t)ch);
+		}
+		x += step;
+	}
+
+	mem_set_sysvar16(mes_sysvar16_text_cursor_x, x);
+	mem_set_sysvar16(mes_sysvar16_text_cursor_y, y);
+
+	if (surface == 1 && d2008_meswnd.mes_visible) {
+		d2008_meswnd.overlay_dirty = true;
+		d2008_meswnd_refresh_overlay();
+	}
+}
+
+static void d2008_read_unprefixed_text(char *out, size_t max_len)
+{
+	size_t i = 0;
+	bool utf8 = (ai5_encoding_effective() == AI5_ENC_UTF8);
+	while (true) {
+		uint8_t c = vm_peek_byte();
+		if (c == 0) {
+			vm_read_byte();
+			break;
+		}
+		if (c < 0x20) {
+			break;
+		}
+		if (utf8 && c >= 0x80) {
+			uint8_t b0 = vm_read_byte();
+			int extra = 0;
+			if ((b0 & 0xE0) == 0xC0) extra = 1;
+			else if ((b0 & 0xF0) == 0xE0) extra = 2;
+			else if ((b0 & 0xF8) == 0xF0) extra = 3;
+			if (i + 1 + extra < max_len) {
+				out[i++] = (char)b0;
+				for (int k = 0; k < extra && vm_peek_byte(); k++)
+					out[i++] = (char)vm_read_byte();
+			} else {
+				for (int k = 0; k < extra && vm_peek_byte(); k++)
+					vm_read_byte();
+			}
+		} else if (SJIS_2BYTE(c)) {
+			uint8_t b0 = vm_read_byte();
+			if (!vm_peek_byte())
+				break;
+			uint8_t b1 = vm_read_byte();
+			if (i + 2 < max_len) {
+				out[i++] = (char)b0;
+				out[i++] = (char)b1;
+			}
+		} else {
+			vm_read_byte();
+			if (i + 1 < max_len)
+				out[i++] = (char)c;
+		}
+	}
+	out[i] = '\0';
+}
+
+static void d2008_unprefixed_text(void)
+{
+	char buf[VM_TXT_BUF_SIZE];
+	d2008_read_unprefixed_text(buf, sizeof(buf));
+	if (!d2008_capture_text && !(mem_get_sysvar16(mes_sysvar16_flags) & D2008_FLAG_STRLEN))
+		texthook_push(buf);
+	gfx_text_set_weight(mem_get_sysvar16(mes_sysvar16_font_weight));
+	d2008_draw_text_common(buf);
+}
+
+static void d2008_stmt_txt(void)
+{
+	d2008_unprefixed_text();
+}
+
+/* ======================== 2008 VM Opcodes ======================== */
+
+static uint32_t d2008_read_dword(void)
+{
+	uint32_t b0 = vm_read_byte();
+	uint32_t b1 = vm_read_byte();
+	uint32_t b2 = vm_read_byte();
+	uint32_t b3 = vm_read_byte();
+	return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+static uint16_t d2008_read_word(void)
+{
+	uint16_t b0 = vm_read_byte();
+	uint16_t b1 = vm_read_byte();
+	return (uint16_t)(b0 | (b1 << 8));
+}
+
+static void d2008_expr_get_arg_const(void)
+{
+	uint16_t i = d2008_read_word();
+	uint32_t val = (i < D2008_MAX_ARGS) ? d2008_args[i] : 0;
+	if (unlikely(vm.stack_ptr >= VM_STACK_SIZE))
+		VM_ERROR("Stack overflow");
+	vm.stack[vm.stack_ptr++] = val;
+}
+
+static void d2008_expr_get_arg_expr(void)
+{
+	if (!vm.stack_ptr)
+		VM_ERROR("Tried to pop from empty stack");
+	uint32_t i = vm.stack[--vm.stack_ptr];
+	uint32_t val = (i < D2008_MAX_ARGS) ? d2008_args[i] : 0;
+	vm.stack[vm.stack_ptr++] = val;
+}
+
+static void d2008_stmt_set_arg_const(void)
+{
+	uint16_t i = d2008_read_word();
+	do {
+		uint32_t v = game->vm.eval();
+		if (i < D2008_MAX_ARGS)
+			d2008_args[i] = v;
+		else
+			WARNING("d2008 arg index out of bounds: %u", i);
+		i++;
+	} while (vm_read_byte());
+}
+
+static void d2008_stmt_set_arg_expr(void)
+{
+	uint32_t i = game->vm.eval();
+	do {
+		uint32_t v = game->vm.eval();
+		if (i < D2008_MAX_ARGS)
+			d2008_args[i] = v;
+		else
+			WARNING("d2008 arg index out of bounds: %u", i);
+		i++;
+	} while (vm_read_byte());
+}
+
+static void d2008_stmt_defmenu(void)
+{
+	struct param_list params = {0};
+	game->vm.read_params(&params);
+	uint32_t end_addr = d2008_read_dword();
+	uint32_t p0 = params.nr_params > 0 ? vm_expr_param(&params, 0) : 0;
+	if (d2008_cur_menu_group < D2008_MAX_MENUGROUPS) {
+		struct d2008_menu_group *g = &d2008_menu_groups[d2008_cur_menu_group];
+		if (g->count < D2008_MAX_MENU_ITEMS) {
+			g->items[g->count].code = vm.ip.code;
+			g->items[g->count].ptr = vm.ip.ptr;
+			g->items[g->count].param0 = p0;
+			g->count++;
+		} else {
+			WARNING("d2008 menu group %u full", d2008_cur_menu_group);
+		}
+	}
+	vm.ip.ptr = end_addr;
+}
+
+static void d2008_stmt_set_menugroup(void)
+{
+	struct param_list params = {0};
+	game->vm.read_params(&params);
+	uint32_t group = params.nr_params > 0 ? vm_expr_param(&params, 0) : 0;
+	if (group < D2008_MAX_MENUGROUPS) {
+		d2008_cur_menu_group = group;
+		d2008_menu_groups[group].count = 0;
+	} else {
+		WARNING("Invalid menu group: %u", group);
+	}
+}
+
+static void d2008_call_proc_if_defined(unsigned no)
+{
+	if (no < VM_MAX_PROCEDURES && vm.procedures[no].code) {
+		vm_call_procedure(no);
+	}
+}
+
+static void d2008_stmt_menuexec(void)
+{
+	struct param_list params = {0};
+	game->vm.read_params(&params);
+	uint32_t group = params.nr_params > 0 ? vm_expr_param(&params, 0) : d2008_cur_menu_group;
+	if (group < D2008_MAX_MENUGROUPS) {
+		d2008_active_menu = d2008_menu_groups[group];
+	} else {
+		d2008_active_menu.count = 0;
+	}
+	mem_set_sysvar16(mes_sysvar16_nr_menu_entries, (uint16_t)d2008_active_menu.count);
+
+	// Clear MENU_RETURN before calling init proc 8
+	mem_set_sysvar16(mes_sysvar16_flags,
+			mem_get_sysvar16(mes_sysvar16_flags) & ~D2008_FLAG_MENU_RETURN);
+
+	d2008_call_proc_if_defined(8);
+
+	bool prev_up = input_down(INPUT_UP);
+	bool prev_down = input_down(INPUT_DOWN);
+	bool prev_left = input_down(INPUT_LEFT);
+	bool prev_right = input_down(INPUT_RIGHT);
+	uint32_t dir_repeat_t = 0;
+
+	while (!vm_restart_requested()) {
+		uint16_t flags = mem_get_sysvar16(mes_sysvar16_flags);
+		if (flags & (D2008_FLAG_MENU_RETURN | D2008_FLAG_RETURN))
+			break;
+
+		vm_peek();
+
+		d2008_call_proc_if_defined(9);
+		if (vm_restart_requested())
+			break;
+		flags = mem_get_sysvar16(mes_sysvar16_flags);
+		if (flags & (D2008_FLAG_MENU_RETURN | D2008_FLAG_RETURN))
+			break;
+
+		if (input_down(INPUT_ACTIVATE)) {
+			d2008_call_proc_if_defined(2);
+		} else if (input_down(INPUT_CANCEL)) {
+			d2008_call_proc_if_defined(3);
+		} else {
+			uint32_t now = SDL_GetTicks();
+			bool up = input_down(INPUT_UP);
+			bool down = input_down(INPUT_DOWN);
+			bool left = input_down(INPUT_LEFT);
+			bool right = input_down(INPUT_RIGHT);
+			bool allow_repeat = (now >= dir_repeat_t);
+			if (up && (!prev_up || allow_repeat)) {
+				d2008_call_proc_if_defined(4);
+				dir_repeat_t = now + (prev_up ? 120 : 250);
+			} else if (down && (!prev_down || allow_repeat)) {
+				d2008_call_proc_if_defined(5);
+				dir_repeat_t = now + (prev_down ? 120 : 250);
+			} else if (left && (!prev_left || allow_repeat)) {
+				d2008_call_proc_if_defined(6);
+				dir_repeat_t = now + (prev_left ? 120 : 250);
+			} else if (right && (!prev_right || allow_repeat)) {
+				d2008_call_proc_if_defined(7);
+				dir_repeat_t = now + (prev_right ? 120 : 250);
+			}
+			prev_up = up;
+			prev_down = down;
+			prev_left = left;
+			prev_right = right;
+		}
+
+		flags = mem_get_sysvar16(mes_sysvar16_flags);
+		if (flags & (D2008_FLAG_MENU_RETURN | D2008_FLAG_RETURN))
+			break;
+
+		vm_delay(16);
+	}
+
+	// Clear MENU_RETURN upon leaving MENUEXEC (keep FLAG_RETURN if set)
+	mem_set_sysvar16(mes_sysvar16_flags,
+			mem_get_sysvar16(mes_sysvar16_flags) & ~D2008_FLAG_MENU_RETURN);
+}
+
+static void d2008_stmt_messkip(void)
+{
+	uint32_t id = d2008_read_dword();
+	mem_set_sysvar32(8, id);
+}
+
+static void d2008_stmt_push_procs(void)
+{
+	if (d2008_proc_stack_ptr < D2008_MAX_PROC_STACK) {
+		memcpy(d2008_proc_stack[d2008_proc_stack_ptr++], vm.procedures, sizeof(vm.procedures));
+	}
+}
+
+static void d2008_stmt_pop_procs(void)
+{
+	if (d2008_proc_stack_ptr > 0) {
+		memcpy(vm.procedures, d2008_proc_stack[--d2008_proc_stack_ptr], sizeof(vm.procedures));
+	}
+}
+
+static void d2008_stmt_defsub(void)
+{
+	uint32_t id = game->vm.eval();
+	uint32_t end_addr = d2008_read_dword();
+	if (id < D2008_MAX_SUBS) {
+		d2008_subs[id].code = vm.ip.code;
+		d2008_subs[id].ptr = vm.ip.ptr;
+	} else {
+		WARNING("Invalid d2008 sub ID: %u", id);
+	}
+	vm.ip.ptr = end_addr;
+}
+
+static void d2008_stmt_callsub(void)
+{
+	struct param_list params = {0};
+	game->vm.read_params(&params);
+	if (params.nr_params < 1)
+		return;
+	uint32_t id = vm_expr_param(&params, 0);
+	if (id >= D2008_MAX_SUBS || !d2008_subs[id].code) {
+		WARNING("Undefined d2008 sub: %u", id);
+		return;
+	}
+	struct vm_pointer saved_ip = vm.ip;
+	vm.ip.code = d2008_subs[id].code;
+	vm.ip.ptr = d2008_subs[id].ptr;
+	game->vm.exec();
+	if (vm_restart_requested())
+		return;
+	vm.ip = saved_ip;
+}
+
+static void d2008_stmt_line_u32(void)
+{
+	(void)d2008_read_dword();
+}
+
+static void d2008_stmt_skip_expr(void)
+{
+	(void)game->vm.eval();
+}
+
+/* ======================== 2008 .A Animation Engine ======================== */
+
+static void d2008_anim_draw_call(uint8_t *base, uint32_t draw_idx)
+{
+	uint32_t off = 0x500u + draw_idx * 28u;
+	if (!mem_ptr_valid(base + off, 28))
+		return;
+	uint32_t op = le_get32(base, off + 0);
+	uint32_t sx = le_get32(base, off + 4);
+	uint32_t sy = le_get32(base, off + 8);
+	uint32_t w  = le_get32(base, off + 12);
+	uint32_t h  = le_get32(base, off + 16);
+	uint32_t dx = le_get32(base, off + 20);
+	uint32_t dy = le_get32(base, off + 24);
+	if (op == 0 || op == 1) {
+		uint32_t mask = mem_get_sysvar32(9);
+		gfx_copy_masked((int)sx, (int)sy, (int)w, (int)h, 7, (int)dx, (int)dy, 0, mask);
+	}
+}
+
+static void d2008_anim_init_slot(unsigned group, unsigned sub, uint32_t raw_off)
+{
+	if (group >= D2008_ANIM_GROUPS || sub >= D2008_ANIM_SUBS)
+		return;
+	unsigned slot = (group << 5) | sub;
+	struct d2008_anim_stream *st = &d2008_anims[slot];
+	memset(st, 0, sizeof(*st));
+
+	uint8_t *base = d2008_raw_ptr(raw_off, 0x500);
+	if (!base)
+		return;
+	uint32_t soff = le_get32(base, slot * 4);
+	if (soff == 0 || !mem_ptr_valid(base + soff, 1))
+		return;
+	st->base = base;
+	st->stream_off = soff;
+	st->ip = soff;
+	st->state = D2008_ANIM_HALTED;
+}
+
+static void d2008_anim_start_slot(unsigned group, unsigned sub)
+{
+	if (group >= D2008_ANIM_GROUPS || sub >= D2008_ANIM_SUBS)
+		return;
+	struct d2008_anim_stream *st = &d2008_anims[(group << 5) | sub];
+	if (!st->base || !st->stream_off)
+		return;
+	st->ip = st->stream_off;
+	st->stall = 0;
+	st->uninterruptible = false;
+	st->loop1_count = 0;
+	st->loop2_count = 0;
+	st->state = D2008_ANIM_RUNNING;
+}
+
+static void d2008_anim_halt_all(void)
+{
+	for (unsigned i = 0; i < D2008_ANIM_SLOTS; i++) {
+		d2008_anims[i].state = D2008_ANIM_HALTED;
+	}
+}
+
+static void d2008_anim_step_stream(struct d2008_anim_stream *st)
+{
+	if (st->state != D2008_ANIM_RUNNING && st->state != D2008_ANIM_STOPPING)
+		return;
+	if (!st->base) {
+		st->state = D2008_ANIM_HALTED;
+		return;
+	}
+	if (st->stall > 0) {
+		st->stall--;
+		if (st->state == D2008_ANIM_STOPPING && !st->uninterruptible) {
+			st->state = D2008_ANIM_HALTED;
+		}
+		return;
+	}
+
+	int budget = 64;
+	while (budget-- > 0) {
+		if (!mem_ptr_valid(st->base + st->ip, 1)) {
+			st->state = D2008_ANIM_HALTED;
+			return;
+		}
+		uint8_t op = st->base[st->ip++];
+		if (op == 0x00) {
+			return;
+		} else if (op == 0x01 || op == 0x02) {
+			if (!mem_ptr_valid(st->base + st->ip, 4)) {
+				st->state = D2008_ANIM_HALTED;
+				return;
+			}
+			uint32_t ticks = le_get32(st->base, st->ip);
+			st->ip += 4;
+			st->uninterruptible = (op == 0x02);
+			if (st->state == D2008_ANIM_STOPPING && !st->uninterruptible) {
+				st->state = D2008_ANIM_HALTED;
+				return;
+			}
+			st->stall = ticks;
+			return;
+		} else if (op == 0x03) {
+			if (st->state == D2008_ANIM_STOPPING) {
+				st->state = D2008_ANIM_HALTED;
+				return;
+			}
+			st->ip = st->stream_off;
+		} else if (op == 0x04 || op == 0xff) {
+			st->state = D2008_ANIM_HALTED;
+			return;
+		} else if (op == 0x05) {
+			if (!mem_ptr_valid(st->base + st->ip, 4)) {
+				st->state = D2008_ANIM_HALTED;
+				return;
+			}
+			st->loop1_count = le_get32(st->base, st->ip);
+			st->ip += 4;
+			st->loop1_start = st->ip;
+		} else if (op == 0x06) {
+			if (st->loop1_count > 1) {
+				st->loop1_count--;
+				st->ip = st->loop1_start;
+			}
+		} else if (op == 0x07) {
+			if (!mem_ptr_valid(st->base + st->ip, 4)) {
+				st->state = D2008_ANIM_HALTED;
+				return;
+			}
+			st->loop2_count = le_get32(st->base, st->ip);
+			st->ip += 4;
+			st->loop2_start = st->ip;
+		} else if (op == 0x08) {
+			if (st->loop2_count > 1) {
+				st->loop2_count--;
+				st->ip = st->loop2_start;
+			}
+		} else {
+			// op >= 0x09: DRAW(u32 draw_idx)
+			if (!mem_ptr_valid(st->base + st->ip, 4)) {
+				st->state = D2008_ANIM_HALTED;
+				return;
+			}
+			uint32_t draw_idx = le_get32(st->base, st->ip);
+			st->ip += 4;
+			d2008_anim_draw_call(st->base, draw_idx);
+			return;
+		}
+	}
+}
+
+static void d2008_anim_tick(void)
+{
+	if (!(mem_get_sysvar16(mes_sysvar16_flags) & D2008_FLAG_ANIM_ENABLE))
+		return;
+	uint32_t now = SDL_GetTicks();
+	if (now - d2008_anim_last_tick < D2008_ANIM_FRAME_MS)
+		return;
+	d2008_anim_last_tick = now;
+	for (unsigned i = 0; i < D2008_ANIM_SLOTS; i++) {
+		if (d2008_anims[i].state == D2008_ANIM_RUNNING
+				|| d2008_anims[i].state == D2008_ANIM_STOPPING) {
+			d2008_anim_step_stream(&d2008_anims[i]);
+		}
+	}
+}
+
+/* ======================== CMesWnd Overlay ======================== */
+
+static void blit_surf4_rect_to_status(int sx, int sy, int w, int h, int dx, int dy)
+{
+	SDL_Surface *s4 = gfx_get_surface(4);
+	SDL_Surface *st = d2008_meswnd.status_surf;
+	if (!s4 || !st)
+		return;
+	SDL_Rect sr = { sx, sy, w, h };
+	SDL_Rect dr = { dx, dy, w, h };
+	SDL_BlitSurface(s4, &sr, st, &dr);
+}
+
+static void draw_status_digits_24(const char *str, int dx)
+{
+	for (const char *p = str; *p; p++, dx += 24) {
+		if (*p >= '0' && *p <= '9') {
+			blit_surf4_rect_to_status((*p - '0') * 24, 120, 24, 32, dx, 0);
+		}
+	}
+}
+
+static void draw_status_money(uint32_t val)
+{
+	char buf[32];
+	if (val == 0)
+		snprintf(buf, sizeof(buf), "0");
+	else
+		snprintf(buf, sizeof(buf), "%u00", val);
+
+	int len = (int)strlen(buf);
+	int dx = 0x240; // 576, rightmost digit
+	int digits_drawn = 0;
+	for (int i = len - 1; i >= 0; i--) {
+		if (digits_drawn == 3) {
+			// Comma sprite at (0x1a0=416, 172), size 8x12 -> drawn at (0x218=536, 20)
+			blit_surf4_rect_to_status(0x1a0, 172, 8, 12, 0x218, 20);
+			dx -= 8;
+		}
+		if (buf[i] >= '0' && buf[i] <= '9') {
+			blit_surf4_rect_to_status((buf[i] - '0') * 16, 152, 16, 32, dx, 0);
+		}
+		dx -= 16;
+		digits_drawn++;
+	}
+}
+
+static void d2008_meswnd_update_statusbar(void)
+{
+	if (!d2008_meswnd.status_surf)
+		return;
+	// Base statusbar background from Surface 4 (MESFRAME.MMO) at (0, 80), 640x32
+	blit_surf4_rect_to_status(0, 80, 640, 32, 0, 0);
+
+	uint16_t date = mem_get_var16(7);    // MMDD
+	uint16_t hhmm = mem_get_var16(19);   // HHMM
+	uint16_t wd   = mem_get_var16(4);    // 0..6 (Sun..Sat)
+	uint16_t money = mem_get_var16(12);  // in 100-yen units
+
+	int day = date % 100;
+	int hour24 = hhmm / 100;
+	int minute = hhmm % 100;
+
+	char buf[16];
+	snprintf(buf, sizeof(buf), "%2d", day);
+	draw_status_digits_24(buf, 0x68);
+
+	if (wd < 7) {
+		blit_surf4_rect_to_status(0xf8 + wd * 24, 120, 24, 32, 0xb0, 0);
+	}
+
+	if (hour24 < 12) {
+		blit_surf4_rect_to_status(0xa0, 152, 40, 32, 0xf8, 0); // AM
+	} else {
+		blit_surf4_rect_to_status(0xc8, 152, 40, 32, 0xf8, 0); // PM
+	}
+
+	int hour12 = hour24 % 12;
+	if (hour12 == 0) hour12 = 12;
+	snprintf(buf, sizeof(buf), "%2d", hour12);
+	draw_status_digits_24(buf, 0x120);
+
+	snprintf(buf, sizeof(buf), "%02d", minute);
+	draw_status_digits_24(buf, 0x160);
+
+	draw_status_money(money);
+	d2008_meswnd.status_rendered = true;
+	d2008_meswnd.overlay_dirty = true;
+}
+
+static void d2008_meswnd_refresh_overlay(void)
+{
+	d2008_meswnd.overlay_dirty = false;
+	if (!d2008_meswnd.mes_visible && !d2008_meswnd.status_visible) {
+		gfx_overlay_disable(0);
+		return;
+	}
+	SDL_Surface *ov = gfx_get_overlay(0);
+	SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+
+	if (d2008_meswnd.mes_visible) {
+		// Frame from Surface 4 (0, 0, 640, 74) -> (0, 392)
+		gfx_alpha_blit_to_rgba32(0, 0, 640, 74, 4, 0, 392, ov, true);
+		// Dialogue text from Surface 1 (0, 0, 640, 74) -> (0, 392)
+		gfx_alpha_blit_to_rgba32(0, 0, 640, 74, 1, 0, 392, ov, false);
+		// Optional portrait on Surface 8 (72x74) when var4[4013] == 1
+		if (mem_get_var4(4013) == 1) {
+			gfx_masked_blit_to_rgba32(0, 0, 72, 74, 8, 0, 392, ov, 0x00ff00);
+		}
+	}
+
+	if (d2008_meswnd.status_visible) {
+		if (!d2008_meswnd.status_rendered)
+			d2008_meswnd_update_statusbar();
+		if (d2008_meswnd.status_surf) {
+			SDL_Surface *st = d2008_meswnd.status_surf;
+			int sy = d2008_meswnd.status_y;
+			if (SDL_MUSTLOCK(st)) SDL_LockSurface(st);
+			if (SDL_MUSTLOCK(ov)) SDL_LockSurface(ov);
+			for (int row = 0; row < 32 && sy + row < ov->h; row++) {
+				const uint8_t *sp = (const uint8_t*)st->pixels + (size_t)row * st->pitch;
+				uint8_t *dp = (uint8_t*)ov->pixels + (size_t)(sy + row) * ov->pitch;
+				for (int col = 0; col < 640 && col < ov->w; col++, sp += 3, dp += 4) {
+					dp[0] = sp[0];
+					dp[1] = sp[1];
+					dp[2] = sp[2];
+					dp[3] = 0xff;
+				}
+			}
+			if (SDL_MUSTLOCK(ov)) SDL_UnlockSurface(ov);
+			if (SDL_MUSTLOCK(st)) SDL_UnlockSurface(st);
+		}
+	}
+
+	gfx_overlay_enable(0);
+	gfx_screen_dirty();
+}
+
+/* ======================== Modal Helper Drawing ======================== */
+
+static void draw_utf8_on_rgba32(SDL_Surface *ov, int x, int y, const char *utf8,
+		SDL_Color fg, SDL_Color outline)
+{
+	if (!ov || !utf8 || !utf8[0])
+		return;
+	uint32_t old_bg, old_fg;
+	gfx_text_get_colors(&old_bg, &old_fg);
+	uint32_t bg24 = ((uint32_t)outline.r << 16) | ((uint32_t)outline.g << 8) | outline.b;
+	uint32_t fg24 = ((uint32_t)fg.r << 16) | ((uint32_t)fg.g << 8) | fg.b;
+	gfx_text_set_colors(bg24, fg24);
+
+	// Render into temporary strip on surface 6? Better: draw onto scratch RGBA32 via Surface 5
+	// Actually, we can render straight to an RGBA32 surface using a small RGB24+alpha helper,
+	// or use _gfx_text_draw_glyph on a temporary RGB24 surface? No, ov is RGBA32!
+	// Even cleaner: render each UTF-8 codepoint via gfx_text_draw_glyph on Surface 10? NO, don't clobber Surface 10!
+	// Surface 6 (640x480) is unused during modal dialogs — wait: let's save/restore nothing by rendering directly onto a tiny temp surface!
+	int cx = x;
+	const char *p = utf8;
+	while (*p) {
+		uint32_t cp = 0;
+		unsigned char c = (unsigned char)*p;
+		if (c < 0x80) {
+			cp = c;
+			p += 1;
+		} else if ((c & 0xE0) == 0xC0 && p[1]) {
+			cp = ((c & 0x1F) << 6) | (p[1] & 0x3F);
+			p += 2;
+		} else if ((c & 0xF0) == 0xE0 && p[1] && p[2]) {
+			cp = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+			p += 3;
+		} else if ((c & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+			cp = ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+			p += 4;
+		} else {
+			p++;
+			continue;
+		}
+		if (cp == ' ' || cp == 0x3000) {
+			cx += (cp == 0x3000) ? 16 : 8;
+			continue;
+		}
+		// _gfx_text_draw_glyph works on ANY 32-bit RGBA surface too via SDL_BlitSurface!
+		_gfx_text_draw_glyph(ov, cx, y, cp);
+		cx += (cp >= 0x80) ? 16 : 8;
+	}
+	gfx_text_set_colors(old_bg, old_fg);
+}
+
+static void draw_encoded_on_rgba32(SDL_Surface *ov, int x, int y, const char *raw,
+		SDL_Color fg, SDL_Color outline)
+{
+	if (!raw || !raw[0])
+		return;
+	string utf8 = sjis_cstring_to_utf8(raw, strlen(raw));
+	if (utf8) {
+		draw_utf8_on_rgba32(ov, x, y, utf8, fg, outline);
+		string_free(utf8);
+	}
+}
+
+static void fill_rgba32_rect(SDL_Surface *ov, int x, int y, int w, int h,
+		uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+	SDL_Rect rc = { x, y, w, h };
+	SDL_FillRect(ov, &rc, SDL_MapRGBA(ov->format, r, g, b, a));
+}
+
+static void stroke_rgba32_rect(SDL_Surface *ov, int x, int y, int w, int h,
+		uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+	fill_rgba32_rect(ov, x, y, w, 2, r, g, b, a);
+	fill_rgba32_rect(ov, x, y + h - 2, w, 2, r, g, b, a);
+	fill_rgba32_rect(ov, x, y, 2, h, r, g, b, a);
+	fill_rgba32_rect(ov, x + w - 2, y, 2, h, r, g, b, a);
+}
+
+/* ======================== SYS[0..29] Handlers ======================== */
+
+static void d2008_sys_set_font_size(struct param_list *params)
+{
+	int h = mem_get_sysvar16(mes_sysvar16_font_height);
+	int w = mem_get_sysvar16(mes_sysvar16_font_weight);
+	if (h <= 0) h = 16;
+	gfx_text_set_size(h, w);
+}
+
+static void d2008_sys_cursor(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0:
+		cursor_show();
+		break;
+	case 1:
+		cursor_hide();
+		break;
+	case 2: {
+		unsigned x = 0, y = 0;
+		cursor_get_pos(&x, &y);
+		mem_set_sysvar16(mes_sysvar16_cursor_x, (uint16_t)x);
+		mem_set_sysvar16(mes_sysvar16_cursor_y, (uint16_t)y);
+		break;
+	}
+	case 3:
+		cursor_set_pos(vm_expr_param(params, 1), vm_expr_param(params, 2));
+		break;
+	case 4: {
+		unsigned no = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+		cursor_load(no * 2, 2, NULL);
+		break;
+	}
+	case 5: {
+		int delta = input_wheel_consume();
+		mem_set_var16(18, delta < 0 ? 1 : 0);
+		mem_set_var16(25, delta != 0 ? 1 : 0);
+		break;
+	}
+	case 6: {
+		int v = params->nr_params > 1 ? (int)vm_expr_param(params, 1) : 0;
+		input_wheel_set(v);
+		break;
+	}
+	default:
+		WARNING("d2008 SYS[2](%u) not implemented", vm_expr_param(params, 0));
+		break;
+	}
+}
+
+static void d2008_sys_anim(struct param_list *params)
+{
+	uint32_t sub = vm_expr_param(params, 0);
+	switch (sub) {
+	case 0: {
+		// SYS[3](0, group, stream, data_addr, [extra])
+		unsigned g = vm_expr_param(params, 1);
+		unsigned s = vm_expr_param(params, 2);
+		uint32_t addr = params->nr_params > 3 ? vm_expr_param(params, 3) : mem_get_sysvar32(2);
+		d2008_anim_init_slot(g, s, addr);
+		break;
+	}
+	case 1:
+		d2008_anim_start_slot(vm_expr_param(params, 1), vm_expr_param(params, 2));
+		break;
+	case 2: {
+		unsigned g = vm_expr_param(params, 1);
+		unsigned s = vm_expr_param(params, 2);
+		if (g < D2008_ANIM_GROUPS && s < D2008_ANIM_SUBS) {
+			struct d2008_anim_stream *st = &d2008_anims[(g << 5) | s];
+			if (st->state == D2008_ANIM_RUNNING)
+				st->state = D2008_ANIM_STOPPING;
+		}
+		break;
+	}
+	case 3: {
+		unsigned g = vm_expr_param(params, 1);
+		unsigned s = vm_expr_param(params, 2);
+		if (g < D2008_ANIM_GROUPS && s < D2008_ANIM_SUBS)
+			d2008_anims[(g << 5) | s].state = D2008_ANIM_HALTED;
+		break;
+	}
+	case 4:
+		for (unsigned i = 0; i < D2008_ANIM_SLOTS; i++) {
+			if (d2008_anims[i].base && d2008_anims[i].stream_off) {
+				d2008_anims[i].ip = d2008_anims[i].stream_off;
+				d2008_anims[i].stall = 0;
+				d2008_anims[i].state = D2008_ANIM_RUNNING;
+			}
+		}
+		break;
+	case 5:
+		for (unsigned i = 0; i < D2008_ANIM_SLOTS; i++) {
+			if (d2008_anims[i].state == D2008_ANIM_RUNNING)
+				d2008_anims[i].state = D2008_ANIM_STOPPING;
+		}
+		break;
+	case 6:
+	case 8:
+		d2008_anim_halt_all();
+		break;
+	case 7:
+		memset(d2008_anims, 0, sizeof(d2008_anims));
+		break;
+	case 9:
+		for (unsigned i = 0; i < D2008_ANIM_SLOTS; i++) {
+			if (d2008_anims[i].state == D2008_ANIM_RUNNING)
+				d2008_anims[i].state = D2008_ANIM_PAUSED;
+		}
+		break;
+	case 10:
+		for (unsigned i = 0; i < D2008_ANIM_SLOTS; i++) {
+			if (d2008_anims[i].state == D2008_ANIM_PAUSED)
+				d2008_anims[i].state = D2008_ANIM_RUNNING;
+		}
+		break;
+	case 11: {
+		unsigned g = vm_expr_param(params, 1);
+		if (g < D2008_ANIM_GROUPS) {
+			for (unsigned s = 0; s < D2008_ANIM_SUBS; s++)
+				d2008_anims[(g << 5) | s].state = D2008_ANIM_HALTED;
+		}
+		break;
+	}
+	default:
+		WARNING("d2008 SYS[3](%u) not implemented", sub);
+		break;
+	}
+}
+
+static bool d2008_read_flag_file(unsigned slot, uint8_t buf[D2008_MEM16_SIZE])
+{
+	char fname[32];
+	snprintf(fname, sizeof(fname), "FLAG%02u", slot);
+	char *path = d2008_save_file_path(fname, false);
+	memset(buf, 0, D2008_MEM16_SIZE);
+	FILE *f = file_open_utf8(path, "rb");
+	free(path);
+	if (!f)
+		return false;
+	size_t n = fread(buf, 1, D2008_MEM16_SIZE, f);
+	fclose(f);
+	return n > 0;
+}
+
+static bool d2008_write_flag_file(unsigned slot, const uint8_t buf[D2008_MEM16_SIZE])
+{
+	char fname[32];
+	snprintf(fname, sizeof(fname), "FLAG%02u", slot);
+	char *path = d2008_save_file_path(fname, true);
+	FILE *f = file_open_utf8(path, "wb");
+	free(path);
+	if (!f) {
+		WARNING("Failed to write %s: %s", fname, strerror(errno));
+		return false;
+	}
+	bool ok = (fwrite(buf, 1, D2008_MEM16_SIZE, f) == D2008_MEM16_SIZE);
+	fclose(f);
+	return ok;
+}
+
+static void d2008_sys_savedata(struct param_list *params)
+{
+	uint32_t sub = vm_expr_param(params, 0);
+	uint8_t buf[D2008_MEM16_SIZE];
+
+	switch (sub) {
+	case 0: { // Load full save & resume mes
+		unsigned slot = vm_expr_param(params, 1);
+		if (!d2008_read_flag_file(slot, buf))
+			return;
+		memcpy(memory_raw, buf, D2008_MEM16_SIZE);
+		d2008_mem_restore();
+		char mes[129];
+		memcpy(mes, memory_raw, 128);
+		mes[128] = '\0';
+		if (mes[0]) {
+			vm_load_mes(mes);
+			vm_flag_on(FLAG_RETURN);
+		}
+		break;
+	}
+	case 1: { // Save full memory_raw[0..0x2000]
+		unsigned slot = vm_expr_param(params, 1);
+		d2008_write_flag_file(slot, memory_raw);
+		break;
+	}
+	case 2: { // Load var4[0..4096]
+		unsigned slot = vm_expr_param(params, 1);
+		if (d2008_read_flag_file(slot, buf)) {
+			memcpy(memory_raw + D2008_VAR4_OFF, buf + D2008_VAR4_OFF, D2008_VAR4_SIZE);
+		}
+		break;
+	}
+	case 3: { // Merge-max var4[0..4096] and save
+		unsigned slot = vm_expr_param(params, 1);
+		d2008_read_flag_file(slot, buf);
+		for (unsigned i = 0; i < D2008_VAR4_SIZE; i++) {
+			uint8_t cur = memory_raw[D2008_VAR4_OFF + i];
+			if (cur > buf[D2008_VAR4_OFF + i])
+				buf[D2008_VAR4_OFF + i] = cur;
+		}
+		d2008_write_flag_file(slot, buf);
+		break;
+	}
+	case 4: { // Clear var4, extra_vars, and HEAP
+		memset(memory_raw + D2008_VAR4_OFF, 0, D2008_VAR4_SIZE);
+		memset(memory_raw + D2008_EXTRA_OFF, 0, 0xc8);
+		memset(memory_raw + D2008_HEAP_OFF, 0, D2008_MEM16_SIZE - D2008_HEAP_OFF);
+		break;
+	}
+	case 5: { // Load extra_vars (u16 at +0x1180)
+		unsigned slot = vm_expr_param(params, 1);
+		unsigned start = vm_expr_param(params, 2);
+		unsigned count = vm_expr_param(params, 3);
+		if (d2008_read_flag_file(slot, buf)) {
+			for (unsigned i = 0; i < count; i++) {
+				unsigned off = D2008_EXTRA_OFF + (start + i) * 2;
+				if (off + 2 <= D2008_HEAP_OFF)
+					memcpy(memory_raw + off, buf + off, 2);
+			}
+		}
+		break;
+	}
+	case 6: { // Save extra_vars (u16 at +0x1180)
+		unsigned slot = vm_expr_param(params, 1);
+		unsigned start = vm_expr_param(params, 2);
+		unsigned count = vm_expr_param(params, 3);
+		d2008_read_flag_file(slot, buf);
+		for (unsigned i = 0; i < count; i++) {
+			unsigned off = D2008_EXTRA_OFF + (start + i) * 2;
+			if (off + 2 <= D2008_HEAP_OFF)
+				memcpy(buf + off, memory_raw + off, 2);
+		}
+		d2008_write_flag_file(slot, buf);
+		break;
+	}
+	case 7: { // Load HEAP bytes (+0x1248 + start, count)
+		unsigned slot = vm_expr_param(params, 1);
+		unsigned start = vm_expr_param(params, 2);
+		unsigned count = vm_expr_param(params, 3);
+		if (d2008_read_flag_file(slot, buf)) {
+			unsigned max_n = D2008_MEM16_SIZE - D2008_HEAP_OFF;
+			if (start < max_n) {
+				if (count > max_n - start) count = max_n - start;
+				memcpy(memory_raw + D2008_HEAP_OFF + start, buf + D2008_HEAP_OFF + start, count);
+			}
+		}
+		break;
+	}
+	case 8: { // Save HEAP bytes (+0x1248 + start, count)
+		unsigned slot = vm_expr_param(params, 1);
+		unsigned start = vm_expr_param(params, 2);
+		unsigned count = vm_expr_param(params, 3);
+		d2008_read_flag_file(slot, buf);
+		unsigned max_n = D2008_MEM16_SIZE - D2008_HEAP_OFF;
+		if (start < max_n) {
+			if (count > max_n - start) count = max_n - start;
+			memcpy(buf + D2008_HEAP_OFF + start, memory_raw + D2008_HEAP_OFF + start, count);
+		}
+		d2008_write_flag_file(slot, buf);
+		break;
+	}
+	default:
+		WARNING("d2008 SYS[4](%u) not implemented", sub);
+		break;
+	}
+}
+
+static void d2008_sys_bgm(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0:
+		if (params->nr_params > 1 && params->params[1].type == MES_PARAM_STRING)
+			audio_bgm_play(vm_string_param(params, 1), true);
+		break;
+	case 1:
+		audio_stop(AUDIO_CH_BGM);
+		break;
+	case 2: {
+		int ms = params->nr_params > 1 ? (int)vm_expr_param(params, 1) * 50 : 500;
+		audio_fade(AUDIO_CH_BGM, AUDIO_VOLUME_MIN, ms, true, false);
+		break;
+	}
+	default:
+		WARNING("d2008 SYS[5](%u) not implemented", vm_expr_param(params, 0));
+		break;
+	}
+}
+
+static void d2008_sys_se(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: {
+		const char *name = vm_string_param(params, 1);
+		unsigned ch = params->nr_params > 2 ? vm_expr_param(params, 2) : 0;
+		if (ch >= 3) ch = 0;
+		audio_se_play(name, ch);
+		break;
+	}
+	case 1: {
+		unsigned ch = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+		if (ch >= 3) ch = 0;
+		audio_se_stop(ch);
+		break;
+	}
+	case 2: {
+		unsigned ch = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+		if (ch >= 3) ch = 0;
+		audio_se_fade(AUDIO_VOLUME_MIN, 300, true, false, ch);
+		break;
+	}
+	case 3: {
+		unsigned ch = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+		if (ch >= 3) ch = 0;
+		mem_set_var32(18, audio_is_playing(AUDIO_CH_SE(ch)) ? 1 : 0);
+		break;
+	}
+	default:
+		WARNING("d2008 SYS[6](%u) not implemented", vm_expr_param(params, 0));
+		break;
+	}
+}
+
+static void d2008_sys_voice(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: {
+		const char *name = vm_string_param(params, 1);
+		unsigned ch = params->nr_params > 2 ? vm_expr_param(params, 2) : 0;
+		if (ch >= 2) ch = 0;
+		audio_voice_play(name, ch);
+		break;
+	}
+	case 1: {
+		unsigned ch = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+		if (ch >= 2) ch = 0;
+		audio_voice_stop(ch);
+		break;
+	}
+	case 3: {
+		unsigned ch = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+		if (ch >= 2) ch = 0;
+		mem_set_var32(18, audio_is_playing(AUDIO_CH_VOICE(ch)) ? 1 : 0);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static void d2008_load_and_exec_lib(const char *name, uint32_t raw_off, size_t max_sz)
+{
+	struct archive_data *file = asset_mes_load(name);
+	if (!file) {
+		WARNING("Failed to load library \"%s\"", name);
+		return;
+	}
+	const uint8_t *src = file->data;
+	size_t sz = file->size;
+	if (sz >= 4) {
+		uint32_t ac = le_get32(src, 0);
+		uint64_t tbl = 4ULL + (uint64_t)ac * 4ULL;
+		if (tbl < sz) {
+			src += tbl;
+			sz -= (size_t)tbl;
+		}
+	}
+	if (sz > max_sz) {
+		WARNING("Library \"%s\" (%zuB) exceeds buffer (%zuB)", name, sz, max_sz);
+		archive_data_release(file);
+		return;
+	}
+	uint8_t *dst = d2008_raw_ptr(raw_off, sz);
+	if (!dst) {
+		archive_data_release(file);
+		return;
+	}
+	memcpy(dst, src, sz);
+	ai5_encoding_probe_buffer(dst, sz);
+	archive_data_release(file);
+
+	struct vm_pointer saved_ip = vm.ip;
+	vm.ip.code = dst;
+	vm.ip.ptr = 0;
+	game->vm.exec();
+	vm.ip = saved_ip;
+}
+
+static void d2008_sys_file(struct param_list *params)
+{
+	uint32_t sub = vm_expr_param(params, 0);
+	switch (sub) {
+	case 0: { // Load data file into memory_raw + addr
+		const char *name = vm_string_param(params, 1);
+		uint32_t raw_addr = vm_expr_param(params, 2);
+		struct archive_data *data = asset_data_load(name);
+		if (!data) {
+			WARNING("d2008 SYS[8](0): failed to load \"%s\"", name);
+			return;
+		}
+		uint8_t *dst = d2008_raw_ptr(raw_addr, data->size);
+		if (!dst) {
+			WARNING("d2008 SYS[8](0): \"%s\" (%zuB) out of bounds at 0x%x",
+					name, data->size, raw_addr);
+			archive_data_release(data);
+			return;
+		}
+		memcpy(dst, data->data, data->size);
+		archive_data_release(data);
+		break;
+	}
+	case 1: { // Write file from memory_raw + addr
+		const char *name = vm_string_param(params, 1);
+		uint32_t raw_addr = vm_expr_param(params, 2);
+		uint32_t sz = vm_expr_param(params, 3);
+		uint8_t *src = d2008_raw_ptr(raw_addr, sz);
+		if (!src)
+			return;
+		char *path = d2008_save_file_path(name, true);
+		FILE *f = file_open_utf8(path, "wb");
+		free(path);
+		if (f) {
+			fwrite(src, 1, sz, f);
+			fclose(f);
+		}
+		break;
+	}
+	case 2: // Persistent library (LIBLARY.LIB) at sv32[5]
+		d2008_load_and_exec_lib(vm_string_param(params, 1), mem_get_sysvar32(5), 0x40000);
+		break;
+	case 3: // Secondary library
+		d2008_load_and_exec_lib(vm_string_param(params, 1), D2008_LIB2_RAW_OFF, 0x40000);
+		break;
+	default:
+		WARNING("d2008 SYS[8](%u) not implemented", sub);
+		break;
+	}
+}
+
+static void d2008_sys_load_image(struct param_list *params)
+{
+	if (mem_get_sysvar16(mes_sysvar16_flags) & D2008_FLAG_ANIM_AUTO_HALT) {
+		memset(d2008_anims, 0, sizeof(d2008_anims));
+	}
+	const char *name = vm_string_param(params, 0);
+	unsigned dst_i = mem_get_sysvar16(mes_sysvar16_dst_surface);
+
+	struct cg *cg = asset_cg_load(name);
+	if (!cg) {
+		WARNING("d2008 SYS[9]: failed to load CG \"%s\"", name);
+		return;
+	}
+	int dx = (params->nr_params >= 3) ? (int)vm_expr_param(params, 1) : (int)cg->metrics.x;
+	int dy = (params->nr_params >= 3) ? (int)vm_expr_param(params, 2) : (int)cg->metrics.y;
+
+	gfx_draw_cg_at(dst_i, cg, dx, dy);
+	mem_set_sysvar16(mes_sysvar16_cg_x, (uint16_t)dx);
+	mem_set_sysvar16(mes_sysvar16_cg_y, (uint16_t)dy);
+	mem_set_sysvar16(mes_sysvar16_cg_w, (uint16_t)cg->metrics.w);
+	mem_set_sysvar16(mes_sysvar16_cg_h, (uint16_t)cg->metrics.h);
+	cg_free(cg);
+}
+
+static void d2008_run_crossfade(unsigned step_val)
+{
+	// Snapshot surface 0 -> surface 11, then blend surface 11 -> surface 10 onto surface 0
+	gfx_copy(0, 0, 640, 480, 0, 0, 0, 11);
+	if (!d2008_disp_effect_enabled() || step_val == 0 || step_val >= 256) {
+		gfx_copy(0, 0, 640, 480, 10, 0, 0, 0);
+		gfx_update();
+		return;
+	}
+	vm_timer_t timer = vm_timer_create();
+	for (unsigned a = step_val; a < 256; a += step_val) {
+		gfx_direct_crossfade(11, 10, 0, (uint8_t)a);
+		vm_peek();
+		if (input_down(INPUT_CTRL))
+			break;
+		vm_timer_tick(&timer, (unsigned)(16.0 * config.transition_speed));
+	}
+	gfx_copy(0, 0, 640, 480, 10, 0, 0, 0);
+	gfx_update();
+}
+
+static void d2008_sys_display(struct param_list *params)
+{
+	uint16_t saved_flags = mem_get_sysvar16(mes_sysvar16_flags);
+	mem_set_sysvar16(mes_sysvar16_flags, saved_flags & ~D2008_FLAG_ANIM_ENABLE);
+	d2008_anim_halt_all();
+
+	uint32_t sub = vm_expr_param(params, 0);
+	bool has_color = (params->nr_params > 1);
+	uint32_t color = has_color ? vm_expr_param(params, 1) : 0;
+
+	switch (sub) {
+	case 0:
+		gfx_copy(0, 0, 640, 480, 0, 0, 0, 11);
+		if (has_color) {
+			gfx_fill(0, 0, 640, 480, 0, color);
+		} else {
+			gfx_copy(0, 0, 640, 480, 10, 0, 0, 0);
+		}
+		gfx_update();
+		break;
+	case 1:
+		if (has_color) {
+			gfx_fill(0, 0, 640, 480, 10, color);
+		}
+		d2008_run_crossfade(32);
+		break;
+	case 2:
+		d2008_run_crossfade(32);
+		break;
+	default:
+		WARNING("d2008 SYS[10](%u) not implemented", sub);
+		break;
+	}
+
+	mem_set_sysvar16(mes_sysvar16_flags, saved_flags);
+}
+
+static void d2008_sys_graphics(struct param_list *params)
+{
+	uint32_t op = vm_expr_param(params, 0);
+	switch (op) {
+	case 0: { // copy(x1, y1, x2, y2, src, dx, dy, dst)
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		unsigned src = vm_expr_param(params, 5);
+		int dx = (int)vm_expr_param(params, 6);
+		int dy = (int)vm_expr_param(params, 7);
+		unsigned dst = vm_expr_param(params, 8);
+		gfx_copy(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst);
+		if (dst == 1 && d2008_meswnd.mes_visible)
+			d2008_meswnd.overlay_dirty = true;
+		break;
+	}
+	case 1: { // copy_masked
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		unsigned src = vm_expr_param(params, 5);
+		int dx = (int)vm_expr_param(params, 6);
+		int dy = (int)vm_expr_param(params, 7);
+		unsigned dst = vm_expr_param(params, 8);
+		gfx_copy_masked(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst,
+				mem_get_sysvar32(9));
+		if (dst == 1 && d2008_meswnd.mes_visible)
+			d2008_meswnd.overlay_dirty = true;
+		break;
+	}
+	case 2: { // fill dst_surface with bg_color
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		unsigned dst = mem_get_sysvar16(mes_sysvar16_dst_surface);
+		uint32_t bg, fg;
+		gfx_text_get_colors(&bg, &fg);
+		gfx_fill(x1, y1, x2 - x1 + 1, y2 - y1 + 1, dst, bg);
+		if (dst == 1 && d2008_meswnd.mes_visible)
+			d2008_meswnd.overlay_dirty = true;
+		break;
+	}
+	case 7: { // alpha-blended blit
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		unsigned src = vm_expr_param(params, 5);
+		int dx = (int)vm_expr_param(params, 6);
+		int dy = (int)vm_expr_param(params, 7);
+		unsigned dst = vm_expr_param(params, 8);
+		gfx_copy_alpha(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst);
+		if (dst == 1 && d2008_meswnd.mes_visible)
+			d2008_meswnd.overlay_dirty = true;
+		break;
+	}
+	case 8: { // copy RGB + alpha
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		unsigned src = vm_expr_param(params, 5);
+		int dx = (int)vm_expr_param(params, 6);
+		int dy = (int)vm_expr_param(params, 7);
+		unsigned dst = vm_expr_param(params, 8);
+		gfx_copy_with_alpha(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst);
+		if (dst == 1 && d2008_meswnd.mes_visible)
+			d2008_meswnd.overlay_dirty = true;
+		break;
+	}
+	case 9: { // copy masked RGB + alpha
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		unsigned src = vm_expr_param(params, 5);
+		int dx = (int)vm_expr_param(params, 6);
+		int dy = (int)vm_expr_param(params, 7);
+		unsigned dst = vm_expr_param(params, 8);
+		gfx_copy_masked_with_alpha(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst,
+				mem_get_sysvar32(9));
+		if (dst == 1 && d2008_meswnd.mes_visible)
+			d2008_meswnd.overlay_dirty = true;
+		break;
+	}
+	case 10: { // fill bg_color AND clear alpha to 0x00
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		unsigned dst = mem_get_sysvar16(mes_sysvar16_dst_surface);
+		uint32_t bg, fg;
+		gfx_text_get_colors(&bg, &fg);
+		gfx_fill_clear_alpha(x1, y1, x2 - x1 + 1, y2 - y1 + 1, dst, bg);
+		if (dst == 1 && d2008_meswnd.mes_visible) {
+			d2008_meswnd.overlay_dirty = true;
+			d2008_meswnd_refresh_overlay();
+		}
+		break;
+	}
+	default:
+		WARNING("d2008 SYS[11](%u) not implemented", op);
+		break;
+	}
+}
+
+static void d2008_sys_wait(struct param_list *params)
+{
+	uint32_t ms = params->nr_params > 0 ? vm_expr_param(params, 0) : 0;
+	if (ms == 0) {
+		vm_peek();
+		return;
+	}
+	uint32_t end = SDL_GetTicks() + ms;
+	while ((int32_t)(end - SDL_GetTicks()) > 0) {
+		vm_peek();
+		if (vm_restart_requested())
+			return;
+		vm_delay(min(16u, end - SDL_GetTicks()));
+	}
+}
+
+static void d2008_sys_set_text_colors(struct param_list *params)
+{
+	uint32_t bg = vm_expr_param(params, 0);
+	uint32_t fg = vm_expr_param(params, 1);
+	gfx_text_set_colors(bg, fg);
+}
+
+static void d2008_sys_farcall(struct param_list *params)
+{
+	uint32_t addr = vm_expr_param(params, 0);
+	if ((addr & D2008_BACKLOG_TAGMASK) == D2008_BACKLOG_TAG) {
+		unsigned idx = addr & ~D2008_BACKLOG_TAGMASK;
+		if (idx < d2008_backlog_count) {
+			struct d2008_backlog_entry *e = &d2008_backlog[idx];
+			if (mem_get_sysvar16(mes_sysvar16_flags) & D2008_FLAG_STRLEN) {
+				mem_set_var32(18, mem_get_var32(18) + (uint32_t)e->text_len);
+			} else {
+				d2008_draw_text_common(e->text);
+			}
+		}
+		return;
+	}
+	if (addr >= sizeof(struct memory)) {
+		WARNING("d2008 farcall out of bounds: 0x%x", addr);
+		return;
+	}
+	struct vm_pointer saved_ip = vm.ip;
+	vm.ip.code = memory_raw + addr;
+	vm.ip.ptr = 0;
+	game->vm.exec();
+	vm.ip = saved_ip;
+}
+
+static uint16_t d2008_a6_lookup(uint32_t x, uint32_t y, uint32_t a6_raw_off)
+{
+	uint8_t *p = d2008_raw_ptr(a6_raw_off, 10);
+	if (!p)
+		return 0xffff;
+	for (unsigned off = 0; mem_ptr_valid(p + off, 10); off += 10) {
+		uint16_t id = le_get16(p, off + 0);
+		if (id == 0xffff)
+			break;
+		uint16_t x1 = le_get16(p, off + 2);
+		uint16_t y1 = le_get16(p, off + 4);
+		uint16_t x2 = le_get16(p, off + 6);
+		uint16_t y2 = le_get16(p, off + 8);
+		if (x >= x1 && x <= x2 && y >= y1 && y <= y2)
+			return id;
+	}
+	return 0xffff;
+}
+
+static void d2008_sys_get_cursor_seg(struct param_list *params)
+{
+	uint32_t x = vm_expr_param(params, 0);
+	uint32_t y = vm_expr_param(params, 1);
+	uint32_t addr = vm_expr_param(params, 2);
+	mem_set_var16(18, d2008_a6_lookup(x, y, addr));
+}
+
+static void d2008_sys_menu_get_no(struct param_list *params)
+{
+	uint32_t idx = vm_expr_param(params, 0);
+	if (idx < d2008_active_menu.count)
+		mem_set_var16(18, (uint16_t)d2008_active_menu.items[idx].param0);
+	else
+		mem_set_var16(18, 0xffff);
+}
+
+static bool d2008_input_state(uint32_t idx)
+{
+	switch (idx) {
+	case 0: return input_down(INPUT_ACTIVATE);
+	case 1: return input_down(INPUT_CANCEL);
+	case 2: return input_down(INPUT_UP);
+	case 3: return input_down(INPUT_DOWN);
+	case 4: return input_down(INPUT_LEFT);
+	case 5: return input_down(INPUT_RIGHT);
+	case 6: return input_down(INPUT_SHIFT);
+	case 7: return input_down(INPUT_CTRL);
+	case 8: return input_down(INPUT_BACKSPACE);
+	case 9: return input_down(INPUT_PAGE_UP);
+	case 10: return input_down(INPUT_PAGE_DOWN);
+	case 11: return input_down(INPUT_SPACE);
+	default: return false;
+	}
+}
+
+static void d2008_sys_check_input(struct param_list *params)
+{
+	uint32_t idx = vm_expr_param(params, 0);
+	uint32_t expected = vm_expr_param(params, 1);
+	uint32_t actual = d2008_input_state(idx) ? 1u : 0u;
+	mem_set_var32(18, actual == expected ? 1u : 0u);
+}
+
+/* Modal Backlog Viewer UI (SYS[19](6)) */
+static void d2008_show_backlog_ui(void)
+{
+	if (d2008_backlog_count == 0)
+		return;
+	bool prev_ov = gfx.overlay[0].enabled;
+	SDL_Surface *ov = gfx_get_overlay(1);
+	int top = (int)d2008_backlog_count - 5;
+	if (top < 0) top = 0;
+
+	_input_wait_until_up(INPUT_PAGE_UP);
+	input_wheel_set(0);
+
+	while (!vm_restart_requested()) {
+		SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 10, 14, 24, 224));
+		stroke_rgba32_rect(ov, 16, 16, 608, 448, 80, 180, 240, 255);
+		SDL_Color title_c = { 160, 225, 255, 255 };
+		SDL_Color black_c = { 0, 0, 0, 255 };
+		SDL_Color white_c = { 245, 245, 245, 255 };
+		draw_utf8_on_rgba32(ov, 28, 24, "BACKLOG  (Up/Down/Wheel: Scroll, Click/Esc: Close)", title_c, black_c);
+
+		int y = 56;
+		for (int i = top; i < (int)d2008_backlog_count && y < 436; i++) {
+			fill_rgba32_rect(ov, 26, y, 588, 72, 24, 34, 52, 200);
+			stroke_rgba32_rect(ov, 26, y, 588, 72, 60, 120, 180, 220);
+			// Wrap text at ~34 chars per line, up to 3 lines
+			const char *p = d2008_backlog[i].text;
+			int ly = y + 8;
+			for (int line = 0; line < 3 && *p; line++, ly += 20) {
+				char lbuf[128];
+				size_t li = 0;
+				int cols = 0;
+				while (*p && cols < 34 && li + 4 < sizeof(lbuf)) {
+					if (SJIS_2BYTE(*p) && p[1]) {
+						lbuf[li++] = *p++;
+						lbuf[li++] = *p++;
+						cols += 1;
+					} else {
+						lbuf[li++] = *p++;
+						cols += 1;
+					}
+				}
+				lbuf[li] = '\0';
+				draw_encoded_on_rgba32(ov, 36, ly, lbuf, white_c, black_c);
+			}
+			y += 78;
+		}
+		gfx_overlay_disable(0);
+		gfx_overlay_enable(1);
+		gfx_screen_dirty();
+		vm_peek();
+
+		int wh = input_wheel_consume();
+		if (wh > 0 || input_down(INPUT_UP) || input_down(INPUT_PAGE_UP)) {
+			if (top > 0) top--;
+			vm_delay(100);
+		} else if (wh < 0 || input_down(INPUT_DOWN) || input_down(INPUT_PAGE_DOWN)) {
+			if (top + 5 < (int)d2008_backlog_count) top++;
+			vm_delay(100);
+		} else if (input_down(INPUT_CANCEL) || input_down(INPUT_ACTIVATE)) {
+			_input_wait_until_up(INPUT_CANCEL);
+			_input_wait_until_up(INPUT_ACTIVATE);
+			break;
+		}
+		vm_delay(16);
+	}
+	gfx_overlay_disable(1);
+	if (prev_ov)
+		gfx_overlay_enable(0);
+	gfx_screen_dirty();
+	gfx_text_set_colors(0x000000, 0xffffff);
+}
+
+static void d2008_sys_backlog(struct param_list *params)
+{
+	uint32_t sub = vm_expr_param(params, 0);
+	uint16_t flags = mem_get_sysvar16(mes_sysvar16_flags);
+	switch (sub) {
+	case 0: // clear
+		if (flags & D2008_FLAG_LOG_ENABLE) {
+			memset(d2008_backlog, 0, sizeof(d2008_backlog));
+			d2008_backlog_count = 0;
+		}
+		break;
+	case 1: // begin entry
+		if ((flags & D2008_FLAG_LOG_ENABLE) && !(flags & D2008_FLAG_LOG_TEXT)) {
+			mem_set_sysvar16(mes_sysvar16_flags, flags | D2008_FLAG_LOG_TEXT);
+			if (d2008_backlog_count >= D2008_BACKLOG_MAX) {
+				memmove(&d2008_backlog[0], &d2008_backlog[1],
+						sizeof(d2008_backlog[0]) * (D2008_BACKLOG_MAX - 1));
+				d2008_backlog_count = D2008_BACKLOG_MAX - 1;
+			}
+			memset(&d2008_backlog[d2008_backlog_count], 0, sizeof(d2008_backlog[0]));
+		}
+		break;
+	case 2: // commit entry
+		if ((flags & D2008_FLAG_LOG_ENABLE) && (flags & D2008_FLAG_LOG_TEXT)) {
+			mem_set_sysvar16(mes_sysvar16_flags, flags & ~D2008_FLAG_LOG_TEXT);
+			if (d2008_backlog_count < D2008_BACKLOG_MAX) {
+				d2008_backlog[d2008_backlog_count].committed = true;
+				d2008_backlog_count++;
+			}
+		}
+		break;
+	case 3: // count -> var32[18]
+		mem_set_var32(18, d2008_backlog_count);
+		break;
+	case 4: { // entry handle -> var32[18]
+		uint32_t idx = vm_expr_param(params, 1);
+		if (idx < d2008_backlog_count && d2008_backlog[idx].committed)
+			mem_set_var32(18, D2008_BACKLOG_TAG | idx);
+		else
+			mem_set_var32(18, 0);
+		break;
+	}
+	case 5: { // voice id -> var16[18]
+		uint32_t idx = vm_expr_param(params, 1);
+		if (idx < d2008_backlog_count && d2008_backlog[idx].committed)
+			mem_set_var16(18, (uint16_t)d2008_backlog[idx].voice_id);
+		else
+			mem_set_var16(18, 0);
+		break;
+	}
+	case 6: // modal backlog viewer
+		d2008_show_backlog_ui();
+		break;
+	default:
+		WARNING("d2008 SYS[19](%u) not implemented", sub);
+		break;
+	}
+}
+
+static void d2008_sys_strlen(struct param_list *params)
+{
+	uint16_t flags = mem_get_sysvar16(mes_sysvar16_flags);
+	mem_set_sysvar16(mes_sysvar16_flags, flags | D2008_FLAG_STRLEN);
+	mem_set_var32(18, 0);
+	d2008_sys_farcall(params);
+	mem_set_sysvar16(mes_sysvar16_flags, mem_get_sysvar16(mes_sysvar16_flags) & ~D2008_FLAG_STRLEN);
+}
+
+static void d2008_sys_messkip(struct param_list *params)
+{
+	uint32_t sub = vm_expr_param(params, 0);
+	uint16_t ret = 0;
+	switch (sub) {
+	case 0: { // load MesSkip.dat
+		char *p = d2008_save_file_path("MesSkip.dat", false);
+		FILE *f = file_open_utf8(p, "rb");
+		free(p);
+		if (f) {
+			size_t n = fread(d2008_messkip, 1, D2008_MESSKIP_SIZE, f);
+			(void)n;
+			fclose(f);
+		}
+		break;
+	}
+	case 1: { // save MesSkip.dat
+		char *p = d2008_save_file_path("MesSkip.dat", true);
+		FILE *f = file_open_utf8(p, "wb");
+		free(p);
+		if (f) {
+			fwrite(d2008_messkip, 1, D2008_MESSKIP_SIZE, f);
+			fclose(f);
+		}
+		break;
+	}
+	case 2: // clear
+		memset(d2008_messkip, 0, sizeof(d2008_messkip));
+		break;
+	case 3: { // set bit
+		uint32_t id = vm_expr_param(params, 1);
+		if ((id >> 3) < D2008_MESSKIP_SIZE)
+			d2008_messkip[id >> 3] |= (uint8_t)(0x80u >> (id & 7));
+		break;
+	}
+	case 4: { // test bit
+		uint32_t id = vm_expr_param(params, 1);
+		if ((id >> 3) < D2008_MESSKIP_SIZE)
+			ret = (d2008_messkip[id >> 3] & (0x80u >> (id & 7))) ? 1 : 0;
+		break;
+	}
+	default:
+		break;
+	}
+	mem_set_var16(18, ret);
+}
+
+static void d2008_sys_ini(struct param_list *params)
+{
+	uint32_t sub = vm_expr_param(params, 0);
+	const char *sec = vm_string_param(params, 1);
+	const char *key = vm_string_param(params, 2);
+	int val = (params->nr_params > 3) ? (int)vm_expr_param(params, 3) : 0;
+	if (sub == 0) {
+		mem_set_var16(18, (uint16_t)d2008_ini_get(sec, key, val));
+	} else if (sub == 1) {
+		d2008_ini_set(sec, key, val);
+	}
+}
+
+static void d2008_sys_time(struct param_list *params)
+{
+	mem_set_var32(18, SDL_GetTicks());
+}
+
+/* ======================== UTIL[0..15] Handlers ======================== */
+
+static void d2008_util_shake(struct param_list *params)
+{
+	int count = params->nr_params > 1 ? (int)vm_expr_param(params, 1) : 4;
+	int amp = params->nr_params > 2 ? (int)vm_expr_param(params, 2) : 6;
+	if (count <= 0) count = 4;
+	if (amp <= 0) amp = 6;
+	gfx_copy(0, 0, 640, 480, 0, 0, 0, 11);
+	for (int i = 0; i < count; i++) {
+		int dy = (i & 1) ? amp : -amp;
+		gfx_fill(0, 0, 640, 480, 0, 0);
+		if (dy > 0)
+			gfx_copy(0, 0, 640, 480 - dy, 11, 0, dy, 0);
+		else
+			gfx_copy(0, -dy, 640, 480 + dy, 11, 0, 0, 0);
+		vm_peek();
+		vm_delay(30);
+	}
+	gfx_copy(0, 0, 640, 480, 11, 0, 0, 0);
+	gfx_update();
+}
+
+static void d2008_util_meswnd(struct param_list *params)
+{
+	uint32_t sub = vm_expr_param(params, 1);
+	switch (sub) {
+	case 0:
+		d2008_meswnd_update_statusbar();
+		if (d2008_meswnd.status_visible || d2008_meswnd.mes_visible)
+			d2008_meswnd_refresh_overlay();
+		break;
+	case 1: {
+		bool show = (vm_expr_param(params, 2) == 1);
+		d2008_meswnd.mes_visible = show;
+		d2008_meswnd.status_y = 360;
+		d2008_meswnd.status_visible = show && (mem_get_var4(4006) == 1);
+		d2008_meswnd_refresh_overlay();
+		break;
+	}
+	case 2: {
+		bool show = (vm_expr_param(params, 2) == 1);
+		d2008_meswnd.mes_visible = false;
+		d2008_meswnd.status_y = 448;
+		d2008_meswnd.status_visible = show;
+		if (show)
+			d2008_meswnd_update_statusbar();
+		d2008_meswnd_refresh_overlay();
+		break;
+	}
+	case 3: {
+		bool show = (vm_expr_param(params, 2) == 1);
+		d2008_meswnd.mes_visible = show;
+		d2008_meswnd_refresh_overlay();
+		break;
+	}
+	default:
+		WARNING("d2008 UTIL[1](%u) not implemented", sub);
+		break;
+	}
+}
+
+static void d2008_util_crossfade(struct param_list *params)
+{
+	uint32_t speed = params->nr_params > 1 ? vm_expr_param(params, 1) : 32;
+	d2008_run_crossfade(speed);
+}
+
+static void d2008_util_pattern_wipe(struct param_list *params)
+{
+	// UTIL(3, x, y, w, h, pattern_no) — crossfade/dissolve from surf 10 to surf 0
+	if (!d2008_disp_effect_enabled()) {
+		gfx_copy(0, 0, 640, 480, 10, 0, 0, 0);
+		gfx_update();
+		return;
+	}
+	d2008_run_crossfade(32);
+}
+
+/* UTIL[4]: CNormalSelect — modal 4/page choice box from menu_groups[100] */
+static void d2008_util_normal_select(struct param_list *params)
+{
+	struct d2008_menu_group *g = &d2008_menu_groups[100];
+	if (g->count == 0) {
+		mem_set_var16(13, 0);
+		return;
+	}
+
+	// Capture text labels for each menu entry by running its DEFMENU body in capture mode
+	char labels[D2008_MAX_MENU_ITEMS][256];
+	uint8_t saved_mem[D2008_MEM16_SIZE];
+	memcpy(saved_mem, memory_raw, D2008_MEM16_SIZE);
+	uint16_t saved_flags = mem_get_sysvar16(mes_sysvar16_flags);
+
+	for (unsigned i = 0; i < g->count; i++) {
+		d2008_capture_text = true;
+		d2008_captured_len = 0;
+		d2008_captured_text[0] = '\0';
+
+		struct vm_pointer saved_ip = vm.ip;
+		vm.ip.code = g->items[i].code;
+		vm.ip.ptr = g->items[i].ptr;
+		game->vm.exec();
+		vm.ip = saved_ip;
+
+		d2008_capture_text = false;
+		snprintf(labels[i], sizeof(labels[i]), "%s", d2008_captured_text);
+	}
+
+	memcpy(memory_raw, saved_mem, D2008_MEM16_SIZE);
+	mem_set_sysvar16(mes_sysvar16_flags, saved_flags);
+
+	bool prev_ov0 = gfx.overlay[0].enabled;
+	SDL_Surface *ov = gfx_get_overlay(1);
+
+	const int box_w = 496;
+	const int box_h = 52;
+	const int box_x = (640 - box_w) / 2; // 72
+	unsigned total = g->count;
+	unsigned max_page = (total + 3) / 4 - 1;
+	unsigned page = 0;
+	int hovered = -1;
+	int sel_kb = 0;
+	bool allow_cancel = (mem_get_var4(101) == 1);
+	uint16_t result = 0;
+
+	_input_wait_until_up(INPUT_ACTIVATE);
+	_input_wait_until_up(INPUT_CANCEL);
+
+	bool prev_up = false, prev_down = false, prev_left = false, prev_right = false;
+
+	while (!vm_restart_requested()) {
+		vm_peek();
+		unsigned start_idx = page * 4;
+		unsigned on_page = min(4u, total - start_idx);
+		bool has_prev = (page > 0);
+		bool has_next = (page < max_page);
+		int nav_h = (has_prev ? 36 : 0) + (has_next ? 36 : 0);
+		int content_h = (int)on_page * box_h + nav_h;
+		int y0 = (380 - content_h) / 2;
+		if (y0 < 16) y0 = 16;
+
+		// Build clickable rects: [0..on_page-1] items, plus optional prev(-2) / next(-3)
+		SDL_Rect item_r[4];
+		SDL_Rect prev_r = {0}, next_r = {0};
+		int cur_y = y0;
+		if (has_prev) {
+			prev_r = (SDL_Rect){ box_x, cur_y, box_w, 32 };
+			cur_y += 36;
+		}
+		for (unsigned i = 0; i < on_page; i++) {
+			item_r[i] = (SDL_Rect){ box_x, cur_y, box_w, box_h };
+			cur_y += box_h;
+		}
+		if (has_next) {
+			next_r = (SDL_Rect){ box_x, cur_y, box_w, 32 };
+		}
+
+		// Mouse hit test
+		unsigned mx = 0, my = 0;
+		cursor_get_pos(&mx, &my);
+		hovered = -1;
+		if (has_prev && (int)mx >= prev_r.x && (int)mx < prev_r.x + prev_r.w
+				&& (int)my >= prev_r.y && (int)my < prev_r.y + prev_r.h) {
+			hovered = -2;
+		} else if (has_next && (int)mx >= next_r.x && (int)mx < next_r.x + next_r.w
+				&& (int)my >= next_r.y && (int)my < next_r.y + next_r.h) {
+			hovered = -3;
+		} else {
+			for (unsigned i = 0; i < on_page; i++) {
+				if ((int)mx >= item_r[i].x && (int)mx < item_r[i].x + item_r[i].w
+						&& (int)my >= item_r[i].y && (int)my < item_r[i].y + item_r[i].h) {
+					hovered = (int)i;
+					sel_kb = (int)i;
+					break;
+				}
+			}
+		}
+
+		// Render choice boxes using MESFRAME.MMO (Surface 4)
+		SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+		SDL_Color white = { 255, 255, 255, 255 };
+		SDL_Color yellow = { 255, 240, 120, 255 };
+		SDL_Color black = { 0, 0, 0, 255 };
+
+		if (has_prev) {
+			gfx_alpha_blit_to_rgba32(0, 704, box_w, 32, 4, prev_r.x, prev_r.y, ov, true);
+			draw_utf8_on_rgba32(ov, prev_r.x + 210, prev_r.y + 8, "▲ Prev",
+					hovered == -2 ? yellow : white, black);
+		}
+		for (unsigned i = 0; i < on_page; i++) {
+			bool hi = (hovered == (int)i) || (hovered == -1 && sel_kb == (int)i);
+			int src_y = hi ? 444 : 392; // pink highlight vs gray normal in MESFRAME.MMO
+			gfx_alpha_blit_to_rgba32(0, src_y, box_w, box_h, 4, item_r[i].x, item_r[i].y, ov, true);
+			draw_encoded_on_rgba32(ov, item_r[i].x + 24, item_r[i].y + 18,
+					labels[start_idx + i], hi ? yellow : white, black);
+		}
+		if (has_next) {
+			gfx_alpha_blit_to_rgba32(0, 704, box_w, 32, 4, next_r.x, next_r.y, ov, true);
+			draw_utf8_on_rgba32(ov, next_r.x + 210, next_r.y + 8, "▼ Next",
+					hovered == -3 ? yellow : white, black);
+		}
+
+		gfx_overlay_enable(1);
+		gfx_screen_dirty();
+		vm_peek();
+
+		bool up = input_down(INPUT_UP);
+		bool down = input_down(INPUT_DOWN);
+		bool left = input_down(INPUT_LEFT);
+		bool right = input_down(INPUT_RIGHT);
+		if (up && !prev_up) {
+			if (sel_kb > 0) sel_kb--;
+			else if (has_prev) { page--; sel_kb = 3; }
+		} else if (down && !prev_down) {
+			if (sel_kb + 1 < (int)on_page) sel_kb++;
+			else if (has_next) { page++; sel_kb = 0; }
+		} else if (left && !prev_left && has_prev) {
+			page--;
+			sel_kb = 0;
+		} else if (right && !prev_right && has_next) {
+			page++;
+			sel_kb = 0;
+		}
+		prev_up = up; prev_down = down; prev_left = left; prev_right = right;
+
+		if (input_down(INPUT_ACTIVATE)) {
+			_input_wait_until_up(INPUT_ACTIVATE);
+			if (hovered == -2 && has_prev) {
+				page--;
+				sel_kb = 0;
+			} else if (hovered == -3 && has_next) {
+				page++;
+				sel_kb = 0;
+			} else {
+				int pick = (hovered >= 0) ? hovered : sel_kb;
+				if (pick >= 0 && pick < (int)on_page) {
+					result = (uint16_t)(g->items[start_idx + (unsigned)pick].param0 + 1);
+					break;
+				}
+			}
+		} else if (allow_cancel && input_down(INPUT_CANCEL)) {
+			_input_wait_until_up(INPUT_CANCEL);
+			result = 0;
+			break;
+		}
+		vm_delay(16);
+	}
+
+	gfx_overlay_disable(1);
+	if (prev_ov0)
+		gfx_overlay_enable(0);
+	gfx_screen_dirty();
+	mem_set_var16(13, result);
+}
+
+/* UTIL[5]: CBGSelect — modal A6 hotspot point-and-click selector */
+static void d2008_util_bg_select(struct param_list *params)
+{
+	(void)params;
+	uint32_t a6_off = mem_get_sysvar32(3);
+	uint8_t *a6 = d2008_raw_ptr(a6_off, 10);
+	if (!a6) {
+		mem_set_var16(21, 0);
+		mem_set_var16(13, 0);
+		return;
+	}
+
+	static const char *const verb_labels[14] = {
+		"观察·调查",
+		"对话",
+		"敲打",
+		"抽插",
+		"弄开",
+		"抓住",
+		"亲吻",
+		"摸",
+		"揉",
+		"舔",
+		"咬",
+		"×××",
+		"？？？",
+		"请根据图标提示点击屏幕",
+	};
+
+	// Collect unique hotspot IDs and their union bounding boxes (for keyboard/gamepad cycling)
+	struct { uint16_t id, x1, y1, x2, y2, cx, cy; } spots[128];
+	unsigned nspots = 0;
+	for (unsigned off = 0; mem_ptr_valid(a6 + off, 10); off += 10) {
+		uint16_t id = le_get16(a6, off + 0);
+		if (id == 0xffff)
+			break;
+		uint16_t x1 = le_get16(a6, off + 2);
+		uint16_t y1 = le_get16(a6, off + 4);
+		uint16_t x2 = le_get16(a6, off + 6);
+		uint16_t y2 = le_get16(a6, off + 8);
+		unsigned found = nspots;
+		for (unsigned i = 0; i < nspots; i++) {
+			if (spots[i].id == id) {
+				found = i;
+				break;
+			}
+		}
+		if (found < nspots) {
+			if (x1 < spots[found].x1) spots[found].x1 = x1;
+			if (y1 < spots[found].y1) spots[found].y1 = y1;
+			if (x2 > spots[found].x2) spots[found].x2 = x2;
+			if (y2 > spots[found].y2) spots[found].y2 = y2;
+		} else if (nspots < 128) {
+			spots[nspots].id = id;
+			spots[nspots].x1 = x1;
+			spots[nspots].y1 = y1;
+			spots[nspots].x2 = x2;
+			spots[nspots].y2 = y2;
+			spots[nspots].cx = (uint16_t)((x1 + x2) / 2);
+			spots[nspots].cy = (uint16_t)((y1 + y2) / 2);
+			nspots++;
+		}
+	}
+
+	SDL_Surface *ov = gfx_get_overlay(1);
+	cursor_show();
+	_input_wait_until_up(INPUT_ACTIVATE);
+	_input_wait_until_up(INPUT_CANCEL);
+
+	uint32_t chosen = 0;
+	int cur_idx = -1;
+	bool kb_nav = false;
+	bool prev_left = false, prev_right = false, prev_up = false, prev_down = false;
+
+	while (!vm_restart_requested()) {
+		vm_peek();
+		unsigned mx = 0, my = 0;
+		cursor_get_pos(&mx, &my);
+		uint16_t hit_id = d2008_a6_lookup(mx, my, a6_off);
+
+		// Keyboard / gamepad cycle through unique hotspots
+		bool left = input_down(INPUT_LEFT);
+		bool right = input_down(INPUT_RIGHT);
+		bool up = input_down(INPUT_UP);
+		bool down = input_down(INPUT_DOWN);
+		if (nspots > 0) {
+			if ((right && !prev_right) || (down && !prev_down)) {
+				cur_idx = (cur_idx + 1) % (int)nspots;
+				cursor_set_pos(spots[cur_idx].cx, spots[cur_idx].cy);
+				mx = spots[cur_idx].cx;
+				my = spots[cur_idx].cy;
+				hit_id = spots[cur_idx].id;
+				kb_nav = true;
+			} else if ((left && !prev_left) || (up && !prev_up)) {
+				cur_idx = (cur_idx <= 0) ? (int)nspots - 1 : cur_idx - 1;
+				cursor_set_pos(spots[cur_idx].cx, spots[cur_idx].cy);
+				mx = spots[cur_idx].cx;
+				my = spots[cur_idx].cy;
+				hit_id = spots[cur_idx].id;
+				kb_nav = true;
+			}
+		}
+		prev_left = left; prev_right = right; prev_up = up; prev_down = down;
+
+		// Draw authentic bottom verb pill (dodging up when mouse overlaps it)
+		SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+		if (kb_nav && hit_id != 0xffff && cur_idx >= 0 && cur_idx < (int)nspots) {
+			stroke_rgba32_rect(ov, spots[cur_idx].x1, spots[cur_idx].y1,
+					spots[cur_idx].x2 - spots[cur_idx].x1 + 1,
+					spots[cur_idx].y2 - spots[cur_idx].y1 + 1,
+					120, 220, 255, 180);
+		}
+		const char *label = verb_labels[13];
+		int pill_w = 240;
+		if (hit_id != 0xffff) {
+			unsigned verb = (hit_id >> 8);
+			label = (verb < 13) ? verb_labels[verb] : verb_labels[12];
+			pill_w = 144;
+		}
+		int pill_x = (640 - pill_w) / 2;
+		int pill_y = 438;
+		int pill_h = 34;
+		if ((int)mx >= pill_x && (int)mx < pill_x + pill_w &&
+		    (int)my >= pill_y && (int)my < pill_y + pill_h) {
+			pill_y = 404;
+		}
+		fill_rgba32_rect(ov, pill_x, pill_y, pill_w, pill_h, 24, 34, 60, 215);
+		stroke_rgba32_rect(ov, pill_x, pill_y, pill_w, pill_h, 110, 195, 255, 240);
+		// Center label horizontally
+		int char_cols = 0;
+		for (const unsigned char *p = (const unsigned char *)label; *p; ) {
+			if (*p < 0x80) { char_cols += 1; p += 1; }
+			else if ((*p & 0xE0) == 0xC0 && p[1]) { char_cols += 2; p += 2; }
+			else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { char_cols += 2; p += 3; }
+			else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) { char_cols += 2; p += 4; }
+			else { p += 1; }
+		}
+		int tx = pill_x + (pill_w - char_cols * 8) / 2;
+		if (tx < pill_x + 6) tx = pill_x + 6;
+		draw_utf8_on_rgba32(ov, tx, pill_y + 9, label,
+				(SDL_Color){255, 255, 255, 255}, (SDL_Color){0, 0, 0, 255});
+		gfx_overlay_enable(1);
+		gfx_screen_dirty();
+		vm_peek();
+
+		if (input_down(INPUT_ACTIVATE)) {
+			_input_wait_until_up(INPUT_ACTIVATE);
+			if (hit_id != 0xffff) {
+				// AI5WIN.exe 0x412f4d: chosen = hit_id + 0x100
+				chosen = (uint32_t)hit_id + 0x100u;
+				break;
+			}
+		} else if (input_down(INPUT_CANCEL)) {
+			_input_wait_until_up(INPUT_CANCEL);
+			chosen = 0;
+			break;
+		}
+		vm_delay(16);
+	}
+
+	gfx_overlay_disable(1);
+	gfx_screen_dirty();
+	cursor_load(0, 2, NULL);
+	mem_set_var16(21, (uint16_t)(chosen >> 8));
+	mem_set_var16(13, (uint16_t)(chosen & 0xff));
+}
+
+/* UTIL[6]: 24-bit 40x30 Map (reuses map.c with 2008 buffer offsets) */
+static void d2008_util_map(struct param_list *params)
+{
+	uint32_t sub = vm_expr_param(params, 1);
+	switch (sub) {
+	case 0:  map_load_tilemap(); break;
+	case 1:  map_spawn_sprite(vm_expr_param(params, 2), vm_expr_param(params, 3),
+					 vm_expr_param(params, 4)); break;
+	case 2:  map_load_tiles(); break;
+	case 3:  map_load_tiles(); break;
+	case 4:  map_load_sprite_scripts(); break;
+	case 5:  map_set_sprite_script(vm_expr_param(params, 2), vm_expr_param(params, 3)); break;
+	case 6:  map_place_sprites(); break;
+	case 7:  map_set_sprite_state(vm_expr_param(params, 2), vm_expr_param(params, 3)); break;
+	case 8:  map_exec_sprites_and_redraw(); break;
+	case 9:  map_exec_sprites(); break;
+	case 10:
+	case 11: map_draw_tiles(); break;
+	case 12: map_set_location_mode(vm_expr_param(params, 2)); break;
+	case 13: map_get_location(); break;
+	case 14: map_move_sprite(vm_expr_param(params, 2), vm_expr_param(params, 3)); break;
+	case 15: map_path_sprite(vm_expr_param(params, 2), vm_expr_param(params, 3),
+					 vm_expr_param(params, 4)); break;
+	case 16: map_stop_pathing(); break;
+	case 17: map_get_pathing(); break;
+	case 20: map_rewind_sprite_pos(vm_expr_param(params, 2), vm_expr_param(params, 3)); break;
+	case 21: map_skip_pathing(vm_expr_param(params, 2)); break;
+	case 22: map_set_sprite_anim(vm_expr_param(params, 2), vm_expr_param(params, 3)); break;
+	case 24: map_load_palette(vm_string_param(params, 2), vm_expr_param(params, 3)); break;
+	case 25: map_load_bitmap(vm_string_param(params, 2), vm_expr_param(params, 3),
+					 vm_expr_param(params, 4), vm_expr_param(params, 5)); break;
+	default:
+		WARNING("d2008 UTIL[6](%u) not implemented", sub);
+		break;
+	}
+}
+
+static void d2008_util_clear_params(struct param_list *params)
+{
+	(void)params;
+}
+
+static void d2008_util_scroll_wipe(struct param_list *params)
+{
+	(void)params;
+	int step = (d2008_ini_get("DispEffect", "IsPlay", config.d2008.disp_effect) == 1) ? 4 : 2;
+	if (!d2008_disp_effect_enabled()) {
+		gfx_copy(0, 0, 640, 480, 7, 0, 0, 0);
+		gfx_update();
+		return;
+	}
+	vm_timer_t timer = vm_timer_create();
+	for (int sy = 480 - step; sy >= 0; sy -= step) {
+		gfx_copy(0, sy, 640, 480, 7, 0, 0, 0);
+		vm_peek();
+		if (input_down(INPUT_CTRL) || input_down(INPUT_ACTIVATE))
+			break;
+		vm_timer_tick(&timer, (unsigned)(16.0 * config.transition_speed));
+	}
+	gfx_copy(0, 0, 640, 480, 7, 0, 0, 0);
+	gfx_update();
+}
+
+/* UTIL[9]: CInputName — interactive name input dialog (mouse/touch/keyboard/gamepad) */
+static void d2008_util_input_name(struct param_list *params)
+{
+	(void)params;
+	// Read default 20-byte name from memory_raw + 0x1248
+	uint8_t def_raw[20];
+	memcpy(def_raw, memory_raw + D2008_NAME_OFF, 20);
+	uint8_t cur_raw[20];
+	memcpy(cur_raw, def_raw, 20);
+
+	// Trim trailing full-width spaces (0xA1 0xA1 in GBK or 0x81 0x40 in SJIS) for display
+	size_t raw_len = strnlen((const char*)cur_raw, 19);
+	while (raw_len >= 2) {
+		uint8_t a = cur_raw[raw_len - 2], b = cur_raw[raw_len - 1];
+		if ((a == 0xa1 && b == 0xa1) || (a == 0x81 && b == 0x40)) {
+			raw_len -= 2;
+			cur_raw[raw_len] = '\0';
+		} else {
+			break;
+		}
+	}
+	if (raw_len == 0) {
+		memcpy(cur_raw, def_raw, 20);
+		raw_len = strnlen((const char*)cur_raw, 19);
+	}
+
+	bool prev_ov0 = gfx.overlay[0].enabled;
+	SDL_Surface *ov = gfx_get_overlay(1);
+
+	const SDL_Rect ok_btn  = { 150, 260, 100, 40 };
+	const SDL_Rect def_btn = { 270, 260, 100, 40 };
+	const SDL_Rect bs_btn  = { 390, 260, 100, 40 };
+
+	_input_wait_until_up(INPUT_ACTIVATE);
+	_input_wait_until_up(INPUT_CANCEL);
+	SDL_StartTextInput();
+
+	int sel_btn = 0; // 0=OK, 1=Default, 2=Backspace
+	bool done = false;
+
+	while (!done && !vm_restart_requested()) {
+		// Handle direct SDL text/key events in addition to normal input
+		SDL_Event e;
+		while (SDL_PollEvent(&e)) {
+			if (e.type == SDL_QUIT) {
+				SDL_StopTextInput();
+				sys_exit(0);
+			} else if (e.type == SDL_KEYDOWN) {
+				SDL_Keycode k = e.key.keysym.sym;
+				if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) {
+					if (sel_btn == 0 || k == SDLK_RETURN || k == SDLK_KP_ENTER) {
+						done = true;
+					} else if (sel_btn == 1) {
+						memcpy(cur_raw, def_raw, 20);
+						raw_len = strnlen((const char*)cur_raw, 19);
+					} else if (sel_btn == 2 && raw_len > 0) {
+						if (raw_len >= 2 && (cur_raw[raw_len - 2] >= 0x80))
+							raw_len -= 2;
+						else
+							raw_len -= 1;
+						cur_raw[raw_len] = '\0';
+					}
+				} else if (k == SDLK_BACKSPACE && raw_len > 0) {
+					if (raw_len >= 2 && (cur_raw[raw_len - 2] >= 0x80))
+						raw_len -= 2;
+					else
+						raw_len -= 1;
+					cur_raw[raw_len] = '\0';
+				} else if (k == SDLK_LEFT) {
+					sel_btn = (sel_btn + 2) % 3;
+				} else if (k == SDLK_RIGHT) {
+					sel_btn = (sel_btn + 1) % 3;
+				} else if (k == SDLK_ESCAPE) {
+					done = true;
+				}
+			} else if (e.type == SDL_TEXTINPUT) {
+				const char *t = e.text.text;
+				for (size_t k = 0; t[k] && raw_len < 8; k++) {
+					unsigned char ch = (unsigned char)t[k];
+					if (ch >= 0x20 && ch < 0x7f) {
+						cur_raw[raw_len++] = ch;
+						cur_raw[raw_len] = '\0';
+					}
+				}
+			} else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
+				int mx = e.button.x, my = e.button.y;
+				if (mx >= ok_btn.x && mx < ok_btn.x + ok_btn.w
+						&& my >= ok_btn.y && my < ok_btn.y + ok_btn.h) {
+					done = true;
+				} else if (mx >= def_btn.x && mx < def_btn.x + def_btn.w
+						&& my >= def_btn.y && my < def_btn.y + def_btn.h) {
+					memcpy(cur_raw, def_raw, 20);
+					raw_len = strnlen((const char*)cur_raw, 19);
+				} else if (mx >= bs_btn.x && mx < bs_btn.x + bs_btn.w
+						&& my >= bs_btn.y && my < bs_btn.y + bs_btn.h) {
+					if (raw_len > 0) {
+						if (raw_len >= 2 && (cur_raw[raw_len - 2] >= 0x80))
+							raw_len -= 2;
+						else
+							raw_len -= 1;
+						cur_raw[raw_len] = '\0';
+					}
+				} else {
+					// Clicking anywhere on the name confirm dialog also confirms if empty/default
+					done = true;
+				}
+			} else if (e.type == SDL_FINGERDOWN) {
+				int mx = (int)(e.tfinger.x * 640.0f);
+				int my = (int)(e.tfinger.y * 480.0f);
+				if (mx >= def_btn.x && mx < def_btn.x + def_btn.w
+						&& my >= def_btn.y && my < def_btn.y + def_btn.h) {
+					memcpy(cur_raw, def_raw, 20);
+					raw_len = strnlen((const char*)cur_raw, 19);
+				} else if (mx >= bs_btn.x && mx < bs_btn.x + bs_btn.w
+						&& my >= bs_btn.y && my < bs_btn.y + bs_btn.h) {
+					if (raw_len > 0) {
+						if (raw_len >= 2 && (cur_raw[raw_len - 2] >= 0x80))
+							raw_len -= 2;
+						else
+							raw_len -= 1;
+						cur_raw[raw_len] = '\0';
+					}
+				} else {
+					done = true;
+				}
+			} else if (e.type == SDL_CONTROLLERBUTTONDOWN) {
+				if (e.cbutton.button == SDL_CONTROLLER_BUTTON_A)
+					done = true;
+				else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT)
+					sel_btn = (sel_btn + 2) % 3;
+				else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT)
+					sel_btn = (sel_btn + 1) % 3;
+			}
+		}
+
+		// Draw modal name input panel
+		SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 128));
+		fill_rgba32_rect(ov, 110, 130, 420, 200, 28, 36, 54, 236);
+		stroke_rgba32_rect(ov, 110, 130, 420, 200, 90, 195, 250, 255);
+
+		SDL_Color white = { 255, 255, 255, 255 };
+		SDL_Color cyan  = { 150, 225, 255, 255 };
+		SDL_Color yellow = { 255, 240, 120, 255 };
+		SDL_Color black = { 0, 0, 0, 255 };
+
+		draw_utf8_on_rgba32(ov, 140, 150, "主人公の名前 / 主角姓名", cyan, black);
+
+		// Name display field
+		fill_rgba32_rect(ov, 150, 188, 340, 44, 16, 20, 32, 255);
+		stroke_rgba32_rect(ov, 150, 188, 340, 44, 160, 210, 255, 255);
+		draw_encoded_on_rgba32(ov, 170, 202, (const char*)cur_raw, white, black);
+
+		// Buttons
+		const SDL_Rect *btns[3] = { &ok_btn, &def_btn, &bs_btn };
+		const char *bnames[3] = { "决定 OK", "默认", "删除" };
+		for (int i = 0; i < 3; i++) {
+			bool hi = (sel_btn == i);
+			fill_rgba32_rect(ov, btns[i]->x, btns[i]->y, btns[i]->w, btns[i]->h,
+					hi ? 180 : 56, hi ? 95 : 70, hi ? 120 : 96, 240);
+			stroke_rgba32_rect(ov, btns[i]->x, btns[i]->y, btns[i]->w, btns[i]->h,
+					hi ? 255 : 100, hi ? 220 : 185, hi ? 140 : 240, 255);
+			draw_utf8_on_rgba32(ov, btns[i]->x + 18, btns[i]->y + 12,
+					bnames[i], hi ? yellow : white, black);
+		}
+
+		gfx_overlay_enable(1);
+		gfx_screen_dirty();
+		gfx_update();
+		vm_delay(16);
+	}
+
+	SDL_StopTextInput();
+	gfx_overlay_disable(1);
+	if (prev_ov0)
+		gfx_overlay_enable(0);
+	gfx_screen_dirty();
+
+	// If empty, fall back to default name
+	if (raw_len == 0) {
+		memcpy(cur_raw, def_raw, 20);
+	}
+	// Write 20 bytes to memory_raw + 0x1248
+	memset(memory_raw + D2008_NAME_OFF, 0, 20);
+	memcpy(memory_raw + D2008_NAME_OFF, cur_raw, 19);
+
+	// Persist name into FLAG00 at offset 0x1248
+	uint8_t flag00[D2008_MEM16_SIZE];
+	d2008_read_flag_file(0, flag00);
+	memcpy(flag00 + D2008_NAME_OFF, memory_raw + D2008_NAME_OFF, 20);
+	d2008_write_flag_file(0, flag00);
+}
+
+/* UTIL[10] (Save) & UTIL[11] (Load) modal diary dialog */
+static void d2008_saveload_dialog(bool is_load)
+{
+	struct cg *bg_cg = asset_cg_load(is_load ? "saveload02_b.mmo" : "saveload01_b.mmo");
+	struct cg *parts_cg = asset_cg_load("saveload_p.mmo");
+
+	// Read slot headers from FLAG01..FLAG08
+	struct {
+		bool exists;
+		uint16_t date;
+		uint16_t hhmm;
+		uint16_t wd;
+		uint16_t money;
+	} slots[8];
+	memset(slots, 0, sizeof(slots));
+	for (unsigned i = 0; i < 8; i++) {
+		uint8_t buf[D2008_MEM16_SIZE];
+		if (d2008_read_flag_file(i + 1, buf)) {
+			// A valid save has non-empty mes_name at offset 0
+			if (buf[0] != 0) {
+				slots[i].exists = true;
+				slots[i].date  = le_get16(buf, D2008_VAR16_OFF + 7 * 2);
+				slots[i].hhmm  = le_get16(buf, D2008_VAR16_OFF + 19 * 2);
+				slots[i].wd    = le_get16(buf, D2008_VAR16_OFF + 4 * 2);
+				slots[i].money = le_get16(buf, D2008_VAR16_OFF + 12 * 2);
+			}
+		}
+	}
+
+	bool prev_ov0 = gfx.overlay[0].enabled;
+	gfx_overlay_disable(0);
+	SDL_Surface *ov = gfx_get_overlay(1);
+
+	// 8 slot rects (matching SAVELOAD.A6: x=92..548, y=22+i*52..70+i*52) + EXIT (264..376, 448..476)
+	SDL_Rect slot_r[8];
+	for (int i = 0; i < 8; i++) {
+		slot_r[i] = (SDL_Rect){ 92, 22 + i * 52, 456, 48 };
+	}
+	SDL_Rect exit_r = { 264, 448, 112, 28 };
+
+	_input_wait_until_up(INPUT_ACTIVATE);
+	_input_wait_until_up(INPUT_CANCEL);
+
+	int sel = 0; // 0..7 = slot, 8 = EXIT
+	uint16_t chosen = 0;
+	bool prev_up = false, prev_down = false;
+
+	while (!vm_restart_requested()) {
+		vm_peek();
+		unsigned mx = 0, my = 0;
+		cursor_get_pos(&mx, &my);
+		for (int i = 0; i < 8; i++) {
+			if ((int)mx >= slot_r[i].x && (int)mx < slot_r[i].x + slot_r[i].w
+					&& (int)my >= slot_r[i].y && (int)my < slot_r[i].y + slot_r[i].h) {
+				sel = i;
+				break;
+			}
+		}
+		if ((int)mx >= exit_r.x && (int)mx < exit_r.x + exit_r.w
+				&& (int)my >= exit_r.y && (int)my < exit_r.y + exit_r.h) {
+			sel = 8;
+		}
+
+		// Draw background
+		if (bg_cg && bg_cg->pixels) {
+			SDL_Surface *bgs = SDL_CreateRGBSurfaceWithFormatFrom(bg_cg->pixels,
+					bg_cg->metrics.w, bg_cg->metrics.h, 32, bg_cg->metrics.w * 4,
+					SDL_PIXELFORMAT_RGBA32);
+			if (bgs) {
+				SDL_SetSurfaceBlendMode(bgs, SDL_BLENDMODE_NONE);
+				SDL_BlitSurface(bgs, NULL, ov, NULL);
+				SDL_FreeSurface(bgs);
+			}
+		} else {
+			SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 24, 28, 44, 245));
+		}
+
+		SDL_Color white = { 255, 255, 255, 255 };
+		SDL_Color yellow = { 255, 240, 120, 255 };
+		SDL_Color gray = { 180, 190, 205, 255 };
+		SDL_Color black = { 0, 0, 0, 255 };
+
+		for (int i = 0; i < 8; i++) {
+			bool hi = (sel == i);
+			fill_rgba32_rect(ov, slot_r[i].x, slot_r[i].y, slot_r[i].w, slot_r[i].h,
+					hi ? 190 : (slots[i].exists ? 55 : 42),
+					hi ? 110 : (slots[i].exists ? 90 : 48),
+					hi ? 140 : (slots[i].exists ? 135 : 62), 220);
+			stroke_rgba32_rect(ov, slot_r[i].x, slot_r[i].y, slot_r[i].w, slot_r[i].h,
+					hi ? 255 : 100, hi ? 225 : 185, hi ? 130 : 235, 255);
+			char line[128];
+			if (slots[i].exists) {
+				int m = slots[i].date / 100;
+				int d = slots[i].date % 100;
+				int hh = slots[i].hhmm / 100;
+				int mm = slots[i].hhmm % 100;
+				snprintf(line, sizeof(line), "Diary %d :  %d/%02d  %02d:%02d   ¥%u00",
+						i + 1, m ? m : 8, d, hh, mm, (unsigned)slots[i].money);
+				draw_utf8_on_rgba32(ov, slot_r[i].x + 20, slot_r[i].y + 15, line,
+						hi ? yellow : white, black);
+			} else {
+				snprintf(line, sizeof(line), "Diary %d :  ---- Empty ----", i + 1);
+				draw_utf8_on_rgba32(ov, slot_r[i].x + 20, slot_r[i].y + 15, line,
+						hi ? yellow : gray, black);
+			}
+		}
+
+		// EXIT button
+		bool exit_hi = (sel == 8);
+		fill_rgba32_rect(ov, exit_r.x, exit_r.y, exit_r.w, exit_r.h,
+				exit_hi ? 185 : 50, exit_hi ? 75 : 62, exit_hi ? 95 : 88, 240);
+		stroke_rgba32_rect(ov, exit_r.x, exit_r.y, exit_r.w, exit_r.h,
+				exit_hi ? 255 : 120, exit_hi ? 220 : 190, exit_hi ? 130 : 240, 255);
+		draw_utf8_on_rgba32(ov, exit_r.x + 36, exit_r.y + 6, "EXIT",
+				exit_hi ? yellow : white, black);
+
+		gfx_overlay_enable(1);
+		gfx_screen_dirty();
+		vm_peek();
+
+		bool up = input_down(INPUT_UP);
+		bool down = input_down(INPUT_DOWN);
+		if (up && !prev_up)
+			sel = (sel + 8) % 9;
+		else if (down && !prev_down)
+			sel = (sel + 1) % 9;
+		prev_up = up;
+		prev_down = down;
+
+		if (input_down(INPUT_ACTIVATE)) {
+			_input_wait_until_up(INPUT_ACTIVATE);
+			if (sel == 8) {
+				chosen = 0;
+				break;
+			}
+			if (!is_load || slots[sel].exists) {
+				chosen = (uint16_t)(sel + 1);
+				break;
+			}
+		} else if (input_down(INPUT_CANCEL)) {
+			_input_wait_until_up(INPUT_CANCEL);
+			chosen = 0;
+			break;
+		}
+		vm_delay(16);
+	}
+
+	if (bg_cg) cg_free(bg_cg);
+	if (parts_cg) cg_free(parts_cg);
+	gfx_overlay_disable(1);
+	if (prev_ov0)
+		gfx_overlay_enable(0);
+	gfx_screen_dirty();
+	mem_set_var16(13, chosen);
+}
+
+static void d2008_util_save_dialog(struct param_list *params)
+{
+	(void)params;
+	d2008_saveload_dialog(false);
+}
+
+static void d2008_util_load_dialog(struct param_list *params)
+{
+	(void)params;
+	d2008_saveload_dialog(true);
+}
+
+static void d2008_util_confirm_quit(struct param_list *params)
+{
+	(void)params;
+	if (gfx_confirm_quit())
+		sys_exit(0);
+}
+
+static void d2008_util_load_name(struct param_list *params)
+{
+	(void)params;
+	uint8_t buf[D2008_MEM16_SIZE];
+	if (d2008_read_flag_file(0, buf)) {
+		if (buf[D2008_NAME_OFF] != 0)
+			memcpy(memory_raw + D2008_NAME_OFF, buf + D2008_NAME_OFF, 20);
+	}
+}
+
+static void d2008_util_warp_cursor(struct param_list *params)
+{
+	uint16_t hi = (uint16_t)vm_expr_param(params, 1);
+	uint16_t lo = (uint16_t)vm_expr_param(params, 2);
+	uint16_t target = (uint16_t)((hi << 8) | (lo & 0xff));
+	uint8_t *p = d2008_raw_ptr(mem_get_sysvar32(3), 10);
+	if (!p)
+		return;
+	for (unsigned off = 0; mem_ptr_valid(p + off, 10); off += 10) {
+		uint16_t id = le_get16(p, off + 0);
+		if (id == 0xffff)
+			break;
+		if (id == target) {
+			uint16_t x1 = le_get16(p, off + 2);
+			uint16_t y1 = le_get16(p, off + 4);
+			uint16_t x2 = le_get16(p, off + 6);
+			uint16_t y2 = le_get16(p, off + 8);
+			cursor_set_pos((x1 + x2) / 2, (y1 + y2) / 2);
+			return;
+		}
+	}
+}
+
+static void d2008_util_move_cursor(struct param_list *params)
+{
+	// UTIL(15, table_idx, dir, cur_x, cur_y): jump to nearest A6 hotspot in direction
+	int dir = (int)vm_expr_param(params, 2); // 0=up, 1=down, 2=left, 3=right
+	int cx  = (int)vm_expr_param(params, 3);
+	int cy  = (int)vm_expr_param(params, 4);
+	uint8_t *p = d2008_raw_ptr(mem_get_sysvar32(3), 10);
+	if (!p)
+		return;
+
+	int best_x = -1, best_y = -1;
+	int best_dist = 0x7fffffff;
+	for (unsigned off = 0; mem_ptr_valid(p + off, 10); off += 10) {
+		uint16_t id = le_get16(p, off + 0);
+		if (id == 0xffff)
+			break;
+		int mx = (le_get16(p, off + 2) + le_get16(p, off + 6)) / 2;
+		int my = (le_get16(p, off + 4) + le_get16(p, off + 8)) / 2;
+		int dx = mx - cx;
+		int dy = my - cy;
+		bool match = false;
+		switch (dir) {
+		case 0: match = (dy < -4); break;
+		case 1: match = (dy > 4); break;
+		case 2: match = (dx < -4); break;
+		case 3: match = (dx > 4); break;
+		default: break;
+		}
+		if (!match)
+			continue;
+		int dist = dx * dx + dy * dy;
+		if (dist < best_dist) {
+			best_dist = dist;
+			best_x = mx;
+			best_y = my;
+		}
+	}
+	if (best_x >= 0)
+		cursor_set_pos((unsigned)best_x, (unsigned)best_y);
+}
+
+static void d2008_util_noop(struct param_list *params)
+{
+	(void)params;
+}
+
+/* ======================== Game Descriptor ======================== */
+
+struct game game_doukyuusei_2008 = {
+	.id = GAME_DOUKYUUSEI_2008,
+	.surface_sizes = {
+		{  640,  480 }, // 0: main display
+		{  640,  480 }, // 1: message text (with alpha)
+		{  800,  600 }, // 2: scene staging
+		{  640,  480 }, // 3: sprite/overlay staging
+		{  992,  816 }, // 4: MESFRAME.MMO UI atlas (with alpha)
+		{  640,  480 }, // 5: choice box staging
+		{  640,  480 }, // 6: aux
+		{ 1280, 1280 }, // 7: animation sprites / scroll panorama
+		{   72,   74 }, // 8: dialogue portrait
+		{  800,  600 }, // 9: aux
+		{  640,  480 }, // 10: display staging (sv16[23])
+		{  640,  480 }, // 11: crossfade backup
+	},
+	.bpp = 24,
+	.var4_size = D2008_VAR4_SIZE,
+	.mem16_size = D2008_MEM16_SIZE,
+	.mem_init = d2008_mem_init,
+	.mem_restore = d2008_mem_restore,
+	.init = d2008_init,
+	.fini = d2008_fini,
+	.update = d2008_update,
+	.unprefixed_zen = d2008_unprefixed_text,
+	.unprefixed_han = d2008_unprefixed_text,
+	.draw_text_zen = d2008_draw_text_common,
+	.draw_text_han = d2008_draw_text_common,
+	.vm = VM_AI5,
+	.expr_op = {
+		[0x80] = vm_expr_var16,
+		[0xa0] = vm_expr_ptr16_get16,
+		[0xc0] = vm_expr_ptr16_get8,
+		[0xe0] = vm_expr_plus,
+		[0xe1] = vm_expr_minus,
+		[0xe2] = vm_expr_mul,
+		[0xe3] = vm_expr_div,
+		[0xe4] = vm_expr_mod,
+		[0xe5] = vm_expr_rand,
+		[0xe6] = vm_expr_and,
+		[0xe7] = vm_expr_or,
+		[0xe8] = vm_expr_bitand,
+		[0xe9] = vm_expr_bitior,
+		[0xea] = vm_expr_bitxor,
+		[0xeb] = vm_expr_lt,
+		[0xec] = vm_expr_gt,
+		[0xed] = vm_expr_lte,
+		[0xee] = vm_expr_gte,
+		[0xef] = vm_expr_eq,
+		[0xf0] = vm_expr_neq,
+		[0xf1] = vm_expr_imm16,
+		[0xf2] = vm_expr_imm32,
+		[0xf3] = vm_expr_cflag,
+		[0xf5] = vm_expr_eflag,
+		[0xf6] = d2008_expr_get_arg_const,
+		[0xf7] = d2008_expr_get_arg_expr,
+		[0xf8] = vm_expr_var32,
+		[0xf9] = vm_expr_ptr32_get32,
+	},
+	.stmt_op = {
+		[0x01] = d2008_stmt_txt,
+		[0x02] = d2008_stmt_txt,
+		[0x03] = vm_stmt_set_flag_const16_4bit_saturate,
+		[0x04] = vm_stmt_set_var16_const8,
+		[0x05] = vm_stmt_set_flag_expr,
+		[0x06] = vm_stmt_ptr16_set8,
+		[0x07] = vm_stmt_ptr16_set16,
+		[0x08] = vm_stmt_ptr32_set32,
+		[0x09] = d2008_stmt_set_arg_const,
+		[0x0a] = d2008_stmt_set_arg_expr,
+		[0x0b] = vm_stmt_jz,
+		[0x0c] = vm_stmt_jmp,
+		[0x0d] = vm_stmt_sys,
+		[0x0e] = vm_stmt_mesjmp,
+		[0x0f] = vm_stmt_mescall,
+		[0x10] = d2008_stmt_defmenu,
+		[0x11] = vm_stmt_call,
+		[0x12] = vm_stmt_util,
+		[0x13] = vm_stmt_line,
+		[0x14] = vm_stmt_defproc,
+		[0x15] = d2008_stmt_menuexec,
+		[0x16] = vm_stmt_set_var32_const8,
+		[0x17] = d2008_stmt_messkip,
+		[0x18] = d2008_stmt_skip_expr,
+		[0x19] = d2008_stmt_push_procs,
+		[0x1a] = d2008_stmt_pop_procs,
+		[0x1b] = d2008_stmt_set_menugroup,
+		[0x1c] = d2008_stmt_defsub,
+		[0x1d] = d2008_stmt_callsub,
+		[0x1f] = d2008_stmt_line_u32,
+	},
+	.sys = {
+		[0]  = d2008_sys_set_font_size,
+		[2]  = d2008_sys_cursor,
+		[3]  = d2008_sys_anim,
+		[4]  = d2008_sys_savedata,
+		[5]  = d2008_sys_bgm,
+		[6]  = d2008_sys_se,
+		[7]  = d2008_sys_voice,
+		[8]  = d2008_sys_file,
+		[9]  = d2008_sys_load_image,
+		[10] = d2008_sys_display,
+		[11] = d2008_sys_graphics,
+		[12] = d2008_sys_wait,
+		[13] = d2008_sys_set_text_colors,
+		[14] = d2008_sys_farcall,
+		[15] = d2008_sys_get_cursor_seg,
+		[16] = d2008_sys_menu_get_no,
+		[18] = d2008_sys_check_input,
+		[19] = d2008_sys_backlog,
+		[20] = d2008_sys_strlen,
+		[26] = d2008_sys_messkip,
+		[27] = d2008_sys_ini,
+		[29] = d2008_sys_time,
+	},
+	.util = {
+		[0]   = d2008_util_shake,
+		[1]   = d2008_util_meswnd,
+		[2]   = d2008_util_crossfade,
+		[3]   = d2008_util_pattern_wipe,
+		[4]   = d2008_util_normal_select,
+		[5]   = d2008_util_bg_select,
+		[6]   = d2008_util_map,
+		[7]   = d2008_util_clear_params,
+		[8]   = d2008_util_scroll_wipe,
+		[9]   = d2008_util_input_name,
+		[10]  = d2008_util_save_dialog,
+		[11]  = d2008_util_load_dialog,
+		[12]  = d2008_util_confirm_quit,
+		[13]  = d2008_util_load_name,
+		[14]  = d2008_util_warp_cursor,
+		[15]  = d2008_util_move_cursor,
+		[350] = d2008_util_noop,
+		[351] = d2008_util_noop,
+	},
+	.flags = {
+		[FLAG_ANIM_ENABLE] = D2008_FLAG_ANIM_ENABLE,
+		[FLAG_MENU_RETURN] = D2008_FLAG_MENU_RETURN,
+		[FLAG_RETURN]      = D2008_FLAG_RETURN,
+		[FLAG_LOG_ENABLE]  = D2008_FLAG_LOG_ENABLE,
+		[FLAG_LOG_TEXT]    = D2008_FLAG_LOG_TEXT,
+		[FLAG_LOG]         = D2008_FLAG_LOG,
+		[FLAG_LOG_SYS]     = D2008_FLAG_LOG_SYS,
+		[FLAG_STRLEN]      = D2008_FLAG_STRLEN,
+		[FLAG_WAIT_KEYUP]  = FLAG_ALWAYS_ON,
+	},
+};

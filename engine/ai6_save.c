@@ -713,6 +713,20 @@ int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm) {
             if (vm->gdwords[i] != 0) tmp->gdwords[i] = vm->gdwords[i];
         }
     } else {
+        /* Avoid creating a brand-new all-zero FLAG000 if the VM has no initialized state yet
+         * (e.g., exiting during start.mes logo before main.mes sets dresser identity defaults). */
+        int has_any = 0;
+        for (unsigned i = 0; !has_any && i < AI6_VM_BYTES_CAP; i++) if (vm->bytes[i] != 0) has_any = 1;
+        for (unsigned i = 0; !has_any && i < AI6_VM_WORDS_CAP; i++) if (vm->words[i] != 0) has_any = 1;
+        for (unsigned i = 0; !has_any && i < AI6_VM_GBYTES_CAP; i++) if (vm->gbytes[i] != 0) has_any = 1;
+        for (unsigned i = 0; !has_any && i < AI6_VM_WORDS_CAP; i++) if (vm->gwords[i] != 0 || vm->gdwords[i] != 0) has_any = 1;
+        if (!has_any && vm->global_count[1] > 53u && !vm->globals[1][53].str && vm->globals[1][53].number != 0) {
+            has_any = 1;
+        }
+        if (!has_any) {
+            ai6_vm_destroy(tmp);
+            return 0;
+        }
         memcpy(tmp->bytes, vm->bytes, sizeof(tmp->bytes));
         memcpy(tmp->words, vm->words, sizeof(tmp->words));
         memcpy(tmp->gbytes, vm->gbytes, sizeof(tmp->gbytes));
@@ -756,14 +770,9 @@ int ai6_save_remerge_global_into_vm_ex(const char *save_dir, Ai6Vm *vm, int merg
                 if (vm->global_count[1] <= 53u) vm->global_count[1] = 54u;
             }
             if (tmp->word_count >= 90u) {
-                int any_word = 0;
-                for (unsigned i = 0; i < 90u; i++) {
-                    if (tmp->words[i] != 0) { any_word = 1; break; }
-                }
-                if (any_word) {
-                    memcpy(vm->words, tmp->words, 90u * sizeof(uint16_t));
-                    if (vm->word_count < 90u) vm->word_count = 90u;
-                }
+                /* FLAG000 exists and holds persisted Dresser outfit mappings (even if all 0). */
+                memcpy(vm->words, tmp->words, 90u * sizeof(uint16_t));
+                if (vm->word_count < 90u) vm->word_count = 90u;
             }
         }
         unsigned gbc = tmp->gbyte_count < AI6_VM_GBYTES_CAP ? tmp->gbyte_count : AI6_VM_GBYTES_CAP;
@@ -794,25 +803,30 @@ int ai6_save_read_range(const char *save_dir, int slot, Ai6Vm *vm, int kind, int
     if (!save_dir || !vm || slot < 0 || start < 0 || count <= 0) return -1;
     Ai6Vm *tmp = ai6_vm_create();
     if (!tmp) return -1;
-    int ok = (ai6_save_read_flag(save_dir, slot, tmp, NULL, 0, 0) == 0);
+    /* PC-accurate: if FLAG%03d does not exist yet (e.g. fresh startup when main.mes calls
+     * SC 14 sub 4(0, 0, 90) after setting identity defaults), leave existing VM values intact! */
+    if (ai6_save_read_flag(save_dir, slot, tmp, NULL, 0, 0) != 0) {
+        ai6_vm_destroy(tmp);
+        return -1;
+    }
     if (kind == 3) {
         unsigned end = (unsigned)start;
         for (int i = 0; i < count && start + i < AI6_VM_BYTES_CAP; i++) {
-            vm->bytes[start + i] = ok ? tmp->bytes[start + i] : 0;
+            vm->bytes[start + i] = tmp->bytes[start + i];
             end = (unsigned)(start + i + 1);
         }
         if (end > vm->byte_count) vm->byte_count = end;
     } else if (kind == 4) {
         unsigned end = (unsigned)start;
         for (int i = 0; i < count && start + i < AI6_VM_WORDS_CAP; i++) {
-            vm->words[start + i] = ok ? tmp->words[start + i] : 0;
+            vm->words[start + i] = tmp->words[start + i];
             end = (unsigned)(start + i + 1);
         }
         if (end > vm->word_count) vm->word_count = end;
     } else if (kind == 5) {
         unsigned end = (unsigned)start;
         for (int i = 0; i < count && start + i < AI6_VM_GBYTES_CAP; i++) {
-            vm->gbytes[start + i] = ok ? tmp->gbytes[start + i] : 0;
+            vm->gbytes[start + i] = tmp->gbytes[start + i];
             end = (unsigned)(start + i + 1);
         }
         if (end > vm->gbyte_count) vm->gbyte_count = end;
@@ -820,13 +834,13 @@ int ai6_save_read_range(const char *save_dir, int slot, Ai6Vm *vm, int kind, int
         unsigned end = (unsigned)start;
         for (int i = 0; i < count && start + i < AI6_VM_GLOBALS_CAP; i++) {
             ai6_val_free(&vm->globals[1][start + i]);
-            vm->globals[1][start + i] = ok ? ai6_val_dup(&tmp->globals[1][start + i]) : ai6_val_int(0);
+            vm->globals[1][start + i] = ai6_val_dup(&tmp->globals[1][start + i]);
             end = (unsigned)(start + i + 1);
         }
         if (end > vm->global_count[1]) vm->global_count[1] = end;
     }
     ai6_vm_destroy(tmp);
-    return ok ? 0 : -1;
+    return 0;
 }
 
 int ai6_save_write_range(const char *save_dir, int slot, const Ai6Vm *vm, int kind, int start, int count) {
@@ -856,6 +870,7 @@ int ai6_save_write_range(const char *save_dir, int slot, const Ai6Vm *vm, int ki
         tmp->global_count[0] = vm->global_count[0];
         tmp->global_count[1] = vm->global_count[1];
         if (slot == 0) {
+            memcpy(tmp->words, vm->words, sizeof(tmp->words));
             memcpy(tmp->gbytes, vm->gbytes, sizeof(tmp->gbytes));
             memcpy(tmp->gwords, vm->gwords, sizeof(tmp->gwords));
             memcpy(tmp->gdwords, vm->gdwords, sizeof(tmp->gdwords));

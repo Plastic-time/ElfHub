@@ -38,6 +38,7 @@
 
 struct gfx_surface {
 	SDL_Surface *s;
+	uint8_t *alpha; // optional per-pixel 8-bit alpha plane (w * h), used by 2008 engine
 	SDL_Rect src;   // source rectangle for BlitScaled
 	SDL_Rect dst;   // destination rectangle for BlitScaled
 	bool scaled;    // if true, `src` and `rect` differ
@@ -128,6 +129,16 @@ static inline SDL_Color gfx_decode_bgr(uint32_t c)
 		.r = c & 0xff,
 		.g = (c >> 8) & 0xff,
 		.b = (c >> 16) & 0xff,
+	};
+}
+
+static inline SDL_Color gfx_decode_rgb(uint32_t c)
+{
+	return (SDL_Color) {
+		.r = (c >> 16) & 0xff,
+		.g = (c >> 8) & 0xff,
+		.b = c & 0xff,
+		.a = 255,
 	};
 }
 

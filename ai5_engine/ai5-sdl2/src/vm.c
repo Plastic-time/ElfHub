@@ -323,13 +323,14 @@ void vm_load_mes(char *name)
 	if (!file)
 		VM_ERROR("Failed to load MES file \"%s\"", name);
 	struct archive_data slice = *file;
-	if (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_NONOMURA) {
+	if (ai5_target_game == GAME_KAWARAZAKIKE || ai5_target_game == GAME_NONOMURA
+			|| ai5_target_game == GAME_DOUKYUUSEI_2008) {
 		size_t table_size = 0;
 		if (mes_has_valid_address_table(slice.data, slice.size, &table_size)) {
 			slice.data += table_size;
 			slice.size -= table_size;
 		} else {
-			NOTICE("MES \"%s\" has no 2003 address table header; executing from offset 0", name);
+			NOTICE("MES \"%s\" has no address table header; executing from offset 0", name);
 		}
 	}
 	ai5_encoding_probe_buffer(slice.data, slice.size);
@@ -1677,6 +1678,7 @@ void vm_exec(void)
 			if (vm.scope_counter != 1)
 				break;
 			vm_flag_off(FLAG_RETURN);
+			vm.ip.code = memory.file_data;
 			vm.ip.ptr = 0;
 		}
 		if (!vm_exec_statement())

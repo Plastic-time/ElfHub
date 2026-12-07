@@ -101,6 +101,21 @@ void gfx_fill(int x, int y, int w, int h, unsigned i, uint32_t c);
 void gfx_swap_colors(int x, int y, int w, int h, unsigned i, uint32_t c1, uint32_t c2);
 void gfx_blend_fill(int x, int y, int w, int h, unsigned i, uint32_t c, uint8_t rate);
 void gfx_draw_cg(unsigned i, struct cg *cg);
+void gfx_draw_cg_at(unsigned i, struct cg *cg, int dst_x, int dst_y);
+void gfx_copy_alpha(int src_x, int src_y, int w, int h, unsigned src_i, int dst_x,
+		int dst_y, unsigned dst_i);
+void gfx_copy_with_alpha(int src_x, int src_y, int w, int h, unsigned src_i, int dst_x,
+		int dst_y, unsigned dst_i);
+void gfx_copy_masked_with_alpha(int src_x, int src_y, int w, int h, unsigned src_i,
+		int dst_x, int dst_y, unsigned dst_i, uint32_t mask_color);
+void gfx_fill_clear_alpha(int x, int y, int w, int h, unsigned i, uint32_t c);
+void gfx_alpha_fill(int x, int y, int w, int h, unsigned i, uint8_t a);
+void gfx_direct_crossfade(unsigned from_i, unsigned to_i, unsigned dst_i, uint8_t alpha);
+struct SDL_Surface;
+void gfx_alpha_blit_to_rgba32(int src_x, int src_y, int w, int h, unsigned src_i,
+		int dst_x, int dst_y, struct SDL_Surface *dst_rgba, bool replace);
+void gfx_masked_blit_to_rgba32(int src_x, int src_y, int w, int h, unsigned src_i,
+		int dst_x, int dst_y, struct SDL_Surface *dst_rgba, uint32_t mask_color);
 
 // effect.c
 void gfx_blink_fade(int x, int y, int w, int h, unsigned dst_i);

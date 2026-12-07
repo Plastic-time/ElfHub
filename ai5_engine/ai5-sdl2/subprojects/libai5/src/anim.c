@@ -49,6 +49,11 @@ void anim_set_game(enum ai5_game_id game)
 		anim_draw_call_size = 17;
 		anim_type = ANIM_A8;
 		break;
+	case GAME_DOUKYUUSEI_2008:
+		anim_draw_call_size = 28;
+		anim_type = ANIM_A_2008;
+		anim_a_src = 7;
+		break;
 	case GAME_SHANGRLIA:
 	case GAME_SHANGRLIA2:
 		anim_draw_call_size = 10;

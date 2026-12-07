@@ -1070,6 +1070,69 @@ struct mes_code_tables nonomura_tables = {
 };
 
 // }}} nonomura byouin
+// {{{ doukyuusei 2008
+
+#define DOUKYUUSEI_2008_SYSVAR32_TO_INT { \
+	[MES_SYS_VAR_MEMORY] = 0, \
+	[MES_SYS_VAR_CG_OFFSET] = 1, \
+	[MES_SYS_VAR_DATA_OFFSET] = 2, \
+	[MES_SYS_VAR_A6_OFFSET] = 3, \
+	[MES_SYS_VAR_FILE_DATA] = 4, \
+	[MES_SYS_VAR_MAP_DATA] = 7, \
+	[MES_SYS_VAR_MASK_COLOR24] = 9, \
+	[MES_SYS_VAR_MPX_OFFSET] = MES_CODE_INVALID, \
+	[MES_SYS_VAR_CCD_OFFSET] = MES_CODE_INVALID, \
+	[MES_SYS_VAR_EVE_OFFSET] = MES_CODE_INVALID, \
+	[MES_SYS_VAR_PALETTE] = MES_CODE_INVALID, \
+	[MES_SYS_VAR_MENU_ENTRY_ADDRESSES] = MES_CODE_INVALID, \
+	[MES_SYS_VAR_MENU_ENTRY_NUMBERS] = MES_CODE_INVALID, \
+}
+
+#define DOUKYUUSEI_2008_INT_TO_SYSVAR32 { \
+	[0]  = MES_SYS_VAR_MEMORY, \
+	[1]  = MES_SYS_VAR_CG_OFFSET, \
+	[2]  = MES_SYS_VAR_DATA_OFFSET, \
+	[3]  = MES_SYS_VAR_A6_OFFSET, \
+	[4]  = MES_SYS_VAR_FILE_DATA, \
+	[5]  = MES_CODE_INVALID, \
+	[6]  = MES_CODE_INVALID, \
+	[7]  = MES_SYS_VAR_MAP_DATA, \
+	[8]  = MES_CODE_INVALID, \
+	[9]  = MES_SYS_VAR_MASK_COLOR24, \
+	[10] = MES_CODE_INVALID, \
+	[11] = MES_CODE_INVALID, \
+	[12] = MES_CODE_INVALID, \
+	[13] = MES_CODE_INVALID, \
+	[14] = MES_CODE_INVALID, \
+	[15] = MES_CODE_INVALID, \
+	[16] = MES_CODE_INVALID, \
+	[17] = MES_CODE_INVALID, \
+	[18] = MES_CODE_INVALID, \
+	[19] = MES_CODE_INVALID, \
+	[20] = MES_CODE_INVALID, \
+	[21] = MES_CODE_INVALID, \
+	[22] = MES_CODE_INVALID, \
+	[23] = MES_CODE_INVALID, \
+	[24] = MES_CODE_INVALID, \
+	[25] = MES_CODE_INVALID, \
+	[26] = MES_CODE_INVALID, \
+	[27] = MES_CODE_INVALID, \
+}
+
+struct mes_code_tables doukyuusei_2008_tables = {
+	.stmt_op_to_int = NONOMURA_STMT_OP_TO_INT,
+	.int_to_stmt_op = NONOMURA_INT_TO_STMT_OP,
+	.expr_op_to_int = NONOMURA_EXPR_OP_TO_INT,
+	.int_to_expr_op = NONOMURA_INT_TO_EXPR_OP,
+	.sysvar16_to_int = AI_SHIMAI_SYSVAR16_TO_INT,
+	.int_to_sysvar16 = AI_SHIMAI_INT_TO_SYSVAR16,
+	.sysvar32_to_int = DOUKYUUSEI_2008_SYSVAR32_TO_INT,
+	.int_to_sysvar32 = DOUKYUUSEI_2008_INT_TO_SYSVAR32,
+	.system = &mes_sys_none,
+	.util = &mes_util_none,
+};
+
+// }}} doukyuusei 2008
 
 struct mes_code_tables mes_code_tables = {
 	.stmt_op_to_int = DEFAULT_STMT_OP_TO_INT,
@@ -1110,6 +1173,8 @@ static struct mes_code_tables *get_code_tables(enum ai5_game_id id)
 		return &kawarazakike_tables;
 	case GAME_NONOMURA:
 		return &nonomura_tables;
+	case GAME_DOUKYUUSEI_2008:
+		return &doukyuusei_2008_tables;
 	default:
 		return &default_tables;
 	}

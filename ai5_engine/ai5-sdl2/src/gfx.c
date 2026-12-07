@@ -151,7 +151,7 @@ static inline SDL_Color _gfx_decode_direct(uint32_t color, const char *func)
 	if (game->bpp == 16)
 		return gfx_decode_bgr555(color);
 	if (game->bpp == 24)
-		return gfx_decode_bgr(color);
+		return game->id == GAME_DOUKYUUSEI_2008 ? gfx_decode_rgb(color) : gfx_decode_bgr(color);
 	VM_ERROR("Invalid bpp for %s", func);
 }
 
@@ -446,8 +446,13 @@ void gfx_screenshot(void)
 static void gfx_init_window(void)
 {
 	// free old surfaces/texture
-	for (int i = 0; i < GFX_NR_SURFACES && gfx.surface[i].s; i++) {
-		SDL_FreeSurface(gfx.surface[i].s);
+	for (int i = 0; i < GFX_NR_SURFACES; i++) {
+		if (gfx.surface[i].s) {
+			SDL_FreeSurface(gfx.surface[i].s);
+			gfx.surface[i].s = NULL;
+		}
+		free(gfx.surface[i].alpha);
+		gfx.surface[i].alpha = NULL;
 	}
 	SDL_FreeSurface(gfx.display);
 	SDL_FreeSurface(gfx.scaled_display);
@@ -460,11 +465,18 @@ static void gfx_init_window(void)
 		if (!w || !h) {
 			for (; i < GFX_NR_SURFACES; i++) {
 				gfx.surface[i].s = NULL;
+				gfx.surface[i].alpha = NULL;
 			}
 			break;
 		}
 
 		gfx.surface[i].s = gfx_create_surface(w, h, 0, 0, 0);
+		if (game->id == GAME_DOUKYUUSEI_2008) {
+			gfx.surface[i].alpha = xmalloc((size_t)w * h);
+			memset(gfx.surface[i].alpha, 0xff, (size_t)w * h);
+		} else {
+			gfx.surface[i].alpha = NULL;
+		}
 		gfx.surface[i].src = (SDL_Rect) { 0, 0, w, h };
 		gfx.surface[i].dst = (SDL_Rect) { 0, 0, w, h };
 		gfx.surface[i].scaled = false;
@@ -557,6 +569,8 @@ void gfx_fini(void)
 				SDL_FreeSurface(gfx.surface[i].s);
 				gfx.surface[i].s = NULL;
 			}
+			free(gfx.surface[i].alpha);
+			gfx.surface[i].alpha = NULL;
 			gfx.surface[i].dirty = false;
 			gfx.surface[i].scaled = false;
 		}
@@ -1977,6 +1991,46 @@ static void gfx_indexed_draw_cg(SDL_Surface *s, struct cg *cg)
 	}
 }
 
+static void gfx_direct_draw_cg_at(struct gfx_surface *dst_surf, struct cg *cg,
+		int dst_x, int dst_y)
+{
+	SDL_Surface *dst = dst_surf->s;
+	if (dst_surf->alpha) {
+		int src_x = 0, src_y = 0;
+		int w = (int)cg->metrics.w;
+		int h = (int)cg->metrics.h;
+		if (dst_x < 0) { src_x -= dst_x; w += dst_x; dst_x = 0; }
+		if (dst_y < 0) { src_y -= dst_y; h += dst_y; dst_y = 0; }
+		if (dst_x + w > dst->w) w = dst->w - dst_x;
+		if (dst_y + h > dst->h) h = dst->h - dst_y;
+		if (w <= 0 || h <= 0)
+			return;
+		if (SDL_MUSTLOCK(dst))
+			SDL_CALL(SDL_LockSurface, dst);
+		bool has_a = cg->metrics.has_alpha;
+		for (int row = 0; row < h; row++) {
+			const uint8_t *src = cg->pixels + ((size_t)(src_y + row) * cg->metrics.w + src_x) * 4;
+			uint8_t *rgb = (uint8_t*)dst->pixels + (size_t)(dst_y + row) * dst->pitch + dst_x * 3;
+			uint8_t *alp = dst_surf->alpha + (size_t)(dst_y + row) * dst->w + dst_x;
+			for (int col = 0; col < w; col++, src += 4, rgb += 3) {
+				rgb[0] = src[0];
+				rgb[1] = src[1];
+				rgb[2] = src[2];
+				alp[col] = has_a ? src[3] : 0xff;
+			}
+		}
+		if (SDL_MUSTLOCK(dst))
+			SDL_UnlockSurface(dst);
+		return;
+	}
+	SDL_Surface *src;
+	SDL_CTOR(SDL_CreateRGBSurfaceWithFormatFrom, src, cg->pixels, cg->metrics.w,
+			cg->metrics.h, 32, cg->metrics.w * 4, SDL_PIXELFORMAT_RGBA32);
+	SDL_Rect dst_r = { dst_x, dst_y, cg->metrics.w, cg->metrics.h };
+	SDL_CALL(SDL_BlitSurface, src, NULL, dst, &dst_r);
+	SDL_FreeSurface(src);
+}
+
 static void gfx_direct_draw_cg(SDL_Surface *dst, struct cg *cg)
 {
 	SDL_Surface *src;
@@ -2024,22 +2078,27 @@ static void gfx_direct_to_indexed_draw_cg(SDL_Surface *s, struct cg *cg)
 	}
 }
 
-void gfx_draw_cg(unsigned i, struct cg *cg)
+void gfx_draw_cg_at(unsigned i, struct cg *cg, int dst_x, int dst_y)
 {
 	if (unlikely(!cg || !cg->pixels))
 		return;
-	GFX_LOG("gfx_draw_cg[%u] (%u,%u,%u,%u)", i, cg->metrics.x, cg->metrics.y,
+	if (unlikely(i >= GFX_NR_SURFACES || !gfx.surface[i].s))
+		i = 0;
+	GFX_LOG("gfx_draw_cg_at[%u] (%d,%d,%u,%u)", i, dst_x, dst_y,
 			cg->metrics.w, cg->metrics.h);
 	SDL_Surface *s = gfx_get_surface(i);
 
 	if (game->bpp == 8) {
+		struct cg tmp = *cg;
+		tmp.metrics.x = dst_x < 0 ? 0 : (unsigned)dst_x;
+		tmp.metrics.y = dst_y < 0 ? 0 : (unsigned)dst_y;
 		if (SDL_MUSTLOCK(s))
 			SDL_CALL(SDL_LockSurface, s);
 		if (!cg->palette) {
 			WARNING("Drawing direct-color CG to indexed surface; quantizing to palette");
-			gfx_direct_to_indexed_draw_cg(s, cg);
+			gfx_direct_to_indexed_draw_cg(s, &tmp);
 		} else {
-			gfx_indexed_draw_cg(s, cg);
+			gfx_indexed_draw_cg(s, &tmp);
 		}
 		if (SDL_MUSTLOCK(s))
 			SDL_UnlockSurface(s);
@@ -2047,12 +2106,254 @@ void gfx_draw_cg(unsigned i, struct cg *cg)
 		if (cg->palette) {
 			WARNING("Drawing indexed CG to direct-color surface; depalettizing");
 			struct cg *rgba = cg_depalettize_copy(cg);
-			gfx_direct_draw_cg(s, rgba);
+			gfx_direct_draw_cg_at(&gfx.surface[i], rgba, dst_x, dst_y);
 			cg_free(rgba);
 		} else {
-			gfx_direct_draw_cg(s, cg);
+			gfx_direct_draw_cg_at(&gfx.surface[i], cg, dst_x, dst_y);
 		}
 	}
 
-	gfx_dirty(i, cg->metrics.x, cg->metrics.y, cg->metrics.w, cg->metrics.h);
+	gfx_dirty(i, dst_x, dst_y, cg->metrics.w, cg->metrics.h);
+}
+
+void gfx_draw_cg(unsigned i, struct cg *cg)
+{
+	if (unlikely(!cg || !cg->pixels))
+		return;
+	gfx_draw_cg_at(i, cg, (int)cg->metrics.x, (int)cg->metrics.y);
+}
+
+void gfx_copy_alpha(int src_x, int src_y, int w, int h, unsigned src_i, int dst_x,
+		int dst_y, unsigned dst_i)
+{
+	if (unlikely(src_i >= GFX_NR_SURFACES || dst_i >= GFX_NR_SURFACES))
+		return;
+	struct gfx_surface *ss = &gfx.surface[src_i];
+	struct gfx_surface *ds = &gfx.surface[dst_i];
+	if (unlikely(!ss->s || !ds->s))
+		return;
+	if (!ss->alpha) {
+		gfx_copy(src_x, src_y, w, h, src_i, dst_x, dst_y, dst_i);
+		return;
+	}
+	SDL_Rect src_r = { src_x, src_y, w, h };
+	SDL_Point dst_p = { dst_x, dst_y };
+	if (!gfx_copy_begin(ss->s, &src_r, ds->s, &dst_p))
+		return;
+	for (int row = 0; row < src_r.h; row++) {
+		const uint8_t *sp = (const uint8_t*)ss->s->pixels + (size_t)(src_r.y + row) * ss->s->pitch + src_r.x * 3;
+		const uint8_t *sa = ss->alpha + (size_t)(src_r.y + row) * ss->s->w + src_r.x;
+		uint8_t *dp = (uint8_t*)ds->s->pixels + (size_t)(dst_p.y + row) * ds->s->pitch + dst_p.x * 3;
+		uint8_t *da = ds->alpha ? (ds->alpha + (size_t)(dst_p.y + row) * ds->s->w + dst_p.x) : NULL;
+		for (int col = 0; col < src_r.w; col++, sp += 3, dp += 3) {
+			uint8_t a = sa[col];
+			if (a == 0)
+				continue;
+			if (a == 255) {
+				dp[0] = sp[0];
+				dp[1] = sp[1];
+				dp[2] = sp[2];
+				if (da) da[col] = 255;
+			} else {
+				uint32_t inv = 255u - a;
+				dp[0] = (uint8_t)((sp[0] * (uint32_t)a + dp[0] * inv + 127u) / 255u);
+				dp[1] = (uint8_t)((sp[1] * (uint32_t)a + dp[1] * inv + 127u) / 255u);
+				dp[2] = (uint8_t)((sp[2] * (uint32_t)a + dp[2] * inv + 127u) / 255u);
+				if (da) {
+					uint32_t oa = a + (da[col] * inv + 127u) / 255u;
+					da[col] = oa > 255u ? 255u : (uint8_t)oa;
+				}
+			}
+		}
+	}
+	gfx_copy_end(ss->s, ds->s);
+	gfx_dirty(dst_i, dst_p.x, dst_p.y, src_r.w, src_r.h);
+}
+
+void gfx_copy_with_alpha(int src_x, int src_y, int w, int h, unsigned src_i, int dst_x,
+		int dst_y, unsigned dst_i)
+{
+	if (unlikely(src_i >= GFX_NR_SURFACES || dst_i >= GFX_NR_SURFACES))
+		return;
+	struct gfx_surface *ss = &gfx.surface[src_i];
+	struct gfx_surface *ds = &gfx.surface[dst_i];
+	if (unlikely(!ss->s || !ds->s))
+		return;
+	gfx_copy(src_x, src_y, w, h, src_i, dst_x, dst_y, dst_i);
+	if (!ss->alpha || !ds->alpha)
+		return;
+	SDL_Rect src_r = { src_x, src_y, w, h };
+	SDL_Point dst_p = { dst_x, dst_y };
+	if (!gfx_copy_clip(ss->s, &src_r, ds->s, &dst_p))
+		return;
+	for (int row = 0; row < src_r.h; row++) {
+		const uint8_t *sa = ss->alpha + (size_t)(src_r.y + row) * ss->s->w + src_r.x;
+		uint8_t *da = ds->alpha + (size_t)(dst_p.y + row) * ds->s->w + dst_p.x;
+		memmove(da, sa, (size_t)src_r.w);
+	}
+}
+
+void gfx_copy_masked_with_alpha(int src_x, int src_y, int w, int h, unsigned src_i,
+		int dst_x, int dst_y, unsigned dst_i, uint32_t mask_color)
+{
+	if (unlikely(src_i >= GFX_NR_SURFACES || dst_i >= GFX_NR_SURFACES))
+		return;
+	struct gfx_surface *ss = &gfx.surface[src_i];
+	struct gfx_surface *ds = &gfx.surface[dst_i];
+	if (unlikely(!ss->s || !ds->s))
+		return;
+	SDL_Rect src_r = { src_x, src_y, w, h };
+	SDL_Point dst_p = { dst_x, dst_y };
+	if (!gfx_copy_begin(ss->s, &src_r, ds->s, &dst_p))
+		return;
+	SDL_Color mask = gfx_decode_direct(mask_color);
+	for (int row = 0; row < src_r.h; row++) {
+		const uint8_t *sp = (const uint8_t*)ss->s->pixels + (size_t)(src_r.y + row) * ss->s->pitch + src_r.x * 3;
+		const uint8_t *sa = ss->alpha ? (ss->alpha + (size_t)(src_r.y + row) * ss->s->w + src_r.x) : NULL;
+		uint8_t *dp = (uint8_t*)ds->s->pixels + (size_t)(dst_p.y + row) * ds->s->pitch + dst_p.x * 3;
+		uint8_t *da = ds->alpha ? (ds->alpha + (size_t)(dst_p.y + row) * ds->s->w + dst_p.x) : NULL;
+		for (int col = 0; col < src_r.w; col++, sp += 3, dp += 3) {
+			if (sp[0] == mask.r && sp[1] == mask.g && sp[2] == mask.b)
+				continue;
+			dp[0] = sp[0];
+			dp[1] = sp[1];
+			dp[2] = sp[2];
+			if (da)
+				da[col] = sa ? sa[col] : 0xff;
+		}
+	}
+	gfx_copy_end(ss->s, ds->s);
+	gfx_dirty(dst_i, dst_p.x, dst_p.y, src_r.w, src_r.h);
+}
+
+void gfx_alpha_fill(int x, int y, int w, int h, unsigned i, uint8_t a)
+{
+	if (unlikely(i >= GFX_NR_SURFACES || !gfx.surface[i].s || !gfx.surface[i].alpha))
+		return;
+	SDL_Rect r = { x, y, w, h };
+	if (!gfx_fill_clip(gfx.surface[i].s, &r))
+		return;
+	for (int row = 0; row < r.h; row++) {
+		memset(gfx.surface[i].alpha + (size_t)(r.y + row) * gfx.surface[i].s->w + r.x, a, (size_t)r.w);
+	}
+}
+
+void gfx_fill_clear_alpha(int x, int y, int w, int h, unsigned i, uint32_t c)
+{
+	gfx_fill(x, y, w, h, i, c);
+	gfx_alpha_fill(x, y, w, h, i, 0x00);
+}
+
+void gfx_direct_crossfade(unsigned from_i, unsigned to_i, unsigned dst_i, uint8_t alpha)
+{
+	if (unlikely(from_i >= GFX_NR_SURFACES || to_i >= GFX_NR_SURFACES || dst_i >= GFX_NR_SURFACES))
+		return;
+	SDL_Surface *fs = gfx.surface[from_i].s;
+	SDL_Surface *ts = gfx.surface[to_i].s;
+	SDL_Surface *ds = gfx.surface[dst_i].s;
+	if (unlikely(!fs || !ts || !ds))
+		return;
+	int w = min(min(fs->w, ts->w), ds->w);
+	int h = min(min(fs->h, ts->h), ds->h);
+	if (w <= 0 || h <= 0)
+		return;
+	if (SDL_MUSTLOCK(fs)) SDL_CALL(SDL_LockSurface, fs);
+	if (SDL_MUSTLOCK(ts)) SDL_CALL(SDL_LockSurface, ts);
+	if (SDL_MUSTLOCK(ds)) SDL_CALL(SDL_LockSurface, ds);
+	uint32_t a = alpha;
+	uint32_t inv = 255u - a;
+	for (int row = 0; row < h; row++) {
+		const uint8_t *fp = (const uint8_t*)fs->pixels + (size_t)row * fs->pitch;
+		const uint8_t *tp = (const uint8_t*)ts->pixels + (size_t)row * ts->pitch;
+		uint8_t *dp = (uint8_t*)ds->pixels + (size_t)row * ds->pitch;
+		size_t nbytes = (size_t)w * 3;
+		for (size_t k = 0; k < nbytes; k++) {
+			dp[k] = (uint8_t)((tp[k] * a + fp[k] * inv + 127u) / 255u);
+		}
+	}
+	if (SDL_MUSTLOCK(ds)) SDL_UnlockSurface(ds);
+	if (SDL_MUSTLOCK(ts)) SDL_UnlockSurface(ts);
+	if (SDL_MUSTLOCK(fs)) SDL_UnlockSurface(fs);
+	gfx_dirty(dst_i, 0, 0, w, h);
+}
+
+void gfx_alpha_blit_to_rgba32(int src_x, int src_y, int w, int h, unsigned src_i,
+		int dst_x, int dst_y, SDL_Surface *dst_rgba, bool replace)
+{
+	if (unlikely(!dst_rgba || src_i >= GFX_NR_SURFACES || !gfx.surface[src_i].s))
+		return;
+	struct gfx_surface *ss = &gfx.surface[src_i];
+	SDL_Rect src_r = { src_x, src_y, w, h };
+	SDL_Point dst_p = { dst_x, dst_y };
+	if (!gfx_copy_clip(ss->s, &src_r, dst_rgba, &dst_p))
+		return;
+	if (SDL_MUSTLOCK(ss->s)) SDL_CALL(SDL_LockSurface, ss->s);
+	if (SDL_MUSTLOCK(dst_rgba)) SDL_CALL(SDL_LockSurface, dst_rgba);
+	for (int row = 0; row < src_r.h; row++) {
+		const uint8_t *sp = (const uint8_t*)ss->s->pixels + (size_t)(src_r.y + row) * ss->s->pitch + src_r.x * 3;
+		const uint8_t *sa = ss->alpha ? (ss->alpha + (size_t)(src_r.y + row) * ss->s->w + src_r.x) : NULL;
+		uint8_t *dp = (uint8_t*)dst_rgba->pixels + (size_t)(dst_p.y + row) * dst_rgba->pitch + dst_p.x * 4;
+		for (int col = 0; col < src_r.w; col++, sp += 3, dp += 4) {
+			uint8_t a = sa ? sa[col] : 0xff;
+			if (replace) {
+				dp[0] = sp[0];
+				dp[1] = sp[1];
+				dp[2] = sp[2];
+				dp[3] = a;
+			} else if (a == 255) {
+				dp[0] = sp[0];
+				dp[1] = sp[1];
+				dp[2] = sp[2];
+				dp[3] = 255;
+			} else if (a > 0) {
+				uint32_t da = dp[3];
+				if (da == 0) {
+					dp[0] = sp[0];
+					dp[1] = sp[1];
+					dp[2] = sp[2];
+					dp[3] = a;
+				} else {
+					uint32_t inv = 255u - a;
+					uint32_t out_a = a + (da * inv + 127u) / 255u;
+					if (out_a > 0) {
+						dp[0] = (uint8_t)((sp[0] * (uint32_t)a * 255u + dp[0] * da * inv + out_a * 127u) / (out_a * 255u));
+						dp[1] = (uint8_t)((sp[1] * (uint32_t)a * 255u + dp[1] * da * inv + out_a * 127u) / (out_a * 255u));
+						dp[2] = (uint8_t)((sp[2] * (uint32_t)a * 255u + dp[2] * da * inv + out_a * 127u) / (out_a * 255u));
+						dp[3] = out_a > 255u ? 255u : (uint8_t)out_a;
+					}
+				}
+			}
+		}
+	}
+	if (SDL_MUSTLOCK(dst_rgba)) SDL_UnlockSurface(dst_rgba);
+	if (SDL_MUSTLOCK(ss->s)) SDL_UnlockSurface(ss->s);
+}
+
+void gfx_masked_blit_to_rgba32(int src_x, int src_y, int w, int h, unsigned src_i,
+		int dst_x, int dst_y, SDL_Surface *dst_rgba, uint32_t mask_color)
+{
+	if (unlikely(!dst_rgba || src_i >= GFX_NR_SURFACES || !gfx.surface[src_i].s))
+		return;
+	struct gfx_surface *ss = &gfx.surface[src_i];
+	SDL_Rect src_r = { src_x, src_y, w, h };
+	SDL_Point dst_p = { dst_x, dst_y };
+	if (!gfx_copy_clip(ss->s, &src_r, dst_rgba, &dst_p))
+		return;
+	SDL_Color mask = gfx_decode_direct(mask_color);
+	if (SDL_MUSTLOCK(ss->s)) SDL_CALL(SDL_LockSurface, ss->s);
+	if (SDL_MUSTLOCK(dst_rgba)) SDL_CALL(SDL_LockSurface, dst_rgba);
+	for (int row = 0; row < src_r.h; row++) {
+		const uint8_t *sp = (const uint8_t*)ss->s->pixels + (size_t)(src_r.y + row) * ss->s->pitch + src_r.x * 3;
+		uint8_t *dp = (uint8_t*)dst_rgba->pixels + (size_t)(dst_p.y + row) * dst_rgba->pitch + dst_p.x * 4;
+		for (int col = 0; col < src_r.w; col++, sp += 3, dp += 4) {
+			if (sp[0] == mask.r && sp[1] == mask.g && sp[2] == mask.b)
+				continue;
+			dp[0] = sp[0];
+			dp[1] = sp[1];
+			dp[2] = sp[2];
+			dp[3] = 255;
+		}
+	}
+	if (SDL_MUSTLOCK(dst_rgba)) SDL_UnlockSurface(dst_rgba);
+	if (SDL_MUSTLOCK(ss->s)) SDL_UnlockSurface(ss->s);
 }

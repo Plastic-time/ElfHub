@@ -135,8 +135,8 @@ static const char *find_fallback_font_path(void)
 		"/system/fonts/NotoSansJP-Regular.otf",
 		"/system/fonts/DroidSansFallback.ttf",
 		"/system/fonts/Roboto-Regular.ttf",
-		AI5_DATA_DIR "/fonts/DotGothic16-Regular.ttf",
 		"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+		AI5_DATA_DIR "/fonts/DotGothic16-Regular.ttf",
 		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 	};
 	for (unsigned i = 0; i < ARRAY_SIZE(candidates); i++) {
@@ -171,6 +171,16 @@ static void init_ui_font(void)
 static void init_fonts_standard(void)
 {
 	const char *fb = find_fallback_font_path();
+	if (game && game->id == GAME_DOUKYUUSEI_2008 && fb) {
+		int face = 0;
+		const char *base = path_basename(fb);
+		if (base && !strcasecmp(base, "NotoSansCJK-Regular.ttc"))
+			face = 2; // Noto Sans CJK SC
+		set_spec_path(&font_spec[FONT_SMALL], fb, face);
+		set_spec_path(&font_spec[FONT_LARGE], fb, face);
+		set_spec_path(&font_spec[FONT_ENG], fb, face);
+		return;
+	}
 #ifdef EMBED_DOTGOTHIC
 	font_spec[FONT_SMALL] = EMBEDDED_FONT(dotgothic);
 #else
@@ -275,8 +285,13 @@ void gfx_text_set_colors(uint32_t bg, uint32_t fg)
 		gfx.text.fg_color = gfx_decode_bgr555(fg);
 	}
 	else if (game->bpp == 24) {
-		gfx.text.bg_color = gfx_decode_bgr(bg);
-		gfx.text.fg_color = gfx_decode_bgr(fg);
+		if (game->id == GAME_DOUKYUUSEI_2008) {
+			gfx.text.bg_color = gfx_decode_rgb(bg);
+			gfx.text.fg_color = gfx_decode_rgb(fg);
+		} else {
+			gfx.text.bg_color = gfx_decode_bgr(bg);
+			gfx.text.fg_color = gfx_decode_bgr(fg);
+		}
 	}
 }
 
@@ -387,8 +402,64 @@ static unsigned gfx_text_draw_glyph_indexed(SDL_Surface *dst, int x, int y, uint
 	return w;
 }
 
-static unsigned gfx_text_draw_glyph_direct(SDL_Surface *dst, int x, int y, uint32_t ch,
-		SDL_Rect *damage_out)
+static void glyph_blit_direct_alpha(SDL_Surface *glyph, int dst_x, int dst_y,
+		SDL_Surface *dst, uint8_t *dst_alpha, SDL_Color color)
+{
+	int gx = 0, gy = 0, gw = glyph->w, gh = glyph->h;
+	if (dst_x < 0) { gw += dst_x; gx -= dst_x; dst_x = 0; }
+	if (dst_y < 0) { gh += dst_y; gy -= dst_y; dst_y = 0; }
+	if (dst_x + gw > dst->w) gw = dst->w - dst_x;
+	if (dst_y + gh > dst->h) gh = dst->h - dst_y;
+	if (gw <= 0 || gh <= 0)
+		return;
+
+	if (SDL_MUSTLOCK(glyph)) SDL_CALL(SDL_LockSurface, glyph);
+	if (SDL_MUSTLOCK(dst)) SDL_CALL(SDL_LockSurface, dst);
+
+	bool is_indexed = (glyph->format->BytesPerPixel == 1);
+	for (int row = 0; row < gh; row++) {
+		uint8_t *dp = (uint8_t*)dst->pixels + (size_t)(dst_y + row) * dst->pitch + dst_x * 3;
+		uint8_t *da = dst_alpha + (size_t)(dst_y + row) * dst->w + dst_x;
+		if (is_indexed) {
+			const uint8_t *sp = (const uint8_t*)glyph->pixels + (size_t)(gy + row) * glyph->pitch + gx;
+			for (int col = 0; col < gw; col++, dp += 3) {
+				if (sp[col]) {
+					dp[0] = color.r;
+					dp[1] = color.g;
+					dp[2] = color.b;
+					da[col] = 0xff;
+				}
+			}
+		} else {
+			const uint32_t *sp = (const uint32_t*)((const uint8_t*)glyph->pixels + (size_t)(gy + row) * glyph->pitch) + gx;
+			for (int col = 0; col < gw; col++, dp += 3) {
+				uint8_t sr, sg, sb, sa;
+				SDL_GetRGBA(sp[col], glyph->format, &sr, &sg, &sb, &sa);
+				if (sa == 0)
+					continue;
+				if (sa == 255 || da[col] == 0) {
+					dp[0] = color.r;
+					dp[1] = color.g;
+					dp[2] = color.b;
+					if (sa > da[col]) da[col] = sa;
+				} else {
+					uint32_t inv = 255u - sa;
+					dp[0] = (uint8_t)((color.r * (uint32_t)sa + dp[0] * inv + 127u) / 255u);
+					dp[1] = (uint8_t)((color.g * (uint32_t)sa + dp[1] * inv + 127u) / 255u);
+					dp[2] = (uint8_t)((color.b * (uint32_t)sa + dp[2] * inv + 127u) / 255u);
+					uint32_t oa = sa + (da[col] * inv + 127u) / 255u;
+					da[col] = oa > 255u ? 255u : (uint8_t)oa;
+				}
+			}
+		}
+	}
+
+	if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+	if (SDL_MUSTLOCK(glyph)) SDL_UnlockSurface(glyph);
+}
+
+static unsigned gfx_text_draw_glyph_direct(SDL_Surface *dst, uint8_t *dst_alpha,
+		int x, int y, uint32_t ch, SDL_Rect *damage_out)
 {
 	SDL_Surface *outline, *glyph;
 	if (!text_antialias) {
@@ -415,8 +486,13 @@ static unsigned gfx_text_draw_glyph_direct(SDL_Surface *dst, int x, int y, uint3
 
 	SDL_Rect outline_r = { x-1, y-1, outline->w, outline->h };
 	SDL_Rect glyph_r = { x, y, glyph->w, glyph->h };
-	SDL_CALL(SDL_BlitSurface, outline, NULL, dst, &outline_r);
-	SDL_CALL(SDL_BlitSurface, glyph, NULL, dst, &glyph_r);
+	if (dst_alpha) {
+		glyph_blit_direct_alpha(outline, x-1, y-1, dst, dst_alpha, gfx.text.bg_color);
+		glyph_blit_direct_alpha(glyph, x, y, dst, dst_alpha, gfx.text.fg_color);
+	} else {
+		SDL_CALL(SDL_BlitSurface, outline, NULL, dst, &outline_r);
+		SDL_CALL(SDL_BlitSurface, glyph, NULL, dst, &glyph_r);
+	}
 	*damage_out = (SDL_Rect) { x-1, y-1, outline->w, outline->h };
 	SDL_FreeSurface(glyph);
 	SDL_FreeSurface(outline);
@@ -430,7 +506,7 @@ unsigned _gfx_text_draw_glyph(SDL_Surface *dst, int x, int y, uint32_t ch)
 	SDL_Rect damage;
 	if (game->bpp == 8)
 		return gfx_text_draw_glyph_indexed(dst, x, y, ch, &damage);
-	return gfx_text_draw_glyph_direct(dst, x, y, ch, &damage);
+	return gfx_text_draw_glyph_direct(dst, NULL, x, y, ch, &damage);
 }
 
 unsigned gfx_text_draw_glyph(int x, int y, unsigned i, uint32_t ch)
@@ -439,13 +515,14 @@ unsigned gfx_text_draw_glyph(int x, int y, unsigned i, uint32_t ch)
 		return 0;
 
 	SDL_Surface *dst = gfx_get_surface(i);
+	uint8_t *dst_alpha = (i < GFX_NR_SURFACES) ? gfx.surface[i].alpha : NULL;
 
 	unsigned r;
 	SDL_Rect damage;
 	if (game->bpp == 8)
 		r = gfx_text_draw_glyph_indexed(dst, x, y, ch, &damage);
 	else
-		r = gfx_text_draw_glyph_direct(dst, x, y, ch, &damage);
+		r = gfx_text_draw_glyph_direct(dst, dst_alpha, x, y, ch, &damage);
 	gfx_dirty(i, damage.x, damage.y, damage.w, damage.h);
 	return r;
 }
@@ -513,6 +590,12 @@ static void open_font(struct font_spec *spec, int size, TTF_Font **out, TTF_Font
 	} else {
 		*out = TTF_OpenFontIndex(spec->path, size, spec->face);
 		*outline_out = TTF_OpenFontIndex(spec->path, size, spec->face);
+		if ((!*out || !*outline_out) && spec->face != 0) {
+			if (*out) TTF_CloseFont(*out);
+			if (*outline_out) TTF_CloseFont(*outline_out);
+			*out = TTF_OpenFontIndex(spec->path, size, 0);
+			*outline_out = TTF_OpenFontIndex(spec->path, size, 0);
+		}
 	}
 	if (!*out || !*outline_out)
 		ERROR("TTF_OpenFont: %s", TTF_GetError());

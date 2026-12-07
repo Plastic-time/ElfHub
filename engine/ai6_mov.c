@@ -146,12 +146,15 @@ static int find_vsd_file(const char *game_dir, const char *vsd_name, char *out_p
     if (!game_dir || !vsd_name || !vsd_name[0]) return -1;
     if (ai6_find_file_ci(game_dir, vsd_name, out_path, out_cap) == 0) return 0;
 
-    char sub[256];
-    snprintf(sub, sizeof(sub), "movie/%s", vsd_name);
-    if (ai6_find_file_ci(game_dir, sub, out_path, out_cap) == 0) return 0;
-
-    snprintf(sub, sizeof(sub), "mov/%s", vsd_name);
-    if (ai6_find_file_ci(game_dir, sub, out_path, out_cap) == 0) return 0;
+    static const char *k_subdirs[] = {
+        "movie", "mov", "ELFIMAGE", "ELFIMAGE/movie", "ELFIMAGE/mov", "data"
+    };
+    char sub[320];
+    for (size_t i = 0; i < sizeof(k_subdirs) / sizeof(k_subdirs[0]); i++) {
+        if ((size_t)snprintf(sub, sizeof(sub), "%s/%s", k_subdirs[i], vsd_name) < sizeof(sub)) {
+            if (ai6_find_file_ci(game_dir, sub, out_path, out_cap) == 0) return 0;
+        }
+    }
 
     return -1;
 }

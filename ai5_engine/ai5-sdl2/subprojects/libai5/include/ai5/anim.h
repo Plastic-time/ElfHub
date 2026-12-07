@@ -23,8 +23,9 @@
 
 enum anim_type {
 	ANIM_S4,
-	ANIM_A8, // 8-bit .A
-	ANIM_A,  // 16-bit .A (typical)
+	ANIM_A8,     // 8-bit .A
+	ANIM_A,      // 16-bit .A (typical)
+	ANIM_A_2008, // 2008 AI5WIN rewrite 32-bit .A (10x32 streams, 28B draw calls)
 };
 
 struct port;

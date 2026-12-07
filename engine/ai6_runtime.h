@@ -44,7 +44,9 @@ typedef enum {
     AI6_MODE_BGM_MODE,
     AI6_MODE_MOVIE_VIEW,
     AI6_MODE_SCENE_MODE,
+    AI6_MODE_DRESSER_CHAR,
     AI6_MODE_DRESSER,
+    AI6_MODE_OPTION,
     AI6_MODE_CREDITS,
     AI6_MODE_CONFIRM_EXIT,
     AI6_MODE_QUIT
@@ -91,6 +93,7 @@ typedef struct {
     char game_id[64];
     char startup_script[64];
     int is_biniku;
+    int is_biniku_gaiden;
     int has_explicit_res;
     int screen_w;
     int screen_h;
@@ -126,6 +129,7 @@ typedef struct {
     Ai6Audio *audio;
     Ai6MoviePlayer movie;
     Ai6AxPlayer ax;
+    int      ax_is_char;    /* 1 when rt->ax belongs to CScriptAnime (SC 31 sub 13), 0 for SC 13 CAnimeManager */
     Ai63dMap map3d;
     int      map3d_visible; /* 1 when 3D scene is currently displayed on front layer, 0 when 2D BG is displayed */
 
@@ -141,6 +145,9 @@ typedef struct {
     Ai6Image char_base;       /* Base portrait .rmt loaded by acmd 8 (e.g. rituko.rmt) */
     Ai6Image char_anim;       /* Expression/blink sheet .rmt loaded by acmd 5 (e.g. ritukoan.rmt) */
     Ai6Image char_composed;   /* Composed RGBA portrait (base + bank0 expr + bank1 blink) */
+    char     char_base_name[128];
+    char     char_anim_name[128];
+    char     char_ax_name[128];
     int      char_visible;    /* 1 when standing portrait is visible over background */
     int      char_dirty;      /* 1 when char_composed needs rebuild */
     int      char_expr_valid; /* 1 when bank0 facial expression patch is active */
@@ -160,7 +167,7 @@ typedef struct {
     /* Areas */
     Ai6Area areas[4];
     char    area_names[4][64];
-    Ai6Area title_area[2];
+    Ai6Area title_area[3];
     Ai6Area map_area;
 
     /* Message window & text */
@@ -211,6 +218,7 @@ typedef struct {
     int title_arg0;
     Ai6Image title_btn1; /* title_p1.rmt */
     Ai6Image title_btn2; /* title_p2.rmt */
+    Ai6Image title_btn_gaiden; /* biniku_gaiden title_p.rmt (568x720) */
 
     /* Choices */
     Ai6ChoiceItem choices[AI6_MAX_CHOICES];
@@ -235,6 +243,7 @@ typedef struct {
     Ai6Image gallery_img;
     float gallery_scroll_y;
     Ai6Area cg_area;
+    Ai6Area cg_area_gaiden[2];
     Ai6Image cg_parts;
     Ai6Image cg_thumbs;
     int cg_thumbs_page;
@@ -246,10 +255,39 @@ typedef struct {
     Ai6Image ng_thumbs;
     int ng_view_idx;
     int ng_view_layer;
+    Ai6Area  heya_area;    /* biniku_gaiden SC 31 sub 28 heya.area */
+    Ai6Image heya_parts;   /* biniku_gaiden book_p.rmt (1240x520, #00FF00 colorkey) */
+    int      heya_hover;
+    Ai6Area  option_area;  /* biniku_gaiden SC 31 sub 38 option.area */
+    Ai6Image option_parts; /* biniku_gaiden etc_p.rmt (152x72) */
     int bgm_playing_idx;
     int dresser_char;
     int dresser_outfit;
     int dresser_push_ret;
+    /* Native Biniku Dresser (CDrChar SC 31 sub 27 + CDresser SC 31 sub 26) */
+    Ai6Area  dr_char_area;      /* dr_char.area */
+    Ai6Area  dr_dlg_area;       /* loaddlg.area */
+    Ai6Area  dr_8_area;         /* dr_8.area */
+    Ai6Image dr_kigae_p;        /* kigae_p.rmt (960x892) */
+    Ai6Image dr_dialog05;       /* Dialog05.rmt (800x156) */
+    Ai6Image dr_ui;             /* dresser.rmt (676x708) */
+    Ai6Image dr_char_sheet;     /* dr_<char>.rmt */
+    int      dr_loaded_char;    /* -1 if none, else 0..8 */
+    int      dr_char_hover;     /* hovered button id (-1, 0..8, 256, 257) */
+    int      dr_char_cursor;    /* keyboard/dpad cursor (0..8, 256, 257) */
+    int      dr_reset_modal;    /* 1 when Dialog05 confirm-reset modal is open */
+    int      dr_reset_hover;    /* 0=Yes, 1=No, -1=none */
+    uint16_t dr_backup_words[10];
+    int      dr_sel_slot;       /* -1=wheel closed, 0..slot_count-1, or 10=all_mode */
+    int      dr_all_mode;       /* 1 when All-Same mode active */
+    int      dr_preview_outfit; /* current full-body outfit index */
+    int      dr_wheel_order[16];/* wheel_order[0..outfit_count-1] */
+    int      dr_hover;          /* current hovered id (-1, 0..6, 256+k, 512..515) */
+    int      dr_cursor_slot;    /* keyboard/dpad cursor for left slots */
+    int      dr_wheel_anim;     /* 0=idle, 1=opening, 2=closing, 3=rotating */
+    float    dr_wheel_anim_t;   /* 0..1 */
+    float    dr_wheel_anim_dur; /* seconds */
+    float    dr_wheel_rot_from; /* starting angle offset (degrees) for rotate anim */
     float credits_scroll;
     int credits_img_idx;
 
@@ -311,6 +349,8 @@ void        ai6_ui_draw_border(Ai6Image *dst, int x, int y, int w, int h,
                                uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 void        ai6_ui_composite_scene(Ai6Runtime *rt, Ai6Image *dst, int for_thumbnail);
 void        ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec);
+void        ai6_ui_enter_dresser_char(Ai6Runtime *rt);
+void        ai6_ui_enter_dresser(Ai6Runtime *rt, int ch);
 int         ai6_runtime_load_slot(Ai6Runtime *rt, int slot);
 int         ai6_runtime_save_slot(Ai6Runtime *rt, int slot);
 int         ai6_runtime_load_script(Ai6Runtime *rt, const char *name);

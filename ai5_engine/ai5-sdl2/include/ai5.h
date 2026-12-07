@@ -112,6 +112,15 @@ struct config {
 		bool kettei;
 	} shuusaku;
 
+	// 2008 AI5WIN rewrite ([DispEffect], [Msg])
+	struct {
+		int disp_effect;
+		int is_one_mes;
+		int is_auto_mes;
+		int auto_mes_speed;
+	} d2008;
+
+	char *ini_path;
 	char *exe_path;
 	char *save_dir;
 	char *font_path;
