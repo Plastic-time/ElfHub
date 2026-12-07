@@ -285,7 +285,9 @@ static bool in_range(int v, int low, int high)
 bool mes_char_is_hankaku(uint8_t b)
 {
 	enum ai5_encoding enc = ai5_encoding_effective();
-	if (enc == AI5_ENC_CP936 || enc == AI5_ENC_UTF8)
+	if (enc == AI5_ENC_CP936)
+		return b < 0x81 || b == 0xff;
+	if (enc == AI5_ENC_UTF8)
 		return b < 0x80;
 	return !in_range(b, 0x81, 0x9f) && !in_range(b, 0xe0, 0xef) && !in_range(b, 0xfa, 0xfc);
 }

@@ -106,6 +106,11 @@ class ElfGameActivity : SDLActivity() {
 
     override fun shouldStartFullscreen(): Boolean = true
 
+    override fun setOrientationBis(w: Int, h: Int, resizable: Boolean, hint: String?) {
+        // Keep ElfGameActivity locked to sensorLandscape regardless of SDL_WINDOW_RESIZABLE.
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppSettings.wrapThemeContext(newBase))
     }
@@ -322,7 +327,8 @@ class ElfGameActivity : SDLActivity() {
             }
         } else {
             cancelFullscreenFollowUps()
-            releaseAllRuntimeInputs()
+            // Preserve skip/cursor latches while an in-game dialog (floating menu, etc.) temporarily takes focus.
+            releaseAllRuntimeInputs(clearToggleLatches = false)
         }
     }
 
@@ -367,17 +373,17 @@ class ElfGameActivity : SDLActivity() {
         }
     }
 
-    private fun releaseAllRuntimeInputs() {
+    private fun releaseAllRuntimeInputs(clearToggleLatches: Boolean = true) {
         if (exitRequested) {
-            gamepadView?.releaseAllInputs(notifyNative = false)
-            GamepadBridge.clearLocalVirtualInputState()
+            gamepadView?.releaseAllInputs(notifyNative = false, clearToggleLatches = true)
+            GamepadBridge.clearLocalVirtualInputState(clearToggleLatches = true)
             ElfEngineBridge.resetMouseButtons(notifyNative = false)
         } else {
             val gp = gamepadView
             if (gp != null) {
-                gp.releaseAllInputs(notifyNative = true)
+                gp.releaseAllInputs(notifyNative = true, clearToggleLatches = clearToggleLatches)
             } else {
-                runCatching { GamepadBridge.nativeClearVirtualInputs() }
+                runCatching { GamepadBridge.nativeClearVirtualInputs(clearToggleLatches = clearToggleLatches) }
             }
             ElfEngineBridge.resetMouseButtons(notifyNative = true)
         }
@@ -860,10 +866,13 @@ class ElfGameActivity : SDLActivity() {
                 val toggled = currentGamepadProfile.copy(
                     virtual = currentGamepadProfile.virtual.copy(enabled = !currentGamepadProfile.virtual.enabled)
                 )
-                currentGamepadProfile = toggled
-                GamepadBridge.syncProfileToNative(toggled)
-                gamepadView?.setProfile(toggled)
-                toggled.virtual.enabled
+                val saved = GamepadBridge.saveProfile(
+                    this, toggled, gameId, GamepadBridge.hasPerGameOverride(this, gameId)
+                )
+                currentGamepadProfile = saved
+                GamepadBridge.syncProfileToNative(saved)
+                gamepadView?.setProfile(saved)
+                saved.virtual.enabled
             },
             onOpenGamepadConfig = { openGamepadConfigDialog() },
             onScreenshot = { captureScreenshot() },
@@ -886,10 +895,13 @@ class ElfGameActivity : SDLActivity() {
                     val toggled = currentGamepadProfile.copy(
                         virtual = currentGamepadProfile.virtual.copy(enabled = !currentGamepadProfile.virtual.enabled)
                     )
-                    currentGamepadProfile = toggled
-                    GamepadBridge.syncProfileToNative(toggled)
-                    gamepadView?.setProfile(toggled)
-                    floatingOverlay?.setVirtualPadVisible(toggled.virtual.enabled)
+                    val saved = GamepadBridge.saveProfile(
+                        this, toggled, gameId, GamepadBridge.hasPerGameOverride(this, gameId)
+                    )
+                    currentGamepadProfile = saved
+                    GamepadBridge.syncProfileToNative(saved)
+                    gamepadView?.setProfile(saved)
+                    floatingOverlay?.setVirtualPadVisible(saved.virtual.enabled)
                 }
                 GamepadBridge.EMU_TOGGLE_CURSOR -> GamepadBridge.toggleGamepadCursor()
                 GamepadBridge.EMU_SCREENSHOT -> captureScreenshot()

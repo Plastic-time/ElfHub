@@ -344,20 +344,22 @@ class VirtualGamepadView(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
-    fun releaseAllInputs(notifyNative: Boolean = true) {
+    fun releaseAllInputs(notifyNative: Boolean = true, clearToggleLatches: Boolean = true) {
         clearActiveTouches()
         cancelPassthrough()
         pressedButtonIds.clear()
         buttonPointerCounts.clear()
-        // Native reset clears toggle latches too; keep UI state in sync.
-        toggledLatchedIds.clear()
+        if (clearToggleLatches) {
+            // Native reset clears toggle latches too; keep UI state in sync.
+            toggledLatchedIds.clear()
+        }
         for (i in 0 until stickStateList.size) {
             stickStateList[i].reset()
         }
         dpadDirs.fill(false)
         if (notifyNative && ElfEngineBridge.isEngineReady()) {
             try {
-                GamepadBridge.nativeClearVirtualInputs()
+                GamepadBridge.nativeClearVirtualInputs(clearToggleLatches = clearToggleLatches)
             } catch (_: Throwable) {
             }
         }

@@ -66,7 +66,10 @@ object InstallManager {
     private const val MAX_SAF_SEARCH_DEPTH = 3
     private const val MAX_SAF_COPY_DEPTH = 16
 
-    private val SKIP_DIR_NAMES = setOf("__macosx", "directx", "redist", "savedata", ".git")
+    private val SKIP_DIR_NAMES = setOf(
+        "__macosx", "directx", "redist", "savedata", ".git",
+        "patch", "crack", "nodvd", "omake", "bonus", "extras", "manual"
+    )
     private val SKIP_FILE_NAMES = setOf(".ds_store", "thumbs.db", "desktop.ini")
 
     fun addListener(listener: (InstallState) -> Unit) {
@@ -468,7 +471,8 @@ object InstallManager {
     private data class SafGameRoot(
         val docId: String,
         val folderName: String,
-        val children: List<SafDocument>
+        val children: List<SafDocument>,
+        val ancestorNames: List<String> = emptyList()
     )
 
     private data class SafCopyItem(
@@ -623,21 +627,51 @@ object InstallManager {
         rootDocId: String,
         cancelled: AtomicBoolean
     ): SafGameRoot? {
-        val queue = ArrayDeque<Triple<String, String, Int>>()
+        data class QueueEntry(
+            val docId: String,
+            val folderName: String,
+            val depth: Int,
+            val ancestors: List<String>
+        )
+        data class Candidate(
+            val root: SafGameRoot,
+            val hasAssets: Boolean,
+            val assetBytes: Long,
+            val assetCount: Int
+        )
+        val queue = ArrayDeque<QueueEntry>()
         val visited = HashSet<String>()
         val rootName = rootDocId.substringAfterLast(':').substringAfterLast('/')
-        queue.add(Triple(rootDocId, rootName, 0))
+        queue.add(QueueEntry(rootDocId, rootName, 0, emptyList()))
         visited.add(rootDocId)
 
+        val assetExts = setOf("arc", "dat", "mes", "awd", "awf", "bin", "vsd", "gpx", "gp8", "gcc", "g24", "akb")
+        val candidates = ArrayList<Candidate>()
         while (queue.isNotEmpty()) {
             if (cancelled.get()) throw InstallCancelledException()
-            val (docId, folderName, depth) = queue.removeFirst()
+            val (docId, folderName, depth, ancestors) = queue.removeFirst()
             val children = listSafChildren(context, treeUri, docId)
-            val fileNames = children.filterNot { it.isDir }.map { it.name }
+            val files = children.filterNot { it.isDir }
+            val fileNames = files.map { it.name }
             if (looksLikeElfGameFileSet(fileNames)) {
-                return SafGameRoot(docId, folderName, children)
+                var assetBytes = 0L
+                var assetCount = 0
+                for (f in files) {
+                    val ext = f.name.lowercase(Locale.ROOT).substringAfterLast('.', "")
+                    if (ext in assetExts) {
+                        assetCount++
+                        assetBytes += f.size.coerceAtLeast(0L)
+                    }
+                }
+                candidates += Candidate(
+                    root = SafGameRoot(docId, folderName, children, ancestors),
+                    hasAssets = assetCount > 0,
+                    assetBytes = assetBytes,
+                    assetCount = assetCount
+                )
             }
             if (depth < MAX_SAF_SEARCH_DEPTH) {
+                val childAncestors = if (folderName.isNotBlank()) ancestors + folderName else ancestors
                 children
                     .filter {
                         it.isDir && !it.name.startsWith(".") && !shouldSkipImportEntry(it.name, isDir = true)
@@ -645,12 +679,17 @@ object InstallManager {
                     .sortedBy { it.name }
                     .forEach { child ->
                         if (visited.add(child.docId)) {
-                            queue.add(Triple(child.docId, child.name, depth + 1))
+                            queue.add(QueueEntry(child.docId, child.name, depth + 1, childAncestors))
                         }
                     }
             }
         }
-        return null
+        return candidates.minWithOrNull(
+            compareByDescending<Candidate> { it.hasAssets }
+                .thenByDescending { it.assetBytes }
+                .thenByDescending { it.assetCount }
+                .thenBy { it.root.docId }
+        )?.root
     }
 
     private fun resolveCaseInsensitiveSubdir(parent: File, name: String): File {
@@ -881,9 +920,14 @@ object InstallManager {
                 val (stagedRoot, detectedEngine) = GameList.findElfGameRoot(stageDir, 3)
                     ?: throw IOException(lctx.getString(R.string.directory_no_game))
                 val rootFolderName = rootDocId.substringAfterLast(':').substringAfterLast('/')
-                val folderHints = buildList {
+                val folderHints = buildList<String> {
                     if (gameRoot.folderName.isNotBlank()) add(gameRoot.folderName)
-                    if (rootFolderName.isNotBlank() && rootFolderName != gameRoot.folderName) add(rootFolderName)
+                    for (anc in gameRoot.ancestorNames.asReversed()) {
+                        if (anc.isNotBlank() && none { it.equals(anc, ignoreCase = true) }) add(anc)
+                    }
+                    if (rootFolderName.isNotBlank() && none { it.equals(rootFolderName, ignoreCase = true) }) {
+                        add(rootFolderName)
+                    }
                 }
                 val (destId, matchedEntry) = resolveImportTarget(lctx, stagedRoot, detectedEngine, folderHints, targetGameId)
 

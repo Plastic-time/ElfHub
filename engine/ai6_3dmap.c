@@ -459,7 +459,8 @@ static float tile_floor_y(const Ai63dMap *m, int tx, int tz) {
     if (m->has_script_floor_y) {
         return m->script_floor_y;
     }
-    for (int i = 0; i < m->event_count; i++) {
+    /* AI6WIN.exe 0x45a33e populates tile event slots in reverse order (last event wins) */
+    for (int i = m->event_count - 1; i >= 0; i--) {
         const Ai63dEvent *e = &m->events[i];
         if (tx >= e->x0 && tx < e->x1 && tz >= e->z0 && tz < e->z1 &&
             isfinite(e->y_val) && fabsf(e->y_val) > 0.01f) {
@@ -496,9 +497,10 @@ void ai6_3dmap_set_pos(Ai63dMap *m, int tx, int tz, int dir) {
     m->cam_pitch = 0.0f;
     m->moving = 0;
     mark_visited(m, m->tile_x, m->tile_z);
-    /* Seed current event so spawning directly inside an event doesn't immediately re-trigger */
+    /* Seed current event so spawning directly inside an event doesn't immediately re-trigger.
+     * Reverse order matches AI6WIN.exe 0x45a33e (higher-index overlapping event takes priority). */
     m->last_event_id = 0xFFFF;
-    for (int i = 0; i < m->event_count; i++) {
+    for (int i = m->event_count - 1; i >= 0; i--) {
         const Ai63dEvent *e = &m->events[i];
         if (!e->enabled) continue;
         if (m->tile_x >= e->x0 && m->tile_x < e->x1 && m->tile_z >= e->z0 && m->tile_z < e->z1) {
@@ -542,7 +544,9 @@ int ai6_3dmap_can_walk(const Ai63dMap *m, int tx, int tz) {
 
 int ai6_3dmap_query_tile_event(const Ai63dMap *m) {
     if (!m || !m->loaded) return -1;
-    for (int i = 0; i < m->event_count; i++) {
+    /* AI6WIN.exe 0x45a33e iterates the .3dm event table backwards (n3-1..0), so higher-index
+     * overlapping events (e.g. floor02g.3dm ev[18] id=23 over ev[17] id=22 at (6,8)) win slot 0. */
+    for (int i = m->event_count - 1; i >= 0; i--) {
         const Ai63dEvent *e = &m->events[i];
         if (!e->enabled) continue;
         if (m->tile_x >= e->x0 && m->tile_x < e->x1 && m->tile_z >= e->z0 && m->tile_z < e->z1) {
@@ -554,7 +558,7 @@ int ai6_3dmap_query_tile_event(const Ai63dMap *m) {
 
 int ai6_3dmap_check_event(Ai63dMap *m) {
     if (!m || !m->loaded) return 0xFFFF;
-    for (int i = 0; i < m->event_count; i++) {
+    for (int i = m->event_count - 1; i >= 0; i--) {
         const Ai63dEvent *e = &m->events[i];
         if (!e->enabled) continue;
         if (m->tile_x >= e->x0 && m->tile_x < e->x1 && m->tile_z >= e->z0 && m->tile_z < e->z1) {
@@ -589,19 +593,33 @@ int ai6_3dmap_action(Ai63dMap *m, int action) {
         }
         return 0;
     } else if (action == 2) {
-        /* Turn left: -90 deg CCW (dir: 0->3->2->1->0) */
+        /* Turn left: -90 deg CCW (dir: 0->3->2->1->0).
+         * AI6WIN.exe 0x402dbb resets last_event_id = 0xFFFF so directional door/stair events fire on turn. */
         m->dir = (m->dir + 3) & 3;
         m->target_yaw -= 90.0f;
+        m->last_event_id = 0xFFFF;
         m->moving = 1;
         return 1;
     } else if (action == 3) {
-        /* Turn right: +90 deg CW (dir: 0->1->2->3->0) */
+        /* Turn right: +90 deg CW (dir: 0->1->2->3->0).
+         * AI6WIN.exe 0x402bdb resets last_event_id = 0xFFFF so directional door/stair events fire on turn. */
         m->dir = (m->dir + 1) & 3;
         m->target_yaw += 90.0f;
+        m->last_event_id = 0xFFFF;
         m->moving = 1;
         return 1;
     }
     return 0;
+}
+
+void ai6_3dmap_snap_anim(Ai63dMap *m) {
+    if (!m) return;
+    m->cam_x = m->target_x;
+    m->cam_y = m->target_y;
+    m->cam_z = m->target_z;
+    m->cam_yaw = dir_to_yaw(m->dir);
+    m->target_yaw = m->cam_yaw;
+    m->moving = 0;
 }
 
 void ai6_3dmap_step_anim(Ai63dMap *m, float dt_sec) {
@@ -981,12 +999,22 @@ void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc
     if (font) {
         ai6_font_set_size(font, 16);
         const char *room = NULL;
-        for (int i = 0; i < m->event_count; i++) {
+        for (int i = m->event_count - 1; i >= 0; i--) {
             const Ai63dEvent *e = &m->events[i];
-            if (e->enabled && m->tile_x >= e->x0 - 1 && m->tile_x <= e->x1 &&
-                m->tile_z >= e->z0 - 1 && m->tile_z <= e->z1 && e->label[0]) {
+            if (e->enabled && m->tile_x >= e->x0 && m->tile_x < e->x1 &&
+                m->tile_z >= e->z0 && m->tile_z < e->z1 && e->label[0]) {
                 room = e->label;
                 break;
+            }
+        }
+        if (!room) {
+            for (int i = m->event_count - 1; i >= 0; i--) {
+                const Ai63dEvent *e = &m->events[i];
+                if (e->enabled && m->tile_x >= e->x0 - 1 && m->tile_x <= e->x1 &&
+                    m->tile_z >= e->z0 - 1 && m->tile_z <= e->z1 && e->label[0]) {
+                    room = e->label;
+                    break;
+                }
             }
         }
         char hud[128];

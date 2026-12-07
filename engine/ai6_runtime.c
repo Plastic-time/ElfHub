@@ -7,6 +7,7 @@
 #include <SDL.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -59,7 +60,7 @@ void ai6_write_crash_log(const char *msg) {
 }
 
 static void log_crash_diag_rt(const char *fmt, ...) {
-    char msg[1024];
+    char msg[1536];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
@@ -421,6 +422,18 @@ static int parse_ai6_ini(const char *path, Ai6IniCfg *cfg, int require_script_se
         } else if (strcasecmp(sec, "Voice") == 0) {
             if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) sanitize_ini_filename(v, cfg->voice_arc, sizeof(cfg->voice_arc));
             else if (strcasecmp(k, "Encode") == 0) cfg->voice_encode = atoi(v) ? 1 : 0;
+        } else {
+            /* Catch-all for custom INI archive sections (e.g. [FD], [Extra], [Scenario], [Patch]) */
+            if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Archive") == 0) {
+                char tmp_arc[64] = "";
+                sanitize_ini_filename(v, tmp_arc, sizeof(tmp_arc));
+                size_t tl = strlen(tmp_arc);
+                if (tl >= 5 && strcasecmp(tmp_arc + tl - 4, ".arc") == 0) {
+                    snprintf(cur_extra_file, sizeof(cur_extra_file), "%.63s", tmp_arc);
+                }
+            } else if (cur_extra_file[0] && strcasecmp(k, "Encode") == 0) {
+                cur_extra_enc = atoi(v) ? 1 : 0;
+            }
         }
     }
     if (cur_extra_file[0]) {
@@ -967,10 +980,12 @@ void ai6_runtime_composite_char(Ai6Runtime *rt, Ai6Image *dst, int off_x, int of
     }
 }
 
-int ai6_runtime_load_rmt_to_layer(Ai6Runtime *rt, int layer, const char *name) {
+static int load_rmt_to_layer_ex(Ai6Runtime *rt, int layer, const char *name, int update_g0_rect) {
     if (layer < 0 || layer >= AI6_MAX_LAYERS || !name || !name[0]) return -1;
     Ai6Image decoded;
     if (load_rmt_decoded(rt, name, &decoded) != 0) return -1;
+
+    int rx = decoded.x, ry = decoded.y, rw = decoded.w, rh = decoded.h;
 
     /* Auto-resize canvas on first full-frame background image if INI had no explicit dimensions */
     if (!rt->has_explicit_res && layer <= 2 && decoded.x == 0 && decoded.y == 0 &&
@@ -981,22 +996,50 @@ int ai6_runtime_load_rmt_to_layer(Ai6Runtime *rt, int layer, const char *name) {
         }
     }
 
-    if (!rt->layers[layer].bgra ||
-        (decoded.x == 0 && decoded.y == 0 &&
-         ((decoded.w >= rt->layers[layer].w && decoded.h >= rt->layers[layer].h) ||
-          (decoded.w == rt->screen_w && decoded.h == rt->screen_h)))) {
+    if (decoded.x != 0 || decoded.y != 0) {
+        /* Offset/sub-rect graphic: ensure canvas covers (x+w, y+h). For scratch/source layers >= 2,
+         * clear to transparent and copy raw BGRA+alpha (matching AI6WIN.exe 0x45981f) so stale pixels
+         * or opaque alpha from prior loads never bleed into subsequent SC 19 sub 5 alpha blits. */
+        int need_w = (decoded.x + decoded.w > rt->screen_w) ? (decoded.x + decoded.w) : rt->screen_w;
+        int need_h = (decoded.y + decoded.h > rt->screen_h) ? (decoded.y + decoded.h) : rt->screen_h;
+        if (!rt->layers[layer].bgra || rt->layers[layer].w < need_w || rt->layers[layer].h < need_h) {
+            if (need_w > 0 && need_h > 0 && need_w <= 4096 && need_h <= 4096) {
+                ai6_image_alloc(&rt->layers[layer], need_w, need_h);
+                if (layer < 2 && rt->layers[layer].bgra) {
+                    ai6_image_fill(&rt->layers[layer], 0, 0, 0, 255);
+                }
+            }
+        }
+        if (rt->layers[layer].bgra) {
+            if (layer >= 2) {
+                memset(rt->layers[layer].bgra, 0, (size_t)rt->layers[layer].w * (size_t)rt->layers[layer].h * 4u);
+                ai6_image_blit_copy(&rt->layers[layer], decoded.x, decoded.y, &decoded, 0, 0, decoded.w, decoded.h, 1);
+            } else {
+                ai6_image_blit(&rt->layers[layer], decoded.x, decoded.y, &decoded, 0, 0, decoded.w, decoded.h, 1, 255);
+            }
+        }
+        ai6_image_free(&decoded);
+    } else if (!rt->layers[layer].bgra ||
+               layer >= 2 ||
+               (decoded.w >= rt->layers[layer].w && decoded.h >= rt->layers[layer].h) ||
+               (decoded.w == rt->screen_w && decoded.h == rt->screen_h)) {
         ai6_image_free(&rt->layers[layer]);
         rt->layers[layer] = decoded;
     } else {
-        /* Blit at decoded offset if target layer is already allocated canvas, or replace if layer>=2 */
-        if (layer >= 2 && decoded.x == 0 && decoded.y == 0) {
-            ai6_image_free(&rt->layers[layer]);
-            rt->layers[layer] = decoded;
-        } else {
-            ai6_image_blit(&rt->layers[layer], decoded.x, decoded.y, &decoded, 0, 0, decoded.w, decoded.h, 1, 255);
-            ai6_image_free(&decoded);
-        }
+        ai6_image_blit(&rt->layers[layer], 0, 0, &decoded, 0, 0, decoded.w, decoded.h, 1, 255);
+        ai6_image_free(&decoded);
     }
+
+    /* Populate g0[38..41] = (left, top, right, bottom) on SC 19 sub 1 (AI6WIN.exe 0x44adc9..0x44ae84) */
+    if (update_g0_rect && rt->vm) {
+        Ai6Vm *v = rt->vm;
+        ai6_val_free(&v->globals[0][38]); v->globals[0][38] = ai6_val_int(rx);
+        ai6_val_free(&v->globals[0][39]); v->globals[0][39] = ai6_val_int(ry);
+        ai6_val_free(&v->globals[0][40]); v->globals[0][40] = ai6_val_int(rx + rw);
+        ai6_val_free(&v->globals[0][41]); v->globals[0][41] = ai6_val_int(ry + rh);
+        if (v->global_count[0] < 42u) v->global_count[0] = 42u;
+    }
+
     if (layer <= 2) {
         snprintf(rt->last_bg_rmt, sizeof(rt->last_bg_rmt), "%.127s", name);
     }
@@ -1004,6 +1047,10 @@ int ai6_runtime_load_rmt_to_layer(Ai6Runtime *rt, int layer, const char *name) {
     if (layer == 0) rt->map3d_visible = 0;
     rt->frame_dirty = 1;
     return 0;
+}
+
+int ai6_runtime_load_rmt_to_layer(Ai6Runtime *rt, int layer, const char *name) {
+    return load_rmt_to_layer_ex(rt, layer, name, 0);
 }
 
 static void load_area_file(Ai6Runtime *rt, Ai6Area *dst, const char *name) {
@@ -1324,7 +1371,7 @@ void ai6_runtime_save_config(const Ai6Runtime *rt) {
 }
 
 typedef struct {
-    char paths[32][768];
+    char paths[64][768];
     int count;
 } MountedArcSet;
 
@@ -1336,7 +1383,7 @@ static int arc_set_contains(const MountedArcSet *set, const char *path) {
 }
 
 static void arc_set_add(MountedArcSet *set, const char *path) {
-    if (set->count < 32 && !arc_set_contains(set, path)) {
+    if (set->count < 64 && !arc_set_contains(set, path)) {
         snprintf(set->paths[set->count++], 768, "%.767s", path);
     }
 }
@@ -1345,7 +1392,16 @@ static int open_archive_ci_tracked(Ai6Archive *arc, const char *dir, const char 
                                    MountedArcSet *mounted) {
     if (!name || !name[0]) return 0;
     char path[768];
-    if (ai6_find_file_ci(dir, name, path, sizeof(path)) == 0) {
+    int found = (ai6_find_file_ci(dir, name, path, sizeof(path)) == 0);
+    if (!found) {
+        const char *sl = strrchr(name, '/');
+        const char *bs = strrchr(name, '\\');
+        if (bs && (!sl || bs > sl)) sl = bs;
+        if (sl && sl[1]) {
+            found = (ai6_find_file_ci(dir, sl + 1, path, sizeof(path)) == 0);
+        }
+    }
+    if (found) {
         if (mounted && arc_set_contains(mounted, path)) return 0;
         if (ai6_arc_open(arc, path) == 0) {
             if (mounted) arc_set_add(mounted, path);
@@ -1354,6 +1410,132 @@ static int open_archive_ci_tracked(Ai6Archive *arc, const char *dir, const char 
         }
     }
     return 0;
+}
+
+static int arc_contains_mes_entry(const Ai6Archive *arc) {
+    if (!arc || !arc->entries) return 0;
+    for (uint32_t i = 0; i < arc->count; i++) {
+        size_t len = strlen(arc->entries[i].name);
+        if (len >= 5 && strcasecmp(arc->entries[i].name + len - 4, ".mes") == 0) return 1;
+    }
+    return 0;
+}
+
+static int cmp_str_ci(const void *a, const void *b) {
+    return strcasecmp((const char *)a, (const char *)b);
+}
+
+static int is_skip_scan_subdir(const char *name) {
+    if (!name || !name[0] || name[0] == '.') return 1;
+    return strcasecmp(name, "save") == 0 || strcasecmp(name, "savedata") == 0 ||
+           strcasecmp(name, "directx") == 0 || strcasecmp(name, "redist") == 0 ||
+           strcasecmp(name, "__macosx") == 0 || strcasecmp(name, "screenshots") == 0 ||
+           strcasecmp(name, "manual") == 0 || strcasecmp(name, "omake") == 0;
+}
+
+static int score_ai6_asset_dir(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int arcs = 0, mes = 0, inis = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        size_t nl = strlen(de->d_name);
+        if (nl >= 5 && strcasecmp(de->d_name + nl - 4, ".arc") == 0) arcs++;
+        else if (nl >= 5 && strcasecmp(de->d_name + nl - 4, ".mes") == 0) mes++;
+        else if (strncasecmp(de->d_name, "ai6win", 6) == 0 && nl >= 5 &&
+                 strcasecmp(de->d_name + nl - 4, ".ini") == 0) inis++;
+    }
+    closedir(d);
+    if (arcs == 0 && mes == 0) return 0;
+    return arcs * 10 + mes * 4 + inis * 2;
+}
+
+static void find_best_ai6_asset_subdir(const char *dir, int depth, char *best_dir, size_t best_cap, int *best_score) {
+    if (depth <= 0) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (is_skip_scan_subdir(de->d_name)) continue;
+        char sub[768];
+        if ((size_t)snprintf(sub, sizeof(sub), "%s/%s", dir, de->d_name) >= sizeof(sub)) continue;
+        struct stat st;
+        if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        int sc = score_ai6_asset_dir(sub);
+        if (sc > *best_score && strlen(sub) < best_cap) {
+            *best_score = sc;
+            memcpy(best_dir, sub, strlen(sub) + 1);
+        }
+        find_best_ai6_asset_subdir(sub, depth - 1, best_dir, best_cap, best_score);
+    }
+    closedir(d);
+}
+
+static void append_failed_arc_diag(char *diag, size_t cap, const char *name, const char *path) {
+    if (!diag || cap == 0) return;
+    size_t cur = strlen(diag);
+    if (cur + 32 >= cap) return;
+    struct stat st;
+    long long fsz = (stat(path, &st) == 0) ? (long long)st.st_size : -1LL;
+    uint8_t hdr[16];
+    memset(hdr, 0, sizeof(hdr));
+    size_t hn = 0;
+    FILE *fp = fopen(path, "rb");
+    if (fp) {
+        hn = fread(hdr, 1, sizeof(hdr), fp);
+        fclose(fp);
+    }
+    char hex[33];
+    for (size_t i = 0; i < hn; i++) {
+        snprintf(hex + i * 2, 3, "%02x", hdr[i]);
+    }
+    hex[hn * 2] = 0;
+    snprintf(diag + cur, cap - cur, "%s%s(%lld:%s)", cur ? "," : "", name, fsz, hex);
+}
+
+static void format_dir_listing_diag(const char *dir, char *out, size_t cap, int *out_errno) {
+    out[0] = 0;
+    if (out_errno) *out_errno = 0;
+    errno = 0;
+    DIR *d = opendir(dir);
+    if (!d) {
+        if (out_errno) *out_errno = errno;
+        return;
+    }
+    int shown = 0, total = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        total++;
+        if (shown < 12) {
+            char fp[768];
+            struct stat st;
+            int is_dir = 0;
+            long long sz = -1;
+            if ((size_t)snprintf(fp, sizeof(fp), "%s/%s", dir, de->d_name) < sizeof(fp) &&
+                stat(fp, &st) == 0) {
+                is_dir = S_ISDIR(st.st_mode);
+                sz = (long long)st.st_size;
+            }
+            size_t cur = strlen(out);
+            if (cur + 48 < cap) {
+                if (is_dir) {
+                    snprintf(out + cur, cap - cur, "%s%s/", cur ? "," : "", de->d_name);
+                } else {
+                    snprintf(out + cur, cap - cur, "%s%s(%lld)", cur ? "," : "", de->d_name, sz);
+                }
+                shown++;
+            }
+        }
+    }
+    closedir(d);
+    if (total > shown) {
+        size_t cur = strlen(out);
+        if (cur + 16 < cap) {
+            snprintf(out + cur, cap - cur, ",+%d", total - shown);
+        }
+    }
 }
 
 static void init_archive_loose_fallback(Ai6Archive *arc, const char *dir, const char *stem) {
@@ -1409,8 +1591,22 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     rt->area_hover = -1;
     rt->gallery_view_group = -1;
     rt->cg_thumbs_page = -1;
+    rt->sc_thumbs_page = -1;
+    rt->sc_hover = -1;
     rt->ng_view_idx = -1;
     rt->bgm_playing_idx = -1;
+
+    /* If game_dir has no .arc/.mes files at root (e.g., outer launcher dir with assets in a child folder),
+     * descend 1..2 levels to locate the actual AI6WIN asset directory. */
+    if (score_ai6_asset_dir(rt->game_dir) == 0) {
+        char sub_dir[512] = "";
+        int sub_score = 0;
+        find_best_ai6_asset_subdir(rt->game_dir, 2, sub_dir, sizeof(sub_dir), &sub_score);
+        if (sub_score > 0 && sub_dir[0]) {
+            log_msg("[ai6] Auto-resolved nested game asset directory: %s -> %s", rt->game_dir, sub_dir);
+            snprintf(rt->game_dir, sizeof(rt->game_dir), "%.511s", sub_dir);
+        }
+    }
 
     Ai6IniCfg ini;
     detect_ini_and_encoding(rt, enc, init_w, init_h, &ini);
@@ -1514,6 +1710,60 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
         }
     }
 
+    /* 4. Auto-discover and mount ANY remaining *.arc files in game_dir (handles custom archive names
+     *    such as fandisk/gaiden packs, renamed CN archives, or ZIP-wrapped .arc files). */
+    char failed_arcs_diag[384] = "";
+    {
+        char disc_names[64][256];
+        int disc_cnt = 0;
+        DIR *ad = opendir(rt->game_dir);
+        if (ad) {
+            struct dirent *de;
+            while ((de = readdir(ad)) != NULL && disc_cnt < 64) {
+                size_t nl = strlen(de->d_name);
+                if (nl < 5 || strcasecmp(de->d_name + nl - 4, ".arc") != 0) continue;
+                snprintf(disc_names[disc_cnt++], sizeof(disc_names[0]), "%.255s", de->d_name);
+            }
+            closedir(ad);
+        }
+        if (disc_cnt > 1) {
+            qsort(disc_names, (size_t)disc_cnt, sizeof(disc_names[0]), cmp_str_ci);
+        }
+        for (int i = 0; i < disc_cnt; i++) {
+            char fullp[768];
+            if ((size_t)snprintf(fullp, sizeof(fullp), "%s/%s", rt->game_dir, disc_names[i]) >= sizeof(fullp)) continue;
+            if (arc_set_contains(&mounted, fullp)) continue;
+            Ai6Archive tmp;
+            if (ai6_arc_open(&tmp, fullp) == 0) {
+                arc_set_add(&mounted, fullp);
+                if (!rt->mes_arc.fp && arc_contains_mes_entry(&tmp)) {
+                    rt->mes_arc = tmp;
+                    ai6_arc_set_encode_mode(&rt->mes_arc, ini.script_encode);
+                    log_msg("[ai6] Auto-mounted script archive %s (%u entries)", disc_names[i], rt->mes_arc.count);
+                } else if (rt->extra_arc_count < AI6_MAX_EXTRA_ARCS) {
+                    rt->extra_arcs[rt->extra_arc_count] = tmp;
+                    ai6_arc_set_encode_mode(&rt->extra_arcs[rt->extra_arc_count], -1);
+                    log_msg("[ai6] Auto-mounted extra archive %s (%u entries)", disc_names[i], tmp.count);
+                    rt->extra_arc_count++;
+                } else {
+                    ai6_arc_close(&tmp);
+                }
+            } else if (!rt->has_zip_overlay && file_has_zip_magic(fullp) &&
+                       ai6_zip_open(&rt->zip_overlay, fullp) == 0) {
+                if (ai6_zip_has_game_assets(&rt->zip_overlay)) {
+                    rt->has_zip_overlay = 1;
+                    arc_set_add(&mounted, fullp);
+                    log_msg("[ai6] Mounted ZIP-format .arc overlay: %s (%u files)", disc_names[i], rt->zip_overlay.count);
+                } else {
+                    ai6_zip_close(&rt->zip_overlay);
+                    append_failed_arc_diag(failed_arcs_diag, sizeof(failed_arcs_diag), disc_names[i], fullp);
+                }
+            } else {
+                append_failed_arc_diag(failed_arcs_diag, sizeof(failed_arcs_diag), disc_names[i], fullp);
+            }
+        }
+    }
+
     /* Detect Biniku no Kaori for Biniku-specific gallery tables & save-restore conventions */
     if (rt->game_id[0]) {
         rt->is_biniku = (strcasecmp(rt->game_id, "biniku") == 0 ||
@@ -1581,6 +1831,9 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
 
     /* Load existing global flags, read bitset, persistent SC 26 INI store & user config */
     ai6_save_load_global(rt->save_dir, rt->vm);
+    if (rt->is_biniku) {
+        ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
+    }
     ai6_onemes_load(rt->save_dir, rt->onemes, sizeof(rt->onemes));
     ini_store_load(rt);
     ai6_runtime_load_config(rt);
@@ -1617,12 +1870,54 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
             }
         }
     }
+    if (start_mod < 0 && rt->has_zip_overlay && rt->zip_overlay.entries) {
+        for (uint32_t i = 0; i < rt->zip_overlay.count && start_mod < 0; i++) {
+            const char *en = rt->zip_overlay.entries[i].name;
+            size_t el = strlen(en);
+            if (el >= 5 && strcasecmp(en + el - 4, ".mes") == 0) {
+                start_mod = ai6_runtime_load_script(rt, en);
+                if (start_mod >= 0) {
+                    snprintf(rt->startup_script, sizeof(rt->startup_script), "%.63s", en);
+                }
+            }
+        }
+    }
     if (start_mod < 0) {
-        log_crash_diag_rt("Missing/invalid startup script (%s) in %s [mes_arc=%u data_arc=%u layer_arc=%u patch=%d extra=%d encode=%d vm_err=%s]",
+        static const char *k_loose_dirs[2] = { "", "mes" };
+        for (int di = 0; di < 2 && start_mod < 0; di++) {
+            char ldir[768];
+            if (k_loose_dirs[di][0]) {
+                if ((size_t)snprintf(ldir, sizeof(ldir), "%s/%s", rt->game_dir, k_loose_dirs[di]) >= sizeof(ldir)) continue;
+            } else {
+                snprintf(ldir, sizeof(ldir), "%s", rt->game_dir);
+            }
+            DIR *ld = opendir(ldir);
+            if (!ld) continue;
+            struct dirent *de;
+            while ((de = readdir(ld)) != NULL && start_mod < 0) {
+                size_t el = strlen(de->d_name);
+                if (el >= 5 && strcasecmp(de->d_name + el - 4, ".mes") == 0) {
+                    start_mod = ai6_runtime_load_script(rt, de->d_name);
+                    if (start_mod >= 0) {
+                        snprintf(rt->startup_script, sizeof(rt->startup_script), "%.63s", de->d_name);
+                    }
+                }
+            }
+            closedir(ld);
+        }
+    }
+    if (start_mod < 0) {
+        char dir_list[384];
+        int dir_err = 0;
+        format_dir_listing_diag(rt->game_dir, dir_list, sizeof(dir_list), &dir_err);
+        log_crash_diag_rt("Missing/invalid startup script (%s) in %s [mes_arc=%u data_arc=%u layer_arc=%u patch=%d extra=%d zip=%u encode=%d ini_mes=%s dir_err=%d vm_err=%s files=[%s] failed_arcs=[%s]]",
                           rt->startup_script, rt->game_dir,
                           rt->mes_arc.count, rt->data_arc.count, rt->layer_arc.count,
                           rt->patch_arc_count, rt->extra_arc_count,
-                          rt->mes_arc.encode_mode, rt->vm ? rt->vm->error : "");
+                          rt->has_zip_overlay ? rt->zip_overlay.count : 0u,
+                          rt->mes_arc.encode_mode, ini.mes_arc, dir_err,
+                          rt->vm ? rt->vm->error : "",
+                          dir_list, failed_arcs_diag);
         ai6_runtime_destroy(rt);
         return NULL;
     }
@@ -1657,8 +1952,12 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
     ai6_image_free(&rt->gallery_img);
     ai6_image_free(&rt->cg_parts);
     ai6_image_free(&rt->cg_thumbs);
+    ai6_image_free(&rt->sc_parts);
+    ai6_image_free(&rt->sc_thumbs);
     ai6_image_free(&rt->ng_thumbs);
     ai6_area_free(&rt->cg_area);
+    ai6_area_free(&rt->sc_area[0]);
+    ai6_area_free(&rt->sc_area[1]);
     free(rt->trans_mask);
     for (int i = 0; i < 4; i++) ai6_area_free(&rt->areas[i]);
     ai6_area_free(&rt->title_area[0]);
@@ -1799,6 +2098,10 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
         return -1;
     }
 
+    /* Persist any live global/CG/BE/Scene/Key/Clear unlocks before loading overwrites rt->vm */
+    ai6_save_merge_global(rt->save_dir, rt->vm);
+    ai6_onemes_save(rt->save_dir, rt->onemes, sizeof(rt->onemes));
+
     char sname[260] = "";
     char tr_bg[128] = "";
     char tr_bgm[64] = "";
@@ -1815,8 +2118,9 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     uint32_t ckpt = (uint32_t)rt->vm->globals[0][48].number;
     if (is_boot_script_rt(sname) && ckpt == 0xFFFFFFFFu) return -1;
 
-    /* Re-merge persistent FLAG000 global flags so loading older slots never loses CG/BGM/Scene unlocks */
-    ai6_save_remerge_global_into_vm(rt->save_dir, rt->vm);
+    /* Re-merge persistent FLAG000 global flags (incl. Biniku bytes[2000..4095] CG/Scene/BE unlocks)
+     * so loading older slots never loses CG/BGM/Scene/BE unlocks. */
+    ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, rt->is_biniku ? 2000 : -1);
 
     int mod = ai6_runtime_load_script(rt, sname);
     if (mod < 0) return -1;
@@ -1911,6 +2215,12 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
             for (uint32_t i = 0; i < ext.map3d.override_count && i < AI6_SAVE_MAX_3D_OVERRIDES; i++) {
                 ai6_3dmap_set_tile_walkable(&rt->map3d, ext.map3d.overrides[i].tx,
                                             ext.map3d.overrides[i].tz, ext.map3d.overrides[i].val);
+            }
+            /* Re-apply Biniku Mansion Key doors (DEFLIB 26 / cmd 22) after restoring global keys */
+            if (rt->is_biniku && strcasecmp(rt->map3d.map_name, "floor01.3dm") == 0) {
+                if (rt->vm->bytes[0x320] == 1) ai6_3dmap_set_tile_walkable(&rt->map3d, 12, 25, 0);
+                if (rt->vm->bytes[0x321] == 1) ai6_3dmap_set_tile_walkable(&rt->map3d, 2, 19, 0);
+                if (rt->vm->bytes[0x322] == 1) ai6_3dmap_set_tile_walkable(&rt->map3d, 1, 17, 0);
             }
             int saved_tod = ext.map3d.light_mode & 0xFF;
             int saved_alt = (ext.map3d.light_mode & 0x100) ? 1 : 0;
@@ -2476,21 +2786,32 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         start_transition(rt, 0, 0.25f);
         break;
     }
-    case 26: { /* CDresser (AI6WIN.exe 0x446390: pops 1, pushes 0) */
+    case 26: { /* CDresser (Biniku-only; AI6WIN.exe 0x446390: pops 1, pushes 0) */
         int ch = pop_i(v);
-        rt->dresser_char = ch;
-        rt->dresser_outfit = 0;
-        rt->dresser_push_ret = 0;
-        rt->mode = AI6_MODE_DRESSER;
+        if (rt->is_biniku) {
+            rt->dresser_char = ch;
+            rt->dresser_outfit = 0;
+            rt->dresser_push_ret = 0;
+            rt->mode = AI6_MODE_DRESSER;
+        } else {
+            rt->frame_dirty = 1;
+        }
         break;
     }
-    case 27: /* CDrChar (AI6WIN.exe 0x4464a0: pops 0, pushes 1) */
-        rt->dresser_char = 0;
-        rt->dresser_push_ret = 1;
-        rt->mode = AI6_MODE_DRESSER;
+    case 27: /* CDrChar (Biniku-only; AI6WIN.exe 0x4464a0: pops 0, pushes 1) */
+        if (rt->is_biniku) {
+            rt->dresser_char = 0;
+            rt->dresser_push_ret = 1;
+            rt->mode = AI6_MODE_DRESSER;
+        } else {
+            ai6_vm_push_int(v, 0);
+        }
         break;
     case 28: /* CMovieView */
         rt->gallery_page = 0;
+        if (rt->is_biniku) {
+            ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
+        }
         rt->mode = AI6_MODE_MOVIE_VIEW;
         break;
     case 29: /* Credits (staff2.rmt + ev*_end.rmt) */
@@ -2508,6 +2829,7 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         ai6_image_free(&rt->cg_parts);
         ai6_image_free(&rt->cg_thumbs);
         if (rt->is_biniku) {
+            ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
             if (rt->cg_area.count == 0) {
                 load_area_file(rt, &rt->cg_area, "cgmode.area");
             }
@@ -2543,11 +2865,26 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         rt->frame_dirty = 1;
         break;
     }
-    case 33: { /* CScMode(arg) -> pushes ret */
+    case 33: { /* CScMode(page) -> pushes (page << 8) | slot, or -1 on exit (AI6WIN.exe 0x4709d0..0x472020) */
         int arg = pop_i(v);
-        (void)arg;
-        rt->gallery_page = 0;
+        rt->gallery_page = (arg >= 0 && arg < 7) ? arg : 0;
+        rt->sc_thumbs_page = -1;
+        rt->sc_hover = -1;
+        rt->msg_visible = 0;
+        rt->char_visible = 0;
+        ai6_image_free(&rt->sc_parts);
+        ai6_image_free(&rt->sc_thumbs);
+        if (rt->is_biniku) {
+            /* Ensure latest persisted FLAG000 unlocks (incl. BE scenes bytes[2644..2661]) are visible */
+            ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
+            if (rt->sc_area[0].count == 0) load_area_file(rt, &rt->sc_area[0], "scmode_00.area");
+            if (rt->sc_area[1].count == 0) load_area_file(rt, &rt->sc_area[1], "scmode_01.area");
+            if (ai6_runtime_load_image(rt, "scmode_p.rmt", &rt->sc_parts) == 0 && rt->sc_parts.bgra) {
+                ai6_runtime_load_rmt_to_layer(rt, 0, "omake.rmt");
+            }
+        }
         rt->mode = AI6_MODE_SCENE_MODE;
+        rt->frame_dirty = 1;
         break;
     }
     case 35: { /* Dialog07 (NG unlock/confirm check) -> pushes 1 int (0=proceed) */
@@ -2561,6 +2898,7 @@ static void handle_exec_syscall(Ai6Runtime *rt, int sub) {
         ai6_image_free(&rt->gallery_img);
         ai6_image_free(&rt->ng_thumbs);
         if (rt->is_biniku) {
+            ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
             ai6_runtime_load_image(rt, "ng_thumbs.rmt", &rt->ng_thumbs);
         }
         rt->mode = AI6_MODE_NG_GALLERY;
@@ -2699,8 +3037,8 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             int ch = pop_i(v); (void)ch;
             snprintf(rt->last_bgm, sizeof(rt->last_bgm), "%.63s", fn);
             ai6_audio_bgm_play(rt->audio, fn, 1);
-        } else if (sub == 2) { (void)pop_i(v); ai6_audio_bgm_stop(rt->audio); }
-        else if (sub == 3) { int fr = pop_i(v); (void)pop_i(v); ai6_audio_bgm_fade(rt->audio, fr); }
+        } else if (sub == 2) { (void)pop_i(v); rt->last_bgm[0] = 0; ai6_audio_bgm_stop(rt->audio); }
+        else if (sub == 3) { int fr = pop_i(v); (void)pop_i(v); rt->last_bgm[0] = 0; ai6_audio_bgm_fade(rt->audio, fr); }
         else if (sub == 4) { int fr = pop_i(v); (void)pop_i(v); ai6_audio_bgm_fade_in(rt->audio, fr); }
         else if (sub == 7) { (void)pop_i(v); ai6_vm_push_int(v, ai6_audio_bgm_playing(rt->audio)); }
         else if (sub == 8) { (void)pop_i(v); ai6_vm_push_int(v, 0); }
@@ -2758,7 +3096,7 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         case 1: { /* Load RMT: pop name, pop layer */
             char fn[128]; pop_s(v, fn, sizeof(fn));
             int lid = resolve_layer_id(rt, pop_i(v));
-            ai6_runtime_load_rmt_to_layer(rt, lid, fn);
+            load_rmt_to_layer_ex(rt, lid, fn, 1);
             break;
         }
         case 2: { /* Alloc layer: pop w, h, layer */
@@ -3384,6 +3722,10 @@ static void step_vm(Ai6Runtime *rt) {
         } else if (st == AI6_VM_BUDGET) {
             ai6_vm_resume(rt->vm);
         } else if (st == AI6_VM_DONE) {
+            /* Persist global flags before restarting main/startup script (prevents non-Biniku endings
+             * that terminate via OP_END from losing flags when startup clears game variables). */
+            ai6_save_merge_global(rt->save_dir, rt->vm);
+            ai6_onemes_save(rt->save_dir, rt->onemes, sizeof(rt->onemes));
             /* Script ended -> return to main.mes or startup script */
             int m = ai6_runtime_load_script(rt, "main.mes");
             if (m < 0 && rt->startup_script[0]) m = ai6_runtime_load_script(rt, rt->startup_script);
@@ -3532,6 +3874,7 @@ int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
     ai6_ui_update_and_draw(rt, dt_sec);
 
     /* Clear single-frame edge triggers */
+    rt->mouse_moved = 0;
     rt->mouse_clicked = 0;
     rt->mouse_rclicked = 0;
     rt->wheel_delta = 0;
@@ -3546,12 +3889,18 @@ int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
 
 void ai6_runtime_mouse_move(Ai6Runtime *rt, int x, int y) {
     if (!rt) return;
+    if (x != rt->mouse_x || y != rt->mouse_y) {
+        rt->mouse_moved = 1;
+    }
     rt->mouse_x = x;
     rt->mouse_y = y;
 }
 
 void ai6_runtime_mouse_button(Ai6Runtime *rt, int button, int down, int x, int y) {
     if (!rt) return;
+    if (x != rt->mouse_x || y != rt->mouse_y) {
+        rt->mouse_moved = 1;
+    }
     rt->mouse_x = x;
     rt->mouse_y = y;
     if (button == 1) {
@@ -3607,6 +3956,7 @@ void ai6_runtime_open_save(Ai6Runtime *rt, int is_save) {
     if (!is_overlay_mode(rt->mode)) rt->prev_mode = rt->mode;
     rt->sl_is_save = is_save ? 1 : 0;
     rt->sl_from_title = 0;
+    rt->sl_hover = 0;
     rt->sl_cache_valid = 0;
     rt->mode = AI6_MODE_SAVE_LOAD;
 }

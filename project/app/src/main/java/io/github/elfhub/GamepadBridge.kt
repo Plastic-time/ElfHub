@@ -228,7 +228,7 @@ data class VirtualPadConfig(
 }
 
 data class GamepadProfile(
-    val version: Int = 1,
+    val version: Int = 2,
     val seq: Long = 0L,
     val perGameOverride: Boolean = false,
     val virtual: VirtualPadConfig = VirtualPadConfig(),
@@ -242,13 +242,42 @@ data class GamepadProfile(
         .put("physical", physical.toJson())
 
     companion object {
+        private fun migrateLegacyToolbarOverlap(version: Int, virtual: VirtualPadConfig): VirtualPadConfig {
+            if (version >= 2 || virtual.controls.isEmpty()) return virtual
+            var changed = false
+            val migrated = virtual.controls.map { c ->
+                when {
+                    c.id == "btn_select" && abs(c.xNorm - 0.31f) < 0.005f && abs(c.yNorm - 0.92f) < 0.005f -> {
+                        changed = true
+                        c.copy(xNorm = 0.85f, yNorm = 0.10f)
+                    }
+                    c.id == "btn_start" && abs(c.xNorm - 0.69f) < 0.005f && abs(c.yNorm - 0.92f) < 0.005f -> {
+                        changed = true
+                        c.copy(xNorm = 0.94f, yNorm = 0.10f)
+                    }
+                    c.id == "btn_select" && abs(c.xNorm - 0.34f) < 0.005f && abs(c.yNorm - 0.92f) < 0.005f -> {
+                        changed = true
+                        c.copy(xNorm = 0.84f, yNorm = 0.10f)
+                    }
+                    c.id == "btn_start" && abs(c.xNorm - 0.66f) < 0.005f && abs(c.yNorm - 0.92f) < 0.005f -> {
+                        changed = true
+                        c.copy(xNorm = 0.93f, yNorm = 0.10f)
+                    }
+                    else -> c
+                }
+            }
+            return if (changed) virtual.copy(controls = migrated) else virtual
+        }
+
         fun fromJson(obj: JSONObject?): GamepadProfile {
             if (obj == null) return GamepadProfile()
+            val ver = obj.optInt("version", 1)
+            val virt = migrateLegacyToolbarOverlap(ver, VirtualPadConfig.fromJson(obj.optJSONObject("virtual")))
             return GamepadProfile(
-                version = obj.optInt("version", 1),
+                version = maxOf(ver, 2),
                 seq = obj.optLong("seq", 0L),
                 perGameOverride = obj.optBoolean("perGameOverride", false),
-                virtual = VirtualPadConfig.fromJson(obj.optJSONObject("virtual")),
+                virtual = virt,
                 physical = PhysicalPadConfig.fromJson(obj.optJSONObject("physical"))
             )
         }
@@ -379,6 +408,8 @@ object GamepadBridge {
     private val heldVks = HashSet<Int>()
     private val heldMouseButtons = HashSet<Int>()
     private val heldJoyButtons = HashSet<Int>()
+    private val lbuttonAsEnterSources = HashSet<String>()
+    private val rbuttonAsEscapeSources = HashSet<String>()
     private val vkHoldSources = HashMap<Int, MutableSet<String>>()
     private val mouseBtnHoldSources = HashMap<Int, MutableSet<String>>()
     private val joyBtnHoldSources = HashMap<Int, MutableSet<String>>()
@@ -1099,12 +1130,51 @@ object GamepadBridge {
         when (spec.type) {
             ACTION_VK -> setKeyHeldBySource(sourceKey, spec.code, pressed)
             ACTION_MOUSE_BTN -> {
-                val btn = when (spec.code) {
-                    VK_RBUTTON -> 1
-                    VK_MBUTTON -> 2
-                    else -> 0
+                if (spec.code == VK_LBUTTON) {
+                    if (pressed) {
+                        if (cursorVisible) {
+                            lbuttonAsEnterSources.remove(sourceKey)
+                            setMouseBtnHeldBySource(sourceKey, 0, true)
+                        } else {
+                            /* When the virtual mouse cursor is hidden, treat LClick (default A button)
+                             * as universal Enter/Confirm so A consistently confirms dialogue, choices,
+                             * title menu, save/load, and AI5WIN instead of clicking an invisible center spot. */
+                            lbuttonAsEnterSources.add(sourceKey)
+                            setKeyHeldBySource(sourceKey, VK_RETURN, true)
+                        }
+                    } else {
+                        if (lbuttonAsEnterSources.remove(sourceKey)) {
+                            setKeyHeldBySource(sourceKey, VK_RETURN, false)
+                        } else {
+                            setMouseBtnHeldBySource(sourceKey, 0, false)
+                        }
+                    }
+                } else if (spec.code == VK_RBUTTON) {
+                    if (pressed) {
+                        if (cursorVisible) {
+                            rbuttonAsEscapeSources.remove(sourceKey)
+                            setMouseBtnHeldBySource(sourceKey, 1, true)
+                        } else {
+                            /* When the virtual mouse cursor is hidden, treat RClick (default B button)
+                             * as VK_ESCAPE so B cancels/hides UI without injecting an invisible center-screen
+                             * mouse move that hijacks AI6WIN D-pad focus or wipes AI5WIN touch coordinates. */
+                            rbuttonAsEscapeSources.add(sourceKey)
+                            setKeyHeldBySource(sourceKey, VK_ESCAPE, true)
+                        }
+                    } else {
+                        if (rbuttonAsEscapeSources.remove(sourceKey)) {
+                            setKeyHeldBySource(sourceKey, VK_ESCAPE, false)
+                        } else {
+                            setMouseBtnHeldBySource(sourceKey, 1, false)
+                        }
+                    }
+                } else {
+                    val btn = when (spec.code) {
+                        VK_MBUTTON -> 2
+                        else -> 0
+                    }
+                    setMouseBtnHeldBySource(sourceKey, btn, pressed)
                 }
-                setMouseBtnHeldBySource(sourceKey, btn, pressed)
             }
             ACTION_MOUSE_WHEEL -> {
                 if (pressed) {
@@ -1255,20 +1325,24 @@ object GamepadBridge {
         pendingJoyRelease.clear()
     }
 
-    fun clearLocalVirtualInputState() {
+    fun clearLocalVirtualInputState(clearToggleLatches: Boolean = true) {
         mainHandler.removeCallbacks(stickTickRunnable)
         stickTickerRunning = false
         cancelPendingDelayedReleases()
         heldVks.clear()
         heldMouseButtons.clear()
         heldJoyButtons.clear()
+        lbuttonAsEnterSources.clear()
+        rbuttonAsEscapeSources.clear()
         vkHoldSources.clear()
         mouseBtnHoldSources.clear()
         joyBtnHoldSources.clear()
         keyPressTimeMs.clear()
         mousePressTimeMs.clear()
         joyPressTimeMs.clear()
-        slotToggleStates.clear()
+        if (clearToggleLatches) {
+            slotToggleStates.clear()
+        }
         slotActiveSpec.clear()
         virtualDpadState = BooleanArray(4)
         virtualDpadMode = STICK_ARROWS
@@ -1300,11 +1374,13 @@ object GamepadBridge {
         physRtEffective = false
         physAxes = FloatArray(8)
         physDevices.clear()
-        ctrlLatched = false
-        cursorVisible = false
+        if (clearToggleLatches) {
+            ctrlLatched = false
+            cursorVisible = false
+        }
     }
 
-    fun nativeClearVirtualInputs() {
+    fun nativeClearVirtualInputs(clearToggleLatches: Boolean = true) {
         mainHandler.removeCallbacks(stickTickRunnable)
         stickTickerRunning = false
         cancelPendingDelayedReleases()
@@ -1327,8 +1403,8 @@ object GamepadBridge {
         if (lastEmittedJoyPov != -1) {
             Unit
         }
-        val wasCtrlLatched = ctrlLatched
-        val wasCursorVisible = cursorVisible
+        val wasCtrlLatched = clearToggleLatches && ctrlLatched
+        val wasCursorVisible = clearToggleLatches && cursorVisible
         if (wasCtrlLatched) {
             if (ElfEngineBridge.getActiveEngine() == ElfEngine.AI6WIN) {
                 ElfEngineBridge.setAi6SkipSafe(false)
@@ -1336,7 +1412,7 @@ object GamepadBridge {
                 ElfEngineBridge.toggleSkipSafe()
             }
         }
-        clearLocalVirtualInputState()
+        clearLocalVirtualInputState(clearToggleLatches = clearToggleLatches)
         if (wasCtrlLatched) {
             notifyCtrlToggleChanged(false)
         }
@@ -1868,8 +1944,8 @@ object GamepadBridge {
             VirtualControlSpec("btn_x", 7, VirtualControlKind.BUTTON, "X", 0.80f, 0.64f, 0.96f, 1.0f, true, VirtualButtonShape.CIRCLE, action = GamepadActionSpec(ACTION_VK, VK_SPACE)),
             VirtualControlSpec("btn_b", 8, VirtualControlKind.BUTTON, "B", 0.94f, 0.64f, 0.96f, 1.0f, true, VirtualButtonShape.CIRCLE, action = GamepadActionSpec(ACTION_VK, VK_ESCAPE)),
             VirtualControlSpec("btn_a", 9, VirtualControlKind.BUTTON, "A", 0.87f, 0.80f, 1.02f, 1.0f, true, VirtualButtonShape.CIRCLE, action = GamepadActionSpec(ACTION_VK, VK_RETURN)),
-            VirtualControlSpec("btn_select", 10, VirtualControlKind.BUTTON, "SEL", 0.34f, 0.92f, 0.85f, 0.9f, true, VirtualButtonShape.PILL, action = GamepadActionSpec(ACTION_VK, VK_SHIFT, toggleMode = true)),
-            VirtualControlSpec("btn_start", 11, VirtualControlKind.BUTTON, "MENU", 0.66f, 0.92f, 0.85f, 0.9f, true, VirtualButtonShape.PILL, action = GamepadActionSpec(ACTION_EMU_CMD, EMU_OPEN_MENU))
+            VirtualControlSpec("btn_select", 10, VirtualControlKind.BUTTON, "SEL", 0.84f, 0.10f, 0.85f, 0.9f, true, VirtualButtonShape.PILL, action = GamepadActionSpec(ACTION_VK, VK_SHIFT, toggleMode = true)),
+            VirtualControlSpec("btn_start", 11, VirtualControlKind.BUTTON, "MENU", 0.93f, 0.10f, 0.85f, 0.9f, true, VirtualButtonShape.PILL, action = GamepadActionSpec(ACTION_EMU_CMD, EMU_OPEN_MENU))
         )
         else -> listOf(
             VirtualControlSpec("dpad", 0, VirtualControlKind.DPAD, "D-PAD", 0.11f, 0.45f, 0.90f, 1.0f, true, VirtualButtonShape.SQUARE, STICK_ARROWS),
@@ -1882,8 +1958,8 @@ object GamepadBridge {
             VirtualControlSpec("btn_x", 7, VirtualControlKind.BUTTON, "X", 0.80f, 0.65f, 0.96f, 1.0f, true, VirtualButtonShape.CIRCLE, action = GamepadActionSpec(ACTION_VK, VK_SPACE)),
             VirtualControlSpec("btn_b", 8, VirtualControlKind.BUTTON, "B", 0.94f, 0.65f, 0.96f, 1.0f, true, VirtualButtonShape.CIRCLE, action = GamepadActionSpec(ACTION_MOUSE_BTN, VK_RBUTTON)),
             VirtualControlSpec("btn_a", 9, VirtualControlKind.BUTTON, "A", 0.87f, 0.81f, 1.02f, 1.0f, true, VirtualButtonShape.CIRCLE, action = GamepadActionSpec(ACTION_MOUSE_BTN, VK_LBUTTON)),
-            VirtualControlSpec("btn_select", 10, VirtualControlKind.BUTTON, "光标", 0.31f, 0.92f, 0.85f, 0.9f, true, VirtualButtonShape.PILL, action = GamepadActionSpec(ACTION_EMU_CMD, EMU_TOGGLE_CURSOR)),
-            VirtualControlSpec("btn_start", 11, VirtualControlKind.BUTTON, "菜单", 0.69f, 0.92f, 0.85f, 0.9f, true, VirtualButtonShape.PILL, action = GamepadActionSpec(ACTION_EMU_CMD, EMU_OPEN_MENU))
+            VirtualControlSpec("btn_select", 10, VirtualControlKind.BUTTON, "光标", 0.85f, 0.10f, 0.85f, 0.9f, true, VirtualButtonShape.PILL, action = GamepadActionSpec(ACTION_EMU_CMD, EMU_TOGGLE_CURSOR)),
+            VirtualControlSpec("btn_start", 11, VirtualControlKind.BUTTON, "菜单", 0.94f, 0.10f, 0.85f, 0.9f, true, VirtualButtonShape.PILL, action = GamepadActionSpec(ACTION_EMU_CMD, EMU_OPEN_MENU))
         )
     }
 

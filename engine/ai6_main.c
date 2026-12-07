@@ -276,6 +276,23 @@ static int clamp_coord(int v, int limit) {
     return v;
 }
 
+static void map_touch_to_logical(float nx, float ny, int has_logical_size,
+                                 int out_w, int out_h, const SDL_Rect *vp,
+                                 int log_w, int log_h, int *lx, int *ly) {
+    if (log_w <= 0) log_w = AI6_SCREEN_W;
+    if (log_h <= 0) log_h = AI6_SCREEN_H;
+    if (has_logical_size) {
+        /* SDL_RendererEventWatch already remaps SDL_FINGER* coordinates into [0..1]
+         * of the letterboxed logical viewport when SDL_RenderSetLogicalSize is active. */
+        *lx = clamp_coord((int)(nx * (float)log_w), log_w);
+        *ly = clamp_coord((int)(ny * (float)log_h), log_h);
+        return;
+    }
+    int px = (int)(nx * (float)out_w);
+    int py = (int)(ny * (float)out_h);
+    map_to_logical(px, py, vp, log_w, log_h, lx, ly);
+}
+
 static Ai6Encoding parse_enc(const char *s) {
     if (!s) return AI6_ENC_AUTO;
     if (strcasecmp(s, "cp936") == 0 || strcasecmp(s, "gbk") == 0) return AI6_ENC_CP936;
@@ -354,13 +371,18 @@ int main(int argc, char **argv) {
 #ifdef SDL_HINT_TOUCH_MOUSE_EVENTS
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
 #endif
+#ifdef __ANDROID__
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
 
     int win_init_w = (init_w >= 320 && init_w <= 1920) ? init_w : AI6_SCREEN_W;
     int win_init_h = (init_h >= 240 && init_h <= 1200) ? init_h : AI6_SCREEN_H;
 
-    Uint32 win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+    Uint32 win_flags = SDL_WINDOW_SHOWN;
 #ifdef __ANDROID__
     win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+#else
+    win_flags |= SDL_WINDOW_RESIZABLE;
 #endif
     SDL_Window *win = SDL_CreateWindow("ElfHub AI6WIN", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        win_init_w, win_init_h, win_flags);
@@ -442,14 +464,17 @@ int main(int argc, char **argv) {
     while (!atomic_load(&g_quit_requested)) {
         int out_w = rt->screen_w, out_h = rt->screen_h;
         int got_out = 0;
+        int ren_log_w = 0, ren_log_h = 0;
         render_lock();
         if (!atomic_load(&g_app_paused)) {
             got_out = (SDL_GetRendererOutputSize(ren, &out_w, &out_h) == 0 && out_w > 0 && out_h > 0);
+            SDL_RenderGetLogicalSize(ren, &ren_log_w, &ren_log_h);
         }
         render_unlock();
         if (!got_out) {
             SDL_GetWindowSize(win, &out_w, &out_h);
         }
+        int has_logical_size = (ren_log_w > 0 && ren_log_h > 0);
         SDL_Rect vp;
         compute_viewport(out_w, out_h, rt->screen_w, rt->screen_h, &vp);
 
@@ -529,10 +554,9 @@ int main(int argc, char **argv) {
                 break;
             }
             case SDL_FINGERDOWN: {
-                int px = (int)(ev.tfinger.x * (float)out_w);
-                int py = (int)(ev.tfinger.y * (float)out_h);
                 int lx, ly;
-                map_to_logical(px, py, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
+                map_touch_to_logical(ev.tfinger.x, ev.tfinger.y, has_logical_size,
+                                     out_w, out_h, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
                 ai6_runtime_mouse_move(rt, lx, ly);
                 if (SDL_GetNumTouchFingers(ev.tfinger.touchId) >= 2) {
                     two_finger_down = 1;
@@ -554,10 +578,9 @@ int main(int argc, char **argv) {
                 break;
             }
             case SDL_FINGERMOTION: {
-                int px = (int)(ev.tfinger.x * (float)out_w);
-                int py = (int)(ev.tfinger.y * (float)out_h);
                 int lx, ly;
-                map_to_logical(px, py, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
+                map_touch_to_logical(ev.tfinger.x, ev.tfinger.y, has_logical_size,
+                                     out_w, out_h, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
                 ai6_runtime_mouse_move(rt, lx, ly);
                 if (finger1_active && ev.tfinger.fingerId == finger1_id) {
                     int dx = lx - finger1_down_x;
@@ -585,10 +608,9 @@ int main(int argc, char **argv) {
                 break;
             }
             case SDL_FINGERUP: {
-                int px = (int)(ev.tfinger.x * (float)out_w);
-                int py = (int)(ev.tfinger.y * (float)out_h);
                 int lx, ly;
-                map_to_logical(px, py, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
+                map_touch_to_logical(ev.tfinger.x, ev.tfinger.y, has_logical_size,
+                                     out_w, out_h, &vp, rt->screen_w, rt->screen_h, &lx, &ly);
                 if (ev.tfinger.pressure < 0.0f) {
                     /* Cancelled touch (e.g. Android ACTION_CANCEL): drop gesture without emitting click */
                     if (two_finger_down) ai6_runtime_mouse_button(rt, 3, 0, lx, ly);

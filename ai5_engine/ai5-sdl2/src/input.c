@@ -353,6 +353,21 @@ static bool active_controller(int which)
 
 static bool touch_map_logical(float nx, float ny, unsigned *lx_out, unsigned *ly_out)
 {
+	int rlw = 0, rlh = 0;
+	if (gfx.renderer)
+		SDL_RenderGetLogicalSize(gfx.renderer, &rlw, &rlh);
+	if (rlw > 0 && rlh > 0) {
+		/* SDL_RendererEventWatch already remaps tfinger.x/y to [0..1] of the logical viewport. */
+		float fx = nx * (float)gfx_view.w;
+		float fy = ny * (float)gfx_view.h;
+		if (fx < 0.0f) fx = 0.0f;
+		if (fy < 0.0f) fy = 0.0f;
+		if (fx >= (float)gfx_view.w) fx = (float)(gfx_view.w - 1);
+		if (fy >= (float)gfx_view.h) fy = (float)(gfx_view.h - 1);
+		*lx_out = (unsigned)fx;
+		*ly_out = (unsigned)fy;
+		return true;
+	}
 	int win_w = (int)gfx_view.w, win_h = (int)gfx_view.h;
 	if (gfx.window)
 		SDL_GetWindowSize(gfx.window, &win_w, &win_h);
@@ -485,6 +500,7 @@ void handle_events(void)
 			if (SDL_GetNumTouchFingers(e.tfinger.touchId) >= 2) {
 				touch_two_finger = true;
 				input_key_event(INPUT_ACTIVATE, false);
+				key_down_timestamp[INPUT_ACTIVATE] = 0;
 				input_key_event(INPUT_CANCEL, true);
 			} else {
 				touch_two_finger = false;

@@ -660,7 +660,40 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         return rel.split('/').any { it.equals("__macosx", ignoreCase = true) }
     }
 
+    private fun isNativeDataExe(f: File, isAi5Game: Boolean): Boolean {
+        if (!isAi5Game) return false
+        val low = f.name.lowercase(Locale.ROOT)
+        if (!low.endsWith(".exe")) return false
+        if (low == "ai5win_chs.exe" || low == "ai5win_cn.exe" || low == "ai5eng.exe" || low == "ai5win.exe") {
+            return true
+        }
+        // Check PE section headers for Refrain Blue `.chs` font/text section
+        return runCatching {
+            val buf = ByteArray(minOf(f.length(), 4096L).toInt())
+            if (buf.size < 64 || buf[0] != 'M'.code.toByte() || buf[1] != 'Z'.code.toByte()) return@runCatching false
+            f.inputStream().use { ins ->
+                var off = 0
+                while (off < buf.size) {
+                    val n = ins.read(buf, off, buf.size - off)
+                    if (n <= 0) break
+                    off += n
+                }
+            }
+            val marker = byteArrayOf('.'.code.toByte(), 'c'.code.toByte(), 'h'.code.toByte(), 's'.code.toByte(), 0)
+            for (i in 0..(buf.size - marker.size)) {
+                var ok = true
+                for (j in marker.indices) {
+                    if (buf[i + j] != marker[j]) { ok = false; break }
+                }
+                if (ok) return@runCatching true
+            }
+            false
+        }.getOrDefault(false)
+    }
+
     private fun applyStagedPatchDir(stage: File, root: File): ApplyResult {
+        val isAi5Game = (::entry.isInitialized && entry.engine == ElfEngine.AI5WIN) ||
+            GameCatalog.detectEngine(root) == ElfEngine.AI5WIN
         val payloadRoot = unwrapPatchDir(stage)
         val patchFiles = payloadRoot.walkTopDown()
             .filter { it.isFile && !isIgnoredPatchEntry(payloadRoot, it) }
@@ -670,7 +703,9 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         for (f in patchFiles) {
             val low = f.name.lowercase(Locale.ROOT)
             val ext = low.substringAfterLast('.', "")
-            if (low.endsWith(".exe") || low.endsWith(".dll")) {
+            if (isNativeDataExe(f, isAi5Game)) {
+                hasUsableAsset = true
+            } else if (low.endsWith(".exe") || low.endsWith(".dll")) {
                 hasWinBin = true
             } else if (!low.startsWith(".") && ext !in DOC_ONLY_EXTENSIONS) {
                 hasUsableAsset = true
@@ -707,7 +742,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
 
         for (src in patchFiles) {
             val low = src.name.lowercase(Locale.ROOT)
-            if (low.endsWith(".exe") || low.endsWith(".dll")) continue
+            if ((low.endsWith(".exe") || low.endsWith(".dll")) && !isNativeDataExe(src, isAi5Game)) continue
             val rawRel = ArchiveExtractor.sanitizeRelPath(src.relativeTo(payloadRoot).path) ?: continue
             val variants = rootResolver.findCaseVariants(rawRel)
             val resolvedDst = rootResolver.resolveFile(rawRel, createParentDirs = false) ?: continue

@@ -685,12 +685,19 @@ int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm) {
     tmp->global_count[0] = vm->global_count[0];
     tmp->global_count[1] = vm->global_count[1];
     if (ai6_save_read_flag(save_dir, 0, tmp, NULL, 0, 0) == 0) {
-        unsigned bc = vm->byte_count < AI6_VM_BYTES_CAP ? vm->byte_count : AI6_VM_BYTES_CAP;
+        unsigned bc = vm->byte_count ? vm->byte_count : 4096u;
+        if (bc > AI6_VM_BYTES_CAP) bc = AI6_VM_BYTES_CAP;
         if (bc > tmp->byte_count) tmp->byte_count = bc;
         for (unsigned i = 0; i < bc; i++) {
             if (vm->bytes[i] > tmp->bytes[i]) tmp->bytes[i] = vm->bytes[i];
         }
-        unsigned gbc = vm->gbyte_count < AI6_VM_GBYTES_CAP ? vm->gbyte_count : AI6_VM_GBYTES_CAP;
+        if (vm->global_count[1] > 53u && !vm->globals[1][53].str &&
+            !tmp->globals[1][53].str && vm->globals[1][53].number > tmp->globals[1][53].number) {
+            tmp->globals[1][53].number = vm->globals[1][53].number;
+            if (tmp->global_count[1] <= 53u) tmp->global_count[1] = 54u;
+        }
+        unsigned gbc = vm->gbyte_count ? vm->gbyte_count : 6000u;
+        if (gbc > AI6_VM_GBYTES_CAP) gbc = AI6_VM_GBYTES_CAP;
         if (gbc > tmp->gbyte_count) tmp->gbyte_count = gbc;
         for (unsigned i = 0; i < gbc; i++) {
             if (vm->gbytes[i] > tmp->gbytes[i]) tmp->gbytes[i] = vm->gbytes[i];
@@ -723,12 +730,42 @@ int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm) {
     return rc;
 }
 
-int ai6_save_remerge_global_into_vm(const char *save_dir, Ai6Vm *vm) {
+int ai6_save_remerge_global_into_vm_ex(const char *save_dir, Ai6Vm *vm, int merge_bytes_from) {
     if (!save_dir || !save_dir[0] || !vm) return -1;
     Ai6Vm *tmp = ai6_vm_create();
     if (!tmp) return -1;
-    int rc = ai6_save_read_flag(save_dir, 0, tmp, NULL, 0, 1);
+    int load_global_only = (merge_bytes_from < 0) ? 1 : 0;
+    int rc = ai6_save_read_flag(save_dir, 0, tmp, NULL, 0, load_global_only);
     if (rc == 0) {
+        if (merge_bytes_from >= 0) {
+            unsigned bc = tmp->byte_count < AI6_VM_BYTES_CAP ? tmp->byte_count : AI6_VM_BYTES_CAP;
+            if (bc > vm->byte_count) vm->byte_count = bc;
+            /* Biniku persistent global flags outside [2000..4095]:
+             * - bytes[800..810]: Mansion Keys 1..3 + Route/Ending clear flags (Otoha/Kaori/End15/Bangai)
+             * - globals[1][53]: has-saved-game flag used by Title Load button
+             * - words[0..89]: Dresser outfit unlocks persisted via SC 14 sub 8 in kigae.mes */
+            for (unsigned i = 800u; i <= 810u && i < bc; i++) {
+                if (tmp->bytes[i] > vm->bytes[i]) vm->bytes[i] = tmp->bytes[i];
+            }
+            for (unsigned i = (unsigned)merge_bytes_from; i < bc; i++) {
+                if (tmp->bytes[i] > vm->bytes[i]) vm->bytes[i] = tmp->bytes[i];
+            }
+            if (tmp->global_count[1] > 53u && !tmp->globals[1][53].str &&
+                !vm->globals[1][53].str && tmp->globals[1][53].number > vm->globals[1][53].number) {
+                vm->globals[1][53].number = tmp->globals[1][53].number;
+                if (vm->global_count[1] <= 53u) vm->global_count[1] = 54u;
+            }
+            if (tmp->word_count >= 90u) {
+                int any_word = 0;
+                for (unsigned i = 0; i < 90u; i++) {
+                    if (tmp->words[i] != 0) { any_word = 1; break; }
+                }
+                if (any_word) {
+                    memcpy(vm->words, tmp->words, 90u * sizeof(uint16_t));
+                    if (vm->word_count < 90u) vm->word_count = 90u;
+                }
+            }
+        }
         unsigned gbc = tmp->gbyte_count < AI6_VM_GBYTES_CAP ? tmp->gbyte_count : AI6_VM_GBYTES_CAP;
         if (gbc > vm->gbyte_count) vm->gbyte_count = gbc;
         for (unsigned i = 0; i < gbc; i++) {
@@ -747,6 +784,10 @@ int ai6_save_remerge_global_into_vm(const char *save_dir, Ai6Vm *vm) {
     }
     ai6_vm_destroy(tmp);
     return rc;
+}
+
+int ai6_save_remerge_global_into_vm(const char *save_dir, Ai6Vm *vm) {
+    return ai6_save_remerge_global_into_vm_ex(save_dir, vm, -1);
 }
 
 int ai6_save_read_range(const char *save_dir, int slot, Ai6Vm *vm, int kind, int start, int count) {

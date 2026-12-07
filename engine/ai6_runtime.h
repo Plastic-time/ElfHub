@@ -18,7 +18,7 @@
 #define AI6_SCREEN_H 600
 #define AI6_MAX_LAYERS 32
 #define AI6_MAX_PATCH_ARCS 4
-#define AI6_MAX_EXTRA_ARCS 16
+#define AI6_MAX_EXTRA_ARCS 32
 #define AI6_MAX_SPRITES 32
 #define AI6_MAX_INI_KV 128
 #define AI6_MAX_BACKLOG 64
@@ -224,6 +224,7 @@ typedef struct {
     /* Save / Load / Galleries */
     int sl_is_save;
     int sl_page;
+    int sl_hover;
     int sl_from_title;
     uint8_t sl_slot_exists[101];
     char    sl_slot_label[101][48];
@@ -237,6 +238,11 @@ typedef struct {
     Ai6Image cg_parts;
     Ai6Image cg_thumbs;
     int cg_thumbs_page;
+    Ai6Area sc_area[2];
+    Ai6Image sc_parts;
+    Ai6Image sc_thumbs;
+    int sc_thumbs_page;
+    int sc_hover;
     Ai6Image ng_thumbs;
     int ng_view_idx;
     int ng_view_layer;
@@ -249,6 +255,7 @@ typedef struct {
 
     /* Input state */
     int mouse_x, mouse_y;
+    int mouse_moved;
     int mouse_down;
     int mouse_clicked;
     int mouse_rclicked;

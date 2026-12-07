@@ -32,6 +32,9 @@
         android:requestLegacyExternalStorage="true">
 
         <meta-data
+            android:name="SDL_ENV.SDL_ORIENTATIONS"
+            android:value="LandscapeLeft LandscapeRight" />
+        <meta-data
             android:name="SDL_ENV.SDL_IOS_ORIENTATIONS"
             android:value="LandscapeLeft LandscapeRight" />
 

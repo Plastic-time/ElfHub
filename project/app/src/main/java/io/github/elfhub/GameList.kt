@@ -82,7 +82,6 @@ object GameList {
         val detected = GameCatalog.detectEngine(dir)
         if (detected != null) {
             out += scoreRootCandidate(dir, detected)
-            return
         }
         if (maxDepth <= 0) return
         val children = dir.listFiles()
@@ -100,8 +99,6 @@ object GameList {
 
     fun findElfGameRoot(dir: File, maxDepth: Int = 3): Pair<File, ElfEngine>? {
         if (!dir.isDirectory) return null
-        GameCatalog.detectEngine(dir)?.let { return dir to it }
-        if (maxDepth <= 0) return null
         val candidates = ArrayList<RootCandidate>()
         collectElfGameRoots(dir, maxDepth, candidates)
         val best = candidates.minWithOrNull(
@@ -362,8 +359,9 @@ object GameList {
             for (folder in folders) {
                 val found = findElfGameRoot(folder, maxDepth = 3) ?: continue
                 val (root, detectedEngine) = found
+                val ancestorHints = collectAncestorFolderHints(folder, root)
                 val catalogMatch = GameCatalog.findById(folder.name)
-                    ?: GameCatalog.matchDirectory(root)
+                    ?: GameCatalog.matchDirectory(root, ancestorHints)
                     ?: GameCatalog.matchDirectory(folder)
                 if (catalogMatch != null) {
                     detectedById.putIfAbsent(catalogMatch.id, root to detectedEngine)
@@ -454,6 +452,31 @@ object GameList {
         }
     }
 
+    private fun collectAncestorFolderHints(outerFolder: File, resolvedRoot: File): List<String> {
+        val hints = ArrayList<String>()
+        var cur: File? = resolvedRoot.parentFile
+        val outerPath = runCatching { outerFolder.canonicalPath }.getOrDefault(outerFolder.absolutePath)
+        val rootName = resolvedRoot.name
+        var steps = 0
+        while (cur != null && steps < 6) {
+            val node = cur
+            val curPath = runCatching { node.canonicalPath }.getOrDefault(node.absolutePath)
+            if (node.name.isNotBlank() && !node.name.equals(rootName, ignoreCase = true)) {
+                hints += node.name
+            }
+            if (curPath == outerPath) break
+            cur = node.parentFile
+            steps++
+        }
+        if (outerFolder.name.isNotBlank() &&
+            !outerFolder.name.equals(rootName, ignoreCase = true) &&
+            hints.none { it.equals(outerFolder.name, ignoreCase = true) }
+        ) {
+            hints += outerFolder.name
+        }
+        return hints
+    }
+
     private fun catalogIndex(game: InstalledGame): Int {
         val idx = GameCatalog.entries.indexOfFirst { it.id == game.entry.id }
         return if (idx < 0) 999 else idx
@@ -485,7 +508,8 @@ object GameList {
                 for (folder in others) {
                     val found = findElfGameRoot(folder, maxDepth = 3) ?: continue
                     val (root, eng) = found
-                    val matched = GameCatalog.matchDirectory(root) ?: GameCatalog.matchDirectory(folder)
+                    val ancestorHints = collectAncestorFolderHints(folder, root)
+                    val matched = GameCatalog.matchDirectory(root, ancestorHints) ?: GameCatalog.matchDirectory(folder)
                     if (matched?.id == id) {
                         val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine)
                         return InstalledGame(builtInEntry, root, eng, GameCatalog.hasChinesePatch(root), ai5Id)

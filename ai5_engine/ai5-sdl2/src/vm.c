@@ -1604,6 +1604,7 @@ retry:
 			op = dbg_handle_breakpoint((vm.ip.code + vm.ip.ptr) - memory_raw);
 			goto retry;
 		}
+		uint32_t before_ptr = vm.ip.ptr;
 		if (mes_char_is_hankaku(op)) {
 			if (game->unprefixed_han)
 				game->unprefixed_han();
@@ -1614,6 +1615,10 @@ retry:
 				game->unprefixed_zen();
 			else
 				vm_unprefixed_txt_new_log();
+		}
+		if (vm.ip.ptr == before_ptr) {
+			WARNING("unprefixed text byte 0x%02x made no progress at 0x%06x; skipping", op, before_ptr);
+			vm_read_byte();
 		}
 	} else {
 		vm_read_byte();

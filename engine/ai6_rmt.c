@@ -101,6 +101,8 @@ static int decode_akb(const uint8_t *data, size_t size,
     }
 
     int bpp = (flags & 0x40000000u) ? 3 : 4;
+    /* GARbro ImageAKB.cs: bit 30 selects 24bpp (Bgr24); for 32bpp, bit 31 selects Bgra32 vs opaque Bgr32. */
+    int has_alpha = (bpp == 4 && (flags & 0x80000000u) != 0);
     int has_base = 0;
 
     if (is_plus && resolver != NULL && depth < 8) {
@@ -122,7 +124,7 @@ static int decode_akb(const uint8_t *data, size_t size,
                         out->y = 0;
                         has_base = 1;
                     } else if (ai6_image_alloc(out, w, h) == 0) {
-                        uint8_t bg_a = (bpp == 3) ? 255 : fill_a;
+                        uint8_t bg_a = has_alpha ? fill_a : 255;
                         ai6_image_fill(out, fill_r, fill_g, fill_b, bg_a);
                         ai6_image_blit(out, base_img.x, base_img.y, &base_img, 0, 0,
                                        base_img.w, base_img.h, 0, 255);
@@ -139,7 +141,7 @@ static int decode_akb(const uint8_t *data, size_t size,
 
     if (!has_base) {
         if (ai6_image_alloc(out, w, h) != 0) return -1;
-        uint8_t bg_a = is_plus ? 0 : ((bpp == 3) ? 255 : fill_a);
+        uint8_t bg_a = is_plus ? 0 : (has_alpha ? fill_a : 255);
         ai6_image_fill(out, fill_r, fill_g, fill_b, bg_a);
         out->x = 0;
         out->y = 0;
@@ -160,41 +162,38 @@ static int decode_akb(const uint8_t *data, size_t size,
         ai6_image_free(out);
         return -1;
     }
-    for (size_t i = (size_t)bpp; i < istride; i++) raw[i] = (uint8_t)(raw[i] + raw[i - (size_t)bpp]);
-    for (int row = 1; row < ih; row++) {
+    /* AKB stores LZSS scanlines bottom-up, then applies top-down delta (GARbro ImageAKB.cs / libai5 akb.c):
+     * visual top row is raw[ih - 1] (horizontal left-delta), then rows ih - 2 down to 0 add row + 1 (above). */
+    uint8_t *top_row = raw + (size_t)(ih - 1) * istride;
+    for (size_t i = (size_t)bpp; i < istride; i++) {
+        top_row[i] = (uint8_t)(top_row[i] + top_row[i - (size_t)bpp]);
+    }
+    for (int row = ih - 2; row >= 0; row--) {
         uint8_t *cur = raw + (size_t)row * istride;
-        const uint8_t *prev = cur - istride;
-        for (size_t i = 0; i < istride; i++) cur[i] = (uint8_t)(cur[i] + prev[i]);
+        const uint8_t *above = cur + istride;
+        for (size_t i = 0; i < istride; i++) cur[i] = (uint8_t)(cur[i] + above[i]);
     }
     for (int row = 0; row < ih; row++) {
         const uint8_t *sp = raw + (size_t)(ih - 1 - row) * istride;
         uint8_t *dp = out->bgra + ((size_t)(top + row) * (size_t)w + (size_t)left) * 4u;
         for (int col = 0; col < iw; col++, dp += 4, sp += bpp) {
             if (is_plus && has_base) {
-                if (bpp == 3) {
-                    if (sp[0] == 0x00 && sp[1] == 0xFF && sp[2] == 0x00) {
-                        continue; /* chroma-key unchanged pixel */
-                    }
-                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
-                } else if (flags & 0x80000000u) {
-                    /* Additive delta mode */
-                    dp[0] = (uint8_t)(dp[0] + sp[0]);
-                    dp[1] = (uint8_t)(dp[1] + sp[1]);
-                    dp[2] = (uint8_t)(dp[2] + sp[2]);
-                    dp[3] = (uint8_t)(dp[3] + sp[3]);
-                } else {
-                    blend_pixel_over(dp, sp[0], sp[1], sp[2], sp[3]);
+                /* GARbro ImageAKB.cs: AKB+ delta uses #00FF00 (B=0,G=255,R=0) chroma-key for both 24bpp and 32bpp */
+                if (sp[0] == 0x00 && sp[1] == 0xFF && sp[2] == 0x00) {
+                    continue;
                 }
+                dp[0] = sp[0];
+                dp[1] = sp[1];
+                dp[2] = sp[2];
+                dp[3] = has_alpha ? sp[3] : 255;
             } else {
                 dp[0] = sp[0];
                 dp[1] = sp[1];
                 dp[2] = sp[2];
-                if (bpp == 4) {
-                    dp[3] = sp[3];
-                } else if (is_plus && sp[0] == 0x00 && sp[1] == 0xFF && sp[2] == 0x00) {
-                    dp[3] = 0; /* AKB+ delta chroma-key transparent pixel */
+                if (is_plus && sp[0] == 0x00 && sp[1] == 0xFF && sp[2] == 0x00) {
+                    dp[3] = 0; /* AKB+ delta chroma-key transparent pixel when base is absent */
                 } else {
-                    dp[3] = 255;
+                    dp[3] = has_alpha ? sp[3] : 255;
                 }
             }
         }

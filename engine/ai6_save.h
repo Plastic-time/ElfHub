@@ -93,6 +93,7 @@ int ai6_save_load_global(const char *save_dir, Ai6Vm *vm);
 int ai6_save_write_global(const char *save_dir, const Ai6Vm *vm);
 int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm);
 int ai6_save_remerge_global_into_vm(const char *save_dir, Ai6Vm *vm);
+int ai6_save_remerge_global_into_vm_ex(const char *save_dir, Ai6Vm *vm, int merge_bytes_from);
 int ai6_save_read_range(const char *save_dir, int slot, Ai6Vm *vm, int kind, int start, int count);
 int ai6_save_write_range(const char *save_dir, int slot, const Ai6Vm *vm, int kind, int start, int count);
 

@@ -315,14 +315,24 @@ static bool item_window_event(SDL_Event *e)
 
 static void item_overlay_touch_pos(float nx, float ny)
 {
-	int win_w = (int)gfx_view.w, win_h = (int)gfx_view.h;
-	if (gfx.window)
-		SDL_GetWindowSize(gfx.window, &win_w, &win_h);
-	int px = (int)(nx * (float)win_w);
-	int py = (int)(ny * (float)win_h);
-	float fx = (float)px, fy = (float)py;
+	int rlw = 0, rlh = 0;
 	if (gfx.renderer)
-		SDL_RenderWindowToLogical(gfx.renderer, px, py, &fx, &fy);
+		SDL_RenderGetLogicalSize(gfx.renderer, &rlw, &rlh);
+	float fx, fy;
+	if (rlw > 0 && rlh > 0) {
+		fx = nx * (float)gfx_view.w;
+		fy = ny * (float)gfx_view.h;
+	} else {
+		int win_w = (int)gfx_view.w, win_h = (int)gfx_view.h;
+		if (gfx.window)
+			SDL_GetWindowSize(gfx.window, &win_w, &win_h);
+		int px = (int)(nx * (float)win_w);
+		int py = (int)(ny * (float)win_h);
+		fx = (float)px;
+		fy = (float)py;
+		if (gfx.renderer)
+			SDL_RenderWindowToLogical(gfx.renderer, px, py, &fx, &fy);
+	}
 	unsigned lx = fx < 0.0f ? 0u : (fx >= (float)gfx_view.w ? gfx_view.w - 1 : (unsigned)fx);
 	unsigned ly = fy < 0.0f ? 0u : (fy >= (float)gfx_view.h ? gfx_view.h - 1 : (unsigned)fy);
 	ai5_touch_set_pos(lx, ly);

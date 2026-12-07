@@ -110,6 +110,7 @@ int  ai6_3dmap_query_tile_event(const Ai63dMap *m);
 /* Movement actions: dir_step: 0=fwd, 1=back, 2=turn_left, 3=turn_right. Returns 1 if moved/turned. */
 int  ai6_3dmap_action(Ai63dMap *m, int action);
 void ai6_3dmap_step_anim(Ai63dMap *m, float dt_sec);
+void ai6_3dmap_snap_anim(Ai63dMap *m);
 
 /* Render 3D mansion scene + optional minimap HUD into 800x600 BGRA image! */
 void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc);

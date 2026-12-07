@@ -1364,6 +1364,8 @@ object GameCatalog {
         if (engine == null || !gameDir.isDirectory) return false
         val files = gameDir.listFiles()?.filter { it.isFile }.orEmpty()
         val namesLower = files.map { it.name.lowercase(Locale.ROOT) }.toSet()
+        val hasAi6OnlyArcNames = "layer.arc" in namesLower ||
+            ("music.arc" in namesLower && "effect.arc" in namesLower)
         return when (engine) {
             ElfEngine.AI6WIN -> namesLower.any { it in AI6_EXACT_FILENAMES || it.startsWith("ai6win") } ||
                 files.any {
@@ -1374,11 +1376,17 @@ object GameCatalog {
                     val l = it.name.lowercase(Locale.ROOT)
                     (l == "mes.arc" || l == "mes_cn.arc" || l == "mes_chs.arc" || l == "mes_sc.arc" ||
                         l == "data.arc" || l in AI5_GENERIC_ARC_NAMES) &&
-                        looksLikeAi6Archive(it) == true
+                        looksLikeAi6Archive(it) == true &&
+                        (hasAi6OnlyArcNames || !looksLikeKisakuAnimArchive(it))
                 }
             ElfEngine.AI5WIN -> namesLower.any {
                 it in AI5_EXACT_FILENAMES || it.startsWith("ai5win") || it.startsWith("ai5eng")
-            }
+            } ||
+                files.any {
+                    val l = it.name.lowercase(Locale.ROOT)
+                    (l == "mes.arc" || l == "data.arc" || l in AI5_GENERIC_ARC_NAMES) &&
+                        looksLikeAi5Archive(it)
+                }
         }
     }
 
