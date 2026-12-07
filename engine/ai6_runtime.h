@@ -127,9 +127,11 @@ typedef struct {
     Ai6MoviePlayer movie;
     Ai6AxPlayer ax;
     Ai63dMap map3d;
+    int      map3d_visible; /* 1 when 3D scene is currently displayed on front layer, 0 when 2D BG is displayed */
 
     /* 2D Layers, Sprites & Screen Compositor (screen_w x screen_h BGRA) */
     Ai6Image  layers[AI6_MAX_LAYERS];
+    uint8_t   layer_loaded[AI6_MAX_LAYERS];
     Ai6Sprite sprites[AI6_MAX_SPRITES];
     Ai6Image  screen;      /* final presented BGRA */
     Ai6Image  trans_from;  /* transition source snapshot */
@@ -282,6 +284,10 @@ void        ai6_runtime_key(Ai6Runtime *rt, int sdl_keycode, int down);
 /* High-level actions exposed to Android in-game menu / virtual buttons */
 void        ai6_runtime_toggle_skip(Ai6Runtime *rt);
 void        ai6_runtime_toggle_auto(Ai6Runtime *rt);
+void        ai6_runtime_set_skip(Ai6Runtime *rt, int enable);
+void        ai6_runtime_set_auto(Ai6Runtime *rt, int enable);
+void        ai6_runtime_save_config(const Ai6Runtime *rt);
+void        ai6_runtime_load_config(Ai6Runtime *rt);
 void        ai6_runtime_open_backlog(Ai6Runtime *rt);
 void        ai6_runtime_open_save(Ai6Runtime *rt, int is_save);
 void        ai6_runtime_open_config(Ai6Runtime *rt);

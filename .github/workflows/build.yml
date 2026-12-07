@@ -39,10 +39,13 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: 'gradle'
       - name: Setup Ninja & verify Android NDK
         run: |
           if ! command -v ninja >/dev/null 2>&1; then
@@ -80,16 +83,44 @@ jobs:
               VERSION_ARGS+=("-PAPP_VERSION_NAME=${CLEAN_TAG}")
             fi
           fi
-          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
-            printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n' | base64 -d > keystore.jks
-            chmod 600 keystore.jks
-            ./gradlew assembleRelease --no-daemon "-PCI_REQUIRE_RELEASE_SIGNING=true" "${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}"
-            cp app/build/outputs/apk/release/app-release.apk ../ElfHub-arm64-v8a.apk
-          else
-            echo "::notice::Release signing secrets not configured; building debug-signed APK."
-            ./gradlew assembleDebug --no-daemon "${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}"
-            cp app/build/outputs/apk/debug/app-debug.apk ../ElfHub-arm64-v8a.apk
+          if [ -z "${KEYSTORE_BASE64:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+            if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+              echo "::error::Release signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) are unavailable (e.g. pull request from a fork). Debug signing fallback is disabled so release signatures remain consistent."
+            else
+              echo "::error::Release signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) are required; debug signing fallback is disabled."
+            fi
+            exit 1
           fi
+          printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n' | base64 -d > keystore.jks
+          chmod 600 keystore.jks
+          GRADLE_LOG=$(mktemp)
+          BUILD_OK=0
+          for ATTEMPT in 1 2 3; do
+            echo "Running Gradle assembleRelease (attempt ${ATTEMPT}/3)..."
+            set +e
+            ./gradlew assembleRelease --no-daemon "-PCI_REQUIRE_RELEASE_SIGNING=true" "${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}" 2>&1 | tee "${GRADLE_LOG}"
+            RC=${PIPESTATUS[0]}
+            set -e
+            if [ "${RC}" -eq 0 ]; then
+              BUILD_OK=1
+              break
+            fi
+            if [ "${ATTEMPT}" -lt 3 ] && grep -Eiq "429|Too Many Requests|502|503|504|Read timed out|Connect timed out|Connection reset|Could not resolve|UnknownHostException|SocketTimeoutException|SSLHandshakeException" "${GRADLE_LOG}"; then
+              BACKOFF=$((ATTEMPT * 15))
+              echo "::warning::Transient Gradle/Maven network failure on attempt ${ATTEMPT}; retrying in ${BACKOFF}s..."
+              sleep "${BACKOFF}"
+            else
+              echo "::error::assembleRelease failed with exit code ${RC}; aborting without debug fallback."
+              rm -f "${GRADLE_LOG}"
+              exit "${RC}"
+            fi
+          done
+          rm -f "${GRADLE_LOG}"
+          if [ "${BUILD_OK}" -ne 1 ]; then
+            echo "::error::assembleRelease failed after 3 attempts."
+            exit 1
+          fi
+          cp app/build/outputs/apk/release/app-release.apk ../ElfHub-arm64-v8a.apk
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -103,7 +134,12 @@ jobs:
             SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
             APKSIGNER=$(ls -1 "${SDK_ROOT}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)
             if [ -x "${APKSIGNER}" ]; then
-              "${APKSIGNER}" verify --print-certs ElfHub-arm64-v8a.apk
+              CERT_INFO=$("${APKSIGNER}" verify --print-certs ElfHub-arm64-v8a.apk)
+              echo "${CERT_INFO}"
+              if printf '%s' "${CERT_INFO}" | grep -qi "Android Debug"; then
+                echo "::error::APK is signed with an Android Debug certificate! Refusing to publish."
+                exit 1
+              fi
             fi
           fi
       - name: Upload APK Artifact

@@ -2206,7 +2206,7 @@ static void rb_util_0(struct param_list *params)
 {
 	int y = (int)vm_expr_param(params, 2);
 	SDL_Surface *s1 = gfx_get_surface(1);
-	if (!s1 || !gfx.display || !gfx.renderer || !gfx.texture || gfx.hidden || gfx_is_backgrounded())
+	if (!s1 || !gfx.display || gfx.hidden)
 		return;
 	int sy = y + 480;
 	if (sy < 0) sy = 0;
@@ -2218,15 +2218,19 @@ static void rb_util_0(struct param_list *params)
 		WARNING("SDL_BlitSurface: %s", SDL_GetError());
 		return;
 	}
-	if (SDL_UpdateTexture(gfx.texture, NULL, gfx.display->pixels, gfx.display->pitch) < 0) {
-		WARNING("SDL_UpdateTexture: %s", SDL_GetError());
-		return;
+	if (gfx_render_begin()) {
+		if (gfx.texture) {
+			if (SDL_UpdateTexture(gfx.texture, NULL, gfx.display->pixels, gfx.display->pitch) < 0) {
+				WARNING("SDL_UpdateTexture: %s", SDL_GetError());
+			} else if (SDL_RenderClear(gfx.renderer) < 0
+					|| SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) < 0) {
+				WARNING("SDL_RenderCopy: %s", SDL_GetError());
+			} else {
+				SDL_RenderPresent(gfx.renderer);
+			}
+		}
+		gfx_render_end();
 	}
-	if (SDL_RenderClear(gfx.renderer) < 0 || SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) < 0) {
-		WARNING("SDL_RenderCopy: %s", SDL_GetError());
-		return;
-	}
-	SDL_RenderPresent(gfx.renderer);
 }
 
 /* Util[1]: rect alpha cross-fade onto surface[0] (p3, p4 are w, h) */

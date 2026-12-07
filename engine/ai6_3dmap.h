@@ -77,7 +77,10 @@ typedef struct {
     int moving;       /* smooth animation active */
     int last_event_id;
     int show_minimap;
-    int light_mode;   /* 0=day(_d), 1/18/20=evening(_e), 2/30=night(_n), 3/60=morning(_m), 4=_s */
+    int light_mode;   /* g1[65]: 0=day(_d), 1=evening(_e), 2=night(_n), 3=morning(_m), 4=special(_s) */
+    int alt_tex;      /* cmd 16 arg: 0=normal tex_0_<tod>, 1=alternate tex_0_<tod>_a */
+    float script_floor_y;     /* cmd 9 floor elevation (arg / 10.0f) */
+    int   has_script_floor_y;
 
     float *zbuf;      /* dynamic depth buffer matching dst->w * dst->h */
     int zbuf_w;
@@ -91,8 +94,12 @@ int  ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
 
 void ai6_3dmap_set_pos(Ai63dMap *m, int tx, int tz, int dir);
 void ai6_3dmap_set_dir(Ai63dMap *m, int dir);
+void ai6_3dmap_set_floor_y(Ai63dMap *m, float floor_y);
+void ai6_3dmap_set_pitch(Ai63dMap *m, float pitch_deg);
 void ai6_3dmap_set_light_mode(Ai63dMap *m, int light_mode, Ai6Archive *layer_arc,
                               Ai6ZipOverlay *zip_overlay);
+void ai6_3dmap_set_tod_and_alt(Ai63dMap *m, int tod_mode, int alt_tex,
+                               Ai6Archive *layer_arc, Ai6ZipOverlay *zip_overlay);
 void ai6_3dmap_set_tile_walkable(Ai63dMap *m, int tx, int tz, int blocked);
 int  ai6_3dmap_can_walk(const Ai63dMap *m, int tx, int tz);
 /* Returns event_id if standing in a newly-entered event zone, or 0xFFFF otherwise. */

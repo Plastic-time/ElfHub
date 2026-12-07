@@ -281,7 +281,7 @@ static int write_flag_internal(const char *save_dir, int slot, const Ai6Vm *vm,
         uint32_t mn_len = (uint32_t)strlen(m3->map_name);
         if (mn_len > 63u) mn_len = 63u;
         uint32_t ov_cnt = m3->override_count <= AI6_SAVE_MAX_3D_OVERRIDES ? m3->override_count : AI6_SAVE_MAX_3D_OVERRIDES;
-        if (w_u32(fp, m3->loaded ? 1u : 0u) != 0 ||
+        if (w_u32(fp, (uint32_t)m3->loaded) != 0 ||
             w_u32(fp, mn_len) != 0 ||
             (mn_len > 0 && fwrite(m3->map_name, 1, mn_len, fp) != mn_len) ||
             w_u32(fp, (uint32_t)m3->tile_x) != 0 ||
@@ -476,7 +476,7 @@ int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
                     if (r_u32(fp, &loaded) != 0 || r_u32(fp, &mn_len) != 0 || mn_len > 63u) {
                         ok_tr = 0;
                     } else {
-                        tr_ext.map3d.loaded = loaded ? 1 : 0;
+                        tr_ext.map3d.loaded = (int)loaded;
                         if (mn_len > 0 && fread(tr_ext.map3d.map_name, 1, mn_len, fp) != mn_len) ok_tr = 0;
                         tr_ext.map3d.map_name[mn_len] = 0;
                     }
@@ -770,11 +770,11 @@ int ai6_save_read_range(const char *save_dir, int slot, Ai6Vm *vm, int kind, int
         if (end > vm->word_count) vm->word_count = end;
     } else if (kind == 5) {
         unsigned end = (unsigned)start;
-        for (int i = 0; i < count && start + i < AI6_VM_WORDS_CAP; i++) {
-            vm->gdwords[start + i] = ok ? tmp->gdwords[start + i] : 0;
+        for (int i = 0; i < count && start + i < AI6_VM_GBYTES_CAP; i++) {
+            vm->gbytes[start + i] = ok ? tmp->gbytes[start + i] : 0;
             end = (unsigned)(start + i + 1);
         }
-        if (end > vm->gdword_count) vm->gdword_count = end;
+        if (end > vm->gbyte_count) vm->gbyte_count = end;
     } else if (kind == 6) {
         unsigned end = (unsigned)start;
         for (int i = 0; i < count && start + i < AI6_VM_GLOBALS_CAP; i++) {
@@ -837,11 +837,11 @@ int ai6_save_write_range(const char *save_dir, int slot, const Ai6Vm *vm, int ki
         if (end > tmp->word_count) tmp->word_count = end;
     } else if (kind == 9) {
         unsigned end = (unsigned)start;
-        for (int i = 0; i < count && start + i < AI6_VM_WORDS_CAP; i++) {
-            tmp->gdwords[start + i] = vm->gdwords[start + i];
+        for (int i = 0; i < count && start + i < AI6_VM_GBYTES_CAP; i++) {
+            tmp->gbytes[start + i] = vm->gbytes[start + i];
             end = (unsigned)(start + i + 1);
         }
-        if (end > tmp->gdword_count) tmp->gdword_count = end;
+        if (end > tmp->gbyte_count) tmp->gbyte_count = end;
     } else if (kind == 10) {
         unsigned end = (unsigned)start;
         for (int i = 0; i < count && start + i < AI6_VM_GLOBALS_CAP; i++) {

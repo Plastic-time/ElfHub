@@ -580,6 +580,7 @@ void gfx_text_fini(void)
 		}
 	}
 	memset(font_spec, 0, sizeof(font_spec));
+	memset(&gfx.text, 0, sizeof(gfx.text));
 	text_antialias = false;
 	text_shadow = TEXT_SHADOW_NONE;
 	ui_ascent = 0;

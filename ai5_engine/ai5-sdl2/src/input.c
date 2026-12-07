@@ -373,8 +373,15 @@ void handle_events(void)
 	if (atomic_load(&g_ai5_quit_requested))
 		sys_exit(0);
 
+	bool notified_bg = false;
 	while (gfx_is_backgrounded()) {
 		input_clear_state();
+		if (!notified_bg && game && game->handle_event) {
+			SDL_Event bg_notify = {0};
+			bg_notify.type = SDL_APP_WILLENTERBACKGROUND;
+			game->handle_event(&bg_notify);
+			notified_bg = true;
+		}
 		if (atomic_load(&g_ai5_quit_requested))
 			sys_exit(0);
 		SDL_Event bg_ev;
@@ -393,6 +400,11 @@ void handle_events(void)
 					|| bg_ev.type == SDL_APP_DIDENTERBACKGROUND) {
 				mixer_pause(true);
 				input_clear_state();
+				if (game && game->handle_event)
+					game->handle_event(&bg_ev);
+			} else if (bg_ev.type == SDL_FINGERUP && bg_ev.tfinger.pressure < 0.0f) {
+				if (game && game->handle_event)
+					game->handle_event(&bg_ev);
 			}
 		}
 	}
@@ -407,6 +419,8 @@ void handle_events(void)
 				|| e.type == SDL_APP_DIDENTERBACKGROUND) {
 			mixer_pause(true);
 			input_clear_state();
+			if (game && game->handle_event)
+				game->handle_event(&e);
 			continue;
 		}
 		if (e.type == SDL_APP_DIDENTERFOREGROUND) {
@@ -422,6 +436,8 @@ void handle_events(void)
 			key_down[INPUT_CANCEL] = false;
 			key_down_timestamp[INPUT_CANCEL] = 0;
 			touch_two_finger = false;
+			if (game && game->handle_event)
+				game->handle_event(&e);
 			continue;
 		}
 		if (game->handle_event && game->handle_event(&e))

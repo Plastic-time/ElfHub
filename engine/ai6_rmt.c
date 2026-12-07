@@ -774,3 +774,122 @@ void ai6_image_blit(Ai6Image *dst, int dx, int dy, const Ai6Image *src,
         }
     }
 }
+
+static int clip_blit_rect(const Ai6Image *dst, int *dx, int *dy,
+                          const Ai6Image *src, int *sx, int *sy, int *sw, int *sh) {
+    if (!dst || !dst->bgra || !src || !src->bgra) return 0;
+    if (dst->w <= 0 || dst->h <= 0 || src->w <= 0 || src->h <= 0) return 0;
+    if (*sw == 0 || *sh == 0) return 0;
+
+    int64_t sxi = *sx, syi = *sy, dxi = *dx, dyi = *dy;
+    int64_t swi = (*sw < 0) ? (int64_t)src->w : (int64_t)*sw;
+    int64_t shi = (*sh < 0) ? (int64_t)src->h : (int64_t)*sh;
+
+    if (sxi < 0) { dxi -= sxi; swi += sxi; sxi = 0; }
+    if (syi < 0) { dyi -= syi; shi += syi; syi = 0; }
+    if (dxi < 0) { sxi -= dxi; swi += dxi; dxi = 0; }
+    if (dyi < 0) { syi -= dyi; shi += dyi; dyi = 0; }
+    if (sxi >= src->w || syi >= src->h || dxi >= dst->w || dyi >= dst->h) return 0;
+    if (sxi + swi > src->w) swi = (int64_t)src->w - sxi;
+    if (syi + shi > src->h) shi = (int64_t)src->h - syi;
+    if (dxi + swi > dst->w) swi = (int64_t)dst->w - dxi;
+    if (dyi + shi > dst->h) shi = (int64_t)dst->h - dyi;
+    if (swi <= 0 || shi <= 0) return 0;
+
+    *sx = (int)sxi; *sy = (int)syi;
+    *dx = (int)dxi; *dy = (int)dyi;
+    *sw = (int)swi; *sh = (int)shi;
+    return 1;
+}
+
+void ai6_image_blit_copy(Ai6Image *dst, int dx, int dy, const Ai6Image *src,
+                         int sx, int sy, int sw, int sh, int copy_alpha) {
+    if (!clip_blit_rect(dst, &dx, &dy, src, &sx, &sy, &sw, &sh)) return;
+    int rev_rows = (src == dst && dy > sy);
+    int rev_cols = (src == dst && dy == sy && dx > sx);
+    int r_start  = rev_rows ? (sh - 1) : 0;
+    int r_end    = rev_rows ? -1 : sh;
+    int r_step   = rev_rows ? -1 : 1;
+
+    for (int row = r_start; row != r_end; row += r_step) {
+        uint8_t *dp = dst->bgra + ((size_t)(dy + row) * (size_t)dst->w + (size_t)dx) * 4u;
+        const uint8_t *sp = src->bgra + ((size_t)(sy + row) * (size_t)src->w + (size_t)sx) * 4u;
+        if (copy_alpha) {
+            memmove(dp, sp, (size_t)sw * 4u);
+        } else if (rev_cols) {
+            for (int col = sw - 1; col >= 0; col--) {
+                uint8_t *d = dp + (size_t)col * 4u;
+                const uint8_t *s = sp + (size_t)col * 4u;
+                d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+            }
+        } else {
+            for (int col = 0; col < sw; col++, dp += 4, sp += 4) {
+                dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+            }
+        }
+    }
+}
+
+void ai6_image_blit_colorkey(Ai6Image *dst, int dx, int dy, const Ai6Image *src,
+                             int sx, int sy, int sw, int sh, uint32_t colorkey) {
+    if (!clip_blit_rect(dst, &dx, &dy, src, &sx, &sy, &sw, &sh)) return;
+    uint8_t kb = (uint8_t)(colorkey & 0xFFu);
+    uint8_t kg = (uint8_t)((colorkey >> 8) & 0xFFu);
+    uint8_t kr = (uint8_t)((colorkey >> 16) & 0xFFu);
+    int rev_rows = (src == dst && dy > sy);
+    int rev_cols = (src == dst && dy == sy && dx > sx);
+    int r_start  = rev_rows ? (sh - 1) : 0;
+    int r_end    = rev_rows ? -1 : sh;
+    int r_step   = rev_rows ? -1 : 1;
+
+    for (int row = r_start; row != r_end; row += r_step) {
+        uint8_t *dp = dst->bgra + ((size_t)(dy + row) * (size_t)dst->w + (size_t)dx) * 4u;
+        const uint8_t *sp = src->bgra + ((size_t)(sy + row) * (size_t)src->w + (size_t)sx) * 4u;
+        if (rev_cols) {
+            for (int col = sw - 1; col >= 0; col--) {
+                uint8_t *d = dp + (size_t)col * 4u;
+                const uint8_t *s = sp + (size_t)col * 4u;
+                if (s[0] != kb || s[1] != kg || s[2] != kr) {
+                    d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+                }
+            }
+        } else {
+            for (int col = 0; col < sw; col++, dp += 4, sp += 4) {
+                if (sp[0] != kb || sp[1] != kg || sp[2] != kr) {
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+                }
+            }
+        }
+    }
+}
+
+void ai6_image_fill_rect_argb(Ai6Image *dst, int x, int y, int w, int h,
+                              uint32_t color, int write_alpha) {
+    if (!dst || !dst->bgra || dst->w <= 0 || dst->h <= 0 || w <= 0 || h <= 0) return;
+    int64_t x0 = (x < 0) ? 0 : (int64_t)x;
+    int64_t y0 = (y < 0) ? 0 : (int64_t)y;
+    int64_t x1 = (int64_t)x + (int64_t)w;
+    int64_t y1 = (int64_t)y + (int64_t)h;
+    if (x1 > (int64_t)dst->w) x1 = (int64_t)dst->w;
+    if (y1 > (int64_t)dst->h) y1 = (int64_t)dst->h;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    uint8_t b = (uint8_t)(color & 0xFFu);
+    uint8_t g = (uint8_t)((color >> 8) & 0xFFu);
+    uint8_t r = (uint8_t)((color >> 16) & 0xFFu);
+    uint8_t a = (uint8_t)((color >> 24) & 0xFFu);
+    int ix0 = (int)x0, iy0 = (int)y0, ix1 = (int)x1, iy1 = (int)y1;
+
+    for (int py = iy0; py < iy1; py++) {
+        uint8_t *dp = dst->bgra + ((size_t)py * (size_t)dst->w + (size_t)ix0) * 4u;
+        if (write_alpha) {
+            for (int px = ix0; px < ix1; px++, dp += 4) {
+                dp[0] = b; dp[1] = g; dp[2] = r; dp[3] = a;
+            }
+        } else {
+            for (int px = ix0; px < ix1; px++, dp += 4) {
+                dp[0] = b; dp[1] = g; dp[2] = r;
+            }
+        }
+    }
+}

@@ -417,6 +417,9 @@ object GamepadBridge {
     private var lastStickTickMs = 0L
     @Volatile private var cachedCanvasW = 0
     @Volatile private var cachedCanvasH = 0
+    @Volatile private var cachedIniGameDir: String = ""
+    @Volatile private var cachedIniGameSize: Pair<Int, Int>? = null
+    @Volatile private var cachedIniGameProbed: Boolean = false
 
     private fun isPhysicalStickSource(sourceId: Int): Boolean =
         sourceId == 2 || sourceId == 3 || sourceId == 5
@@ -471,6 +474,9 @@ object GamepadBridge {
     fun invalidateCanvasSizeCache() {
         cachedCanvasW = 0
         cachedCanvasH = 0
+        cachedIniGameProbed = false
+        cachedIniGameDir = ""
+        cachedIniGameSize = null
         val surf = surfaceProvider?.invoke()
         if (surf == null || surf.width <= 0 || surf.height <= 0) {
             cursorInitialized = false
@@ -492,19 +498,86 @@ object GamepadBridge {
         }
     }
 
-    private fun queryLogicalGameSize(): Pair<Int, Int> {
+    private fun probeIniResolution(gameDirPath: String): Pair<Int, Int>? {
+        val dir = File(gameDirPath)
+        if (!dir.isDirectory) return null
+        val iniFiles = dir.listFiles()
+            ?.filter {
+                it.isFile &&
+                    it.length() in 1L..(128L * 1024L) &&
+                    it.name.endsWith(".ini", ignoreCase = true) &&
+                    !it.name.equals("desktop.ini", ignoreCase = true)
+            }
+            ?.sortedBy { if (it.name.startsWith("ai6", ignoreCase = true)) 0 else 1 }
+            ?: return null
+        for (ini in iniFiles) {
+            val raw = runCatching { ini.readBytes() }.getOrNull() ?: continue
+            val text = when {
+                raw.size >= 2 && raw[0] == 0xFF.toByte() && raw[1] == 0xFE.toByte() ->
+                    String(raw, 2, raw.size - 2, Charsets.UTF_16LE)
+                raw.size >= 4 && (raw.size and 1) == 0 && raw[1] == 0.toByte() && raw[3] == 0.toByte() ->
+                    String(raw, Charsets.UTF_16LE)
+                else -> String(raw, Charsets.ISO_8859_1)
+            }
+            var w = 0
+            var h = 0
+            text.lineSequence().forEach { rawLine ->
+                val line = rawLine.trim()
+                if (line.isEmpty() || line.startsWith(";") || line.startsWith("#") || line.startsWith("[")) return@forEach
+                val eq = line.indexOf('=')
+                if (eq <= 0) return@forEach
+                val k = line.substring(0, eq).trim().lowercase(Locale.ROOT)
+                val v = line.substring(eq + 1).trim().takeWhile { it in '0'..'9' }.toIntOrNull() ?: return@forEach
+                when (k) {
+                    "width", "screenwidth", "windowwidth", "winwidth", "dispwidth", "resx" -> w = v
+                    "height", "screenheight", "windowheight", "winheight", "dispheight", "resy" -> h = v
+                }
+            }
+            if (w in 320..3840 && h in 200..2160) {
+                return w to h
+            }
+        }
+        return null
+    }
+
+    private fun queryKnownLogicalGameSize(): Pair<Int, Int>? {
         val entry = ElfEngineBridge.getActiveGameId()
             .takeIf { it.isNotBlank() }
             ?.let { GameCatalog.findById(it) }
         if (entry != null && entry.width > 0 && entry.height > 0) {
             return entry.width to entry.height
         }
+        val activeDir = ElfEngineBridge.getActiveGameDir()
+        if (activeDir.isNotBlank()) {
+            if (!cachedIniGameProbed || cachedIniGameDir != activeDir) {
+                cachedIniGameDir = activeDir
+                cachedIniGameSize = runCatching { probeIniResolution(activeDir) }.getOrNull()
+                cachedIniGameProbed = true
+            }
+            cachedIniGameSize?.let { return it }
+        }
+        return null
+    }
+
+    private fun queryFallbackLogicalGameSize(): Pair<Int, Int> {
+        queryKnownLogicalGameSize()?.let { return it }
         return if (ElfEngineBridge.getActiveEngine() == ElfEngine.AI5WIN) 640 to 480 else 800 to 600
     }
 
     private fun computeGameViewportBounds(cw: Int, ch: Int): ViewportBounds {
         if (cw <= 0 || ch <= 0) return ViewportBounds(0f, 0f, 0f, 0f)
-        val (lw, lh) = queryLogicalGameSize()
+        val known = queryKnownLogicalGameSize()
+        if (known == null) {
+            // Unrecognized custom game with unknown/dynamic aspect ratio (e.g. 16:9 / 16:10 widescreen):
+            // never clamp to a hardcoded 4:3 box; span the full surface so left/right edges remain reachable.
+            return ViewportBounds(
+                0f,
+                0f,
+                (cw - 1).coerceAtLeast(0).toFloat(),
+                (ch - 1).coerceAtLeast(0).toFloat()
+            )
+        }
+        val (lw, lh) = known
         val scale = minOf(cw.toFloat() / lw.toFloat(), ch.toFloat() / lh.toFloat())
         val vpW = (lw * scale).coerceIn(1f, cw.toFloat())
         val vpH = (lh * scale).coerceIn(1f, ch.toFloat())
@@ -527,7 +600,7 @@ object GamepadBridge {
             cachedCanvasH = surf.height
             return Triple(surf.width, surf.height, true)
         }
-        val (lw, lh) = queryLogicalGameSize()
+        val (lw, lh) = queryFallbackLogicalGameSize()
         return Triple(lw, lh, false)
     }
 
@@ -574,7 +647,19 @@ object GamepadBridge {
         }
     }
 
-    fun isCtrlSkipLatched(): Boolean = ctrlLatched
+    fun isCtrlSkipLatched(): Boolean {
+        if (ElfEngineBridge.getActiveEngine() == ElfEngine.AI6WIN && ElfEngineBridge.isEngineReady()) {
+            val state = ElfEngineBridge.getAi6SkipAutoStateSafe()
+            if (state >= 0) {
+                ctrlLatched = (state and ElfEngineBridge.AI6_STATE_SKIP_BIT) != 0
+            }
+        }
+        return ctrlLatched
+    }
+
+    fun syncCtrlSkipLatchVisual(latched: Boolean) {
+        ctrlLatched = latched
+    }
 
     private fun notifyCtrlToggleChanged(latched: Boolean) {
         val cb = onCtrlToggleChanged ?: return
@@ -586,6 +671,14 @@ object GamepadBridge {
     }
 
     fun setCtrlSkipLatched(latched: Boolean, notifyNative: Boolean = true) {
+        if (ElfEngineBridge.getActiveEngine() == ElfEngine.AI6WIN) {
+            ctrlLatched = latched
+            if (notifyNative) {
+                ElfEngineBridge.setAi6SkipSafe(latched)
+            }
+            notifyCtrlToggleChanged(latched)
+            return
+        }
         val changed = ctrlLatched != latched
         ctrlLatched = latched
         if (changed && notifyNative) {
@@ -970,7 +1063,7 @@ object GamepadBridge {
         val sourceKey = "btn:$slotId"
         if (actionType == ACTION_CTRL_TOGGLE) {
             if (pressed) {
-                setCtrlSkipLatched(!ctrlLatched)
+                setCtrlSkipLatched(!isCtrlSkipLatched(), notifyNative = true)
             }
             return
         }
@@ -1236,7 +1329,13 @@ object GamepadBridge {
         }
         val wasCtrlLatched = ctrlLatched
         val wasCursorVisible = cursorVisible
-        if (wasCtrlLatched) ElfEngineBridge.toggleSkipSafe()
+        if (wasCtrlLatched) {
+            if (ElfEngineBridge.getActiveEngine() == ElfEngine.AI6WIN) {
+                ElfEngineBridge.setAi6SkipSafe(false)
+            } else {
+                ElfEngineBridge.toggleSkipSafe()
+            }
+        }
         clearLocalVirtualInputState()
         if (wasCtrlLatched) {
             notifyCtrlToggleChanged(false)
@@ -1617,6 +1716,9 @@ object GamepadBridge {
     private fun disablePerGameOverrideFile(context: Context, key: String) {
         synchronized(profileIoLock) {
             gameProfileFile(context, key).delete()
+            legacyGameProfileKey(key)?.let { legacy ->
+                gameProfileFile(context, legacy).delete()
+            }
         }
     }
 
@@ -1634,6 +1736,11 @@ object GamepadBridge {
         val key = normalizeGameProfileKey(profileKey)
         if (saveAsPerGame && key != null) {
             writeProfileFile(gameProfileFile(context, key), stamped)
+            synchronized(profileIoLock) {
+                legacyGameProfileKey(key)?.let { legacy ->
+                    gameProfileFile(context, legacy).delete()
+                }
+            }
         } else {
             if (key != null) disablePerGameOverrideFile(context, key)
             writeProfileFile(defaultProfileFile(context), stamped.copy(perGameOverride = false))

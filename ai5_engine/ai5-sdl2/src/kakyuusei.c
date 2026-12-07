@@ -1057,14 +1057,22 @@ static SDL_Surface *ending_bg = NULL;
 static SDL_Surface *ending_credits = NULL;
 static SDL_Surface *ending_frame = NULL;
 static SDL_Texture *ending_frame_tex = NULL;
+static bool ending_active = false;
+
+static void kakyuusei_destroy_ending_tex(void)
+{
+	if (!ending_frame_tex)
+		return;
+	if (gfx_render_begin()) {
+		SDL_DestroyTexture(ending_frame_tex);
+		ending_frame_tex = NULL;
+		gfx_render_end();
+	}
+}
 
 static void kakyuusei_ending_cleanup(void)
 {
-	if (ending_frame_tex) {
-		if (gfx.renderer && !gfx_is_backgrounded())
-			SDL_DestroyTexture(ending_frame_tex);
-		ending_frame_tex = NULL;
-	}
+	kakyuusei_destroy_ending_tex();
 	if (ending_frame) {
 		SDL_FreeSurface(ending_frame);
 		ending_frame = NULL;
@@ -1086,17 +1094,26 @@ static void kakyuusei_ending(struct param_list *params)
 {
 	kakyuusei_ending_cleanup();
 
+	ending_active = true;
 	ending_bg = get_bg_surface();
 	ending_credits = get_credits_surface();
 	ending_frame = SDL_CreateRGBSurfaceWithFormat(0, 640, 400,
 			32, SDL_PIXELFORMAT_RGBA32);
-	if (gfx.renderer && !gfx_is_backgrounded()) {
+	unsigned tex_epoch = gfx_context_epoch();
+	if (gfx_render_begin()) {
+		if (ending_frame_tex) {
+			SDL_DestroyTexture(ending_frame_tex);
+			ending_frame_tex = NULL;
+		}
 		ending_frame_tex = SDL_CreateTexture(gfx.renderer,
 				SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, 640, 400);
+		tex_epoch = gfx_context_epoch();
+		gfx_render_end();
 	}
 
 	if (!ending_bg || !ending_credits || !ending_frame) {
 		WARNING("kakyuusei_ending: failed to allocate rendering resources");
+		ending_active = false;
 		kakyuusei_ending_cleanup();
 		gfx_copy_masked(320 * 3, 279, 320, 400, 1, 0, 0, 0, 0);
 		return;
@@ -1162,10 +1179,9 @@ static void kakyuusei_ending(struct param_list *params)
 		if (SDL_MUSTLOCK(ending_credits)) SDL_UnlockSurface(ending_credits);
 		if (SDL_MUSTLOCK(ending_bg)) SDL_UnlockSurface(ending_bg);
 
-		if (gfx_is_backgrounded()) {
-			was_backgrounded = true;
-		} else if (gfx.renderer) {
-			if (was_backgrounded && ending_frame_tex) {
+		if (gfx_render_begin()) {
+			unsigned cur_epoch = gfx_context_epoch();
+			if ((was_backgrounded || cur_epoch != tex_epoch) && ending_frame_tex) {
 				SDL_DestroyTexture(ending_frame_tex);
 				ending_frame_tex = NULL;
 			}
@@ -1173,6 +1189,7 @@ static void kakyuusei_ending(struct param_list *params)
 			if (!ending_frame_tex) {
 				ending_frame_tex = SDL_CreateTexture(gfx.renderer,
 						SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, 640, 400);
+				tex_epoch = cur_epoch;
 			}
 			if (ending_frame_tex) {
 				bool ok = (SDL_UpdateTexture(ending_frame_tex, NULL,
@@ -1183,6 +1200,7 @@ static void kakyuusei_ending(struct param_list *params)
 					SDL_DestroyTexture(ending_frame_tex);
 					ending_frame_tex = SDL_CreateTexture(gfx.renderer,
 							SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, 640, 400);
+					tex_epoch = cur_epoch;
 					if (ending_frame_tex) {
 						ok = (SDL_UpdateTexture(ending_frame_tex, NULL,
 								ending_frame->pixels, ending_frame->pitch) == 0 &&
@@ -1193,6 +1211,9 @@ static void kakyuusei_ending(struct param_list *params)
 				if (ok)
 					SDL_RenderPresent(gfx.renderer);
 			}
+			gfx_render_end();
+		} else {
+			was_backgrounded = true;
 		}
 		vm_peek();
 		vm_timer_tick(&timer, 60);
@@ -1203,6 +1224,7 @@ static void kakyuusei_ending(struct param_list *params)
 		}
 	}
 
+	ending_active = false;
 	gfx_display_unfreeze();
 	kakyuusei_ending_cleanup();
 
@@ -1248,6 +1270,7 @@ static void kakyuusei_init(void)
 {
 	map_version = MAP_VERSION_OLD;
 	text_shadow = TEXT_SHADOW_A;
+	ending_active = false;
 	mahoko_spin_active = false;
 	mahoko_spin_y = 0;
 	mahoko_spin_speed = 1;
@@ -1264,7 +1287,12 @@ static void kakyuusei_init(void)
 
 static void kakyuusei_fini(void)
 {
+	ending_active = false;
 	kakyuusei_ending_cleanup();
+	/* If still non-NULL (teardown while backgrounded), gfx_fini() immediately
+	 * destroys gfx.renderer and frees all renderer-owned textures; clear handle
+	 * so a restarted session in the same process never holds a stale pointer. */
+	ending_frame_tex = NULL;
 	mahoko_spin_active = false;
 	mahoko_spin_y = 0;
 	mahoko_spin_speed = 1;
@@ -1276,6 +1304,8 @@ static void kakyuusei_fini(void)
 
 static void kakyuusei_update(void)
 {
+	if (!ending_active && ending_frame_tex)
+		kakyuusei_destroy_ending_tex();
 	if (mahoko_spin_active)
 		mahoko_spin_tick();
 }

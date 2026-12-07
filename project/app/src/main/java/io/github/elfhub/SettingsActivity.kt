@@ -75,6 +75,10 @@ class SettingsActivity : ThemedActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var clearingCache: Boolean = false
     private val trackedDialogs = mutableListOf<Dialog>()
+    private var migrationDialog: Dialog? = null
+    private val migrationListener: (StorageMigrationState) -> Unit = { st ->
+        renderMigrationState(st)
+    }
 
     private fun <T : Dialog> trackDialog(dlg: T, applyCustomTheme: Boolean = true): T {
         if (applyCustomTheme) {
@@ -188,9 +192,17 @@ class SettingsActivity : ThemedActivity() {
 
     override fun onResume() {
         super.onResume()
+        AppStorage.addMigrationListener(migrationListener)
+        renderMigrationState(AppStorage.migrationState)
         refreshSettingsUi()
         maybeMigrateToPublicStorage()
         AppUpdater.resumePendingInstall(this)
+    }
+
+    override fun onPause() {
+        AppStorage.removeMigrationListener(migrationListener)
+        dismissMigrationDialog()
+        super.onPause()
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -212,6 +224,8 @@ class SettingsActivity : ThemedActivity() {
     }
 
     override fun onDestroy() {
+        AppStorage.removeMigrationListener(migrationListener)
+        dismissMigrationDialog()
         dismissTrackedDialogs()
         ioExecutor.shutdownNow()
         super.onDestroy()
@@ -236,6 +250,10 @@ class SettingsActivity : ThemedActivity() {
     }
 
     private fun showStorageLocationDialog() {
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
         val options = createStorageOptions(AppSettings.prefersPublicStorage(this))
         options.findViewById<RadioGroup>(R.id.storage_options).apply {
             background = null
@@ -265,92 +283,41 @@ class SettingsActivity : ThemedActivity() {
         )
     }
 
-    private fun maybeMigrateToPublicStorage(markSeenIfNoMigration: Boolean = false) {
-        if (AppStorage.isMigrationInProgress() ||
-            InstallManager.isInstalling() ||
-            ElfRuntimeUtils.isGameProcessRunning(this)
-        ) return
-        if (!AppSettings.prefersPublicStorage(this) || !AppStorage.hasPermission(this)) return
-        if (!AppStorage.tryAcquireMigrationLock()) return
-        val appCtx = applicationContext
-        try {
-            AppStorage.submitMigrationTask {
-                val shouldMigrate = try {
-                    if (ElfRuntimeUtils.isGameProcessRunning(appCtx) || AppStorage.publicRoot(appCtx) == null) false
-                    else {
-                        AppStorage.ensurePublicDirectories(appCtx)
-                        val hasData = AppStorage.hasPrivateDataToMigrate(appCtx)
-                        if (!hasData && markSeenIfNoMigration) ErrorReportKit.markExistingCrashesSeen(appCtx)
-                        hasData
-                    }
-                } catch (_: Throwable) {
-                    false
-                }
-                if (!shouldMigrate) {
-                    AppStorage.releaseMigrationLock()
-                    return@submitMigrationTask
-                }
-                mainHandler.post {
-                    if (isFinishing || isDestroyed ||
-                        InstallManager.isInstalling() ||
-                        ElfRuntimeUtils.isGameProcessRunning(this)
-                    ) {
-                        AppStorage.releaseMigrationLock()
-                        return@post
-                    }
-                    val progress = trackDialog(
-                        InstallManager.showIndefiniteDialog(
+    private fun dismissMigrationDialog() {
+        migrationDialog?.let { if (it.isShowing) try { it.dismiss() } catch (_: Throwable) {} }
+        migrationDialog = null
+    }
+
+    private fun renderMigrationState(st: StorageMigrationState) {
+        if (isFinishing || isDestroyed) return
+        when (st) {
+            is StorageMigrationState.Idle -> dismissMigrationDialog()
+            is StorageMigrationState.Migrating -> {
+                migrationDialog = AppStorage.bindMigrationDialog(this, migrationDialog, st)
+            }
+            is StorageMigrationState.Completed -> {
+                dismissMigrationDialog()
+                AppStorage.consumeCompletedMigrationState()
+                refreshStorageLabel()
+                refreshCacheSizeAsync()
+                if (st.movedCount > 0) {
+                    Toast.makeText(
+                        this,
+                        GamepadBridge.tr(
                             this,
-                            getString(R.string.storage_location),
-                            GamepadBridge.tr(
-                                this,
-                                "正在将游戏与存档迁移至公共目录 ElfHub…",
-                                "ゲームとセーブデータを共有フォルダ ElfHub へ移行中…",
-                                "Migrating games and saves to ElfHub shared folder..."
-                            ),
-                            UiKit.primaryColor(this)
+                            "已迁移至公共目录：${st.targetPath}",
+                            "共有フォルダへ移行しました：${st.targetPath}",
+                            "Migrated to shared folder: ${st.targetPath}"
                         ),
-                        applyCustomTheme = false
-                    )
-                    try {
-                        AppStorage.submitMigrationTask {
-                            val moved = try {
-                                val count = AppStorage.migratePrivateToPublic(appCtx)
-                                ErrorReportKit.markExistingCrashesSeen(appCtx)
-                                count
-                            } finally {
-                                AppStorage.releaseMigrationLock()
-                            }
-                            mainHandler.post {
-                                trackedDialogs.remove(progress)
-                                try { if (progress.isShowing) progress.dismiss() } catch (_: Throwable) {}
-                                if (!isFinishing && !isDestroyed) {
-                                    refreshStorageLabel()
-                                    if (moved > 0) {
-                                        Toast.makeText(
-                                            this,
-                                            GamepadBridge.tr(
-                                                this,
-                                                "已迁移至公共目录：${AppStorage.sharedStorageDirectory().absolutePath}",
-                                                "共有フォルダへ移行しました：${AppStorage.sharedStorageDirectory().absolutePath}",
-                                                "Migrated to shared folder: ${AppStorage.sharedStorageDirectory().absolutePath}"
-                                            ),
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                    }
-                                }
-                            }
-                        }
-                    } catch (_: RejectedExecutionException) {
-                        AppStorage.releaseMigrationLock()
-                        trackedDialogs.remove(progress)
-                        try { if (progress.isShowing) progress.dismiss() } catch (_: Throwable) {}
-                    }
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
-        } catch (_: RejectedExecutionException) {
-            AppStorage.releaseMigrationLock()
         }
+    }
+
+    private fun maybeMigrateToPublicStorage(markSeenIfNoMigration: Boolean = false) {
+        AppStorage.startMigrationIfNeeded(this, markSeenIfNoMigration = markSeenIfNoMigration)
     }
 
     private fun refreshSettingsUi() {
@@ -471,6 +438,10 @@ class SettingsActivity : ThemedActivity() {
 
     private fun onClearCacheClicked() {
         if (clearingCache) return
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
         if (InstallManager.isInstalling() || AppUpdater.isDownloadActive()) {
             Toast.makeText(this, R.string.settings_clear_cache_busy_toast, Toast.LENGTH_SHORT).show()
             return
@@ -551,7 +522,7 @@ class SettingsActivity : ThemedActivity() {
     }
 
     private fun performClearCache(includeResumable: Boolean, expectedBytes: Long, includeRoutine: Boolean = true) {
-        if (clearingCache || InstallManager.isInstalling() || AppUpdater.isDownloadActive()) return
+        if (clearingCache || AppStorage.isMigrationInProgress() || InstallManager.isInstalling() || AppUpdater.isDownloadActive()) return
         clearingCache = true
         val appCtx = applicationContext
         try {
@@ -562,6 +533,11 @@ class SettingsActivity : ThemedActivity() {
                     if (includeRoutine) toDelete.addAll(before.routineTargets)
                     if (includeResumable) toDelete.addAll(before.resumableTargets)
                     for (target in toDelete) {
+                        if (target.name.startsWith(".staging_")) {
+                            val st = OnlineInstaller.inspectStagingDir(target)
+                            if (st == OnlineInstaller.StagingDirState.ACTIVE) continue
+                            if (!includeResumable && st == OnlineInstaller.StagingDirState.RESUMABLE) continue
+                        }
                         runCatching { if (target.isDirectory) target.deleteRecursively() else target.delete() }
                     }
                     val after = scanCacheTargets(appCtx)
@@ -618,7 +594,15 @@ class SettingsActivity : ThemedActivity() {
             root.listFiles()?.forEach { f ->
                 val n = f.name
                 if (n.startsWith(".staging_")) {
-                    if (computeFileTreeBytes(f) > 0L) resumable.add(f) else routine.add(f)
+                    when (OnlineInstaller.inspectStagingDir(f)) {
+                        OnlineInstaller.StagingDirState.ACTIVE -> Unit
+                        OnlineInstaller.StagingDirState.RESUMABLE -> {
+                            if (computeFileTreeBytes(f) > 0L) resumable.add(f) else routine.add(f)
+                        }
+                        OnlineInstaller.StagingDirState.CANCELLED_OR_ORPHAN -> {
+                            routine.add(f)
+                        }
+                    }
                 } else if (n.startsWith(".import_") || n.endsWith(".tmp")) {
                     routine.add(f)
                 }

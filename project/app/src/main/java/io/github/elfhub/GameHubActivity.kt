@@ -33,6 +33,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     private lateinit var entry: ElfCatalogEntry
     private var currentGame: InstalledGame? = null
     private var progressDialog: Dialog? = null
+    private var migrationDialog: Dialog? = null
     private val trackedDialogs = mutableListOf<Dialog>()
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "GameHubScan").apply { isDaemon = true }
@@ -47,6 +48,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
 
     private val installListener: (InstallState) -> Unit = { st ->
         renderInstallState(st)
+    }
+
+    private val migrationListener: (StorageMigrationState) -> Unit = { st ->
+        renderMigrationState(st)
     }
 
     override fun activeGameAccentColor(): Int? =
@@ -135,6 +140,8 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     override fun onResume() {
         super.onResume()
         InstallManager.addListener(installListener)
+        AppStorage.addMigrationListener(migrationListener)
+        renderMigrationState(AppStorage.migrationState)
         OnlineInstaller.refreshCatalogAsync(this) {
             mainHandler.post {
                 if (!isFinishing && !isDestroyed) {
@@ -153,7 +160,9 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
 
     override fun onPause() {
         InstallManager.removeListener(installListener)
+        AppStorage.removeMigrationListener(migrationListener)
         dismissProgressDialog()
+        dismissMigrationDialog()
         super.onPause()
     }
 
@@ -161,10 +170,44 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
         refreshGeneration.incrementAndGet()
         pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingLaunchRunnable = null
+        AppStorage.removeMigrationListener(migrationListener)
         dismissProgressDialog()
+        dismissMigrationDialog()
         dismissTrackedDialogs()
         ioExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun dismissMigrationDialog() {
+        migrationDialog?.let { if (it.isShowing) try { it.dismiss() } catch (_: Throwable) {} }
+        migrationDialog = null
+    }
+
+    private fun renderMigrationState(st: StorageMigrationState) {
+        if (isFinishing || isDestroyed) return
+        when (st) {
+            is StorageMigrationState.Idle -> dismissMigrationDialog()
+            is StorageMigrationState.Migrating -> {
+                migrationDialog = AppStorage.bindMigrationDialog(this, migrationDialog, st)
+            }
+            is StorageMigrationState.Completed -> {
+                dismissMigrationDialog()
+                AppStorage.consumeCompletedMigrationState()
+                refreshState()
+                if (st.movedCount > 0) {
+                    Toast.makeText(
+                        this,
+                        GamepadBridge.tr(
+                            this,
+                            "已迁移至公共目录：${st.targetPath}",
+                            "共有フォルダへ移行しました：${st.targetPath}",
+                            "Migrated to shared folder: ${st.targetPath}"
+                        ),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -425,6 +468,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun onPrimaryPlayClicked() {
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
         val g = currentGame ?: return
         if (g.isInstalled) {
             launchGame(g)
@@ -454,6 +501,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun onOnlineInstallClicked() {
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
         if (currentGame?.isInstalled == true &&
             blockIfThisGameRunning("重新安装游戏", "ゲームを再インストールする", "reinstalling this game")
         ) {
@@ -535,6 +586,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun launchGame(g: InstalledGame) {
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
         val root = g.gameRoot ?: return
         val runningId = AppSettings.getRunningGameId(this)
         if (ElfRuntimeUtils.isGameProcessRunning(this) && runningId != null && runningId != g.entry.id) {
@@ -726,6 +781,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun openModManager() {
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
         val g = currentGame ?: return
         if (!g.isInstalled) {
             Toast.makeText(this, R.string.install_first, Toast.LENGTH_SHORT).show()
@@ -737,6 +796,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun openSaveManager() {
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
         startActivity(Intent(this, SaveManagerActivity::class.java).apply {
             putExtra(EXTRA_GAME_ID, gameId)
         })
@@ -806,6 +869,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun confirmDeleteGame() {
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
         val g = currentGame ?: return
         if (!g.isInstalled || deletingGame) return
         if (blockIfThisGameRunning("删除游戏", "ゲームを削除する", "deleting this game")) return
@@ -851,6 +918,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun launchLocalImportPicker() {
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
         if (currentGame?.isInstalled == true &&
             blockIfThisGameRunning("重新导入游戏", "ゲームを再インポートする", "re-importing this game")
         ) return
@@ -875,6 +946,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode == RESULT_OK) {
             val uri = data?.data ?: return
+            if (AppStorage.isMigrationInProgress()) {
+                AppStorage.notifyMigrationInProgress(this)
+                return
+            }
             if ((requestCode == REQ_IMPORT_ARCHIVE || requestCode == REQ_IMPORT_FOLDER) &&
                 currentGame?.isInstalled == true &&
                 blockIfThisGameRunning("重新导入游戏", "ゲームを再インポートする", "re-importing this game")

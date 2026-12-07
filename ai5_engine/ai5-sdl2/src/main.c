@@ -19,6 +19,7 @@
 #include <strings.h>
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <time.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -42,14 +43,18 @@
 #include "asset.h"
 #include "audio.h"
 #include "backlog.h"
+#include "classics.h"
 #include "cursor.h"
 #include "debug.h"
 #include "game.h"
-#include "gfx.h"
+#include "gfx_private.h"
 #include "ini.h"
 #include "input.h"
+#include "map.h"
 #include "memory.h"
-#include "vm.h"
+#include "savedata.h"
+#include "sys.h"
+#include "vm_private.h"
 
 extern void anim_reset(void);
 extern void menu_reset(void);
@@ -527,9 +532,23 @@ static bool stem_equals_icase(const char *path, const char *target)
 {
 	if (!path || !*path || !target || !*target)
 		return false;
-	const char *base = path_basename(path);
-	const char *dot = strrchr(base, '.');
-	size_t slen = dot ? (size_t)(dot - base) : strlen(base);
+	const char *end = path + strlen(path);
+	while (end > path && (end[-1] == '/' || end[-1] == '\\'))
+		end--;
+	const char *base = end;
+	while (base > path && base[-1] != '/' && base[-1] != '\\')
+		base--;
+	size_t blen = (size_t)(end - base);
+	if (!blen)
+		return false;
+	const char *dot = NULL;
+	for (const char *p = end; p > base; p--) {
+		if (p[-1] == '.') {
+			dot = p - 1;
+			break;
+		}
+	}
+	size_t slen = dot ? (size_t)(dot - base) : blen;
 	size_t tlen = strlen(target);
 	return slen == tlen && !strncasecmp(base, target, tlen);
 }
@@ -599,7 +618,11 @@ static void nonomura_mem_init(void)
 	memory_ptr.var32 = memory_raw + NONOMURA_VAR32_OFF;
 	memory_ptr.system_var32 = memory_raw + NONOMURA_SYSVAR32_OFF;
 
-	mem_set_sysvar16(mes_sysvar16_flags, 0x27);
+	uint16_t init_flags = 0x27;
+	if (game && game->flags[FLAG_LOAD_PALETTE]
+			&& game->flags[FLAG_LOAD_PALETTE] != FLAG_ALWAYS_ON)
+		init_flags |= (uint16_t)game->flags[FLAG_LOAD_PALETTE];
+	mem_set_sysvar16(mes_sysvar16_flags, init_flags);
 	mem_set_sysvar16(mes_sysvar16_text_start_x, 0);
 	mem_set_sysvar16(mes_sysvar16_text_start_y, 0);
 	mem_set_sysvar16(mes_sysvar16_text_end_x, 640);
@@ -620,13 +643,109 @@ static void nonomura_mem_init(void)
 	nonomura_mem_restore();
 }
 
+static void nonomura_savedata(struct param_list *params)
+{
+	switch (vm_expr_param(params, 0)) {
+	case 0: savedata_resume_load(sys_save_name(params)); break;
+	case 1: savedata_resume_save(sys_save_name(params)); break;
+	case 2: savedata_load(sys_save_name(params), NONOMURA_VAR4_OFF); break;
+	case 3: savedata_save(sys_save_name(params), NONOMURA_VAR4_OFF); break;
+	case 4: savedata_load_var4(sys_save_name(params)); break;
+	case 5: savedata_save_var4(sys_save_name(params)); break;
+	case 6: savedata_save_union_var4(sys_save_name(params)); break;
+	case 7: {
+		unsigned from = vm_expr_param(params, 2);
+		unsigned to = vm_expr_param(params, 3);
+		if (from > to || to >= game->var4_size) {
+			WARNING("Invalid var4 slice [%u..%u] in System.savedata[7]", from, to);
+			break;
+		}
+		savedata_load_var4_slice(sys_save_name(params), from, to);
+		break;
+	}
+	case 8: {
+		unsigned from = vm_expr_param(params, 2);
+		unsigned to = vm_expr_param(params, 3);
+		if (from > to || to >= game->var4_size) {
+			WARNING("Invalid var4 slice [%u..%u] in System.savedata[8]", from, to);
+			break;
+		}
+		savedata_save_var4_slice(sys_save_name(params), from, to);
+		break;
+	}
+	case 9: {
+		char src_name[16];
+		snprintf(src_name, sizeof(src_name), "%s", sys_save_name(params));
+		savedata_copy(src_name, _sys_save_name(vm_expr_param(params, 2)));
+		break;
+	}
+	case 13: savedata_set_mes_name(sys_save_name(params), vm_string_param(params, 2)); break;
+	default: WARNING("System.savedata.function[%u] not implemented", params->params[0].val); break;
+	}
+}
+
+static void generic_aiwin_init_volume(int *val, int ch)
+{
+	if (*val < 0 || *val > 191)
+		*val = 191;
+	int vol = -6000 + (int)lroundf((*val / 191.f) * 6000.f);
+	audio_set_volume(ch, vol);
+}
+
+static void generic_aiwin_anim_load_palette(uint8_t *src)
+{
+	uint8_t pal[256 * 4];
+	memset(pal, 0, sizeof(pal));
+	uint8_t *dst = pal + 10 * 4;
+	for (int i = 0; i < 236; i++, src += 3, dst += 4) {
+		// XXX: BRG -> BGR
+		dst[0] = src[0];
+		dst[1] = src[2];
+		dst[2] = src[1];
+		dst[3] = 1;
+	}
+	if (!mem_get_sysvar16(69))
+		gfx_palette_set(pal + 10 * 4, 10, 16);
+	gfx_palette_set(pal + 42 * 4, 42, 204);
+}
+
 static void generic_aiwin_init(void)
 {
+	if (game_shuusaku.fini)
+		game_shuusaku.fini();
+	generic_aiwin_init_volume(&config.volume.music, AUDIO_CH_BGM);
+	generic_aiwin_init_volume(&config.volume.se, AUDIO_CH_SE0);
+	generic_aiwin_init_volume(&config.volume.voice, AUDIO_CH_VOICE0);
 	asset_effect_is_bgm = false;
 	text_shadow = TEXT_SHADOW_B;
 	gfx_text_set_size(16, 1);
 	anim_frame_t = 20;
-	anim_load_palette = NULL;
+	anim_load_palette = generic_aiwin_anim_load_palette;
+}
+
+static void generic_gp8_anim_load_palette(uint8_t *src)
+{
+	uint8_t pal[256 * 4];
+	memset(pal, 0, sizeof(pal));
+	uint8_t *dst = pal;
+	for (int i = 0; i < 236; i++, src += 3, dst += 4) {
+		// XXX: BRG -> BGR
+		dst[0] = src[0];
+		dst[1] = src[2];
+		dst[2] = src[1];
+		dst[3] = 1;
+	}
+	gfx_palette_set(pal, 0, 236);
+}
+
+static void generic_gp8_init(void)
+{
+	if (game_doukyuusei2.fini)
+		game_doukyuusei2.fini();
+	map_version = MAP_VERSION_OLD;
+	text_shadow = TEXT_SHADOW_A;
+	gfx_update_palette(0, 256);
+	anim_load_palette = generic_gp8_anim_load_palette;
 }
 
 static void generic_classics_init(void)
@@ -640,14 +759,20 @@ static struct game *use_generic_profile(const struct game *base)
 	generic_game_copy.is_generic = true;
 	generic_game_copy.update = NULL;
 	generic_game_copy.handle_event = NULL;
-	generic_game_copy.fini = NULL;
+	generic_game_copy.fini = base->fini;
 	memset(generic_game_copy.util, 0, sizeof(generic_game_copy.util));
 	if (base == &game_shuusaku) {
 		generic_game_copy.init = generic_aiwin_init;
 	} else if (base == &game_generic_24bit) {
 		generic_game_copy.init = base->init;
+		generic_game_copy.handle_event = base->handle_event;
+	} else if (base == &game_doukyuusei2) {
+		generic_game_copy.id = (enum ai5_game_id)-1;
+		generic_game_copy.init = generic_gp8_init;
+		generic_game_copy.update = base->update;
 	} else if (base == &game_yuno) {
 		generic_game_copy.init = generic_classics_init;
+		generic_game_copy.util[1] = classics_get_text_colors;
 	} else {
 		generic_game_copy.init = NULL;
 	}
@@ -941,6 +1066,8 @@ static bool set_game(const char *name)
 			game->mem_restore = nonomura_mem_restore;
 			game->var4_size = NONOMURA_VAR4_SIZE;
 			game->mem16_size = NONOMURA_MEM16_SIZE;
+			if (base == &game_yuno)
+				game->sys[4] = nonomura_savedata;
 		}
 		vm_install_nonomura_ops(game);
 		return true;
@@ -1238,8 +1365,11 @@ static bool set_game_from_config(const char *ini_name, const char *game_dir_hint
 		else if (dir_has_icase("VOICEMEN.ARC") || dir_has_icase("VOICEGIRLS.ARC")
 				|| (dir_has_icase("VOICE1.ARC") && dir_has_icase("VOICE2.ARC") && dir_has_icase("VOICE3.ARC")))
 			name = "refrain_blue";
-		else if (ini_name)
-			name = match_game_from_keyword(path_basename(ini_name));
+		else if (ini_name) {
+			char base_buf[PATH_MAX];
+			snprintf(base_buf, sizeof(base_buf), "%s", path_basename(ini_name));
+			name = match_game_from_keyword(base_buf);
+		}
 	}
 
 	/* 3. Scan directory filenames prioritizing .ini > .exe > .arc/.dat > other */
@@ -1276,8 +1406,11 @@ static bool set_game_from_config(const char *ini_name, const char *game_dir_hint
 			name = best_hit;
 		}
 	}
-	if (!name && game_dir_hint)
-		name = match_game_from_keyword(path_basename(game_dir_hint));
+	if (!name && game_dir_hint) {
+		char base_buf[PATH_MAX];
+		snprintf(base_buf, sizeof(base_buf), "%s", path_basename(game_dir_hint));
+		name = match_game_from_keyword(base_buf);
+	}
 
 	/* 4. Structural fallback inspecting both loose files and archive contents */
 	if (!name) {
@@ -1540,6 +1673,7 @@ static void ai5_reset_config(void)
 static void ai5_android_cleanup(void)
 {
 	SDL_StopTextInput();
+	gfx_unregister_event_watch();
 	if (game && game->fini)
 		game->fini();
 	audio_fini();

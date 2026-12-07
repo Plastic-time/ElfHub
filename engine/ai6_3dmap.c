@@ -49,11 +49,14 @@ static void dir_to_delta(int dir, int *dx, int *dz) {
 }
 
 static char light_mode_suffix(int lm) {
-    if (lm == 1 || lm == 18 || lm == 20) return 'e';
-    if (lm == 2 || lm == 30) return 'n';
-    if (lm == 3 || lm == 60) return 'm';
-    if (lm == 4) return 's';
-    return 'd';
+    /* Exact AI6WIN.exe (0x40c06c) g1[65] time-of-day mapping: 0=d, 1=e, 2=n, 3=m, 4=s */
+    switch (lm) {
+    case 1: return 'e';
+    case 2: return 'n';
+    case 3: return 'm';
+    case 4: return 's';
+    default: return 'd';
+    }
 }
 
 static int ext_gxx_bpp_3d(const char *fn) {
@@ -66,9 +69,16 @@ static int ext_gxx_bpp_3d(const char *fn) {
     return 0;
 }
 
-/* Swap "_d" time-of-day tag in stem (e.g. tex_0_d.bmp -> tex_0_n.bmp, tex_0_d_a.rmt -> tex_0_n_a.rmt) */
-static int make_time_variant_name(const char *bn, char suf, char *out, size_t cap) {
-    if (!bn || !bn[0] || suf == 'd' || cap < 8) return 0;
+/* Swap "_d" time-of-day tag in stem (e.g. tex_0_d.bmp -> tex_0_n.bmp, or tex_0_d.bmp -> tex_0_d_a.rmt when alt_tex!=0) */
+static int make_time_variant_name(const char *bn, char suf, int alt_tex, char *out, size_t cap) {
+    if (!bn || !bn[0] || cap < 16) return 0;
+    /* AI6WIN.exe 0x404a80 (cmd 16): tex_0_<tod>[_a].rmt; when g1[65]==4 ('s'), swaps to tex_0_m[_a] */
+    if (alt_tex && strncasecmp(bn, "tex_0_", 6) == 0) {
+        char s2 = (suf == 's') ? 'm' : suf;
+        snprintf(out, cap, "tex_0_%c_a.rmt", s2);
+        return 1;
+    }
+    if (suf == 'd') return 0;
     const char *dot = strrchr(bn, '.');
     size_t stem_len = dot ? (size_t)(dot - bn) : strlen(bn);
     size_t full_len = strlen(bn);
@@ -150,7 +160,7 @@ static int load_texture_rmt(Ai63dMap *m, Ai6Archive *layer_arc, Ai6ZipOverlay *z
     const char *bn = strip_path(tex_name);
     char suf = light_mode_suffix(m->light_mode);
     char var_bn[128] = "";
-    int has_var = make_time_variant_name(bn, suf, var_bn, sizeof(var_bn));
+    int has_var = make_time_variant_name(bn, suf, m->alt_tex, var_bn, sizeof(var_bn));
     const char *primary = has_var ? var_bn : bn;
 
     /* Check cache for requested primary (time-variant) name or .rmt alias */
@@ -226,13 +236,17 @@ static void bind_mesh_textures(Ai63dMap *m, Ai6XMesh *mesh, Ai6Archive *layer_ar
     }
 }
 
-void ai6_3dmap_set_light_mode(Ai63dMap *m, int light_mode, Ai6Archive *layer_arc,
-                              Ai6ZipOverlay *zip_overlay) {
+void ai6_3dmap_set_tod_and_alt(Ai63dMap *m, int tod_mode, int alt_tex,
+                               Ai6Archive *layer_arc, Ai6ZipOverlay *zip_overlay) {
     if (!m) return;
+    int norm_tod = (tod_mode >= 0 && tod_mode <= 4) ? tod_mode : 0;
+    int norm_alt = alt_tex ? 1 : 0;
     char old_suf = light_mode_suffix(m->light_mode);
-    char new_suf = light_mode_suffix(light_mode);
-    m->light_mode = light_mode;
-    if (!m->loaded || !layer_arc || old_suf == new_suf) return;
+    char new_suf = light_mode_suffix(norm_tod);
+    int old_alt = m->alt_tex ? 1 : 0;
+    m->light_mode = norm_tod;
+    m->alt_tex = norm_alt;
+    if (!m->loaded || !layer_arc || (old_suf == new_suf && old_alt == norm_alt)) return;
 
     for (int i = 0; i < m->tex_count; i++) {
         ai6_image_free(&m->textures[i].img);
@@ -245,6 +259,12 @@ void ai6_3dmap_set_light_mode(Ai63dMap *m, int light_mode, Ai6Archive *layer_arc
     for (int i = 0; i < m->obj_count; i++) {
         bind_mesh_textures(m, &m->objs[i].mesh, layer_arc, zip_overlay);
     }
+}
+
+void ai6_3dmap_set_light_mode(Ai63dMap *m, int light_mode, Ai6Archive *layer_arc,
+                              Ai6ZipOverlay *zip_overlay) {
+    if (!m) return;
+    ai6_3dmap_set_tod_and_alt(m, light_mode, m->alt_tex, layer_arc, zip_overlay);
 }
 
 int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
@@ -411,22 +431,34 @@ static void mark_visited(Ai63dMap *m, int tx, int tz) {
 
 static float tile_floor_y(const Ai63dMap *m, int tx, int tz) {
     if (!m) return 0.0f;
-    /* Biniku multi-floor maps (floor02*.3dm) contain both 2F (x >= 5, Y = +3.20)
-     * and 3F (x <= 4, Y = +6.30..+7.20) in the same grid! */
+    /* Biniku multi-floor maps (floor02*.3dm) contain 2F (tx >= 5), the L-shaped
+     * 16-step staircase from (5,1) -> corner (2,1) -> (2,6) matching AI6WIN.exe
+     * STAIR_POS (0x4e3da0/0x4e40e0), and the 3F attic (tx <= 4 && tz >= 6). */
     if (strncasecmp(m->map_name, "floor02", 7) == 0) {
-        if (tx >= 5) return 3.20f;
-        for (int i = 0; i < m->event_count; i++) {
-            const Ai63dEvent *e = &m->events[i];
-            if (tx >= e->x0 && tx < e->x1 && tz >= e->z0 && tz < e->z1 &&
-                isfinite(e->y_val) && e->y_val < -4.0f) {
-                return -e->y_val;
+        if (tx >= 5) {
+            if (m->has_script_floor_y && m->script_floor_y >= 2.0f && m->script_floor_y <= 4.0f) {
+                return m->script_floor_y;
             }
+            return 3.00f; /* cam_y = 4.50f (STAIR_POS[0].y) */
         }
-        if (strcasecmp(m->map_name, "floor02g.3dm") == 0) return 6.30f;
-        if (strcasecmp(m->map_name, "floor02d.3dm") == 0) return 7.20f;
-        return 6.40f;
+        if (tz >= 6) {
+            return 5.95f; /* cam_y = 7.45f (STAIR_POS[15].y, 3F attic centered inside mesh y=6.20..8.23) */
+        }
+        /* 2F -> 3F L-shaped staircase */
+        if (tz <= 1) {
+            if (tx == 4) return 3.40f; /* cam_y = 4.90f */
+            if (tx == 3) return 3.70f; /* cam_y = 5.20f */
+            return 4.00f;              /* (2,1) corner landing: cam_y = 5.50f (STAIR_POS[5].y) */
+        }
+        if (tz == 2) return 4.35f;     /* cam_y = 5.85f */
+        if (tz == 3) return 4.75f;     /* cam_y = 6.25f */
+        if (tz == 4) return 5.20f;     /* cam_y = 6.70f */
+        return 5.70f;                  /* (2,5): cam_y = 7.20f */
     }
-    /* Single-floor maps: world floor Y is -m->y_offset (or event -y_val if present) */
+    /* Single-floor maps: respect cmd 9 explicit floor height if set */
+    if (m->has_script_floor_y) {
+        return m->script_floor_y;
+    }
     for (int i = 0; i < m->event_count; i++) {
         const Ai63dEvent *e = &m->events[i];
         if (tx >= e->x0 && tx < e->x1 && tz >= e->z0 && tz < e->z1 &&
@@ -435,6 +467,21 @@ static float tile_floor_y(const Ai63dMap *m, int tx, int tz) {
         }
     }
     return -m->y_offset;
+}
+
+void ai6_3dmap_set_floor_y(Ai63dMap *m, float floor_y) {
+    if (!m || !isfinite(floor_y)) return;
+    m->script_floor_y = floor_y;
+    m->has_script_floor_y = 1;
+    float fy = tile_floor_y(m, m->tile_x, m->tile_z);
+    m->cam_y = m->target_y = fy + 1.5f;
+}
+
+void ai6_3dmap_set_pitch(Ai63dMap *m, float pitch_deg) {
+    if (!m || !isfinite(pitch_deg)) return;
+    if (pitch_deg < -45.0f) pitch_deg = -45.0f;
+    if (pitch_deg > 45.0f) pitch_deg = 45.0f;
+    m->cam_pitch = pitch_deg;
 }
 
 void ai6_3dmap_set_pos(Ai63dMap *m, int tx, int tz, int dir) {
@@ -693,7 +740,8 @@ static void raster_tri(Ai6Image *dst, float *zbuf, const ClipVert *p0, const Cli
 }
 
 static void render_mesh(const Ai63dMap *m, const Ai63dObj *obj, Ai6Image *dst,
-                        float cos_y, float sin_y, float fx, float fy, float cx, float cy) {
+                        float cos_y, float sin_y, float cos_p, float sin_p,
+                        float fx, float fy, float cx, float cy) {
     const Ai6XMesh *mesh = &obj->mesh;
     if (!obj->visible || mesh->tri_count == 0) return;
 
@@ -704,6 +752,7 @@ static void render_mesh(const Ai63dMap *m, const Ai63dObj *obj, Ai6Image *dst,
 
     /* Quick bounding-sphere distance/behind-camera cull */
     float lmidx = 0.5f * (mesh->bmin[0] + mesh->bmax[0]);
+    float lmidy = 0.5f * (mesh->bmin[1] + mesh->bmax[1]);
     float lmidz = 0.5f * (mesh->bmin[2] + mesh->bmax[2]);
     if (has_rot) {
         float rx = lmidx * ocos + lmidz * osin;
@@ -712,19 +761,21 @@ static void render_mesh(const Ai63dMap *m, const Ai63dObj *obj, Ai6Image *dst,
         lmidz = rz;
     }
     float midx = lmidx + ox - m->cam_x;
+    float midy = lmidy + oy - m->cam_y;
     float midz = lmidz + oz - m->cam_z;
     float rad = 0.5f * sqrtf((mesh->bmax[0] - mesh->bmin[0]) * (mesh->bmax[0] - mesh->bmin[0]) +
                              (mesh->bmax[1] - mesh->bmin[1]) * (mesh->bmax[1] - mesh->bmin[1]) +
                              (mesh->bmax[2] - mesh->bmin[2]) * (mesh->bmax[2] - mesh->bmin[2]));
-    float cam_mid_z = midx * sin_y + midz * cos_y;
+    float cam_mid_z0 = midx * sin_y + midz * cos_y;
+    float cam_mid_z = midy * sin_p + cam_mid_z0 * cos_p;
     if (cam_mid_z + rad < 0.1f) return;
 
     /* Ambient/tint by time of day */
     char tod = light_mode_suffix(m->light_mode);
-    float amb = (tod == 'n') ? 0.44f : (tod == 'e') ? 0.56f : (tod == 'm') ? 0.54f : 0.64f;
-    float tr  = (tod == 'e') ? 1.04f : (tod == 'n') ? 0.84f : (tod == 'm') ? 0.94f : 1.0f;
-    float tg  = (tod == 'e') ? 0.90f : (tod == 'n') ? 0.88f : (tod == 'm') ? 0.95f : 1.0f;
-    float tb  = (tod == 'e') ? 0.80f : (tod == 'n') ? 1.02f : (tod == 'm') ? 1.04f : 1.0f;
+    float amb = (tod == 'n') ? 0.44f : (tod == 'e') ? 0.56f : (tod == 'm') ? 0.54f : (tod == 's') ? 0.50f : 0.64f;
+    float tr  = (tod == 'e') ? 1.04f : (tod == 'n') ? 0.84f : (tod == 'm') ? 0.94f : (tod == 's') ? 0.90f : 1.0f;
+    float tg  = (tod == 'e') ? 0.90f : (tod == 'n') ? 0.88f : (tod == 'm') ? 0.95f : (tod == 's') ? 0.92f : 1.0f;
+    float tb  = (tod == 'e') ? 0.80f : (tod == 'n') ? 1.02f : (tod == 'm') ? 1.04f : (tod == 's') ? 1.02f : 1.0f;
 
     const float znear = 0.15f;
 
@@ -743,10 +794,12 @@ static void render_mesh(const Ai63dMap *m, const Ai63dObj *obj, Ai6Image *dst,
             wx += ox - m->cam_x;
             wy += oy - m->cam_y;
             wz += oz - m->cam_z;
-            /* Left-handed view transform: camera forward = (sin_y, 0, cos_y), right = (cos_y, 0, -sin_y) */
-            float vx =  wx * cos_y - wz * sin_y;
-            float vy =  wy;
-            float vz =  wx * sin_y + wz * cos_y;
+            /* Left-handed view transform with yaw (Y) then pitch (X) */
+            float vx  = wx * cos_y - wz * sin_y;
+            float vy0 = wy;
+            float vz0 = wx * sin_y + wz * cos_y;
+            float vy  = vy0 * cos_p - vz0 * sin_p;
+            float vz  = vy0 * sin_p + vz0 * cos_p;
             cv[k].x = vx; cv[k].y = vy; cv[k].z = vz;
             cv[k].u = sv[k]->u; cv[k].v = sv[k]->v;
             /* Soft directional + hemisphere lighting */
@@ -842,6 +895,7 @@ void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc
         if (tod == 'n') { r = 12; g = 14; b = 26; }
         else if (tod == 'e') { r = 56; g = 32; b = 28; }
         else if (tod == 'm') { r = 24; g = 30; b = 46; }
+        else if (tod == 's') { r = 20; g = 22; b = 36; }
         else { r = (uint8_t)(28 + (y * 18) / dst->h); g = (uint8_t)(24 + (y * 14) / dst->h); b = (uint8_t)(26 + (y * 16) / dst->h); }
         uint8_t *row = dst->bgra + (size_t)y * (size_t)dst->w * 4u;
         for (int x = 0; x < dst->w; x++, row += 4) {
@@ -853,6 +907,9 @@ void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc
     float yaw_rad = m->cam_yaw * (float)(M_PI / 180.0);
     float cos_y = cosf(yaw_rad);
     float sin_y = sinf(yaw_rad);
+    float pitch_rad = m->cam_pitch * (float)(M_PI / 180.0);
+    float cos_p = cosf(pitch_rad);
+    float sin_p = sinf(pitch_rad);
     /* Vertical FOV ~52 degrees */
     float fy = (float)dst->h / (2.0f * tanf(26.0f * (float)(M_PI / 180.0)));
     float fx = fy;
@@ -860,10 +917,10 @@ void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc
     float cy = (float)dst->h * 0.5f;
 
     for (int i = 0; i < m->bg_count; i++) {
-        render_mesh(m, &m->bg_meshes[i], dst, cos_y, sin_y, fx, fy, cx, cy);
+        render_mesh(m, &m->bg_meshes[i], dst, cos_y, sin_y, cos_p, sin_p, fx, fy, cx, cy);
     }
     for (int i = 0; i < m->obj_count; i++) {
-        render_mesh(m, &m->objs[i], dst, cos_y, sin_y, fx, fy, cx, cy);
+        render_mesh(m, &m->objs[i], dst, cos_y, sin_y, cos_p, sin_p, fx, fy, cx, cy);
     }
 
     /* Draw translucent minimap + directional HUD in top-right corner */

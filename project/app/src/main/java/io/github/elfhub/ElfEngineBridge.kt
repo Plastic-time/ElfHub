@@ -16,6 +16,9 @@ object ElfEngineBridge {
     private var activeGameId: String = ""
 
     @Volatile
+    private var activeGameDir: String = ""
+
+    @Volatile
     private var engineReady: Boolean = false
 
     private val mouseButtonLock = Any()
@@ -34,6 +37,12 @@ object ElfEngineBridge {
     }
 
     fun getActiveGameId(): String = activeGameId
+
+    fun setActiveGameDir(gameDir: String?) {
+        activeGameDir = gameDir?.trim().orEmpty()
+    }
+
+    fun getActiveGameDir(): String = activeGameDir
 
     fun markEngineReady(ready: Boolean) {
         engineReady = ready
@@ -69,6 +78,9 @@ object ElfEngineBridge {
     // ---- AI6WIN JNI (libai6_engine.so) ----
     @JvmStatic external fun nativeAi6ToggleSkip()
     @JvmStatic external fun nativeAi6ToggleAuto()
+    @JvmStatic external fun nativeAi6SetSkip(enable: Boolean)
+    @JvmStatic external fun nativeAi6SetAuto(enable: Boolean)
+    @JvmStatic external fun nativeAi6GetSkipAutoState(): Int
     @JvmStatic external fun nativeAi6OpenBacklog()
     @JvmStatic external fun nativeAi6OpenSave(isSave: Boolean)
     @JvmStatic external fun nativeAi6OpenConfig()
@@ -103,6 +115,28 @@ object ElfEngineBridge {
         if (sdlKey != 0) {
             sendSdlKeySafe(sdlKey, down)
         }
+    }
+
+    const val AI6_STATE_SKIP_BIT = 1
+    const val AI6_STATE_AUTO_BIT = 2
+
+    fun setAi6SkipSafe(enable: Boolean) {
+        if (!engineReady || activeEngine != ElfEngine.AI6WIN) return
+        runCatching { nativeAi6SetSkip(enable) }
+    }
+
+    fun setAi6AutoSafe(enable: Boolean) {
+        if (!engineReady || activeEngine != ElfEngine.AI6WIN) return
+        runCatching { nativeAi6SetAuto(enable) }
+    }
+
+    /**
+     * Queries live AI6WIN skip/auto state bitmask (bit 0 = skip, bit 1 = auto).
+     * Returns -1 when AI6WIN is not active/ready or native symbol is unavailable.
+     */
+    fun getAi6SkipAutoStateSafe(): Int {
+        if (!engineReady || activeEngine != ElfEngine.AI6WIN) return -1
+        return runCatching { nativeAi6GetSkipAutoState() }.getOrDefault(-1)
     }
 
     fun toggleSkipSafe() {

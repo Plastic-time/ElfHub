@@ -48,13 +48,31 @@ object AppUpdater {
     @Volatile
     private var pendingInstallApk: File? = null
 
+    @Volatile
+    private var activePermissionDialog: WeakReference<AlertDialog>? = null
+
     private val downloadActive = AtomicBoolean(false)
     private val lifecycleRegistered = AtomicBoolean(false)
     private val trackedDialogs = mutableListOf<Pair<WeakReference<Activity>, WeakReference<Dialog>>>()
 
     fun isDownloadActive(): Boolean = downloadActive.get()
 
-    fun hasPendingInstall(): Boolean = pendingInstallApk != null
+    fun hasPendingInstall(): Boolean {
+        val pending = pendingInstallApk ?: return false
+        if (!pending.isFile) {
+            clearPendingInstall(deleteApk = false)
+            return false
+        }
+        return true
+    }
+
+    private fun clearPendingInstall(deleteApk: Boolean = false) {
+        val prev = pendingInstallApk
+        pendingInstallApk = null
+        if (deleteApk && prev != null) {
+            runCatching { if (prev.isFile) prev.delete() }
+        }
+    }
 
     fun getAvailableRelease(): UpdateCheck.ReleaseInfo? = cachedRelease
 
@@ -294,6 +312,7 @@ object AppUpdater {
             Toast.makeText(activity, R.string.update_download_in_progress, Toast.LENGTH_SHORT).show()
             return
         }
+        clearPendingInstall(deleteApk = false)
 
         val dir = UpdateApkProvider.updatesDir(activity)
         val safeName = sanitizeApkFileName(release.apkName, release.tag)
@@ -457,7 +476,7 @@ object AppUpdater {
                 }
                 when {
                     cancelled.get() -> {
-                        if (pendingInstallApk == targetApk) pendingInstallApk = null
+                        if (pendingInstallApk == targetApk) clearPendingInstall(deleteApk = false)
                         Toast.makeText(appCtx, R.string.install_cancelled_toast, Toast.LENGTH_SHORT).show()
                     }
                     succeeded -> {
@@ -489,15 +508,25 @@ object AppUpdater {
     }
 
     fun installApk(activity: Activity, apkFile: File): Boolean {
-        if (activity.isFinishing || activity.isDestroyed || !apkFile.isFile) return false
+        if (activity.isFinishing || activity.isDestroyed) return false
+        if (!apkFile.isFile) {
+            if (pendingInstallApk == apkFile) clearPendingInstall(deleteApk = false)
+            return false
+        }
         if (!verifyApkPackage(activity.applicationContext, apkFile)) {
-            if (pendingInstallApk == apkFile) pendingInstallApk = null
-            runCatching { apkFile.delete() }
+            if (pendingInstallApk == apkFile) {
+                clearPendingInstall(deleteApk = true)
+            } else {
+                runCatching { apkFile.delete() }
+            }
             Toast.makeText(activity, R.string.update_install_launch_failed, Toast.LENGTH_LONG).show()
             return false
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
             pendingInstallApk = apkFile
+            if (activePermissionDialog?.get()?.isShowing == true) {
+                return false
+            }
             val dlg = AlertDialog.Builder(activity)
                 .setTitle(R.string.update_install_permission_title)
                 .setMessage(R.string.update_install_permission_message)
@@ -509,18 +538,29 @@ object AppUpdater {
                         )
                         activity.startActivity(intent)
                     } catch (_: ActivityNotFoundException) {
+                        clearPendingInstall(deleteApk = false)
                         Toast.makeText(activity, R.string.update_install_launch_failed, Toast.LENGTH_LONG).show()
                     }
                 }
                 .setNegativeButton(R.string.cancel) { _, _ ->
-                    pendingInstallApk = null
+                    clearPendingInstall(deleteApk = true)
                 }
-                .show()
+                .setOnCancelListener {
+                    clearPendingInstall(deleteApk = true)
+                }
+                .create()
+            dlg.setOnDismissListener {
+                if (activePermissionDialog?.get() === dlg) {
+                    activePermissionDialog = null
+                }
+            }
+            dlg.show()
+            activePermissionDialog = WeakReference(dlg)
             styleDialog(activity, dlg)
             return false
         }
 
-        pendingInstallApk = null
+        clearPendingInstall(deleteApk = false)
         val uri = UpdateApkProvider.uriFor(activity, apkFile)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, UpdateApkProvider.APK_MIME_TYPE)
@@ -541,12 +581,15 @@ object AppUpdater {
         val pending = pendingInstallApk ?: return false
         if (activity.isFinishing || activity.isDestroyed) return false
         if (!pending.isFile) {
-            pendingInstallApk = null
+            clearPendingInstall(deleteApk = false)
             return false
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
+        if (activePermissionDialog?.get()?.isShowing == true) {
             return false
         }
+        // Re-runs verification and either launches the installer (when permission is granted)
+        // or cleanly re-prompts for unknown-app-sources permission after Activity recreation
+        // or returning from Settings without granting.
         return installApk(activity, pending)
     }
 

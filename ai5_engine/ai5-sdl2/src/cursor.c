@@ -462,12 +462,13 @@ bool read_cursor_data(struct buffer *b, struct cursor_data *cur, uint8_t **xor_b
 		return false;
 	if (cur->bm_info.compression != 0)
 		return false;
-	if (cur->bm_info.colors_used != 0 && cur->bm_info.colors_used != 2
-			&& cur->bm_info.colors_used != 256)
-		return false;
-	unsigned nr_colors = max(2u, cur->bm_info.colors_used);
+	unsigned max_colors = 1u << cur->bm_info.bpp;
+	if (max_colors > 256)
+		max_colors = 256;
+	unsigned nr_colors = cur->bm_info.colors_used ? cur->bm_info.colors_used : max_colors;
 	if (nr_colors > 256 || buffer_remaining(b) < 4u * nr_colors)
 		return false;
+	memset(&cur->colors, 0, sizeof(cur->colors));
 	for (unsigned i = 0; i < nr_colors; i++) {
 		cur->colors.colors[i].b = buffer_read_u8(b);
 		cur->colors.colors[i].g = buffer_read_u8(b);
@@ -647,7 +648,7 @@ static SDL_Cursor *load_monochrome_cursor(struct cursor_data *cur, uint8_t *xor_
 
 SDL_Cursor *read_cursor(struct buffer *b, struct resource *res)
 {
-	struct cursor_data cur;
+	struct cursor_data cur = {0};
 	uint8_t *xor_bitmap = NULL;
 	uint8_t *and_bitmap = NULL;
 	if (res->leaf.addr >= b->size)
@@ -717,6 +718,7 @@ bool read_icon_data(struct buffer *b, struct icon_data *icon, uint8_t **image, u
 	if (buffer_remaining(b) < 4u * nr_colors + image_size + mask_size)
 		return false;
 
+	memset(&icon->colors, 0, sizeof(icon->colors));
 	for (unsigned i = 0; i < nr_colors; i++) {
 		icon->colors.colors[i].b = buffer_read_u8(b);
 		icon->colors.colors[i].g = buffer_read_u8(b);
@@ -731,7 +733,7 @@ bool read_icon_data(struct buffer *b, struct icon_data *icon, uint8_t **image, u
 
 SDL_Surface *read_icon(struct buffer *b, struct resource *res, struct cg **cg_out)
 {
-	struct icon_data icon;
+	struct icon_data icon = {0};
 	uint8_t *image;
 	uint8_t *bitmask;
 	if (res->leaf.addr >= b->size)

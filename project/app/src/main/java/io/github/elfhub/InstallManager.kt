@@ -116,6 +116,11 @@ object InstallManager {
     }
 
     fun startOnlineInstall(context: Context, gameId: String) {
+        if (AppStorage.isMigrationInProgress()) {
+            val appCtx = context.applicationContext
+            mainHandler.post { AppStorage.notifyMigrationInProgress(appCtx) }
+            return
+        }
         if (!installLock.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
         val lctx = AppSettings.wrapThemeContext(appCtx)
@@ -232,6 +237,11 @@ object InstallManager {
     }
 
     fun startLocalArchiveImport(context: Context, uri: Uri, targetGameId: String?) {
+        if (AppStorage.isMigrationInProgress()) {
+            val appCtx = context.applicationContext
+            mainHandler.post { AppStorage.notifyMigrationInProgress(appCtx) }
+            return
+        }
         if (!installLock.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
         val lctx = AppSettings.wrapThemeContext(appCtx)
@@ -653,6 +663,11 @@ object InstallManager {
     }
 
     fun startLocalFolderImport(context: Context, treeUri: Uri, targetGameId: String?) {
+        if (AppStorage.isMigrationInProgress()) {
+            val appCtx = context.applicationContext
+            mainHandler.post { AppStorage.notifyMigrationInProgress(appCtx) }
+            return
+        }
         if (!installLock.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
         val lctx = AppSettings.wrapThemeContext(appCtx)
@@ -733,8 +748,11 @@ object InstallManager {
                                 walkSaf(listSafChildren(appCtx, treeUri, doc.docId), prefix + doc.name, depth + 1)
                             }
                         } else {
-                            items.add(SafCopyItem(doc.uri, prefix + doc.name, doc.name, doc.size))
-                            if (doc.size > 0L) totalBytes += doc.size
+                            val normalizedSize = if (doc.size > 0L) doc.size else -1L
+                            items.add(SafCopyItem(doc.uri, prefix + doc.name, doc.name, normalizedSize))
+                            if (normalizedSize > 0L) {
+                                totalBytes = ArchiveExtractor.saturatingAddBytes(totalBytes, normalizedSize)
+                            }
                         }
                     }
                 }
@@ -744,7 +762,8 @@ object InstallManager {
                 }
 
                 val availBefore = StatFs(gamesDir.absolutePath).availableBytes
-                if (availBefore < totalBytes + IMPORT_SPACE_MARGIN_BYTES) {
+                val requiredBefore = ArchiveExtractor.saturatingAddBytes(totalBytes, IMPORT_SPACE_MARGIN_BYTES)
+                if (availBefore < requiredBefore) {
                     throw IOException(lctx.getString(R.string.import_no_space))
                 }
 
@@ -765,7 +784,7 @@ object InstallManager {
                     if (!force && now - lastUpdate < PROGRESS_THROTTLE_MS) return
                     lastUpdate = now
                     val permille = if (totalBytes > 0L) {
-                        ((copied * 1000L) / totalBytes).toInt().coerceIn(0, 1000)
+                        ((copied.toDouble() / totalBytes.toDouble()) * 1000.0).toInt().coerceIn(0, 1000)
                     } else null
                     val msg = if (totalBytes > 0L) {
                         val totalMb = (totalBytes / (1024L * 1024L)).toInt().coerceAtLeast(1)
@@ -804,18 +823,30 @@ object InstallManager {
                     if (item.size >= 4L * 1024L * 1024L || copied - lastSpaceCheckCopied >= 16L * 1024L * 1024L) {
                         lastSpaceCheckCopied = copied
                         val availNow = StatFs(gamesDir.absolutePath).availableBytes
-                        val neededNow = item.size.coerceAtLeast(0L) + IMPORT_SPACE_MARGIN_BYTES
+                        val neededNow = ArchiveExtractor.saturatingAddBytes(
+                            item.size.coerceAtLeast(0L),
+                            IMPORT_SPACE_MARGIN_BYTES
+                        )
                         if (availNow < neededNow) {
                             throw IOException(lctx.getString(R.string.import_no_space))
                         }
                     }
 
                     var parentDir = stageDir
+                    for (part in item.relParts) {
+                        if (part.isEmpty() || part == "." || part == ".." || '/' in part || '\\' in part || '\u0000' in part) {
+                            throw IOException("Invalid path segment: ${item.displayName}")
+                        }
+                    }
                     for (i in 0 until item.relParts.size - 1) {
-                        parentDir = resolveCaseInsensitiveSubdir(parentDir, item.relParts[i])
-                        if (!parentDir.isDirectory && !parentDir.mkdir()) {
+                        val nextDir = resolveCaseInsensitiveSubdir(parentDir, item.relParts[i])
+                        if (!nextDir.canonicalPath.startsWith(stageCanonPrefix)) {
+                            throw IOException("Invalid directory path: ${item.displayName}")
+                        }
+                        if (!nextDir.isDirectory && !nextDir.mkdir()) {
                             throw IOException("Cannot create directory: ${item.relParts[i]}")
                         }
+                        parentDir = nextDir
                     }
                     val targetFile = File(parentDir, item.relParts.last())
                     if (!targetFile.canonicalPath.startsWith(stageCanonPrefix)) {

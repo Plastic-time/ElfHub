@@ -89,7 +89,6 @@ static void create_save(const char *save_path)
 			if (mkdir_p(dir) < 0)
 				WARNING("mkdir_p(\"%s\"): %s", dir, strerror(errno));
 		}
-		free(dir);
 	}
 	FILE *f = file_open_utf8(save_path, "wb");
 	if (!f) {
@@ -135,7 +134,6 @@ static FILE *open_save(const char *raw_save_name, const char *mode)
 					if (mkdir_p(dir) < 0)
 						WARNING("mkdir_p(\"%s\"): %s", dir, strerror(errno));
 				}
-				free(dir);
 			}
 			/* Seed from game directory (or save/ subdir) if initial save file exists there */
 			char *game_save = find_game_dir_save(save_name);

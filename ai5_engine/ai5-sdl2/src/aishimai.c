@@ -1284,9 +1284,76 @@ static string ime_convert_zenkaku_enc(string in, enum ai5_encoding enc)
 	return out;
 }
 
+static unsigned mb_char_len(const uint8_t *s, size_t max_bytes,
+		enum ai5_encoding enc, bool *incomplete)
+{
+	if (incomplete)
+		*incomplete = false;
+	if (!s || max_bytes == 0 || !s[0])
+		return 0;
+	uint8_t b0 = s[0];
+	if (b0 < 0x80)
+		return 1;
+	if (enc == AI5_ENC_UTF8) {
+		unsigned expected = 0;
+		if ((b0 & 0xE0) == 0xC0)
+			expected = 2;
+		else if ((b0 & 0xF0) == 0xE0)
+			expected = 3;
+		else if ((b0 & 0xF8) == 0xF0)
+			expected = 4;
+		if (expected > 0) {
+			if (max_bytes < expected) {
+				if (incomplete)
+					*incomplete = true;
+				return 1;
+			}
+			for (unsigned k = 1; k < expected; k++) {
+				if (!s[k]) {
+					if (incomplete)
+						*incomplete = true;
+					return 1;
+				}
+				if ((s[k] & 0xC0) != 0x80)
+					return 1;
+			}
+			return expected;
+		}
+		return 1;
+	}
+	bool is_lead = (enc == AI5_ENC_CP936)
+			? ime_is_gbk_lead(b0)
+			: ime_is_sjis_lead(b0);
+	if (is_lead) {
+		if (max_bytes < 2 || !s[1]) {
+			if (incomplete)
+				*incomplete = true;
+			return 1;
+		}
+		return 2;
+	}
+	return 1;
+}
+
+static size_t mb_truncate_len(const uint8_t *s, size_t s_len, size_t max_len,
+		enum ai5_encoding enc)
+{
+	size_t pos = 0;
+	while (pos < s_len && pos < max_len && s[pos]) {
+		bool incomplete = false;
+		unsigned clen = mb_char_len(s + pos, s_len - pos, enc, &incomplete);
+		if (incomplete || clen == 0 || pos + clen > max_len)
+			break;
+		pos += clen;
+	}
+	return pos;
+}
+
 static void _ime_set_text(string text)
 {
-	size_t len = min((size_t)(IME_BUF_LEN - 2), string_length(text));
+	size_t slen = string_length(text);
+	size_t len = mb_truncate_len((const uint8_t *)text, slen,
+			(size_t)(IME_BUF_LEN - 2), ai5_encoding_effective());
 	memcpy((char*)ime_buf, text, len);
 	ime_buf[len] = '\0';
 	ime_buf[len + 1] = '\0';
@@ -1344,7 +1411,9 @@ static void sys_ime_get_text(struct param_list *params)
 	}
 
 	int32_t ord = strcmp((char*)out, (char*)ime_buf);
-	size_t copy_len = min((size_t)out_len, strlen((char*)ime_buf));
+	size_t ime_len = strlen((char*)ime_buf);
+	size_t copy_len = mb_truncate_len(ime_buf, ime_len, (size_t)out_len,
+			ai5_encoding_effective());
 	memcpy(out, ime_buf, copy_len);
 	out[copy_len] = 0;
 	out[copy_len + 1] = 0;
@@ -1352,6 +1421,8 @@ static void sys_ime_get_text(struct param_list *params)
 		ime_buf[copy_len] = 0;
 	if (copy_len + 1 < IME_BUF_LEN)
 		ime_buf[copy_len + 1] = 0;
+	if (ime_cursor_pos > copy_len)
+		ime_cursor_pos = (unsigned)copy_len;
 
 	mem_set_var16(18, copy_len);
 	mem_set_var32(18, ord);
@@ -1394,15 +1465,18 @@ static void util_shift_screen(struct param_list *params)
 	int32_t y = vm_expr_param(params, 2);
 
 	vm_timer_t timer = vm_timer_create();
-	if (!gfx_is_backgrounded() && gfx.renderer && gfx.texture) {
-		SDL_Rect src_r = { 0, 0, 640, 480 };
-		SDL_Rect dst_r = { x, y, 640, 480 };
-		if (SDL_RenderClear(gfx.renderer) < 0)
-			WARNING("SDL_RenderClear: %s", SDL_GetError());
-		if (SDL_RenderCopy(gfx.renderer, gfx.texture, &src_r, &dst_r) < 0)
-			WARNING("SDL_RenderCopy: %s", SDL_GetError());
-		else
-			SDL_RenderPresent(gfx.renderer);
+	if (gfx_render_begin()) {
+		if (gfx.texture) {
+			SDL_Rect src_r = { 0, 0, 640, 480 };
+			SDL_Rect dst_r = { x, y, 640, 480 };
+			if (SDL_RenderClear(gfx.renderer) < 0)
+				WARNING("SDL_RenderClear: %s", SDL_GetError());
+			else if (SDL_RenderCopy(gfx.renderer, gfx.texture, &src_r, &dst_r) < 0)
+				WARNING("SDL_RenderCopy: %s", SDL_GetError());
+			else
+				SDL_RenderPresent(gfx.renderer);
+		}
+		gfx_render_end();
 	}
 	vm_timer_tick(&timer, 16);
 }
@@ -1448,12 +1522,27 @@ static void util_strcpy2(struct param_list *params)
 		mem_set_var32(18, off);
 		return;
 	}
+	enum ai5_encoding enc = ai5_encoding_effective();
 	uint8_t *src_base = memory_raw + src_off;
-	// don't read from 2nd byte of zenkaku character
-	if (off > 1 && (off & 1) && mes_char_is_zenkaku(src_base[off - 1]))
-		off++;
-	if ((size_t)off > sizeof(struct memory) - src_off
-			|| (size_t)count > sizeof(struct memory) - src_off - off) {
+	size_t src_cap = sizeof(struct memory) - src_off;
+	// Walk from string start to avoid landing inside a multibyte character.
+	size_t pos = 0;
+	while (pos < (size_t)off && pos < src_cap) {
+		if (!src_base[pos]) {
+			pos++;
+			continue;
+		}
+		unsigned clen = mb_char_len(src_base + pos, src_cap - pos, enc, NULL);
+		pos += clen ? clen : 1;
+	}
+	if (pos > (size_t)off)
+		off = (uint32_t)pos;
+	if (enc == AI5_ENC_UTF8) {
+		while ((size_t)off < src_cap && src_base[off]
+				&& (src_base[off] & 0xC0) == 0x80)
+			off++;
+	}
+	if ((size_t)off > src_cap) {
 		WARNING("Invalid source for strcpy2");
 		mem_set_var16(18, 0);
 		mem_set_var32(18, off);
@@ -1469,32 +1558,18 @@ static void util_strcpy2(struct param_list *params)
 	}
 
 	uint8_t *src = src_base + off;
+	size_t src_rem = src_cap - (size_t)off;
 	uint8_t *dst = memory_raw + dst_off;
 
 	unsigned i = 0;
-	while (i < count && src[i]) {
-		if (mes_char_is_zenkaku(src[i])) {
-			unsigned clen = ai5_encoding_char_len((const char*)(src + i));
-			if (clen < 2)
-				clen = 2;
-			if (i + clen > count)
-				break;
-			bool truncated = false;
-			for (unsigned k = 1; k < clen; k++) {
-				if (!src[i + k]) {
-					truncated = true;
-					break;
-				}
-			}
-			if (truncated)
-				break;
-			for (unsigned k = 0; k < clen; k++)
-				dst[i + k] = src[i + k];
-			i += clen;
-		} else {
-			dst[i] = src[i];
-			i++;
-		}
+	while (i < count && i < src_rem && src[i]) {
+		bool incomplete = false;
+		unsigned clen = mb_char_len(src + i, src_rem - i, enc, &incomplete);
+		if (incomplete || clen == 0 || i + clen > count)
+			break;
+		for (unsigned k = 0; k < clen; k++)
+			dst[i + k] = src[i + k];
+		i += clen;
 	}
 	dst[i] = 0;
 	dst[i + 1] = 0;

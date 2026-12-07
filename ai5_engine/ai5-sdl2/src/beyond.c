@@ -207,6 +207,10 @@ static void beyond_anim(struct param_list *params)
 
 static void beyond_resume_load(const char *save_name)
 {
+	if (game && game->is_generic) {
+		savedata_resume_load(save_name);
+		return;
+	}
 	if (!savedata_exists(save_name)) {
 		WARNING("Resume load failed: save file \"%s\" does not exist",
 				save_name ? save_name : "");
@@ -292,6 +296,13 @@ static void beyond_savedata(struct param_list *params)
 #define VAR4_BGM_FADING 4020
 #define VAR4_SE_FADING  4021
 
+static int beyond_volume_level(int *cfg_vol)
+{
+	if (*cfg_vol < 0 || *cfg_vol > 4)
+		*cfg_vol = 4;
+	return *cfg_vol;
+}
+
 static void beyond_audio(struct param_list *params)
 {
 	switch (vm_expr_param(params, 0)) {
@@ -352,7 +363,7 @@ static void beyond_audio(struct param_list *params)
 		break;
 	}
 	case 9: {
-		int vol = clamp(0, 4, config.volume.music);
+		int vol = beyond_volume_level(&config.volume.music);
 		audio_set_volume(AUDIO_CH_BGM, (vol - 4) * 1000);
 		break;
 	}
@@ -403,7 +414,7 @@ static void beyond_voice(struct param_list *params)
 		break;
 	}
 	case 5: {
-		int vol = clamp(0, 4, config.volume.voice);
+		int vol = beyond_volume_level(&config.volume.voice);
 		audio_set_volume(AUDIO_CH_VOICE0, (vol - 4) * 1000);
 		break;
 	}
@@ -617,6 +628,17 @@ static void beyond_set_volume(struct param_list *params)
 	// TODO: save to .ini
 }
 
+static void beyond_init(void)
+{
+	int bgm = beyond_volume_level(&config.volume.music);
+	int voice = beyond_volume_level(&config.volume.voice);
+	int effect = beyond_volume_level(&config.volume.effect);
+	audio_set_volume(AUDIO_CH_BGM, (bgm - 4) * 1000);
+	audio_set_volume(AUDIO_CH_VOICE(0), (voice - 4) * 1000);
+	for (unsigned ch = 0; audio_se_channel_valid(ch); ch++)
+		audio_set_volume(AUDIO_CH_SE(ch), (effect - 4) * 1000);
+}
+
 static void beyond_fini(void)
 {
 	beyond_have_prepared_voice = false;
@@ -625,9 +647,9 @@ static void beyond_fini(void)
 
 static void beyond_get_ini_values(struct param_list *params)
 {
-	mem_set_var16(0, config.volume.music);
-	mem_set_var16(1, config.volume.effect);
-	mem_set_var16(2, config.volume.voice);
+	mem_set_var16(0, beyond_volume_level(&config.volume.music));
+	mem_set_var16(1, beyond_volume_level(&config.volume.effect));
+	mem_set_var16(2, beyond_volume_level(&config.volume.voice));
 	mem_set_var16(3, 4); // SPEED
 	mem_set_var16(4, 1); // SKIP
 }
@@ -657,6 +679,7 @@ struct game game_beyond = {
 	.mem16_size = MEM16_SIZE,
 	.mem_init = beyond_mem_init,
 	.mem_restore = beyond_mem_restore,
+	.init = beyond_init,
 	.fini = beyond_fini,
 	.vm = VM_AI5,
 	.expr_op = { DEFAULT_EXPR_OP },

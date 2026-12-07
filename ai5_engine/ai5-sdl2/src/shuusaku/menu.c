@@ -19,6 +19,7 @@
 
 #include "audio.h"
 #include "cursor.h"
+#include "game.h"
 #include "gfx.h"
 #include "gfx_private.h"
 #include "input.h"
@@ -59,17 +60,25 @@ struct menu_data {
 	SDL_Rect buttons[6];
 };
 
-static void draw_generic_box(unsigned dst_y, unsigned w, unsigned h)
+static bool is_real_shuusaku(void)
 {
+	return ai5_target_game == GAME_SHUUSAKU && (!game || !game->is_generic);
+}
+
+static void draw_generic_box(unsigned dst_y, unsigned w, unsigned h,
+		uint32_t *out_bg, uint32_t *out_fg)
+{
+	if (gfx.text.bg == gfx.text.fg || gfx.text.bg >= 256 || gfx.text.fg >= 256)
+		gfx_text_set_colors(10, 25);
 	uint32_t bg = gfx.text.bg;
 	uint32_t fg = gfx.text.fg;
-	if (bg == fg) {
-		bg = 10;
-		fg = 25;
-	}
 	gfx_fill(0, dst_y, w, h, 5, fg);
 	if (w > 4 && h > 4)
 		gfx_fill(2, dst_y + 2, w - 4, h - 4, 5, bg);
+	if (out_bg)
+		*out_bg = bg;
+	if (out_fg)
+		*out_fg = fg;
 }
 
 static void init_menu_entry(unsigned frame_y, unsigned dst_y, unsigned w, uint8_t color)
@@ -90,11 +99,12 @@ static void draw_scroll_button(struct menu_data *menu, unsigned src_y, unsigned 
 	const unsigned w = (menu->chunk_w + 1) * 16;
 	const unsigned sel_y = dst_y + MENU_BUTTON_H * 2;
 	if (menu->generic_mode) {
-		draw_generic_box(dst_y, w, MENU_BUTTON_H);
+		uint32_t bg, fg;
+		draw_generic_box(dst_y, w, MENU_BUTTON_H, &bg, &fg);
 		gfx_text_draw_glyph(menu->chunk_w * 8, dst_y + 8, 5, ch);
 		gfx_copy(0, dst_y, w, MENU_BUTTON_H, 5, 0, sel_y, 5);
 		if (w > 4)
-			gfx_invert_colors(2, sel_y + 2, w - 4, MENU_BUTTON_H - 4, 5);
+			gfx_swap_colors(2, sel_y + 2, w - 4, MENU_BUTTON_H - 4, 5, bg, fg);
 		return;
 	}
 	// copy bg
@@ -152,11 +162,16 @@ static void draw_menu(struct menu_data *menu)
 		// call menu entry body
 		uint32_t body_addr = menu->entries[menu->page * 4 + i].body_addr;
 		if (menu->generic_mode) {
-			draw_generic_box(dst_y, w, MENU_ENTRY_H);
+			uint32_t bg, fg;
+			draw_generic_box(dst_y, w, MENU_ENTRY_H, &bg, &fg);
 			draw_menu_text(body_addr, menu->chunk_w, dst_y);
 			gfx_copy(0, dst_y, w, MENU_ENTRY_H, 5, 0, dst_y + MENU_ENTRY_H * 4, 5);
-			if (w > 4)
-				gfx_invert_colors(2, dst_y + MENU_ENTRY_H * 4 + 2, w - 4, MENU_ENTRY_H - 4, 5);
+			if (w > 4) {
+				uint32_t sel_fg = (gfx.text.fg < 256 && gfx.text.fg != bg)
+						? gfx.text.fg : fg;
+				gfx_swap_colors(2, dst_y + MENU_ENTRY_H * 4 + 2, w - 4,
+						MENU_ENTRY_H - 4, 5, bg, sel_fg);
+			}
 		} else {
 			// copy bg
 			gfx_copy(0, bg_y, w, 52, 5, 0, dst_y, 5);
@@ -317,7 +332,7 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 {
 	if (nr_entries == 0)
 		return 0;
-	if (mode == 1 && ai5_target_game == GAME_SHUUSAKU) {
+	if (mode == 1 && is_real_shuusaku()) {
 		return menuexec_roulette(entries, nr_entries);
 	}
 
@@ -328,7 +343,7 @@ unsigned shuusaku_menuexec(struct menu_entry *entries, unsigned nr_entries, unsi
 	const uint16_t text_end_x = mem_get_sysvar16(mes_sysvar16_text_end_x);
 	const uint16_t text_end_y = mem_get_sysvar16(mes_sysvar16_text_end_y);
 
-	bool generic_mode = (ai5_target_game != GAME_SHUUSAKU);
+	bool generic_mode = !is_real_shuusaku();
 	struct menu_data menu = {
 		.entries = entries,
 		.nr_entries = nr_entries,

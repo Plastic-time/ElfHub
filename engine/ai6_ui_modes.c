@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 static int is_overlay_mode(Ai6ModalMode m) {
     return m == AI6_MODE_SAVE_LOAD || m == AI6_MODE_BACKLOG ||
@@ -541,20 +542,40 @@ static void update_draw_choice(Ai6Runtime *rt) {
 
 static void update_draw_area_select(Ai6Runtime *rt) {
     const Ai6Area *area = &rt->areas[rt->area_slot & 3];
+    int W = rt->screen.w, H = rt->screen.h;
+    int ref_w = 800, ref_h = 600;
+    for (uint32_t i = 0; i < area->count; i++) {
+        if (area->rects[i].right > ref_w) ref_w = W > area->rects[i].right ? W : area->rects[i].right;
+        if (area->rects[i].bottom > ref_h) ref_h = H > area->rects[i].bottom ? H : area->rects[i].bottom;
+    }
+    int ax = (W > 0 && W != ref_w) ? ((rt->mouse_x * ref_w) / W) : rt->mouse_x;
+    int ay = (H > 0 && H != ref_h) ? ((rt->mouse_y * ref_h) / H) : rt->mouse_y;
+
     int hit_id = -1;
-    int hit_idx = ai6_area_hit(area, rt->mouse_x, rt->mouse_y, &hit_id);
+    int hit_idx = ai6_area_hit(area, ax, ay, &hit_id);
     if (hit_idx >= 0) {
         const Ai6AreaRect *r = &area->rects[hit_idx];
-        ai6_ui_draw_border(&rt->screen, r->left, r->top, r->right - r->left, r->bottom - r->top, 255, 200, 100, 220);
+        int rx = (ref_w > 0 && W != ref_w) ? ((r->left * W) / ref_w) : r->left;
+        int ry = (ref_h > 0 && H != ref_h) ? ((r->top * H) / ref_h) : r->top;
+        int rw = (ref_w > 0 && W != ref_w) ? (((r->right - r->left) * W) / ref_w) : (r->right - r->left);
+        int rh = (ref_h > 0 && H != ref_h) ? (((r->bottom - r->top) * H) / ref_h) : (r->bottom - r->top);
+        ai6_ui_draw_border(&rt->screen, rx, ry, rw, rh, 255, 200, 100, 220);
     }
     if (rt->mouse_clicked && hit_id >= 0) {
-        ai6_val_free(&rt->vm->globals[0][0]);
-        rt->vm->globals[0][0].number = hit_id;
+        /* Exact AI6WIN.exe CAreaSelect::OnLClick (0x415c90..0x415da0):
+         * g0[21] = (hit_id / 256) + 1, g0[13] = hit_id % 256 */
+        rt->mouse_clicked = 0;
+        ai6_val_free(&rt->vm->globals[0][21]);
+        rt->vm->globals[0][21] = ai6_val_int((hit_id / 256) + 1);
+        ai6_val_free(&rt->vm->globals[0][13]);
+        rt->vm->globals[0][13] = ai6_val_int(hit_id % 256);
+        if (rt->vm->global_count[0] < 22u) rt->vm->global_count[0] = 22u;
         rt->mode = AI6_MODE_RUNNING;
     } else if (rt->mouse_rclicked || rt->key_cancel) {
-        ai6_val_free(&rt->vm->globals[0][0]);
-        rt->vm->globals[0][0].number = -1;
-        rt->mode = AI6_MODE_RUNNING;
+        /* Exact AI6WIN.exe CAreaSelect::OnRClick (0x415dc0): open Save/System menu, never exit with -1 */
+        rt->mouse_rclicked = 0;
+        rt->key_cancel = 0;
+        ai6_runtime_open_save(rt, 1);
     }
 }
 
@@ -608,15 +629,24 @@ static void update_draw_3dmap(Ai6Runtime *rt, float dt_sec) {
 
     if (action >= 0) {
         ai6_3dmap_action(&rt->map3d, action);
+        int32_t h10 = (int32_t)lroundf((rt->map3d.target_y - 1.5f) * 10.0f);
+        int32_t p100 = (int32_t)lroundf(rt->map3d.cam_pitch * 100.0f);
+        ai6_val_free(&rt->vm->globals[0][3]);  rt->vm->globals[0][3]  = ai6_val_int(rt->map3d.dir);
+        ai6_val_free(&rt->vm->globals[0][7]);  rt->vm->globals[0][7]  = ai6_val_int(h10);
+        ai6_val_free(&rt->vm->globals[0][10]); rt->vm->globals[0][10] = ai6_val_int(p100);
+        ai6_val_free(&rt->vm->globals[0][23]); rt->vm->globals[0][23] = ai6_val_int(rt->map3d.tile_x);
+        ai6_val_free(&rt->vm->globals[0][24]); rt->vm->globals[0][24] = ai6_val_int(rt->map3d.tile_z);
+        if (rt->vm->global_count[0] < 25u) rt->vm->global_count[0] = 25u;
+        if (strncasecmp(rt->map3d.map_name, "floor02", 7) == 0) {
+            int stair_flag = 0;
+            if (rt->map3d.tile_x == 5 && rt->map3d.tile_z == 1 && rt->map3d.dir == 3) stair_flag = 1;
+            else if (rt->map3d.tile_x == 2 && rt->map3d.tile_z == 5 && rt->map3d.dir == 2) stair_flag = 2;
+            ai6_val_free(&rt->vm->globals[1][63]);
+            rt->vm->globals[1][63] = ai6_val_int(stair_flag);
+            if (rt->vm->global_count[1] < 64u) rt->vm->global_count[1] = 64u;
+        }
         int ev = ai6_3dmap_check_event(&rt->map3d);
         if (ev != 0xFFFF) {
-            ai6_val_free(&rt->vm->globals[0][3]);
-            rt->vm->globals[0][3] = ai6_val_int(rt->map3d.dir);
-            ai6_val_free(&rt->vm->globals[0][23]);
-            rt->vm->globals[0][23] = ai6_val_int(rt->map3d.tile_x);
-            ai6_val_free(&rt->vm->globals[0][24]);
-            rt->vm->globals[0][24] = ai6_val_int(rt->map3d.tile_z);
-            if (rt->vm->global_count[0] < 25u) rt->vm->global_count[0] = 25u;
             ai6_vm_push_int(rt->vm, ev);
             rt->mode = AI6_MODE_RUNNING;
         }
@@ -884,6 +914,7 @@ static void update_draw_config(Ai6Runtime *rt) {
     int bw_pm = 42;
     int bw_mute = 64;
     int audio_changed = 0;
+    int cfg_changed = 0;
 
     static const char *k_cfg_names[6] = {
         "文字速度", "对话框不透明度", "快进倍率", "BGM 音量", "SE 音量", "语音音量"
@@ -920,6 +951,7 @@ static void update_draw_config(Ai6Runtime *rt) {
             else if (r == 3) { rt->bgm_vol_pct = (rt->bgm_vol_pct >= 10) ? (rt->bgm_vol_pct - 10) : 0; audio_changed = 1; }
             else if (r == 4) { rt->se_vol_pct  = (rt->se_vol_pct  >= 10) ? (rt->se_vol_pct  - 10) : 0; audio_changed = 1; }
             else             { rt->voice_vol_pct = (rt->voice_vol_pct >= 10) ? (rt->voice_vol_pct - 10) : 0; audio_changed = 1; }
+            cfg_changed = 1;
         }
         if (draw_cfg_btn(rt, plus_x, by, bw_pm, bh, "+", 0)) {
             if (r == 0) rt->msg_speed = (rt->msg_speed < 100) ? (rt->msg_speed + 10) : 100;
@@ -928,6 +960,7 @@ static void update_draw_config(Ai6Runtime *rt) {
             else if (r == 3) { rt->bgm_vol_pct = (rt->bgm_vol_pct <= 90) ? (rt->bgm_vol_pct + 10) : 100; audio_changed = 1; }
             else if (r == 4) { rt->se_vol_pct  = (rt->se_vol_pct  <= 90) ? (rt->se_vol_pct  + 10) : 100; audio_changed = 1; }
             else             { rt->voice_vol_pct = (rt->voice_vol_pct <= 90) ? (rt->voice_vol_pct + 10) : 100; audio_changed = 1; }
+            cfg_changed = 1;
         }
         if (has_mute) {
             int on = (r == 3) ? rt->bgm_on : (r == 4) ? rt->se_on : rt->voice_on;
@@ -936,16 +969,19 @@ static void update_draw_config(Ai6Runtime *rt) {
                 else if (r == 4) rt->se_on = !rt->se_on;
                 else rt->voice_on = !rt->voice_on;
                 audio_changed = 1;
+                cfg_changed = 1;
             }
         }
     }
 
-    if (rt->key_left)  { rt->msg_speed = rt->msg_speed > 10 ? rt->msg_speed - 10 : 10; }
-    if (rt->key_right) { rt->msg_speed = rt->msg_speed < 100 ? rt->msg_speed + 10 : 100; }
+    if (rt->key_left)  { rt->msg_speed = rt->msg_speed > 10 ? rt->msg_speed - 10 : 10; cfg_changed = 1; }
+    if (rt->key_right) { rt->msg_speed = rt->msg_speed < 100 ? rt->msg_speed + 10 : 100; cfg_changed = 1; }
     if (audio_changed) sync_config_audio(rt);
+    if (cfg_changed) ai6_runtime_save_config(rt);
 
     draw_str_utf8(rt, margin + 8, H - 30, card_w, 14, "提示：点击 [-]/[+] 调整参数，按返回键或右键关闭设置", 175, 180, 200);
     if ((rt->mouse_clicked && chov) || rt->mouse_rclicked || rt->key_cancel) {
+        ai6_runtime_save_config(rt);
         rt->mode = safe_restore_mode(rt);
     }
 }
@@ -1643,13 +1679,21 @@ void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
     case AI6_MODE_NG_GALLERY:   update_draw_ng_gallery(rt); break;
     case AI6_MODE_SCENE_MODE:   update_draw_simple_extra(rt, "场景回想 (SCENE REPLAY)", 1); break;
     case AI6_MODE_DRESSER:      update_draw_simple_extra(rt, "换装模式 (DRESSER)", rt->dresser_push_ret); break;
-    case AI6_MODE_CREDITS:
+    case AI6_MODE_CREDITS: {
         rt->credits_scroll += dt_sec * 40.0f;
         draw_str_utf8(rt, (W - 240) / 2, H - 56, 260, 18, "Staff Roll — 点击跳过", 240, 235, 245);
-        if (rt->mouse_clicked || rt->key_enter || rt->key_cancel || rt->credits_scroll > 400.0f) {
+        int skipped = (rt->mouse_clicked || rt->mouse_rclicked || rt->key_enter || rt->key_cancel);
+        if (skipped || rt->credits_scroll > 400.0f) {
+            rt->mouse_clicked = 0;
+            rt->mouse_rclicked = 0;
+            rt->key_enter = 0;
+            rt->key_cancel = 0;
+            /* AI6WIN.exe 0x476910..0x476e09: push 0 on natural completion, 1 on user skip */
+            ai6_vm_push_int(rt->vm, skipped ? 1 : 0);
             rt->mode = AI6_MODE_RUNNING;
         }
         break;
+    }
     case AI6_MODE_CONFIRM_EXIT: {
         int dw = 360;
         if (dw > W - 32) dw = W - 32;

@@ -558,19 +558,25 @@ static bool anim_stream_execute(struct anim_stream *anim)
 		anim->state = ANIM_STATE_HALTED;
 		break;
 	default:
-		// XXX: ANIM_OP_LOAD_PALETTE is a valid draw call index, so we only
-		//      execute it as an instruction if anim_load_palette is set.
-		if (op == ANIM_OP_LOAD_PALETTE && anim_load_palette) {
+		// XXX: ANIM_OP_LOAD_PALETTE (0x96) is a valid draw call index in S4/A,
+		//      so execute it when anim_load_palette is set OR in A8 mode when
+		//      0x96 is not a valid draw call index (always consuming the 2-byte
+		//      palette offset so A8 streams never desync).
+		if (op == ANIM_OP_LOAD_PALETTE && (anim_load_palette
+				|| (anim_type == ANIM_A8
+					&& anim->file_data[0] <= (ANIM_OP_LOAD_PALETTE - 20)))) {
 			if (!mem_ptr_valid(anim->bytecode + anim->ip, 2)) {
 				anim->state = ANIM_STATE_HALTED;
 				return false;
 			}
 			uint16_t addr = le_get16(anim->bytecode, anim->ip);
 			STREAM_LOG("LOAD_PALETTE %u;", addr);
-			if (mem_ptr_valid(anim->file_data + addr, 708))
-				anim_load_palette(anim->file_data + addr);
-			else
-				WARNING("Animation palette offset out of bounds: 0x%x", addr);
+			if (anim_load_palette) {
+				if (mem_ptr_valid(anim->file_data + addr, 708))
+					anim_load_palette(anim->file_data + addr);
+				else
+					WARNING("Animation palette offset out of bounds: 0x%x", addr);
+			}
 			anim->ip += 2;
 		} else {
 			return anim_stream_draw(anim, op);

@@ -92,19 +92,21 @@ static struct mixer *master = NULL;
 static struct mixer *mixers = NULL;
 static int nr_mixers = 0;
 
-static SDL_AudioDeviceID audio_device = 0;
+static _Atomic SDL_AudioDeviceID audio_device = 0;
 static atomic_bool mixer_paused = false;
 
 static inline void lock_audio(void)
 {
-	if (audio_device)
-		SDL_LockAudioDevice(audio_device);
+	SDL_AudioDeviceID dev = atomic_load(&audio_device);
+	if (dev)
+		SDL_LockAudioDevice(dev);
 }
 
 static inline void unlock_audio(void)
 {
-	if (audio_device)
-		SDL_UnlockAudioDevice(audio_device);
+	SDL_AudioDeviceID dev = atomic_load(&audio_device);
+	if (dev)
+		SDL_UnlockAudioDevice(dev);
 }
 
 static int refill_stream(sts_mixer_sample_t *sample, void *data);
@@ -475,7 +477,7 @@ int mixer_stream_fade(struct mixer_stream *ch, int time, int volume, bool stop)
 {
 	if (!ch)
 		return 0;
-	if (time <= 0 || !audio_device || atomic_load(&mixer_paused) || ch->info.samplerate <= 0) {
+	if (time <= 0 || !atomic_load(&audio_device) || atomic_load(&mixer_paused) || ch->info.samplerate <= 0) {
 		if (stop)
 			return mixer_stream_stop(ch);
 		return mixer_stream_set_volume(ch, volume);
@@ -506,7 +508,7 @@ int mixer_stream_stop_fade(struct mixer_stream *ch)
 
 int mixer_stream_is_fading(struct mixer_stream *ch)
 {
-	if (!ch || !audio_device || atomic_load(&mixer_paused) || ch->info.samplerate <= 0)
+	if (!ch || !atomic_load(&audio_device) || atomic_load(&mixer_paused) || ch->info.samplerate <= 0)
 		return 0;
 	return mixer_stream_is_playing(ch) && ch->fade.fading;
 }
@@ -779,12 +781,14 @@ void mixer_init(void)
 		.samples = CHUNK_SIZE,
 		.callback = audio_callback,
 	};
-	audio_device = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-	if (audio_device) {
+	SDL_AudioDeviceID dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+	if (dev) {
 		atomic_store(&mixer_paused, false);
-		SDL_PauseAudioDevice(audio_device, 0);
+		atomic_store(&audio_device, dev);
+		SDL_PauseAudioDevice(dev, 0);
 	} else {
 		WARNING("SDL_OpenAudioDevice failed: %s", SDL_GetError());
+		atomic_store(&audio_device, 0);
 		atomic_store(&mixer_paused, true);
 	}
 }
@@ -849,7 +853,7 @@ int mixer_fade(int n, int time, int volume, bool stop)
 	int freq = (&mixers[n] == master)
 		? (int)mixers[n].mixer.frequency
 		: (int)mixers[n].stream.sample.frequency;
-	if (time <= 0 || !audio_device || atomic_load(&mixer_paused) || freq <= 0) {
+	if (time <= 0 || !atomic_load(&audio_device) || atomic_load(&mixer_paused) || freq <= 0) {
 		if (stop)
 			mixer_stop(n);
 		return mixer_set_volume(n, volume);
@@ -868,7 +872,7 @@ int mixer_fade(int n, int time, int volume, bool stop)
 
 int mixer_is_fading(int n)
 {
-	if (n < 0 || n >= nr_mixers || !mixers || !audio_device || atomic_load(&mixer_paused))
+	if (n < 0 || n >= nr_mixers || !mixers || !atomic_load(&audio_device) || atomic_load(&mixer_paused))
 		return 0;
 	int freq = (&mixers[n] == master)
 		? (int)mixers[n].mixer.frequency
@@ -927,17 +931,18 @@ void mixer_sts_stream_stop(int voice)
 void mixer_pause(bool pause)
 {
 	atomic_store(&mixer_paused, pause);
-	if (audio_device)
-		SDL_PauseAudioDevice(audio_device, pause ? 1 : 0);
+	SDL_AudioDeviceID dev = atomic_load(&audio_device);
+	if (dev)
+		SDL_PauseAudioDevice(dev, pause ? 1 : 0);
 }
 
 void mixer_fini(void)
 {
 	atomic_store(&mixer_paused, true);
-	if (audio_device) {
-		SDL_PauseAudioDevice(audio_device, 1);
-		SDL_CloseAudioDevice(audio_device);
-		audio_device = 0;
+	SDL_AudioDeviceID dev = atomic_exchange(&audio_device, 0);
+	if (dev) {
+		SDL_PauseAudioDevice(dev, 1);
+		SDL_CloseAudioDevice(dev);
 	}
 	if (mixers) {
 		for (int i = 0; i < nr_mixers; i++) {

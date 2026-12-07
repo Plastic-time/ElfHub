@@ -17,6 +17,7 @@ import java.security.MessageDigest
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -79,9 +80,56 @@ object OnlineInstaller {
     private const val STAGING_CANCELLED_MARKER = ".cancelled"
     private const val MAX_REDIRECTS = 6
     private const val CATALOG_TTL_MS = 5L * 60L * 1000L
+    enum class StagingDirState { ACTIVE, RESUMABLE, CANCELLED_OR_ORPHAN }
+
     private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
     private val SAFE_GAME_ID_REGEX = Regex("^[a-z0-9_-]+$")
-    private val activeStagingPaths = ConcurrentHashMap.newKeySet<String>()
+    private val activeStagingPaths = ConcurrentHashMap<String, CountDownLatch>()
+
+    private class StagingSessionLease(
+        val staging: File,
+        val canonPath: String,
+        val latch: CountDownLatch
+    ) {
+        private val activeHolders = AtomicInteger(1)
+        private val deleteOnLastExit = AtomicBoolean(false)
+
+        fun addHolder() {
+            activeHolders.incrementAndGet()
+        }
+
+        fun requestDeleteOnExit() {
+            deleteOnLastExit.set(true)
+        }
+
+        fun releaseHolder() {
+            if (activeHolders.decrementAndGet() == 0) {
+                if (deleteOnLastExit.get()) {
+                    runCatching { staging.deleteRecursively() }
+                }
+                activeStagingPaths.remove(canonPath, latch)
+                latch.countDown()
+            }
+        }
+    }
+
+    fun inspectStagingDir(dir: File): StagingDirState {
+        val canon = runCatching { dir.canonicalPath }.getOrNull()
+        if (canon != null && activeStagingPaths.containsKey(canon)) {
+            return StagingDirState.ACTIVE
+        }
+        if (File(dir, STAGING_CANCELLED_MARKER).exists()) {
+            return StagingDirState.CANCELLED_OR_ORPHAN
+        }
+        if (File(dir, STAGING_RESUMABLE_MARKER).isFile) {
+            return StagingDirState.RESUMABLE
+        }
+        val rest = dir.name.removePrefix(".staging_")
+        if (rest.isNotEmpty() && ElfRuntimeUtils.isBuiltInGameId(rest) && File(dir, STAGING_MARKER).isFile) {
+            return StagingDirState.RESUMABLE
+        }
+        return StagingDirState.CANCELLED_OR_ORPHAN
+    }
 
     /** Seed map so known uploaded games show up immediately before catalog.json finishes fetching. */
     val DEFAULT_ONLINE_GAMES: Map<String, Long> = mapOf(
@@ -439,8 +487,7 @@ object OnlineInstaller {
         gamesDir.mkdirs()
         val gamesCanonPrefix = gamesDir.canonicalPath + File.separator
 
-        val staging = acquireSessionStagingDir(gamesDir, gamesCanonPrefix, cleanGameId)
-        val stagingCanonPath = staging.canonicalPath
+        val lease = acquireSessionStagingDir(gamesDir, gamesCanonPrefix, cleanGameId, ::checkAbort)
         try {
             return installGameInStaging(
                 context = context,
@@ -448,7 +495,7 @@ object OnlineInstaller {
                 cdnBase = cdnBase,
                 gamesDir = gamesDir,
                 gamesCanonPrefix = gamesCanonPrefix,
-                staging = staging,
+                lease = lease,
                 baseFiles = baseFiles,
                 baseTotalBytes = baseTotalBytes,
                 paused = paused,
@@ -456,22 +503,61 @@ object OnlineInstaller {
                 onProgress = onProgress
             )
         } finally {
-            activeStagingPaths.remove(stagingCanonPath)
+            lease.releaseHolder()
         }
     }
 
-    private fun acquireSessionStagingDir(gamesDir: File, gamesCanonPrefix: String, cleanGameId: String): File {
-        val sessionStaging = File(gamesDir, ".staging_${cleanGameId}_${System.nanoTime()}")
-        if (!sessionStaging.canonicalPath.startsWith(gamesCanonPrefix)) {
-            throw IOException("Unsafe staging directory: ${sessionStaging.path}")
-        }
+    private fun acquireSessionStagingDir(
+        gamesDir: File,
+        gamesCanonPrefix: String,
+        cleanGameId: String,
+        checkAbort: () -> Unit
+    ): StagingSessionLease {
         val prefix = ".staging_${cleanGameId}_"
         val legacyName = ".staging_$cleanGameId"
+
+        // If a previous session's background workers are still winding down after Pause/Cancel,
+        // wait briefly for their lease latch to release before reusing or creating a staging dir.
+        val waitDeadlineMs = SystemClock.elapsedRealtime() + 5000L
+        while (true) {
+            checkAbort()
+            val windingDownLatch = gamesDir.listFiles()
+                ?.firstNotNullOfOrNull { d ->
+                    if (!d.isDirectory || (d.name != legacyName && !d.name.startsWith(prefix))) {
+                        null
+                    } else {
+                        runCatching { d.canonicalPath }.getOrNull()?.let { activeStagingPaths[it] }
+                    }
+                }
+            if (windingDownLatch == null) break
+            val remaining = waitDeadlineMs - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) {
+                throw IOException("Previous download workers are still stopping; please retry in a moment")
+            }
+            try {
+                windingDownLatch.await(minOf(100L, remaining), TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                checkAbort()
+                throw InstallCancelledException()
+            }
+        }
+
+        val sessionStaging = File(gamesDir, ".staging_${cleanGameId}_${System.nanoTime()}")
+        val sessionCanonPath = sessionStaging.canonicalPath
+        if (!sessionCanonPath.startsWith(gamesCanonPrefix)) {
+            throw IOException("Unsafe staging directory: ${sessionStaging.path}")
+        }
+        val sessionLatch = CountDownLatch(1)
+        if (activeStagingPaths.putIfAbsent(sessionCanonPath, sessionLatch) != null) {
+            throw IOException("Staging directory already active: ${sessionStaging.name}")
+        }
+
         val resumableCandidate = gamesDir.listFiles()
             ?.filter { d ->
                 d.isDirectory &&
                     (d.name == legacyName || d.name.startsWith(prefix)) &&
-                    runCatching { d.canonicalPath }.getOrNull()?.let { it !in activeStagingPaths } == true &&
+                    runCatching { d.canonicalPath }.getOrNull()?.let { !activeStagingPaths.containsKey(it) } == true &&
                     !File(d, STAGING_CANCELLED_MARKER).exists() &&
                     (File(d, STAGING_RESUMABLE_MARKER).isFile ||
                         (d.name == legacyName && File(d, STAGING_MARKER).isFile))
@@ -479,18 +565,24 @@ object OnlineInstaller {
             ?.maxByOrNull { it.lastModified() }
         if (resumableCandidate != null) {
             val candPath = runCatching { resumableCandidate.canonicalPath }.getOrNull()
-            if (candPath != null && activeStagingPaths.add(candPath)) {
+            val claimLatch = CountDownLatch(1)
+            if (candPath != null && activeStagingPaths.putIfAbsent(candPath, claimLatch) == null) {
                 try {
+                    // Keep .resumable intact across reuse so any non-cancelled failure (ENOSPC,
+                    // game running, network error, renameTo failure) never orphans staging progress.
                     if (resumableCandidate.renameTo(sessionStaging)) {
-                        File(sessionStaging, STAGING_RESUMABLE_MARKER).delete()
+                        runCatching {
+                            val resMarker = File(sessionStaging, STAGING_RESUMABLE_MARKER)
+                            if (!resMarker.isFile) resMarker.writeText("resumable\n")
+                        }
                     }
                 } finally {
-                    activeStagingPaths.remove(candPath)
+                    activeStagingPaths.remove(candPath, claimLatch)
+                    claimLatch.countDown()
                 }
             }
         }
-        activeStagingPaths.add(sessionStaging.canonicalPath)
-        return sessionStaging
+        return StagingSessionLease(sessionStaging, sessionCanonPath, sessionLatch)
     }
 
     private fun installGameInStaging(
@@ -499,16 +591,31 @@ object OnlineInstaller {
         cdnBase: String,
         gamesDir: File,
         gamesCanonPrefix: String,
-        staging: File,
+        lease: StagingSessionLease,
         baseFiles: List<OnlineManifestEntry>,
         baseTotalBytes: Long,
         paused: AtomicBoolean,
         cancelled: AtomicBoolean,
         onProgress: (OnlineInstallProgress) -> Unit
     ): File {
+        val staging = lease.staging
         fun checkAbort() {
             if (cancelled.get()) throw InstallCancelledException()
             if (paused.get()) throw InstallPausedException()
+        }
+
+        fun markStagingResumable() {
+            if (!cancelled.get() && staging.isDirectory && !File(staging, STAGING_CANCELLED_MARKER).exists()) {
+                runCatching { File(staging, STAGING_RESUMABLE_MARKER).writeText("resumable\n") }
+            }
+        }
+
+        fun scheduleCancelledCleanup() {
+            runCatching { File(staging, STAGING_RESUMABLE_MARKER).delete() }
+            if (staging.isDirectory) {
+                runCatching { File(staging, STAGING_CANCELLED_MARKER).writeText("cancelled\n") }
+            }
+            lease.requestDeleteOnExit()
         }
 
         val existingStagedBytes = if (staging.isDirectory) {
@@ -524,6 +631,7 @@ object OnlineInstaller {
             128L * 1024L * 1024L
         )
         if (stat.availableBytes < needed) {
+            markStagingResumable()
             val lctx = AppSettings.wrapThemeContext(context)
             throw IOException(
                 GamepadBridge.tr(
@@ -540,6 +648,7 @@ object OnlineInstaller {
         if (!stagingMarker.isFile) {
             stagingMarker.writeText("v=1\n")
         }
+        markStagingResumable()
 
         val totalBytes = baseTotalBytes
         val fileCount = baseFiles.size
@@ -586,8 +695,7 @@ object OnlineInstaller {
         val stopWorkers = AtomicBoolean(false)
         val activeConnections = Collections.synchronizedSet(HashSet<HttpURLConnection>())
         val abortDispatched = AtomicBoolean(false)
-        val runningWorkers = AtomicInteger(0)
-        val cleanupOnWorkerExit = AtomicBoolean(false)
+        val taskStartedFlags = ArrayList<AtomicBoolean>(baseFiles.size)
 
         fun triggerImmediateAbort() {
             if (abortDispatched.compareAndSet(false, true)) {
@@ -600,56 +708,50 @@ object OnlineInstaller {
             }
         }
 
-        fun scheduleCancelledCleanup() {
-            runCatching { File(staging, STAGING_CANCELLED_MARKER).writeText("cancelled\n") }
-            cleanupOnWorkerExit.set(true)
-            if (runningWorkers.get() == 0) {
-                runCatching { staging.deleteRecursively() }
-            }
-        }
-
-        fun markStagingResumable() {
-            if (!cancelled.get() && staging.isDirectory) {
-                runCatching { File(staging, STAGING_RESUMABLE_MARKER).writeText("resumable\n") }
-            }
-        }
-
         // Phase 1: Download & SHA-256 verify all entries concurrently.
         try {
             val futures = baseFiles.mapIndexed { entryIdx, entry ->
-                pool.submit {
-                    runningWorkers.incrementAndGet()
-                    try {
-                        if (stopWorkers.get()) return@submit
-                        checkAbort()
-                        val alreadyDone = downloadAndVerifyEntry(
-                            cdnBase = cdnBase,
-                            staging = staging,
-                            entryIndex = entryIdx,
-                            entry = entry,
-                            checkAbort = {
-                                if (stopWorkers.get()) throw InstallCancelledException()
-                                checkAbort()
-                            },
-                            activeConnections = activeConnections,
-                            onFileProgress = { bytesInFile, delta, phase ->
-                                fileBytesMap[entry.path] = bytesInFile.coerceAtMost(entry.size)
-                                reportProgress(entry.path, phase, delta, force = phase != "download")
+                val started = AtomicBoolean(false)
+                taskStartedFlags.add(started)
+                lease.addHolder()
+                try {
+                    pool.submit {
+                        if (!started.compareAndSet(false, true)) return@submit
+                        try {
+                            if (stopWorkers.get()) return@submit
+                            checkAbort()
+                            val alreadyDone = downloadAndVerifyEntry(
+                                cdnBase = cdnBase,
+                                staging = staging,
+                                entryIndex = entryIdx,
+                                entry = entry,
+                                checkAbort = {
+                                    if (stopWorkers.get()) throw InstallCancelledException()
+                                    checkAbort()
+                                },
+                                activeConnections = activeConnections,
+                                onFileProgress = { bytesInFile, delta, phase ->
+                                    fileBytesMap[entry.path] = bytesInFile.coerceAtMost(entry.size)
+                                    reportProgress(entry.path, phase, delta, force = phase != "download")
+                                }
+                            )
+                            fileBytesMap[entry.path] = entry.size
+                            if (!entry.extract || alreadyDone) {
+                                completedFiles.incrementAndGet()
                             }
-                        )
-                        fileBytesMap[entry.path] = entry.size
-                        if (!entry.extract || alreadyDone) {
-                            completedFiles.incrementAndGet()
-                        }
-                        reportProgress(entry.path, "download", force = true)
-                    } catch (t: Throwable) {
-                        failure.compareAndSet(null, t)
-                        stopWorkers.set(true)
-                    } finally {
-                        if (runningWorkers.decrementAndGet() == 0 && cleanupOnWorkerExit.get()) {
-                            runCatching { staging.deleteRecursively() }
+                            reportProgress(entry.path, "download", force = true)
+                        } catch (t: Throwable) {
+                            failure.compareAndSet(null, t)
+                            stopWorkers.set(true)
+                        } finally {
+                            lease.releaseHolder()
                         }
                     }
+                } catch (t: Throwable) {
+                    if (started.compareAndSet(false, true)) {
+                        lease.releaseHolder()
+                    }
+                    throw t
                 }
             }
             var idx = 0
@@ -678,6 +780,14 @@ object OnlineInstaller {
             }
         } finally {
             triggerImmediateAbort()
+            runCatching { pool.awaitTermination(3000L, TimeUnit.MILLISECONDS) }
+            // Release lease holders ONLY for queued tasks that never started; any worker thread
+            // that is still running will release its own holder in its own finally block.
+            for (started in taskStartedFlags) {
+                if (started.compareAndSet(false, true)) {
+                    lease.releaseHolder()
+                }
+            }
         }
 
         if (cancelled.get()) {
@@ -731,19 +841,9 @@ object OnlineInstaller {
             throw t
         }
 
-        staging.listFiles()?.forEach { f ->
-            if (f.isFile && (
-                f.name == STAGING_MARKER ||
-                f.name == STAGING_RESUMABLE_MARKER ||
-                f.name == STAGING_CANCELLED_MARKER ||
-                (f.name.startsWith(".extracted_") && f.name.endsWith(".ok")) ||
-                (f.name.startsWith(".pending_") && f.name.endsWith(".zip"))
-            )) {
-                f.delete()
-            }
-        }
-
+        // Validate final commit preconditions BEFORE deleting staging/resumable markers.
         if (ElfRuntimeUtils.isGameProcessRunning(context) && AppSettings.getRunningGameId(context) == cleanGameId) {
+            markStagingResumable()
             val lctx = AppSettings.wrapThemeContext(context)
             throw IOException(
                 GamepadBridge.tr(
@@ -757,12 +857,14 @@ object OnlineInstaller {
 
         val finalDir = File(gamesDir, cleanGameId)
         if (!finalDir.canonicalPath.startsWith(gamesCanonPrefix)) {
+            markStagingResumable()
             throw IOException("Unsafe install directory: ${finalDir.path}")
         }
         var backupOld: File? = null
         if (finalDir.exists()) {
             val candidate = File(gamesDir, ".import_old_${System.currentTimeMillis()}_$cleanGameId")
             if (!finalDir.renameTo(candidate)) {
+                markStagingResumable()
                 throw IOException("Cannot back up existing $cleanGameId; existing installation preserved")
             }
             backupOld = candidate
@@ -771,7 +873,21 @@ object OnlineInstaller {
             backupOld?.let { old ->
                 if (!finalDir.exists()) old.renameTo(finalDir)
             }
+            markStagingResumable()
             throw IOException("Failed to finalize install directory: ${finalDir.absolutePath}")
+        }
+
+        // Only remove staging metadata files after the final directory swap has succeeded.
+        finalDir.listFiles()?.forEach { f ->
+            if (f.isFile && (
+                f.name == STAGING_MARKER ||
+                f.name == STAGING_RESUMABLE_MARKER ||
+                f.name == STAGING_CANCELLED_MARKER ||
+                (f.name.startsWith(".extracted_") && f.name.endsWith(".ok")) ||
+                (f.name.startsWith(".pending_") && f.name.endsWith(".zip"))
+            )) {
+                runCatching { f.delete() }
+            }
         }
         backupOld?.let { runCatching { it.deleteRecursively() } }
         return finalDir

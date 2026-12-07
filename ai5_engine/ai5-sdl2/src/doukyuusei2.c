@@ -52,6 +52,8 @@
 #define HEAP_OFF     (SYSVAR32_OFF + 110 * 4)
 _Static_assert(HEAP_OFF == 0xb10);
 
+static void nanpa2_reset_effects(void);
+
 static void nanpa2_mem_restore(void)
 {
 	mem_set_sysvar16_ptr(SYSVAR16_OFF);
@@ -63,6 +65,7 @@ static void nanpa2_mem_restore(void)
 	mem_set_sysvar32(mes_sysvar32_map_data,
 		offsetof(struct memory, map_data));
 	mem_set_sysvar16(0, HEAP_OFF);
+	nanpa2_reset_effects();
 }
 
 static void nanpa2_mem_init(void)
@@ -795,8 +798,6 @@ static void nanpa2_anim_load_palette(uint8_t *src)
 	gfx_palette_set(pal, 0, 236);
 }
 
-static void nanpa2_reset_effects(void);
-
 static void nanpa2_init(void)
 {
 	map_version = MAP_VERSION_OLD;
@@ -1139,6 +1140,9 @@ static void nanpa2_yuki_resume(struct param_list *params)
 
 static void nanpa2_reset_effects(void)
 {
+	async_crossfade_active = false;
+	async_crossfade_t = 0;
+	memset(async_crossfade_palette, 0, sizeof(async_crossfade_palette));
 	memset(&hana, 0, sizeof hana);
 	memset(&yuki, 0, sizeof yuki);
 }

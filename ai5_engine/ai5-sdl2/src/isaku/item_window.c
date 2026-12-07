@@ -46,6 +46,14 @@ struct {
 
 static void item_overlay_create(void);
 
+static void item_window_clear_buttons(void)
+{
+	item_window.lmb_down = false;
+	item_window.rmb_down = false;
+	item_window.lmb_latch_until = 0;
+	item_window.rmb_latch_until = 0;
+}
+
 static void item_window_destroy_handles(void)
 {
 	if (item_window.texture) {
@@ -180,10 +188,7 @@ void isaku_item_window_toggle(void)
 			SDL_HideWindow(item_window.window);
 		isaku_builtin_se_play("wincls.wav");
 		item_window.opened = false;
-		item_window.lmb_down = false;
-		item_window.rmb_down = false;
-		item_window.lmb_latch_until = 0;
-		item_window.rmb_latch_until = 0;
+		item_window_clear_buttons();
 	} else {
 		if (item_window.use_overlay)
 			gfx_overlay_enable(1);
@@ -208,6 +213,12 @@ void isaku_item_window_tick(void)
 
 	if (input_down(INPUT_SPACE)) {
 		_input_wait_until_up(INPUT_SPACE);
+		isaku_item_window_toggle();
+		return;
+	}
+
+	if (input_down(INPUT_CANCEL)) {
+		_input_wait_until_up(INPUT_CANCEL);
 		isaku_item_window_toggle();
 		return;
 	}
@@ -250,9 +261,18 @@ static void handle_button_event(SDL_MouseButtonEvent *e)
 static bool item_window_event(SDL_Event *e)
 {
 	switch (e->type) {
+	case SDL_APP_WILLENTERBACKGROUND:
+	case SDL_APP_DIDENTERBACKGROUND:
+		item_window_clear_buttons();
+		return false;
 	case SDL_WINDOWEVENT:
-		if (e->window.windowID != item_window.window_id)
+		if (e->window.windowID != item_window.window_id) {
+			if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST
+					|| e->window.event == SDL_WINDOWEVENT_HIDDEN
+					|| e->window.event == SDL_WINDOWEVENT_MINIMIZED)
+				item_window_clear_buttons();
 			return false;
+		}
 		switch (e->window.event) {
 		case SDL_WINDOWEVENT_SHOWN:
 		case SDL_WINDOWEVENT_EXPOSED:
@@ -261,6 +281,11 @@ static bool item_window_event(SDL_Event *e)
 		case SDL_WINDOWEVENT_MAXIMIZED:
 		case SDL_WINDOWEVENT_RESTORED:
 			isaku_item_window_update();
+			break;
+		case SDL_WINDOWEVENT_FOCUS_LOST:
+		case SDL_WINDOWEVENT_HIDDEN:
+		case SDL_WINDOWEVENT_MINIMIZED:
+			item_window_clear_buttons();
 			break;
 		case SDL_WINDOWEVENT_CLOSE:
 			if (item_window.opened)
@@ -278,9 +303,11 @@ static bool item_window_event(SDL_Event *e)
 	case SDL_KEYDOWN:
 		if (e->key.windowID != item_window.window_id)
 			return false;
-		// handle space only so that window can be closed when focused
+		// handle space / cancel so that window can be closed when focused
 		if (e->key.keysym.sym == SDLK_SPACE)
 			input_key_event(INPUT_SPACE, e->type == SDL_KEYDOWN);
+		else if (e->key.keysym.sym == SDLK_ESCAPE || e->key.keysym.sym == SDLK_AC_BACK)
+			input_key_event(INPUT_CANCEL, e->type == SDL_KEYDOWN);
 		break;
 	}
 	return false;
@@ -306,6 +333,16 @@ static bool item_overlay_event(SDL_Event *e)
 	if (!item_window.opened)
 		return false;
 	switch (e->type) {
+	case SDL_APP_WILLENTERBACKGROUND:
+	case SDL_APP_DIDENTERBACKGROUND:
+		item_window_clear_buttons();
+		return false;
+	case SDL_WINDOWEVENT:
+		if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST
+				|| e->window.event == SDL_WINDOWEVENT_HIDDEN
+				|| e->window.event == SDL_WINDOWEVENT_MINIMIZED)
+			item_window_clear_buttons();
+		return false;
 	case SDL_MOUSEBUTTONDOWN:
 	case SDL_MOUSEBUTTONUP:
 		if (e->button.windowID != gfx.window_id)
@@ -333,6 +370,11 @@ static bool item_overlay_event(SDL_Event *e)
 		item_overlay_touch_pos(e->tfinger.x, e->tfinger.y);
 		return true;
 	case SDL_FINGERUP:
+		if (e->tfinger.pressure < 0.0f) {
+			/* Android ACTION_CANCEL: clear stuck buttons without updating cursor */
+			item_window_clear_buttons();
+			return false;
+		}
 		item_overlay_touch_pos(e->tfinger.x, e->tfinger.y);
 		if (SDL_GetNumTouchFingers(e->tfinger.touchId) == 0) {
 			item_window.lmb_down = false;
@@ -421,10 +463,7 @@ void isaku_item_window_enable(void)
 void isaku_item_window_disable(void)
 {
 	item_window.enabled = false;
-	item_window.lmb_down = false;
-	item_window.rmb_down = false;
-	item_window.lmb_latch_until = 0;
-	item_window.rmb_latch_until = 0;
+	item_window_clear_buttons();
 	if (item_window.opened) {
 		if (item_window.use_overlay)
 			gfx_overlay_disable(1);
@@ -436,7 +475,8 @@ void isaku_item_window_disable(void)
 
 void isaku_item_window_get_mouse_state(bool *lmb_down, bool *rmb_down)
 {
-	if (!item_window.enabled) {
+	if (!item_window.enabled || gfx_is_backgrounded()) {
+		item_window_clear_buttons();
 		*lmb_down = false;
 		*rmb_down = false;
 		return;

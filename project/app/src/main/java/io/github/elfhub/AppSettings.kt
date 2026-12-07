@@ -2,6 +2,8 @@ package io.github.elfhub
 
 import android.Manifest
 import android.app.Activity
+import android.app.Application
+import android.app.Dialog
 import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
@@ -12,9 +14,14 @@ import android.content.res.Resources
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class GameSortMode(val key: String) {
@@ -55,6 +62,7 @@ object AppSettings {
     private const val PALETTE_FILE_NAME = ".app_palette"
     private const val CUSTOM_PALETTE_COLOR_FILE_NAME = ".app_palette_color"
     private const val FLOATING_MENU_FILE_NAME = ".floating_menu_enabled"
+    private const val PUBLIC_STORAGE_FILE_NAME = ".public_storage"
     private const val RUNNING_GAME_FILE_NAME = ".running_game_id"
     private const val GAME_PREFS_DIR_NAME = ".game_prefs"
 
@@ -115,6 +123,23 @@ object AppSettings {
 
     private fun appFilesDir(context: Context): File =
         (context.applicationContext ?: context).filesDir
+
+    @Volatile
+    private var cachedIsGameProcess: Boolean? = null
+
+    private fun isGameProcess(): Boolean {
+        cachedIsGameProcess?.let { return it }
+        val procName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { Application.getProcessName() }.getOrNull()
+        } else {
+            null
+        } ?: runCatching {
+            File("/proc/self/cmdline").readText(Charsets.US_ASCII).substringBefore('\u0000')
+        }.getOrNull()
+        val result = procName != null && procName.endsWith(":game")
+        cachedIsGameProcess = result
+        return result
+    }
 
     private fun fileStamp(f: File): Long {
         if (!f.isFile) return -1L
@@ -414,11 +439,26 @@ object AppSettings {
             .apply()
     }
 
-    fun prefersPublicStorage(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_PUBLIC_STORAGE, true)
+    fun prefersPublicStorage(context: Context): Boolean {
+        val f = File(appFilesDir(context), PUBLIC_STORAGE_FILE_NAME)
+        val fromFile = try {
+            if (f.isFile) f.readText(Charsets.UTF_8).trim() else null
+        } catch (_: Throwable) {
+            null
+        }
+        if (fromFile == "true") return true
+        if (fromFile == "false") return false
+        return prefs(context).getBoolean(KEY_PUBLIC_STORAGE, true)
+    }
 
     fun setPublicStorage(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_PUBLIC_STORAGE, enabled).apply()
+        try {
+            writeFileAtomically(File(appFilesDir(context), PUBLIC_STORAGE_FILE_NAME), enabled.toString())
+        } catch (_: Throwable) {
+        }
+        if (!isGameProcess()) {
+            prefs(context).edit().putBoolean(KEY_PUBLIC_STORAGE, enabled).apply()
+        }
     }
 
     // --- Online Download Settings & Catalog Cache ---
@@ -540,67 +580,90 @@ object AppSettings {
         return gameId in getFavoriteGameIds(context)
     }
 
-    fun migratePerGamePrefs(context: Context, fromGameId: String, toGameId: String) {
-        if (fromGameId.isBlank() || toGameId.isBlank() || fromGameId == toGameId) return
+    private fun writeGamePrefFileOrThrow(context: Context, key: String, value: String) {
+        val dir = File(appFilesDir(context), GAME_PREFS_DIR_NAME)
+        writeFileAtomically(File(dir, safePrefFileName(key)), value)
+    }
+
+    fun migratePerGamePrefs(context: Context, fromGameId: String, toGameId: String): Boolean {
+        if (fromGameId.isBlank() || toGameId.isBlank() || fromGameId == toGameId) return true
         val p = prefs(context)
-        val editor = p.edit()
-        var prefsChanged = false
 
         val oldEncKey = KEY_GAME_ENCODING_PREFIX + fromGameId
         val newEncKey = KEY_GAME_ENCODING_PREFIX + toGameId
-        val encVal = readGamePrefFile(context, oldEncKey) ?: p.getString(oldEncKey, null)
-        if (encVal != null && readGamePrefFile(context, newEncKey) == null && !p.contains(newEncKey)) {
-            val valid = normalizeEncoding(encVal)
-            writeGamePrefFile(context, newEncKey, valid)
-            editor.putString(newEncKey, valid)
-            prefsChanged = true
-        }
-        if (p.contains(oldEncKey)) {
-            editor.remove(oldEncKey)
-            prefsChanged = true
-        }
-        deleteGamePrefFile(context, oldEncKey)
-
         val oldEngKey = KEY_GAME_ENGINE_PREFIX + fromGameId
         val newEngKey = KEY_GAME_ENGINE_PREFIX + toGameId
-        val engVal = readGamePrefFile(context, oldEngKey) ?: p.getString(oldEngKey, null)
-        if (engVal != null && readGamePrefFile(context, newEngKey) == null && !p.contains(newEngKey)) {
-            val valid = normalizeEngineOverride(engVal)
-            writeGamePrefFile(context, newEngKey, valid)
-            editor.putString(newEngKey, valid)
-            prefsChanged = true
-        }
-        if (p.contains(oldEngKey)) {
-            editor.remove(oldEngKey)
-            prefsChanged = true
-        }
-        deleteGamePrefFile(context, oldEngKey)
-
         val oldSpdKey = KEY_SPEED_MULT_PREFIX + fromGameId
         val newSpdKey = KEY_SPEED_MULT_PREFIX + toGameId
+
+        val encVal = readGamePrefFile(context, oldEncKey) ?: p.getString(oldEncKey, null)
+        val engVal = readGamePrefFile(context, oldEngKey) ?: p.getString(oldEngKey, null)
         val spdVal = readGamePrefFile(context, oldSpdKey)?.toIntOrNull()
             ?: if (p.contains(oldSpdKey)) p.getInt(oldSpdKey, DEFAULT_SPEED_MULT) else null
-        if (spdVal != null && readGamePrefFile(context, newSpdKey) == null && !p.contains(newSpdKey)) {
-            val clamped = clampSpeedMult(spdVal)
-            writeGamePrefFile(context, newSpdKey, clamped.toString())
-            editor.putInt(newSpdKey, clamped)
-            prefsChanged = true
-        }
-        if (p.contains(oldSpdKey)) {
-            editor.remove(oldSpdKey)
-            prefsChanged = true
-        }
-        deleteGamePrefFile(context, oldSpdKey)
-
         val favs = getFavoriteGameIds(context)
-        if (fromGameId in favs) {
-            val nextFavs = HashSet(favs)
-            nextFavs.remove(fromGameId)
-            nextFavs.add(toGameId)
-            editor.putStringSet(KEY_FAVORITE_GAME_IDS, nextFavs)
-            prefsChanged = true
+        val hadFav = fromGameId in favs
+
+        val writtenNewFiles = ArrayList<String>()
+        val editor = p.edit()
+        var prefsChanged = false
+
+        try {
+            if (encVal != null && readGamePrefFile(context, newEncKey) == null && !p.contains(newEncKey)) {
+                val valid = normalizeEncoding(encVal)
+                writeGamePrefFileOrThrow(context, newEncKey, valid)
+                writtenNewFiles.add(newEncKey)
+                editor.putString(newEncKey, valid)
+                prefsChanged = true
+            }
+            if (engVal != null && readGamePrefFile(context, newEngKey) == null && !p.contains(newEngKey)) {
+                val valid = normalizeEngineOverride(engVal)
+                writeGamePrefFileOrThrow(context, newEngKey, valid)
+                writtenNewFiles.add(newEngKey)
+                editor.putString(newEngKey, valid)
+                prefsChanged = true
+            }
+            if (spdVal != null && readGamePrefFile(context, newSpdKey) == null && !p.contains(newSpdKey)) {
+                val clamped = clampSpeedMult(spdVal)
+                writeGamePrefFileOrThrow(context, newSpdKey, clamped.toString())
+                writtenNewFiles.add(newSpdKey)
+                editor.putInt(newSpdKey, clamped)
+                prefsChanged = true
+            }
+            if (p.contains(oldEncKey)) {
+                editor.remove(oldEncKey)
+                prefsChanged = true
+            }
+            if (p.contains(oldEngKey)) {
+                editor.remove(oldEngKey)
+                prefsChanged = true
+            }
+            if (p.contains(oldSpdKey)) {
+                editor.remove(oldSpdKey)
+                prefsChanged = true
+            }
+            if (hadFav) {
+                val nextFavs = HashSet(favs)
+                nextFavs.remove(fromGameId)
+                nextFavs.add(toGameId)
+                editor.putStringSet(KEY_FAVORITE_GAME_IDS, nextFavs)
+                prefsChanged = true
+            }
+            if (prefsChanged && !isGameProcess()) {
+                if (!editor.commit()) {
+                    throw java.io.IOException("Failed to commit migrated SharedPreferences")
+                }
+            }
+        } catch (_: Throwable) {
+            for (k in writtenNewFiles) {
+                deleteGamePrefFile(context, k)
+            }
+            return false
         }
-        if (prefsChanged) editor.apply()
+
+        deleteGamePrefFile(context, oldEncKey)
+        deleteGamePrefFile(context, oldEngKey)
+        deleteGamePrefFile(context, oldSpdKey)
+        return true
     }
 
     // --- Text Encoding (auto / cp936 / cp932 / utf8) ---
@@ -700,15 +763,18 @@ object AppSettings {
     fun setGameSpeedMult(context: Context, gameId: String?, mult: Int) {
         val key = KEY_SPEED_MULT_PREFIX + (gameId?.ifBlank { "default" } ?: "default")
         val clamped = clampSpeedMult(mult)
+        // Always write to the cross-process atomic file; NEVER touch SharedPreferences from `:game`
+        // so `:game`'s stale SharedPreferences snapshot can never overwrite main-process settings.
         writeGamePrefFile(context, key, clamped.toString())
-        prefs(context).edit().putInt(key, clamped).apply()
+        if (!isGameProcess()) {
+            prefs(context).edit().putInt(key, clamped).apply()
+        }
     }
 
     fun setRunningGameIdSync(context: Context, gameId: String?) {
         val clean = gameId?.trim().orEmpty()
-        val ed = prefs(context).edit()
-        if (clean.isEmpty()) ed.remove(KEY_RUNNING_GAME_ID) else ed.putString(KEY_RUNNING_GAME_ID, clean)
-        ed.commit()
+        // Persist runningGameId strictly via atomic IPC file (never SharedPreferences) to avoid
+        // `:game` clobbering main-process elfhub_settings.xml with stale snapshots.
         writeRunningGameFile(context, clean)
     }
 
@@ -718,7 +784,7 @@ object AppSettings {
 
     private fun writeRunningGameFile(context: Context, value: String) {
         try {
-            val f = File(context.applicationContext.filesDir, RUNNING_GAME_FILE_NAME)
+            val f = File(appFilesDir(context), RUNNING_GAME_FILE_NAME)
             writeFileAtomically(f, value)
         } catch (_: Throwable) {
         }
@@ -726,12 +792,13 @@ object AppSettings {
 
     fun getRunningGameId(context: Context): String? {
         if (!ElfRuntimeUtils.isGameProcessRunning(context)) return null
-        try {
-            val f = File(context.applicationContext.filesDir, RUNNING_GAME_FILE_NAME)
-            if (f.isFile) {
-                return f.readText(Charsets.UTF_8).trim().takeIf { it.isNotBlank() }
+        val f = File(appFilesDir(context), RUNNING_GAME_FILE_NAME)
+        if (f.isFile) {
+            return try {
+                f.readText(Charsets.UTF_8).trim().takeIf { it.isNotBlank() }
+            } catch (_: Throwable) {
+                null
             }
-        } catch (_: Throwable) {
         }
         return prefs(context).getString(KEY_RUNNING_GAME_ID, null)?.takeIf { it.isNotBlank() }
     }
@@ -838,14 +905,156 @@ open class ThemedActivity : Activity() {
     }
 }
 
+sealed class StorageMigrationState {
+    object Idle : StorageMigrationState()
+    object Migrating : StorageMigrationState()
+    data class Completed(val movedCount: Int, val targetPath: String) : StorageMigrationState()
+}
+
 object AppStorage {
     private val MIGRATE_SUBDIRS = listOf("games", "saves", "fonts", "screenshots")
     private val migrationLock = AtomicBoolean(false)
     private val migrationExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ElfHubStorageMigration").apply { isDaemon = true }
     }
+    private val migrationMainHandler = Handler(Looper.getMainLooper())
+    private val migrationListeners = CopyOnWriteArraySet<(StorageMigrationState) -> Unit>()
 
-    fun isMigrationInProgress(): Boolean = migrationLock.get()
+    @Volatile
+    var migrationState: StorageMigrationState = StorageMigrationState.Idle
+        private set
+
+    fun isMigrationInProgress(): Boolean =
+        migrationLock.get() || migrationState is StorageMigrationState.Migrating
+
+    fun addMigrationListener(listener: (StorageMigrationState) -> Unit) {
+        migrationListeners.add(listener)
+    }
+
+    fun removeMigrationListener(listener: (StorageMigrationState) -> Unit) {
+        migrationListeners.remove(listener)
+    }
+
+    fun consumeCompletedMigrationState() {
+        if (migrationState is StorageMigrationState.Completed) {
+            publishMigrationState(StorageMigrationState.Idle)
+        }
+    }
+
+    private fun publishMigrationState(next: StorageMigrationState) {
+        migrationState = next
+        migrationMainHandler.post {
+            for (l in migrationListeners) {
+                runCatching { l(next) }
+            }
+        }
+    }
+
+    fun notifyMigrationInProgress(context: Context) {
+        val lctx = AppSettings.wrapThemeContext(context)
+        Toast.makeText(
+            lctx,
+            GamepadBridge.tr(
+                lctx,
+                "正在迁移存储目录，请等待迁移完成后再操作",
+                "ストレージを移行中です。完了してから操作してください",
+                "Storage migration is in progress. Please wait until it finishes."
+            ),
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    fun bindMigrationDialog(
+        activity: Activity,
+        existing: Dialog?,
+        state: StorageMigrationState
+    ): Dialog? {
+        if (state is StorageMigrationState.Migrating) {
+            if (existing?.isShowing == true) return existing
+            if (activity.isFinishing || activity.isDestroyed) return null
+            return InstallManager.showIndefiniteDialog(
+                activity,
+                activity.getString(R.string.storage_location),
+                GamepadBridge.tr(
+                    activity,
+                    "正在将游戏与存档迁移至公共目录 ElfHub…",
+                    "ゲームとセーブデータを共有フォルダ ElfHub へ移行中…",
+                    "Migrating games and saves to ElfHub shared folder..."
+                ),
+                UiKit.primaryColor(activity)
+            )
+        }
+        if (existing != null) {
+            try { if (existing.isShowing) existing.dismiss() } catch (_: Throwable) {}
+        }
+        return null
+    }
+
+    /**
+     * Checks whether app-private files need migration to public storage and, if so, runs the
+     * migration on a singleton background worker whose state can be observed and re-attached
+     * across Activity recreations.
+     */
+    fun startMigrationIfNeeded(context: Context, markSeenIfNoMigration: Boolean = false): Boolean {
+        if (isMigrationInProgress() ||
+            InstallManager.isInstalling() ||
+            ElfRuntimeUtils.isGameProcessRunning(context)
+        ) {
+            return false
+        }
+        if (!AppSettings.prefersPublicStorage(context) || !hasPermission(context)) return false
+        if (!migrationLock.compareAndSet(false, true)) return false
+        val appCtx = context.applicationContext
+        try {
+            migrationExecutor.execute {
+                var startedMigration = false
+                try {
+                    val shouldMigrate = try {
+                        if (InstallManager.isInstalling() ||
+                            ElfRuntimeUtils.isGameProcessRunning(appCtx) ||
+                            publicRoot(appCtx) == null
+                        ) {
+                            false
+                        } else {
+                            ensurePublicDirectories(appCtx)
+                            val hasData = hasPrivateDataToMigrate(appCtx)
+                            if (!hasData && markSeenIfNoMigration) {
+                                ErrorReportKit.markExistingCrashesSeen(appCtx)
+                            }
+                            hasData
+                        }
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!shouldMigrate) return@execute
+                    if (InstallManager.isInstalling() || ElfRuntimeUtils.isGameProcessRunning(appCtx)) {
+                        return@execute
+                    }
+                    startedMigration = true
+                    publishMigrationState(StorageMigrationState.Migrating)
+                    val moved = migratePrivateToPublic(appCtx)
+                    ErrorReportKit.markExistingCrashesSeen(appCtx)
+                    val targetPath = sharedStorageDirectory().absolutePath
+                    migrationLock.set(false)
+                    publishMigrationState(StorageMigrationState.Completed(moved, targetPath))
+                } catch (_: Throwable) {
+                    if (startedMigration) {
+                        migrationLock.set(false)
+                        publishMigrationState(StorageMigrationState.Idle)
+                    }
+                } finally {
+                    migrationLock.set(false)
+                    if (migrationState is StorageMigrationState.Migrating) {
+                        publishMigrationState(StorageMigrationState.Idle)
+                    }
+                }
+            }
+            return true
+        } catch (_: RejectedExecutionException) {
+            migrationLock.set(false)
+            return false
+        }
+    }
 
     fun tryAcquireMigrationLock(): Boolean = migrationLock.compareAndSet(false, true)
 

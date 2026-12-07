@@ -59,6 +59,11 @@
 
 static bool msg_window_shown = false;
 
+static bool is_real_shuusaku(void)
+{
+	return ai5_target_game == GAME_SHUUSAKU && (!game || !game->is_generic);
+}
+
 static int screen_y(void)
 {
 	return gfx.surface[0].src.y;
@@ -275,7 +280,7 @@ static void stmt_save(void)
 {
 	PARAMS(params);
 	uint16_t var = 0;
-	if (ai5_target_game == GAME_SHUUSAKU) {
+	if (is_real_shuusaku()) {
 		var = mem_get_var16(116);
 		mem_set_var16(116, 0);
 	}
@@ -300,14 +305,14 @@ static void stmt_save(void)
 		WARNING("Save.function[%u] not implemented", params.params[0].val);
 		break;
 	}
-	if (ai5_target_game == GAME_SHUUSAKU)
+	if (is_real_shuusaku())
 		mem_set_var16(116, var);
 }
 
 static void stmt_menuexec(void)
 {
 	// XXX: hack to ensure status window is updated, e.g. after adding aphrodesiac
-	if (ai5_target_game == GAME_SHUUSAKU)
+	if (is_real_shuusaku())
 		shuusaku_status_update();
 
 	PARAMS(params);
@@ -401,7 +406,7 @@ static void stmt_text_clear(void)
 
 static void clear_message_window(void)
 {
-	if (ai5_target_game == GAME_SHUUSAKU)
+	if (is_real_shuusaku())
 		gfx_copy(0, 80, 640, 74, 4, 0, screen_y() + 371, 0);
 	mem_set_sysvar16(mes_sysvar16_text_cursor_x,
 			mem_get_sysvar16(mes_sysvar16_text_start_x));
@@ -411,7 +416,7 @@ static void clear_message_window(void)
 
 static void toggle_message_window(void)
 {
-	if (ai5_target_game == GAME_SHUUSAKU)
+	if (is_real_shuusaku())
 		gfx_copy_swap(0, 160, 640, 74, 4, 0, screen_y() + 371, 0);
 }
 
@@ -438,7 +443,7 @@ static void stmt_commit_message(void)
 			}
 		}
 		// show/hide message window (Shuusaku-specific surface 4 layout)
-		if (ai5_target_game == GAME_SHUUSAKU && input_down(INPUT_CANCEL)) {
+		if (is_real_shuusaku() && input_down(INPUT_CANCEL)) {
 			input_wait_until_up(INPUT_CANCEL);
 			if (!hidden) {
 				toggle_message_window();
@@ -821,13 +826,15 @@ static char se_file[33] = {0};
 static void stmt_load_audio(void)
 {
 	PARAMS(params);
-	strncpy(bgm_file, vm_string_param(&params, 0), 32);
+	strncpy(bgm_file, vm_string_param(&params, 0), sizeof(bgm_file) - 1);
+	bgm_file[sizeof(bgm_file) - 1] = '\0';
 }
 
 static void stmt_load_effect(void)
 {
 	PARAMS(params);
-	strncpy(se_file, vm_string_param(&params, 0), 32);
+	strncpy(se_file, vm_string_param(&params, 0), sizeof(se_file) - 1);
+	se_file[sizeof(se_file) - 1] = '\0';
 }
 
 static void stmt_load_voice(void)
@@ -1527,15 +1534,18 @@ void shuusaku_zoom(int x, int y, int w, int h, unsigned src_i)
 			if (upd_r.w > 0 && upd_r.h > 0) {
 				SDL_Rect blit_r = upd_r;
 				SDL_BlitScaled(src, &src_r, dst, &blit_r);
-				if (!gfx_is_backgrounded() && gfx.renderer && gfx.texture) {
-					if (SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
-					uint8_t *p = (uint8_t*)dst->pixels + upd_r.y * dst->pitch + upd_r.x * dst->format->BytesPerPixel;
-					int rc = SDL_UpdateTexture(gfx.texture, &upd_r, p, dst->pitch);
-					if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
-					if (rc == 0 && SDL_RenderClear(gfx.renderer) == 0 &&
-							SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) == 0) {
-						SDL_RenderPresent(gfx.renderer);
+				if (gfx_render_begin()) {
+					if (gfx.texture) {
+						if (SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
+						uint8_t *p = (uint8_t*)dst->pixels + upd_r.y * dst->pitch + upd_r.x * dst->format->BytesPerPixel;
+						int rc = SDL_UpdateTexture(gfx.texture, &upd_r, p, dst->pitch);
+						if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+						if (rc == 0 && SDL_RenderClear(gfx.renderer) == 0 &&
+								SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) == 0) {
+							SDL_RenderPresent(gfx.renderer);
+						}
 					}
+					gfx_render_end();
 				}
 			}
 			vm_peek();
@@ -1587,16 +1597,18 @@ static void util_scene_viewer_zoom_out(struct param_list *params)
 			clamp_rect_640x480(&blit_r);
 			if (blit_r.w > 0 && blit_r.h > 0)
 				SDL_BlitScaled(src, &src_r, dst, &blit_r);
-			if (prev_r.w > 0 && prev_r.h > 0 && !gfx_is_backgrounded()
-					&& gfx.renderer && gfx.texture) {
-				if (SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
-				uint8_t *p = (uint8_t*)dst->pixels + prev_r.y * dst->pitch + prev_r.x * dst->format->BytesPerPixel;
-				int rc = SDL_UpdateTexture(gfx.texture, &prev_r, p, dst->pitch);
-				if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
-				if (rc == 0 && SDL_RenderClear(gfx.renderer) == 0 &&
-						SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) == 0) {
-					SDL_RenderPresent(gfx.renderer);
+			if (prev_r.w > 0 && prev_r.h > 0 && gfx_render_begin()) {
+				if (gfx.texture) {
+					if (SDL_MUSTLOCK(dst)) SDL_LockSurface(dst);
+					uint8_t *p = (uint8_t*)dst->pixels + prev_r.y * dst->pitch + prev_r.x * dst->format->BytesPerPixel;
+					int rc = SDL_UpdateTexture(gfx.texture, &prev_r, p, dst->pitch);
+					if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+					if (rc == 0 && SDL_RenderClear(gfx.renderer) == 0 &&
+							SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) == 0) {
+						SDL_RenderPresent(gfx.renderer);
+					}
 				}
+				gfx_render_end();
 			}
 			vm_peek();
 			vm_timer_tick(&timer, 20);
@@ -1616,13 +1628,16 @@ void shuusaku_cam_event_zoom(unsigned cg_x, unsigned cg_y, unsigned cg_w, unsign
 	SDL_Rect r = { cg_x + cg_w / 2, cg_y + cg_h / 2, 1, 1 };
 
 	for (int i = 0; i < 16; i++) {
-		if (!gfx_is_backgrounded() && gfx.renderer && gfx.texture
-				&& SDL_RenderClear(gfx.renderer) == 0
-				&& SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) == 0) {
-			SDL_SetRenderDrawColor(gfx.renderer, 255, 255, 255, SDL_ALPHA_OPAQUE);
-			SDL_RenderDrawRect(gfx.renderer, &r);
-			SDL_SetRenderDrawColor(gfx.renderer, 0, 0, 0, SDL_ALPHA_OPAQUE);
-			SDL_RenderPresent(gfx.renderer);
+		if (gfx_render_begin()) {
+			if (gfx.texture
+					&& SDL_RenderClear(gfx.renderer) == 0
+					&& SDL_RenderCopy(gfx.renderer, gfx.texture, NULL, NULL) == 0) {
+				SDL_SetRenderDrawColor(gfx.renderer, 255, 255, 255, SDL_ALPHA_OPAQUE);
+				SDL_RenderDrawRect(gfx.renderer, &r);
+				SDL_SetRenderDrawColor(gfx.renderer, 0, 0, 0, SDL_ALPHA_OPAQUE);
+				SDL_RenderPresent(gfx.renderer);
+			}
+			gfx_render_end();
 		}
 		r.x -= step_w/2;
 		r.y -= step_h/2;
@@ -1984,6 +1999,8 @@ static void open_context_menu(void)
 
 static bool shuusaku_handle_event(SDL_Event *e)
 {
+	if (!is_real_shuusaku())
+		return false;
 	if (shuusaku_schedule_window_event(e))
 		return true;
 	if (shuusaku_status_window_event(e))
@@ -2030,9 +2047,19 @@ static void shuusaku_fini(void)
 	shuusaku_name_fini();
 	shuusaku_schedule_fini();
 	shuusaku_status_fini();
+	shuusaku_running_cam_event = false;
 	memset(&plan, 0, sizeof(plan));
 	msg_window_shown = false;
+	memset(bgm_file, 0, sizeof(bgm_file));
+	memset(se_file, 0, sizeof(se_file));
+	bgm_vol = 0;
+	memset(extra_palette, 0, sizeof(extra_palette));
+	zoom_x_step = zoom_y_step = zoom_w_step = zoom_h_step = 0;
+	memset(aiw_menu_nr_entries, 0, sizeof(aiw_menu_nr_entries));
+	anim_load_palette = NULL;
 	game_shuusaku.flags[FLAG_ANIM_ENABLE] = FLAG_ALWAYS_ON;
+	if (game)
+		game->flags[FLAG_ANIM_ENABLE] = FLAG_ALWAYS_ON;
 }
 
 static void shuusaku_init(void)
@@ -2049,7 +2076,7 @@ static void shuusaku_init(void)
 	memset(extra_palette, 0, sizeof(extra_palette));
 	zoom_x_step = zoom_y_step = zoom_w_step = zoom_h_step = 0;
 
-	if (ai5_target_game == GAME_SHUUSAKU) {
+	if (is_real_shuusaku()) {
 		schedule_window_init();
 		shuusaku_status_init();
 	} else {
@@ -2061,7 +2088,7 @@ static void shuusaku_init(void)
 	init_volume(&config.volume.se, AUDIO_CH_SE0);
 	init_volume(&config.volume.voice, AUDIO_CH_VOICE0);
 
-	if (ai5_target_game == GAME_SHUUSAKU)
+	if (is_real_shuusaku())
 		mem_set_sysvar16(50, config.shuusaku.kettei);
 
 	asset_effect_is_bgm = false;
@@ -2071,7 +2098,7 @@ static void shuusaku_init(void)
 
 	anim_frame_t = 20;
 	anim_load_palette = shuusaku_anim_load_palette;
-	if (ai5_target_game == GAME_SHUUSAKU) {
+	if (is_real_shuusaku()) {
 		_load_image("selwaku.gpx", 5);
 		_load_image("bll.gpx", 0);
 	}
@@ -2079,7 +2106,7 @@ static void shuusaku_init(void)
 
 static void shuusaku_update(void)
 {
-	if (shuusaku_running_cam_event)
+	if (!is_real_shuusaku() || shuusaku_running_cam_event)
 		return;
 	plan_tick();
 	shuusaku_schedule_tick();

@@ -327,6 +327,7 @@ class ElfFloatingOverlay(
 
     private fun showMainMenuDialog() {
         if (activity.isFinishing || activity.isDestroyed) return
+        activity.syncSkipAndAutoFromNative()
         val curSpeed = AppSettings.getGameSpeedMult(activity, gameId)
         val entries = mutableListOf<Pair<String, () -> Unit>>()
 

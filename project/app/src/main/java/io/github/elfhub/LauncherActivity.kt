@@ -81,6 +81,10 @@ class LauncherActivity : ThemedActivity() {
         renderInstallState(st)
     }
 
+    private val migrationListener: (StorageMigrationState) -> Unit = { st ->
+        renderMigrationState(st)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppSettings.applyPlatformNightMode(this)
@@ -122,6 +126,10 @@ class LauncherActivity : ThemedActivity() {
         adapter = GameCardAdapter()
         listView.adapter = adapter
         listView.setOnItemClickListener { _, _, position, _ ->
+            if (AppStorage.isMigrationInProgress()) {
+                AppStorage.notifyMigrationInProgress(this)
+                return@setOnItemClickListener
+            }
             val item = adapter.getGame(position) ?: return@setOnItemClickListener
             startActivity(Intent(this, GameHubActivity::class.java).apply {
                 putExtra(GameHubActivity.EXTRA_GAME_ID, item.entry.id)
@@ -226,6 +234,8 @@ class LauncherActivity : ThemedActivity() {
     override fun onResume() {
         super.onResume()
         InstallManager.addListener(installListener)
+        AppStorage.addMigrationListener(migrationListener)
+        renderMigrationState(AppStorage.migrationState)
         OnlineInstaller.refreshCatalogAsync(this)
         styleFilterChips()
         val currentFavs = AppSettings.getFavoriteGameIds(this)
@@ -270,87 +280,33 @@ class LauncherActivity : ThemedActivity() {
             }
             return
         }
-        if (AppStorage.isMigrationInProgress() ||
-            InstallManager.isInstalling() ||
-            ElfRuntimeUtils.isGameProcessRunning(this)
-        ) return
-        if (!AppStorage.tryAcquireMigrationLock()) return
-        val appCtx = applicationContext
-        try {
-            AppStorage.submitMigrationTask {
-                val hasDataToMigrate = try {
-                    if (ElfRuntimeUtils.isGameProcessRunning(appCtx)) {
-                        false
-                    } else {
-                        AppStorage.ensurePublicDirectories(appCtx)
-                        AppStorage.hasPrivateDataToMigrate(appCtx)
-                    }
-                } catch (_: Throwable) {
-                    false
-                }
-                if (!hasDataToMigrate) {
-                    AppStorage.releaseMigrationLock()
-                    return@submitMigrationTask
-                }
-                runOnUiThread {
-                    if (isFinishing || isDestroyed ||
-                        InstallManager.isInstalling() ||
-                        ElfRuntimeUtils.isGameProcessRunning(this)
-                    ) {
-                        AppStorage.releaseMigrationLock()
-                        return@runOnUiThread
-                    }
-                    val dlg = InstallManager.showIndefiniteDialog(
+        AppStorage.startMigrationIfNeeded(this)
+    }
+
+    private fun renderMigrationState(st: StorageMigrationState) {
+        if (isFinishing || isDestroyed) return
+        when (st) {
+            is StorageMigrationState.Idle -> dismissMigrationDialog()
+            is StorageMigrationState.Migrating -> {
+                migrationDialog = AppStorage.bindMigrationDialog(this, migrationDialog, st)
+            }
+            is StorageMigrationState.Completed -> {
+                dismissMigrationDialog()
+                AppStorage.consumeCompletedMigrationState()
+                reloadGames()
+                if (st.movedCount > 0) {
+                    Toast.makeText(
                         this,
-                        getString(R.string.storage_location),
                         GamepadBridge.tr(
                             this,
-                            "正在将游戏与存档迁移至公共目录 ElfHub…",
-                            "ゲームとセーブデータを共有フォルダ ElfHub へ移行中…",
-                            "Migrating games and saves to ElfHub shared folder..."
+                            "已迁移至公共目录：${st.targetPath}",
+                            "共有フォルダへ移行しました：${st.targetPath}",
+                            "Migrated to shared folder: ${st.targetPath}"
                         ),
-                        UiKit.primaryColor(this)
-                    )
-                    dismissMigrationDialog()
-                    migrationDialog = dlg
-                    try {
-                        AppStorage.submitMigrationTask {
-                            val moved = try {
-                                val count = AppStorage.migratePrivateToPublic(appCtx)
-                                ErrorReportKit.markExistingCrashesSeen(appCtx)
-                                count
-                            } finally {
-                                AppStorage.releaseMigrationLock()
-                            }
-                            runOnUiThread {
-                                if (migrationDialog === dlg) migrationDialog = null
-                                try { if (dlg.isShowing) dlg.dismiss() } catch (_: Throwable) {}
-                                if (!isFinishing && !isDestroyed) {
-                                    reloadGames()
-                                    if (moved > 0) {
-                                        Toast.makeText(
-                                            this,
-                                            GamepadBridge.tr(
-                                                this,
-                                                "已迁移至公共目录：${AppStorage.sharedStorageDirectory().absolutePath}",
-                                                "共有フォルダへ移行しました：${AppStorage.sharedStorageDirectory().absolutePath}",
-                                                "Migrated to shared folder: ${AppStorage.sharedStorageDirectory().absolutePath}"
-                                            ),
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                    }
-                                }
-                            }
-                        }
-                    } catch (_: RejectedExecutionException) {
-                        AppStorage.releaseMigrationLock()
-                        if (migrationDialog === dlg) migrationDialog = null
-                        try { if (dlg.isShowing) dlg.dismiss() } catch (_: Throwable) {}
-                    }
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
-        } catch (_: RejectedExecutionException) {
-            AppStorage.releaseMigrationLock()
         }
     }
 
@@ -361,7 +317,9 @@ class LauncherActivity : ThemedActivity() {
 
     override fun onPause() {
         InstallManager.removeListener(installListener)
+        AppStorage.removeMigrationListener(migrationListener)
         dismissProgressDialog()
+        dismissMigrationDialog()
         super.onPause()
     }
 
@@ -369,6 +327,7 @@ class LauncherActivity : ThemedActivity() {
         scanGeneration.incrementAndGet()
         scanExecutor.shutdownNow()
         unregisterSearchBackCallback()
+        AppStorage.removeMigrationListener(migrationListener)
         dismissProgressDialog()
         dismissMigrationDialog()
         super.onDestroy()
@@ -607,6 +566,10 @@ class LauncherActivity : ThemedActivity() {
     }
 
     private fun showImportDialog() {
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
         if (InstallManager.isInstalling()) {
             Toast.makeText(this, R.string.settings_clear_cache_busy_toast, Toast.LENGTH_SHORT).show()
             return
@@ -630,6 +593,10 @@ class LauncherActivity : ThemedActivity() {
         }
         if (resultCode == RESULT_OK) {
             val uri = data?.data ?: return
+            if (AppStorage.isMigrationInProgress()) {
+                AppStorage.notifyMigrationInProgress(this)
+                return
+            }
             when (requestCode) {
                 REQ_IMPORT_ARCHIVE -> {
                     InstallForegroundService.requestNotificationPermissionIfNeeded(this)

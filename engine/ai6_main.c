@@ -39,6 +39,8 @@ typedef enum {
     CMD_NONE = 0,
     CMD_TOGGLE_SKIP,
     CMD_TOGGLE_AUTO,
+    CMD_SET_SKIP,
+    CMD_SET_AUTO,
     CMD_OPEN_BACKLOG,
     CMD_OPEN_SAVE,
     CMD_OPEN_LOAD,
@@ -79,6 +81,30 @@ static int         g_cmd_head = 0;
 static int         g_cmd_tail = 0;
 static _Atomic int g_quit_requested = 0;
 static _Atomic int g_app_paused = 0;
+static _Atomic int g_skip_auto_state = 0;
+
+static void sync_skip_auto_mirror(const Ai6Runtime *rt) {
+    int st = ((rt && rt->skip_mode) ? 1 : 0) | ((rt && rt->auto_mode) ? 2 : 0);
+    atomic_store(&g_skip_auto_state, st);
+}
+
+#ifdef __ANDROID__
+static void mirror_apply_set_skip(int enable) {
+    int cur = atomic_load(&g_skip_auto_state);
+    for (;;) {
+        int next = enable ? 1 : (cur & ~1);
+        if (atomic_compare_exchange_weak(&g_skip_auto_state, &cur, next)) break;
+    }
+}
+
+static void mirror_apply_set_auto(int enable) {
+    int cur = atomic_load(&g_skip_auto_state);
+    for (;;) {
+        int next = enable ? 2 : (cur & ~2);
+        if (atomic_compare_exchange_weak(&g_skip_auto_state, &cur, next)) break;
+    }
+}
+#endif
 
 static void push_cmd(const EngineCmd *c) {
     if (!cmd_lock()) return;
@@ -113,6 +139,8 @@ static void drain_cmds(Ai6Runtime *rt, int paused) {
         switch (c.type) {
         case CMD_TOGGLE_SKIP:  ai6_runtime_toggle_skip(rt); break;
         case CMD_TOGGLE_AUTO:  ai6_runtime_toggle_auto(rt); break;
+        case CMD_SET_SKIP:     ai6_runtime_set_skip(rt, c.arg0); break;
+        case CMD_SET_AUTO:     ai6_runtime_set_auto(rt, c.arg0); break;
         case CMD_OPEN_BACKLOG: ai6_runtime_open_backlog(rt); break;
         case CMD_OPEN_SAVE:    ai6_runtime_open_save(rt, 1); break;
         case CMD_OPEN_LOAD:    ai6_runtime_open_save(rt, 0); break;
@@ -159,6 +187,24 @@ JNIEXPORT void JNICALL Java_io_github_elfhub_ElfEngineBridge_nativeAi6ToggleSkip
 }
 JNIEXPORT void JNICALL Java_io_github_elfhub_ElfEngineBridge_nativeAi6ToggleAuto(JNIEnv *e, jclass c) {
     (void)e; (void)c; EngineCmd cmd = { CMD_TOGGLE_AUTO, 0, 0, "" }; push_cmd(&cmd);
+}
+JNIEXPORT void JNICALL Java_io_github_elfhub_ElfEngineBridge_nativeAi6SetSkip(JNIEnv *e, jclass c, jboolean enable) {
+    (void)e; (void)c;
+    int en = enable ? 1 : 0;
+    mirror_apply_set_skip(en);
+    EngineCmd cmd = { CMD_SET_SKIP, en, 0, "" };
+    push_cmd(&cmd);
+}
+JNIEXPORT void JNICALL Java_io_github_elfhub_ElfEngineBridge_nativeAi6SetAuto(JNIEnv *e, jclass c, jboolean enable) {
+    (void)e; (void)c;
+    int en = enable ? 1 : 0;
+    mirror_apply_set_auto(en);
+    EngineCmd cmd = { CMD_SET_AUTO, en, 0, "" };
+    push_cmd(&cmd);
+}
+JNIEXPORT jint JNICALL Java_io_github_elfhub_ElfEngineBridge_nativeAi6GetSkipAutoState(JNIEnv *e, jclass c) {
+    (void)e; (void)c;
+    return (jint)atomic_load(&g_skip_auto_state);
 }
 JNIEXPORT void JNICALL Java_io_github_elfhub_ElfEngineBridge_nativeAi6OpenBacklog(JNIEnv *e, jclass c) {
     (void)e; (void)c; EngineCmd cmd = { CMD_OPEN_BACKLOG, 0, 0, "" }; push_cmd(&cmd);
@@ -286,6 +332,7 @@ int main(int argc, char **argv) {
 
     atomic_store(&g_quit_requested, 0);
     atomic_store(&g_app_paused, 0);
+    atomic_store(&g_skip_auto_state, 0);
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
         log_crash_diag("SDL_Init(VIDEO|EVENTS) failed: %s", SDL_GetError());
@@ -579,11 +626,13 @@ int main(int argc, char **argv) {
             }
         }
 
-        drain_cmds(rt, atomic_load(&g_app_paused));
+        int is_paused = atomic_load(&g_app_paused);
+        drain_cmds(rt, is_paused);
+        if (!is_paused) sync_skip_auto_mirror(rt);
 
         if (atomic_load(&g_quit_requested)) break;
 
-        if (atomic_load(&g_app_paused)) {
+        if (is_paused) {
             SDL_Delay(50);
             continue;
         }
@@ -594,6 +643,7 @@ int main(int argc, char **argv) {
         if (dt == 0) dt = 1;
 
         if (ai6_runtime_tick(rt, dt) != 0) break;
+        sync_skip_auto_mirror(rt);
 
         render_lock();
         if (!atomic_load(&g_app_paused) && rt->screen.bgra) {
@@ -633,6 +683,7 @@ int main(int argc, char **argv) {
     }
 
     SDL_DelEventWatch(app_event_watch, NULL);
+    atomic_store(&g_skip_auto_state, 0);
     ai6_runtime_destroy(rt);
     render_lock();
     if (tex) SDL_DestroyTexture(tex);

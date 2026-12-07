@@ -271,26 +271,39 @@ end:
 	archive_data_release(data);
 }
 
+static bool mes_is_valid_first_op(uint8_t op)
+{
+	if (!game)
+		return true;
+	if (game->stmt_op[op] || op == game->vm.end_code)
+		return true;
+	if (!game_is_aiwin() && (mes_char_is_hankaku(op) || mes_char_is_zenkaku(op) || op >= 0x80))
+		return true;
+	return false;
+}
+
 static bool mes_has_valid_address_table(const uint8_t *data, size_t size, size_t *table_size_out)
 {
-	if (!data || size < 8)
+	if (!data || size < 4)
 		return false;
 	uint32_t count = le_get32(data, 0);
-	if (count == 0)
-		return false;
 	uint64_t table_size = 4ULL + (uint64_t)count * 4ULL;
+	if (count == 0) {
+		/* Valid 0-entry 2003 remake address table: 00 00 00 00 followed by bytecode. */
+		if (size == 4 || mes_is_valid_first_op(data[4])) {
+			*table_size_out = 4;
+			return true;
+		}
+		return false;
+	}
 	if (table_size >= size)
 		return false;
-	size_t body_size = size - (size_t)table_size;
-	uint32_t prev = 0;
-	uint32_t mono_check = min(count, 8u);
+	if (!mes_is_valid_first_op(data[table_size]))
+		return false;
 	for (uint32_t i = 0; i < count; i++) {
 		uint32_t off = le_get32(data, 4 + (size_t)i * 4);
-		if (off >= body_size)
+		if (off >= size)
 			return false;
-		if (i > 0 && i < mono_check && off < prev)
-			return false;
-		prev = off;
 	}
 	*table_size_out = (size_t)table_size;
 	return true;

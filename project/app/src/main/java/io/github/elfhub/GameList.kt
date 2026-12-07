@@ -115,6 +115,81 @@ object GameList {
     }
 
     private val legacyMigrationLock = Any()
+    private const val LEGACY_MIGRATION_JOURNAL = ".custom_id_migration_journal"
+
+    private fun migrationJournalFile(context: Context): File =
+        File(context.applicationContext.filesDir, LEGACY_MIGRATION_JOURNAL)
+
+    private fun writeMigrationJournal(context: Context, legacyId: String, newId: String): Boolean {
+        val target = migrationJournalFile(context)
+        val dir = target.parentFile ?: return false
+        dir.mkdirs()
+        val tmp = File(dir, ".${target.name}.${System.nanoTime()}.tmp")
+        return try {
+            tmp.writeText("$legacyId\n$newId\n", Charsets.UTF_8)
+            tmp.renameTo(target) || run {
+                target.writeText("$legacyId\n$newId\n", Charsets.UTF_8)
+                true
+            }
+        } catch (_: Throwable) {
+            false
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
+    }
+
+    private fun deleteMigrationJournal(context: Context) {
+        runCatching {
+            val f = migrationJournalFile(context)
+            if (f.exists()) f.delete()
+        }
+    }
+
+    private fun rollbackSaveDirMove(oldDir: File, newDir: File): Boolean {
+        if (!newDir.exists()) return true
+        if (!oldDir.exists() && newDir.renameTo(oldDir)) return true
+        return AppStorage.moveDirectorySafely(newDir, oldDir)
+    }
+
+    private fun rollbackPendingJournalIfNeeded(context: Context) {
+        if (ElfRuntimeUtils.isGameProcessRunning(context) || AppStorage.isMigrationInProgress()) return
+        val journal = migrationJournalFile(context)
+        if (!journal.isFile) return
+        val lines = runCatching { journal.readLines(Charsets.UTF_8) }.getOrNull() ?: return
+        if (lines.size < 2) {
+            deleteMigrationJournal(context)
+            return
+        }
+        val legacyId = lines[0].trim()
+        val newId = lines[1].trim()
+        if (legacyId.isEmpty() || newId.isEmpty() || legacyId == newId) {
+            deleteMigrationJournal(context)
+            return
+        }
+        var allOk = true
+        for (saveRoot in AppStorage.saveRoots(context)) {
+            val oldDir = File(saveRoot, legacyId)
+            val newDir = File(saveRoot, newId)
+            if (newDir.isDirectory && hasAnyFileRecursively(newDir)) {
+                if (!rollbackSaveDirMove(oldDir, newDir)) {
+                    allOk = false
+                }
+            }
+        }
+        if (GamepadBridge.hasPerGameOverride(context, newId) && !GamepadBridge.hasPerGameOverride(context, legacyId)) {
+            if (!GamepadBridge.migratePerGameProfile(context, newId, legacyId)) {
+                allOk = false
+            }
+        }
+        if (AppSettings.hasPerGamePrefs(context, newId)) {
+            if (!AppSettings.migratePerGamePrefs(context, newId, legacyId)) {
+                allOk = false
+            }
+        }
+        if (allOk) {
+            deleteMigrationJournal(context)
+        }
+    }
 
     private fun buildCustomGameId(folderName: String): String {
         val slug = folderName.lowercase(Locale.ROOT)
@@ -156,12 +231,16 @@ object GameList {
 
     private fun migrateLegacyCustomGameArtifacts(context: Context, legacyId: String, newId: String): Boolean {
         if (legacyId == newId) return true
-        if (ElfRuntimeUtils.isGameProcessRunning(context)) return false
+        if (ElfRuntimeUtils.isGameProcessRunning(context) || AppStorage.isMigrationInProgress()) return false
         synchronized(legacyMigrationLock) {
-            if (ElfRuntimeUtils.isGameProcessRunning(context)) return false
+            if (ElfRuntimeUtils.isGameProcessRunning(context) || AppStorage.isMigrationInProgress()) return false
+            rollbackPendingJournalIfNeeded(context)
+            if (migrationJournalFile(context).isFile) return false
             if (!hasCustomArtifacts(context, legacyId)) return true
             if (hasCustomArtifacts(context, newId)) return false
 
+            // Pre-flight validate all save roots before moving anything so conflicts abort cleanly.
+            val plannedSaveMoves = ArrayList<Pair<File, File>>()
             for (saveRoot in AppStorage.saveRoots(context)) {
                 val oldDir = File(saveRoot, legacyId)
                 if (!oldDir.isDirectory || !hasAnyFileRecursively(oldDir)) continue
@@ -170,13 +249,79 @@ object GameList {
                     runCatching { newDir.deleteRecursively() }
                 }
                 if (newDir.exists()) return false
-                if (!oldDir.renameTo(newDir) && !AppStorage.moveDirectorySafely(oldDir, newDir)) {
+                plannedSaveMoves.add(oldDir to newDir)
+            }
+
+            if (!writeMigrationJournal(context, legacyId, newId)) {
+                return false
+            }
+
+            val movedSaveDirs = ArrayList<Pair<File, File>>(plannedSaveMoves.size)
+            var gamepadMoved = false
+            var prefsMoved = false
+
+            fun rollbackAll(): Boolean {
+                var clean = true
+                if (prefsMoved) {
+                    if (!AppSettings.migratePerGamePrefs(context, newId, legacyId)) {
+                        clean = false
+                    }
+                }
+                if (gamepadMoved) {
+                    if (!GamepadBridge.migratePerGameProfile(context, newId, legacyId)) {
+                        clean = false
+                    }
+                }
+                for ((oldDir, newDir) in movedSaveDirs.asReversed()) {
+                    if (!rollbackSaveDirMove(oldDir, newDir)) {
+                        clean = false
+                    }
+                }
+                return clean
+            }
+
+            try {
+                for ((oldDir, newDir) in plannedSaveMoves) {
+                    val moved = oldDir.renameTo(newDir) || AppStorage.moveDirectorySafely(oldDir, newDir)
+                    val oldStillHasFiles = oldDir.isDirectory && hasAnyFileRecursively(oldDir)
+                    if (!moved || oldStillHasFiles) {
+                        var rollbackClean = rollbackSaveDirMove(oldDir, newDir)
+                        if (!rollbackAll()) rollbackClean = false
+                        if (rollbackClean) deleteMigrationJournal(context)
+                        return false
+                    }
+                    movedSaveDirs.add(oldDir to newDir)
+                }
+
+                val hadLegacyGamepad = GamepadBridge.hasPerGameOverride(context, legacyId)
+                if (!GamepadBridge.migratePerGameProfile(context, legacyId, newId)) {
+                    if (rollbackAll()) deleteMigrationJournal(context)
                     return false
                 }
+                gamepadMoved = hadLegacyGamepad
+
+                if (!AppSettings.migratePerGamePrefs(context, legacyId, newId)) {
+                    if (rollbackAll()) deleteMigrationJournal(context)
+                    return false
+                }
+                prefsMoved = true
+
+                // Clean up stale cached icon thumbnails keyed by legacyId (re-generated automatically).
+                runCatching {
+                    val iconPrefix = "${legacyId}_"
+                    AppStorage.iconCacheDir(context).listFiles()?.forEach { f ->
+                        if (f.isFile && f.name.startsWith(iconPrefix)) {
+                            f.delete()
+                        }
+                    }
+                }
+
+                deleteMigrationJournal(context)
+                return true
+            } catch (_: Throwable) {
+                if (rollbackAll()) deleteMigrationJournal(context)
+                return false
             }
-            AppSettings.migratePerGamePrefs(context, legacyId, newId)
-            GamepadBridge.migratePerGameProfile(context, legacyId, newId)
-            return true
         }
     }
 
@@ -244,6 +389,9 @@ object GameList {
 
         val customEntries = mutableListOf<InstalledGame>()
         val seenEffectiveCustomIds = HashSet<String>()
+        synchronized(legacyMigrationLock) {
+            rollbackPendingJournalIfNeeded(context)
+        }
         for (cand in customCandidates) {
             val effectiveId = if (
                 cand.legacyId != cand.newId &&

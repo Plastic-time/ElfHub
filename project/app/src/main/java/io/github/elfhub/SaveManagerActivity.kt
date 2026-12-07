@@ -24,6 +24,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -50,11 +51,12 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         private val QTHM_REGEX = Regex("^qthm(?:\\.(?:bmp|png|dat))?$", RegexOption.IGNORE_CASE)
         private val DAT_SLOT_REGEX = Regex("^(?:save|data|slot)?(\\d{1,3})\\.dat$", RegexOption.IGNORE_CASE)
 
-        // Application-scoped single-thread executor for mutating save transactions so
-        // Activity destruction never interrupts an in-progress clear/export/import mid-write.
+        // Application-scoped single-thread executor and global lock for ALL save reads/writes so
+        // Activity recreation never races with an in-progress clear/export/import/delete transaction.
         private val saveTxExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "SaveManagerTx").apply { isDaemon = true }
         }
+        private val globalTxInProgress = AtomicBoolean(false)
     }
 
     private data class SaveFileItem(
@@ -79,11 +81,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
     private var files: List<SaveFileItem> = emptyList()
     private lateinit var adapter: SaveFileAdapter
     private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "SaveManagerIO").apply { isDaemon = true }
-    }
     private val refreshGeneration = AtomicInteger(0)
-    private val opInProgress = AtomicBoolean(false)
     private var activeProgressDialog: Dialog? = null
 
     override fun activeGameAccentColor(): Int =
@@ -123,7 +121,11 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         UiKit.styleWhiteDangerButton(btnClear)
 
         btnImport.setOnClickListener {
-            if (opInProgress.get() || blockIfGameRunning()) return@setOnClickListener
+            if (AppStorage.isMigrationInProgress()) {
+                AppStorage.notifyMigrationInProgress(this)
+                return@setOnClickListener
+            }
+            if (globalTxInProgress.get() || blockIfGameRunning()) return@setOnClickListener
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
@@ -137,7 +139,11 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
             }
         }
         btnExport.setOnClickListener {
-            if (opInProgress.get()) return@setOnClickListener
+            if (AppStorage.isMigrationInProgress()) {
+                AppStorage.notifyMigrationInProgress(this)
+                return@setOnClickListener
+            }
+            if (globalTxInProgress.get()) return@setOnClickListener
             val exportable = files.filterNot { it.isLog }
             if (exportable.isEmpty()) {
                 Toast.makeText(this, R.string.save_manager_empty, Toast.LENGTH_SHORT).show()
@@ -174,7 +180,11 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                 .also { UiKit.tintAlertDialog(it, accent) }
         }
         btnClear.setOnClickListener {
-            if (opInProgress.get() || blockIfGameRunning()) return@setOnClickListener
+            if (AppStorage.isMigrationInProgress()) {
+                AppStorage.notifyMigrationInProgress(this)
+                return@setOnClickListener
+            }
+            if (globalTxInProgress.get() || blockIfGameRunning()) return@setOnClickListener
             if (files.isEmpty()) {
                 Toast.makeText(this, R.string.save_manager_empty, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
@@ -183,7 +193,11 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                 .setTitle(R.string.save_manager_clear)
                 .setMessage(getString(R.string.save_clear_confirm_msg, files.size))
                 .setPositiveButton(R.string.confirm) { _, _ ->
-                    if (blockIfGameRunning() || !opInProgress.compareAndSet(false, true)) return@setPositiveButton
+                    if (AppStorage.isMigrationInProgress()) {
+                        AppStorage.notifyMigrationInProgress(this)
+                        return@setPositiveButton
+                    }
+                    if (blockIfGameRunning() || !globalTxInProgress.compareAndSet(false, true)) return@setPositiveButton
                     val dlg = InstallManager.showIndefiniteDialog(
                         this,
                         getString(R.string.save_manager_clear),
@@ -213,11 +227,11 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                                     if (!isFinishing && !isDestroyed) refresh()
                                 }
                             } finally {
-                                opInProgress.set(false)
+                                globalTxInProgress.set(false)
                             }
                         }
                     } catch (_: RejectedExecutionException) {
-                        opInProgress.set(false)
+                        globalTxInProgress.set(false)
                         safeDismissProgress(dlg)
                     }
                 }
@@ -240,7 +254,6 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         refreshGeneration.incrementAndGet()
         try { if (activeProgressDialog?.isShowing == true) activeProgressDialog?.dismiss() } catch (_: Throwable) {}
         activeProgressDialog = null
-        ioExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -279,44 +292,104 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         return super.onOptionsItemSelected(item)
     }
 
-    private fun isAi6Game(): Boolean {
-        val override = ElfEngine.fromId(AppSettings.getGameEngineOverride(this, gameId))
-        return (override ?: entry.engine) == ElfEngine.AI6WIN
+    private fun resolveIsAi6Game(appCtx: android.content.Context, collectedFiles: List<File>): Boolean {
+        val override = ElfEngine.fromId(AppSettings.getGameEngineOverride(appCtx, gameId))
+        if (override != null) return override == ElfEngine.AI6WIN
+
+        val lctx = AppSettings.wrapThemeContext(appCtx)
+        val installed = runCatching { GameList.findInstalledById(lctx, gameId) }.getOrNull()
+        if (installed != null && installed.gameRoot != null) {
+            return installed.effectiveEngine(lctx) == ElfEngine.AI6WIN
+        }
+        GameCatalog.findById(gameId)?.let { return it.engine == ElfEngine.AI6WIN }
+
+        // Unrecognized custom game whose game directory is unavailable: infer AI6WIN vs AI5WIN
+        // from actual save files rather than blindly defaulting AI5WIN `FLAG08` saves to AI6WIN.
+        var sawTwoDigitFlag = false
+        for (f in collectedFiles) {
+            val name = f.name
+            if (QFLAG_REGEX.matches(name) ||
+                QTHM_REGEX.matches(name) ||
+                THUMB_SLOT_REGEX.matches(name) ||
+                name.equals("onemes.dat", ignoreCase = true)
+            ) {
+                return true
+            }
+            val m = FLAG_SLOT_REGEX.matchEntire(name)
+            if (m != null) {
+                val digits = m.groupValues[1]
+                if (digits.length == 3 && !name.contains('.')) return true
+                if (inspectAi6SaveSlot(f) != null) return true
+                if (digits.length == 2) sawTwoDigitFlag = true
+            }
+        }
+        return !sawTwoDigitFlag && entry.engine == ElfEngine.AI6WIN
     }
 
     private fun isSaveSlotFile(fileName: String): Boolean =
         FLAG_SLOT_REGEX.matches(fileName) || QFLAG_REGEX.matches(fileName) || DAT_SLOT_REGEX.matches(fileName)
 
+    private fun readLe32Unsigned(raf: RandomAccessFile, buf: ByteArray): Long? {
+        if (raf.read(buf, 0, 4) != 4) return null
+        return (buf[0].toLong() and 0xFFL) or
+            ((buf[1].toLong() and 0xFFL) shl 8) or
+            ((buf[2].toLong() and 0xFFL) shl 16) or
+            ((buf[3].toLong() and 0xFFL) shl 24)
+    }
+
     /**
-     * Mirrors native `ai6_save_is_valid_script_name()`: inspects the first 260 bytes of an AI6WIN
-     * save slot (`FLAG001..100` / `QFLAG`) and returns the saved scenario name when non-empty.
+     * Mirrors native `ai6_save_peek_slot()`: inspects the first 260 bytes of an AI6WIN save slot
+     * (`FLAG001..100` / `QFLAG`), rejects `.lib`/`flagini.mes` and boot placeholders
+     * (`main.mes`/`start.mes` with `g0[48] == 0xFFFFFFFF`), and returns the saved scenario name.
      */
     private fun inspectAi6SaveSlot(file: File): String? {
-        if (!file.isFile || file.length() < 264L) return null
-        val header = ByteArray(260)
-        val read = try {
-            FileInputStream(file).use { fis ->
-                var off = 0
-                while (off < header.size) {
-                    val n = fis.read(header, off, header.size - off)
-                    if (n <= 0) break
-                    off += n
+        val fileLen = file.length()
+        if (!file.isFile || fileLen < 264L) return null
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val header = ByteArray(260)
+                raf.readFully(header)
+                var nul = 0
+                while (nul < 260 && header[nul] != 0.toByte()) nul++
+                if (nul == 0) return null
+                val rawName = String(header, 0, nul, Charsets.ISO_8859_1).trim()
+                if (rawName.isEmpty()) return null
+                if (rawName.any { it.code < 0x20 || it.code == 0x7F }) return null
+                val lower = rawName.lowercase(Locale.ROOT)
+                if (lower == "flagini.mes" ||
+                    lower == "liblary.lib" ||
+                    lower == "library.lib" ||
+                    lower.endsWith(".lib")
+                ) {
+                    return null
                 }
-                off
+                if (lower == "main.mes" || lower == "start.mes") {
+                    val tmp4 = ByteArray(4)
+                    var ckpt = 0xFFFFFFFFL
+                    val g0Cnt = readLe32Unsigned(raf, tmp4) ?: 0L
+                    if (g0Cnt in 49L..4096L) {
+                        for (i in 0..48) {
+                            val type = readLe32Unsigned(raf, tmp4) ?: break
+                            val num = readLe32Unsigned(raf, tmp4) ?: break
+                            val sl = readLe32Unsigned(raf, tmp4) ?: break
+                            if (sl > 65536L) break
+                            if (sl > 0L) {
+                                val nextPos = raf.filePointer + sl
+                                if (nextPos > fileLen) break
+                                raf.seek(nextPos)
+                            }
+                            if (i == 48 && type == 0L) {
+                                ckpt = num
+                            }
+                        }
+                    }
+                    if (ckpt == 0xFFFFFFFFL) return null
+                }
+                rawName
             }
         } catch (_: Throwable) {
-            return null
+            null
         }
-        if (read < 260) return null
-        var nul = 0
-        while (nul < 260 && header[nul] != 0.toByte()) nul++
-        if (nul == 0) return null
-        val rawName = String(header, 0, nul, Charsets.ISO_8859_1).trim()
-        if (rawName.isEmpty()) return null
-        if (rawName.any { it.code < 0x20 || it.code == 0x7F }) return null
-        val lower = rawName.lowercase(Locale.ROOT)
-        if (lower == "flagini.mes" || lower.endsWith(".lib")) return null
-        return rawName
     }
 
     private data class SaveClassification(
@@ -390,11 +463,13 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         targetTitle.text = entry.localizedTitle(this)
         val gen = refreshGeneration.incrementAndGet()
         val dir = saveDir
-        val ai6Context = isAi6Game()
+        val appCtx = applicationContext
         try {
-            ioExecutor.execute {
+            saveTxExecutor.execute {
                 val items = runCatching {
-                    collectFiles(dir).map { f ->
+                    val rawFiles = collectFiles(dir)
+                    val ai6Context = resolveIsAi6Game(appCtx, rawFiles)
+                    rawFiles.map { f ->
                         val rel = f.relativeTo(dir).path
                         val info = classifySaveFile(f, ai6Context)
                         SaveFileItem(
@@ -437,21 +512,31 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun deleteSingleFile(file: File) {
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
+        if (!globalTxInProgress.compareAndSet(false, true)) return
         try {
             saveTxExecutor.execute {
-                runCatching { file.delete() }
+                try {
+                    runCatching { file.delete() }
+                } finally {
+                    globalTxInProgress.set(false)
+                }
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) refresh()
                 }
             }
         } catch (_: RejectedExecutionException) {
+            globalTxInProgress.set(false)
         }
     }
 
     private fun exportLogFileAsync(file: File) {
         val appCtx = applicationContext
         try {
-            ioExecutor.execute {
+            saveTxExecutor.execute {
                 val report = runCatching { ErrorReportKit.buildFromLogFile(appCtx, file) }.getOrNull() ?: return@execute
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
@@ -541,7 +626,11 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun exportZip(uri: Uri) {
-        if (!opInProgress.compareAndSet(false, true)) return
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
+        if (!globalTxInProgress.compareAndSet(false, true)) return
         val dlg = InstallManager.showIndefiniteDialog(
             this,
             getString(R.string.save_manager_export),
@@ -588,17 +677,21 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                         }
                     }
                 } finally {
-                    opInProgress.set(false)
+                    globalTxInProgress.set(false)
                 }
             }
         } catch (_: RejectedExecutionException) {
-            opInProgress.set(false)
+            globalTxInProgress.set(false)
             safeDismissProgress(dlg)
         }
     }
 
     private fun importZip(uri: Uri) {
-        if (blockIfGameRunning() || !opInProgress.compareAndSet(false, true)) return
+        if (AppStorage.isMigrationInProgress()) {
+            AppStorage.notifyMigrationInProgress(this)
+            return
+        }
+        if (blockIfGameRunning() || !globalTxInProgress.compareAndSet(false, true)) return
         val dlg = InstallManager.showIndefiniteDialog(
             this,
             getString(R.string.save_manager_import),
@@ -810,11 +903,11 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                     if (!rollbackAttempted || rollbackComplete) {
                         runCatching { rollbackDir.deleteRecursively() }
                     }
-                    opInProgress.set(false)
+                    globalTxInProgress.set(false)
                 }
             }
         } catch (_: RejectedExecutionException) {
-            opInProgress.set(false)
+            globalTxInProgress.set(false)
             safeDismissProgress(dlg)
         }
     }

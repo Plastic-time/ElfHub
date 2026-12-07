@@ -28,5 +28,11 @@ int  ai6_image_alloc(Ai6Image *img, int w, int h);
 void ai6_image_fill(Ai6Image *img, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 void ai6_image_blit(Ai6Image *dst, int dx, int dy, const Ai6Image *src,
                     int sx, int sy, int sw, int sh, int use_alpha, uint8_t opacity);
+void ai6_image_blit_copy(Ai6Image *dst, int dx, int dy, const Ai6Image *src,
+                         int sx, int sy, int sw, int sh, int copy_alpha);
+void ai6_image_blit_colorkey(Ai6Image *dst, int dx, int dy, const Ai6Image *src,
+                             int sx, int sy, int sw, int sh, uint32_t colorkey);
+void ai6_image_fill_rect_argb(Ai6Image *dst, int x, int y, int w, int h,
+                              uint32_t color, int write_alpha);
 
 #endif /* AI6_RMT_H */

@@ -30,6 +30,9 @@ extern struct gfx_view gfx_view;
 
 void gfx_init(const char *name);
 void gfx_fini(void);
+void gfx_unregister_event_watch(void);
+bool gfx_render_begin(void);
+void gfx_render_end(void);
 void gfx_recreate_texture(void);
 void gfx_set_icon(void);
 void gfx_update(void);

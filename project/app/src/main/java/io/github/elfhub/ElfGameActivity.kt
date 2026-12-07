@@ -224,6 +224,7 @@ class ElfGameActivity : SDLActivity() {
         readLaunchExtras(intent)
         ElfEngineBridge.setActiveEngine(engineMode)
         ElfEngineBridge.setActiveGameId(gameId)
+        ElfEngineBridge.setActiveGameDir(gameDir)
         super.onCreate(savedInstanceState)
 
         ElfEngineBridge.markEngineReady(!mBrokenLibraries)
@@ -294,6 +295,7 @@ class ElfGameActivity : SDLActivity() {
         applyImmersiveFullscreen(scheduleFollowUps = true)
         floatingOverlay?.syncVisibility()
         floatingOverlay?.refreshSpeedBadge()
+        syncSkipAndAutoFromNative()
         reloadGamepadProfile()
     }
 
@@ -316,6 +318,7 @@ class ElfGameActivity : SDLActivity() {
             if (!isFinishing && !isDestroyed) {
                 lastForegroundTransitionMs = SystemClock.uptimeMillis()
                 applyImmersiveFullscreen(scheduleFollowUps = true)
+                syncSkipAndAutoFromNative()
             }
         } else {
             cancelFullscreenFollowUps()
@@ -323,10 +326,38 @@ class ElfGameActivity : SDLActivity() {
         }
     }
 
+    internal fun syncSkipAndAutoFromNative() {
+        if (engineMode != ElfEngine.AI6WIN || !ElfEngineBridge.isEngineReady()) return
+        val state = ElfEngineBridge.getAi6SkipAutoStateSafe()
+        if (state < 0) return
+        val nativeSkip = (state and ElfEngineBridge.AI6_STATE_SKIP_BIT) != 0
+        val nativeAuto = (state and ElfEngineBridge.AI6_STATE_AUTO_BIT) != 0
+        skipLatched = nativeSkip
+        autoLatched = nativeAuto
+        GamepadBridge.syncCtrlSkipLatchVisual(nativeSkip)
+        floatingOverlay?.setSkipLatched(nativeSkip)
+        floatingOverlay?.setAutoLatched(nativeAuto)
+        gamepadView?.setCtrlToggleLatched(nativeSkip)
+    }
+
     private fun resetSkipAndAutoLatches(notifyNative: Boolean) {
+        if (engineMode == ElfEngine.AI6WIN) {
+            if (notifyNative) {
+                ElfEngineBridge.setAi6SkipSafe(false)
+                ElfEngineBridge.setAi6AutoSafe(false)
+            }
+            skipLatched = false
+            autoLatched = false
+            GamepadBridge.syncCtrlSkipLatchVisual(false)
+            floatingOverlay?.setSkipLatched(false)
+            floatingOverlay?.setAutoLatched(false)
+            gamepadView?.setCtrlToggleLatched(false)
+            return
+        }
         if (GamepadBridge.isCtrlSkipLatched() || skipLatched) {
             GamepadBridge.setCtrlSkipLatched(false, notifyNative = notifyNative)
         }
+        skipLatched = false
         if (autoLatched) {
             autoLatched = false
             floatingOverlay?.setAutoLatched(false)
@@ -388,6 +419,7 @@ class ElfGameActivity : SDLActivity() {
         exitRequested = true
         ElfEngineBridge.requestQuitSafe()
         ElfEngineBridge.markEngineReady(false)
+        ElfEngineBridge.setActiveGameDir(null)
         if (!mBrokenLibraries) {
             runCatching { SDLActivity.nativeSendQuit() }
         }
@@ -772,19 +804,51 @@ class ElfGameActivity : SDLActivity() {
             gameTitle = gameTitle,
             engine = engineMode,
             onToggleSkip = {
-                val next = !GamepadBridge.isCtrlSkipLatched()
-                GamepadBridge.setCtrlSkipLatched(next, notifyNative = true)
-                GamepadBridge.isCtrlSkipLatched()
+                if (engineMode == ElfEngine.AI6WIN) {
+                    val state = ElfEngineBridge.getAi6SkipAutoStateSafe()
+                    val currentSkip = if (state >= 0) (state and ElfEngineBridge.AI6_STATE_SKIP_BIT) != 0 else skipLatched
+                    val target = !currentSkip
+                    ElfEngineBridge.setAi6SkipSafe(target)
+                    skipLatched = target
+                    GamepadBridge.syncCtrlSkipLatchVisual(target)
+                    floatingOverlay?.setSkipLatched(target)
+                    gamepadView?.setCtrlToggleLatched(target)
+                    if (target) {
+                        autoLatched = false
+                        floatingOverlay?.setAutoLatched(false)
+                    }
+                    target
+                } else {
+                    val next = !GamepadBridge.isCtrlSkipLatched()
+                    GamepadBridge.setCtrlSkipLatched(next, notifyNative = true)
+                    GamepadBridge.isCtrlSkipLatched()
+                }
             },
             onToggleAuto = {
-                val next = !autoLatched
-                autoLatched = next
-                ElfEngineBridge.toggleAutoSafe()
-                floatingOverlay?.setAutoLatched(next)
-                if (next && GamepadBridge.isCtrlSkipLatched()) {
-                    GamepadBridge.setCtrlSkipLatched(false, notifyNative = false)
+                if (engineMode == ElfEngine.AI6WIN) {
+                    val state = ElfEngineBridge.getAi6SkipAutoStateSafe()
+                    val currentAuto = if (state >= 0) (state and ElfEngineBridge.AI6_STATE_AUTO_BIT) != 0 else autoLatched
+                    val target = !currentAuto
+                    ElfEngineBridge.setAi6AutoSafe(target)
+                    autoLatched = target
+                    floatingOverlay?.setAutoLatched(target)
+                    if (target) {
+                        skipLatched = false
+                        GamepadBridge.syncCtrlSkipLatchVisual(false)
+                        floatingOverlay?.setSkipLatched(false)
+                        gamepadView?.setCtrlToggleLatched(false)
+                    }
+                    target
+                } else {
+                    val next = !autoLatched
+                    autoLatched = next
+                    ElfEngineBridge.toggleAutoSafe()
+                    floatingOverlay?.setAutoLatched(next)
+                    if (next && GamepadBridge.isCtrlSkipLatched()) {
+                        GamepadBridge.setCtrlSkipLatched(false, notifyNative = false)
+                    }
+                    next
                 }
-                next
             },
             onOpenBacklog = { ElfEngineBridge.openBacklogSafe() },
             onQuickSave = { ElfEngineBridge.quickSaveSafe() },

@@ -506,7 +506,7 @@ void map_draw_tiles(void)
 	//      This is not what AI5WIN.EXE does (it doubles the amount of movement that
 	//      occurs per-frame), but the end result is the same, and this method results
 	//      in smoother movement.
-	if (game->id != GAME_DOUKYUUSEI2)
+	if (game->id != GAME_DOUKYUUSEI2 || game->is_generic)
 		vm_timer_tick(&map.timer, input_down(INPUT_SHIFT) ? MAP_FRAME_TIME/2 : MAP_FRAME_TIME);
 }
 
@@ -773,43 +773,39 @@ static bool map_tiles_collide(unsigned tx, unsigned ty, unsigned tw, unsigned th
 
 static bool sprite_can_move_up(struct ccd_sprite *sp, bool *r)
 {
-	if (sp->y == 0 || sp->w == 0 || sp->w > 3) {
-		r[0] = true;
-		r[1] = true;
-		r[2] = true;
+	r[0] = true;
+	r[1] = true;
+	r[2] = true;
+	if (sp->y == 0 || sp->w == 0 || sp->w > 3)
 		return false;
-	}
 	return !map_tiles_collide(sp->x, sp->y, sp->w, 1, r);
 }
 
 static bool sprite_can_move_down(struct ccd_sprite *sp, bool *r)
 {
-	if (sp->y + sp->h >= map.rows || sp->w == 0 || sp->w > 3) {
-		r[0] = true;
-		r[1] = true;
-		r[2] = true;
+	r[0] = true;
+	r[1] = true;
+	r[2] = true;
+	if (sp->y + sp->h >= map.rows || sp->w == 0 || sp->w > 3)
 		return false;
-	}
 	return !map_tiles_collide(sp->x, sp->y + sp->h, sp->w, 1, r);
 }
 
 static bool sprite_can_move_left(struct ccd_sprite *sp, bool *r)
 {
-	if (sp->x == 0 || sp->h <= 1 || sp->h > 3) {
-		r[0] = true;
-		r[1] = true;
+	r[0] = true;
+	r[1] = true;
+	if (sp->x == 0 || sp->h <= 1 || sp->h > 3)
 		return false;
-	}
 	return !map_tiles_collide(sp->x - 1, sp->y + 1, 1, sp->h - 1, r);
 }
 
 static bool sprite_can_move_right(struct ccd_sprite *sp, bool *r)
 {
-	if (sp->x + sp->w >= map.cols || sp->h <= 1 || sp->h > 3) {
-		r[0] = true;
-		r[1] = true;
+	r[0] = true;
+	r[1] = true;
+	if (sp->x + sp->w >= map.cols || sp->h <= 1 || sp->h > 3)
 		return false;
-	}
 	return !map_tiles_collide(sp->x + sp->w, sp->y + 1, 1, sp->h - 1, r);
 }
 
@@ -845,7 +841,7 @@ static uint16_t sprite_move_up(struct ccd_sprite *sp, bool advance, bool slide_o
 		sprite_advance_frame(sp, MAP_UP);
 
 	// check if sprite would collide with terrain
-	bool result[3];
+	bool result[3] = { true, true, true };
 	if (sp->state & MAP_SP_COLLIDES && !sprite_can_move_up(sp, result)) {
 		if (!result[0])
 			return sprite_move_left(sp, false, false);
@@ -880,7 +876,7 @@ static uint16_t sprite_move_down(struct ccd_sprite *sp, bool advance, bool slide
 		sprite_advance_frame(sp, MAP_DOWN);
 
 	// check if sprite would collide with terrain
-	bool result[3];
+	bool result[3] = { true, true, true };
 	if (sp->state & MAP_SP_COLLIDES && !sprite_can_move_down(sp, result)) {
 		if (!result[0])
 			return sprite_move_left(sp, false, false);
@@ -914,7 +910,7 @@ static uint16_t sprite_move_left(struct ccd_sprite *sp, bool advance, bool slide
 		sprite_advance_frame(sp, MAP_LEFT);
 
 	// check if sprite would collide with terrain
-	bool result[2];
+	bool result[2] = { true, true };
 	if (sp->state & MAP_SP_COLLIDES && !sprite_can_move_left(sp, result)) {
 		if (!result[1])
 			return sprite_move_down(sp, false, false);
@@ -949,7 +945,7 @@ static uint16_t sprite_move_right(struct ccd_sprite *sp, bool advance, bool slid
 		sprite_advance_frame(sp, MAP_RIGHT);
 
 	// check if sprite would collide with terrain
-	bool result[2];
+	bool result[2] = { true, true };
 	if (sp->state & MAP_SP_COLLIDES && !sprite_can_move_right(sp, result)) {
 		if (!result[1])
 			return sprite_move_down(sp, false, false);
