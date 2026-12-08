@@ -60,21 +60,6 @@
 #define AIWM_HEAP_OFF       0x1400
 #define AIWM_MEM16_SIZE     0x4000
 
-/*
- * Save files (FLAG0000 etc.) use the executables' layout: kisakudvd.exe,
- * HAGESAKU.EXE and kawarazakike's AI.exe all read and write 0x10f0 bytes.
- *   0x000..0x537 : mes_name, var32[26], var16[600] (same offsets as memory)
- *   0x538..0xefb : var4[2500]
- *   0xefc..0x10ef: first 500 bytes of the heap
- * The games ship blank saves in this layout. Older ElfHub builds wrote the
- * memory image instead, so a longer file is read with the memory offsets.
- */
-#define AIWM_SAVE_SIZE        0x10f0
-#define AIWM_SAVE_VAR16_COUNT 600
-#define AIWM_SAVE_VAR4_OFF    (AIWM_VAR16_OFF + AIWM_SAVE_VAR16_COUNT * 2)
-#define AIWM_SAVE_HEAP_OFF    (AIWM_SAVE_VAR4_OFF + AIWM_VAR4_SIZE)
-#define AIWM_SAVE_HEAP_SIZE   (AIWM_SAVE_SIZE - AIWM_SAVE_HEAP_OFF)
-
 #define AIWM_ANIM_OFFSET    0xa0000
 #define AIWM_ANIM_SIZE      0x20000
 
@@ -335,6 +320,21 @@ static const char *aiwm_save_name(struct param_list *params)
 	return buf;
 }
 
+/*
+ * Save files (FLAG0000 etc.) use the executables' layout: kisakudvd.exe,
+ * HAGESAKU.EXE and kawarazakike's AI.exe all read and write 0x10f0 bytes.
+ *   0x000..0x537 : mes_name, var32[26], var16[600] (same offsets as memory)
+ *   0x538..0xefb : var4[2500]
+ *   0xefc..0x10ef: first 500 bytes of the heap
+ * The games ship blank saves in this layout. Older ElfHub builds wrote the
+ * memory image instead, so a longer file is read with the memory offsets.
+ */
+#define AIWM_SAVE_SIZE        0x10f0
+#define AIWM_SAVE_VAR16_COUNT 600
+#define AIWM_SAVE_VAR4_OFF    (AIWM_VAR16_OFF + AIWM_SAVE_VAR16_COUNT * 2)
+#define AIWM_SAVE_HEAP_OFF    (AIWM_SAVE_VAR4_OFF + AIWM_VAR4_SIZE)
+#define AIWM_SAVE_HEAP_SIZE   (AIWM_SAVE_SIZE - AIWM_SAVE_HEAP_OFF)
+
 /* Where each part of a save file lives in memory */
 static const struct {
 	uint32_t save_off;
@@ -466,9 +466,9 @@ static void aiwm_stmt_save(void)
 	PARAMS(params);
 	if (params.nr_params < 2)
 		return;
+	uint8_t save[AIWM_SAVE_SIZE];
 	uint32_t sub = vm_expr_param(&params, 0);
 	const char *save_name = aiwm_save_name(&params);
-	uint8_t save[AIWM_SAVE_SIZE];
 	switch (sub) {
 	case 0:
 		memset(save, 0, sizeof(save));
