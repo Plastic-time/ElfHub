@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <SDL.h>
 
 #include "nulib.h"
@@ -59,6 +60,13 @@
 #define AIWM_SYSVAR16_OFF   (AIWM_VAR4_OFF + AIWM_VAR4_SIZE)
 #define AIWM_HEAP_OFF       0x1400
 #define AIWM_MEM16_SIZE     0x4000
+
+/* Save slots of kisaku and hagesaku are FLAG0000..FLAG0023. A slot counts as
+ * used when var16[0x222] is set (kisakudvd.exe 0x457142, HAGESAKU.EXE
+ * 0x4545c6). Save 0 stamps the local time into var16[547..551]. */
+#define AIWM_NR_SAVE_SLOTS  24
+#define AIWM_SLOT_USED_VAR  0x222
+#define AIWM_SLOT_TIME_VAR  547
 
 #define AIWM_ANIM_OFFSET    0xa0000
 #define AIWM_ANIM_SIZE      0x20000
@@ -369,6 +377,19 @@ static void aiwm_stmt_save(void)
 	const char *save_name = aiwm_save_name(&params);
 	switch (sub) {
 	case 0:
+		/* Save time for the slot picker (kisakudvd.exe 0x4415c7,
+		 * HAGESAKU.EXE 0x440943) */
+		if (game->bpp == 16) {
+			time_t now = time(NULL);
+			struct tm *t = localtime(&now);
+			if (t) {
+				mem_set_var16(AIWM_SLOT_TIME_VAR + 0, t->tm_mon + 1);
+				mem_set_var16(AIWM_SLOT_TIME_VAR + 1, t->tm_mday);
+				mem_set_var16(AIWM_SLOT_TIME_VAR + 2, t->tm_hour);
+				mem_set_var16(AIWM_SLOT_TIME_VAR + 3, t->tm_min);
+				mem_set_var16(AIWM_SLOT_TIME_VAR + 4, t->tm_sec);
+			}
+		}
 		savedata_write(save_name, memory_raw, 0, AIWM_MEM16_SIZE);
 		break;
 	case 3: {
@@ -435,19 +456,30 @@ static void aiwm_draw_encoded_rgba(SDL_Surface *ov, int x, int y, const char *ra
 	gfx_text_set_colors(old_bg, old_fg);
 }
 
-static unsigned aiwm_run_choice_overlay(const char *const *labels, unsigned count, bool allow_cancel)
+/* Items fill the columns top to bottom, so with 2 columns of 12 the left one
+ * holds items 1-12. Left/Right jump between columns. */
+static unsigned aiwm_run_choice_overlay(const char *const *labels, unsigned count,
+		unsigned cols, bool allow_cancel)
 {
 	if (count == 0)
 		return 0;
+	if (cols == 0)
+		cols = 1;
 
 	SDL_Surface *ov = gfx_get_overlay(1);
-	int box_w = 480;
+	int rows = (int)((count + cols - 1) / cols);
+	int col_w = cols == 1 ? 480 : 300;
+	int box_w = col_w * (int)cols;
 	int item_h = 38;
-	int total_h = (int)count * item_h + 16;
+	if (rows * item_h + 48 > (int)gfx_view.h)
+		item_h = ((int)gfx_view.h - 48) / rows;
+	int total_h = rows * item_h + 16;
 	int box_x = ((int)gfx_view.w - box_w) / 2;
 	int box_y = ((int)gfx_view.h - total_h) / 2;
 	if (box_y < 16)
 		box_y = 16;
+	if (box_x < 0)
+		box_x = 0;
 
 	uint32_t fg_norm = (game && game->bpp == 24) ? 0x00ffffffu : 0x7fffu;
 	uint32_t fg_hi   = (game && game->bpp == 24) ? 0x00ffe060u : 0x7fe0u;
@@ -458,17 +490,31 @@ static unsigned aiwm_run_choice_overlay(const char *const *labels, unsigned coun
 	bool needs_redraw = true;
 	bool prev_up = input_down(INPUT_UP);
 	bool prev_down = input_down(INPUT_DOWN);
+	bool prev_left = input_down(INPUT_LEFT);
+	bool prev_right = input_down(INPUT_RIGHT);
 	_input_wait_until_up(INPUT_ACTIVATE);
 	_input_wait_until_up(INPUT_CANCEL);
+
+	/* Once the keys move the selection, a pointer resting on an item must
+	 * not pull it back; hovering counts again after the pointer moves. */
+	unsigned last_mx = 0, last_my = 0;
+	cursor_get_pos(&last_mx, &last_my);
+	bool keys_moved = false;
 
 	unsigned result = 0;
 	while (!vm_restart_requested()) {
 		vm_peek();
 		unsigned mx = 0, my = 0;
 		cursor_get_pos(&mx, &my);
-		for (unsigned i = 0; i < count; i++) {
-			int iy = box_y + 8 + (int)i * item_h;
-			if ((int)mx >= box_x + 8 && (int)mx < box_x + box_w - 8
+		if (mx != last_mx || my != last_my) {
+			last_mx = mx;
+			last_my = my;
+			keys_moved = false;
+		}
+		for (unsigned i = 0; i < count && !keys_moved; i++) {
+			int ix = box_x + (int)(i / rows) * col_w;
+			int iy = box_y + 8 + (int)(i % rows) * item_h;
+			if ((int)mx >= ix + 8 && (int)mx < ix + col_w - 8
 					&& (int)my >= iy && (int)my < iy + item_h - 4) {
 				sel = (int)i;
 				break;
@@ -480,13 +526,14 @@ static unsigned aiwm_run_choice_overlay(const char *const *labels, unsigned coun
 			aiwm_fill_rgba(ov, box_x, box_y, box_w, total_h, 16, 22, 38, 224);
 			aiwm_stroke_rgba(ov, box_x, box_y, box_w, total_h, 110, 185, 240, 255);
 			for (unsigned i = 0; i < count; i++) {
-				int iy = box_y + 8 + (int)i * item_h;
+				int ix = box_x + (int)(i / rows) * col_w;
+				int iy = box_y + 8 + (int)(i % rows) * item_h;
 				bool hi = (sel == (int)i);
-				aiwm_fill_rgba(ov, box_x + 10, iy, box_w - 20, item_h - 4,
+				aiwm_fill_rgba(ov, ix + 10, iy, col_w - 20, item_h - 4,
 						hi ? 75 : 32, hi ? 115 : 42, hi ? 175 : 64, 225);
-				aiwm_stroke_rgba(ov, box_x + 10, iy, box_w - 20, item_h - 4,
+				aiwm_stroke_rgba(ov, ix + 10, iy, col_w - 20, item_h - 4,
 						hi ? 255 : 80, hi ? 225 : 130, hi ? 120 : 185, 255);
-				aiwm_draw_encoded_rgba(ov, box_x + 24, iy + 9,
+				aiwm_draw_encoded_rgba(ov, ix + 24, iy + (item_h - 4 - 16) / 2,
 						labels[i] && labels[i][0] ? labels[i] : "---",
 						hi ? fg_hi : fg_norm, bg_col);
 			}
@@ -499,12 +546,23 @@ static unsigned aiwm_run_choice_overlay(const char *const *labels, unsigned coun
 
 		bool up = input_down(INPUT_UP);
 		bool down = input_down(INPUT_DOWN);
+		bool left = input_down(INPUT_LEFT);
+		bool right = input_down(INPUT_RIGHT);
+		int old_sel = sel;
 		if (up && !prev_up)
 			sel = (sel + (int)count - 1) % (int)count;
 		else if (down && !prev_down)
 			sel = (sel + 1) % (int)count;
+		else if (cols > 1 && left && !prev_left)
+			sel = (sel - rows + (int)count) % (int)count;
+		else if (cols > 1 && right && !prev_right)
+			sel = (sel + rows) % (int)count;
+		if (sel != old_sel)
+			keys_moved = true;
 		prev_up = up;
 		prev_down = down;
+		prev_left = left;
+		prev_right = right;
 
 		if (input_down(INPUT_ACTIVATE)) {
 			_input_wait_until_up(INPUT_ACTIVATE);
@@ -564,7 +622,7 @@ static void aiwm_stmt_menuexec(void)
 		nr_entries++;
 	}
 
-	unsigned pick = aiwm_run_choice_overlay(label_ptrs, nr_entries, true);
+	unsigned pick = aiwm_run_choice_overlay(label_ptrs, nr_entries, 1, true);
 	unsigned selected = (pick > 0 && pick <= nr_entries) ? entry_indices[pick - 1] : 0;
 	mem_set_var32(21, selected);
 	vm.ip.ptr = saved_ip;
@@ -1027,6 +1085,119 @@ static void aiwm_stmt_audio(void)
 
 /* ======================== UTIL Dispatchers ======================== */
 
+struct aiwm_slot_info {
+	bool used;
+	uint16_t time[5];
+};
+
+static void aiwm_read_slot(unsigned slot, struct aiwm_slot_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	char name[16];
+	snprintf(name, sizeof(name), "FLAG%04u", slot);
+	/* savedata_read creates missing files, so look first */
+	if (!savedata_exists(name))
+		return;
+	enum { SIZE = (AIWM_SLOT_TIME_VAR + 5) * 2 };
+	uint8_t buf[AIWM_VAR16_OFF + SIZE];
+	if (!savedata_read(name, buf, AIWM_VAR16_OFF, SIZE))
+		return;
+	info->used = le_get16(buf, AIWM_VAR16_OFF + AIWM_SLOT_USED_VAR * 2) != 0;
+	for (unsigned i = 0; i < 5; i++)
+		info->time[i] = le_get16(buf, AIWM_VAR16_OFF + (AIWM_SLOT_TIME_VAR + i) * 2);
+}
+
+static bool aiwm_any_slot_used(void)
+{
+	struct aiwm_slot_info info;
+	for (unsigned i = 0; i < AIWM_NR_SAVE_SLOTS; i++) {
+		aiwm_read_slot(i, &info);
+		if (info.used)
+			return true;
+	}
+	return false;
+}
+
+/* Stands in for the save and load screens the executables draw themselves.
+ * Returns the slot number 1..24, or 0 when the player backs out. */
+static unsigned aiwm_pick_save_slot(bool saving)
+{
+	struct aiwm_slot_info info[AIWM_NR_SAVE_SLOTS];
+	char bufs[AIWM_NR_SAVE_SLOTS][32];
+	const char *labels[AIWM_NR_SAVE_SLOTS];
+	for (unsigned i = 0; i < AIWM_NR_SAVE_SLOTS; i++) {
+		aiwm_read_slot(i, &info[i]);
+		if (info[i].used)
+			snprintf(bufs[i], sizeof(bufs[i]), "%02u  %02u/%02u %02u:%02u", i + 1,
+					(unsigned)info[i].time[0], (unsigned)info[i].time[1],
+					(unsigned)info[i].time[2], (unsigned)info[i].time[3]);
+		else
+			snprintf(bufs[i], sizeof(bufs[i]), "%02u  --/-- --:--", i + 1);
+		labels[i] = bufs[i];
+	}
+	static const char *const overwrite[2] = { "Overwrite this save", "Cancel" };
+	for (;;) {
+		unsigned pick = aiwm_run_choice_overlay(labels, AIWM_NR_SAVE_SLOTS, 2, true);
+		if (pick == 0)
+			return 0;
+		if (!info[pick - 1].used) {
+			if (saving)
+				return pick;
+			continue;
+		}
+		if (!saving || aiwm_run_choice_overlay(overwrite, 2, 1, true) == 1)
+			return pick;
+	}
+}
+
+/* Title screen of kisaku and hagesaku (kisakudvd.exe 0x4571fd, HAGESAKU.EXE
+ * 0x454681). Returns a slot 1..24 to load, or a button: 100 new game, 101
+ * delete all saves, 102 gallery, 103 new game with maximum stats. In mode 1
+ * it is skipped when there is no save, which also means a new game. */
+static unsigned aiwm_title_screen(unsigned mode)
+{
+	bool has_save = aiwm_any_slot_used();
+	if (mode == 1 && !has_save)
+		return 0;
+
+	const char *labels[5];
+	unsigned codes[5];
+	unsigned n = 0;
+	if (has_save) {
+		labels[n] = "Continue from a save";
+		codes[n++] = 0;
+	}
+	labels[n] = "Start from the beginning";
+	codes[n++] = 100;
+	labels[n] = "Delete all save data";
+	codes[n++] = 101;
+	if (mem_get_var4_packed(3251)) {
+		labels[n] = "Gallery";
+		codes[n++] = 102;
+	}
+	if (mem_get_var4_packed(1058)) {
+		labels[n] = "Start with maximum stats";
+		codes[n++] = 103;
+	}
+
+	static const char *const confirm_delete[2] = { "Delete all save data", "Cancel" };
+	for (;;) {
+		unsigned pick = aiwm_run_choice_overlay(labels, n, 1, false);
+		if (pick == 0)
+			return 0;
+		unsigned code = codes[pick - 1];
+		if (code == 0) {
+			unsigned slot = aiwm_pick_save_slot(false);
+			if (slot)
+				return slot;
+			continue;
+		}
+		if (code == 101 && aiwm_run_choice_overlay(confirm_delete, 2, 1, true) != 1)
+			continue;
+		return code;
+	}
+}
+
 static void aiwm_stmt_util_16(void)
 {
 	PARAMS(params);
@@ -1041,6 +1212,35 @@ static void aiwm_stmt_util_16(void)
 	case 10:
 		/* Screen/window update or config helper */
 		gfx_update();
+		break;
+	case 32:
+		/* Title screen; for a slot the script then loads FLAG(slot - 1). */
+		mem_set_var32(18, aiwm_title_screen(params.nr_params > 1
+					? vm_expr_param(&params, 1) : 0));
+		break;
+	case 35: {
+		/* Delete all saves: blank data with var16[541] = 1 goes to every slot
+		 * and FLAG0100 (kisakudvd.exe 0x442c95, HAGESAKU.EXE 0x441e61). */
+		uint8_t *blank = xcalloc(1, AIWM_MEM16_SIZE);
+		le_put16(blank, AIWM_VAR16_OFF + 541 * 2, 1);
+		char name[16];
+		for (unsigned i = 0; i <= AIWM_NR_SAVE_SLOTS; i++) {
+			snprintf(name, sizeof(name), "FLAG%04u", i < AIWM_NR_SAVE_SLOTS ? i : 100);
+			savedata_write(name, blank, 0, AIWM_MEM16_SIZE);
+		}
+		free(blank);
+		break;
+	}
+	case 40:
+		/* Save screen (kisakudvd.exe 0x442e9f, HAGESAKU.EXE 0x44206b): the
+		 * picked slot goes to var32[18], 0 when cancelled. save.mes then
+		 * saves to FLAG(slot - 1). */
+		mem_set_var32(18, aiwm_pick_save_slot(true));
+		break;
+	case 44:
+		/* Whether any slot holds a save, so the title offers loading
+		 * (kisakudvd.exe 0x457142, HAGESAKU.EXE 0x4545c6). */
+		mem_set_var32(18, aiwm_any_slot_used());
 		break;
 	case 24: {
 		/* Wait for animation slot to finish or click */
@@ -1112,7 +1312,7 @@ static void aiwm_stmt_util_24(void)
 			"Exit",
 		};
 		gfx_update();
-		unsigned pick = aiwm_run_choice_overlay(title_choices, 3, false);
+		unsigned pick = aiwm_run_choice_overlay(title_choices, 3, 1, false);
 		if (pick == 1)
 			mem_set_var32(18, 1);
 		else if (pick == 2)
