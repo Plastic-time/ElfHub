@@ -6,10 +6,13 @@
 #include <stdio.h>
 
 #define GLYPH_CACHE_SLOTS 2048
+#define GLYPH_CACHE_WAYS  4
+#define GLYPH_CACHE_SETS  (GLYPH_CACHE_SLOTS / GLYPH_CACHE_WAYS)
 
 typedef struct {
     uint32_t key; /* (size << 21) | (cp & 0x1FFFFF) */
     int valid;
+    uint32_t last_use;
     int bw, bh;
     int left, top;
     int advance;
@@ -20,6 +23,7 @@ struct Ai6Font {
     FT_Library lib;
     FT_Face face;
     int cur_size;
+    uint32_t use_clock;
     CachedGlyph cache[GLYPH_CACHE_SLOTS];
 };
 
@@ -93,14 +97,34 @@ int ai6_font_set_size(Ai6Font *f, int px_size) {
 
 static const CachedGlyph *get_glyph(Ai6Font *f, uint32_t cp) {
     uint32_t key = ((uint32_t)f->cur_size << 21) | (cp & 0x1FFFFFu);
-    unsigned idx = (key * 2654435761u) & (GLYPH_CACHE_SLOTS - 1u);
-    CachedGlyph *g = &f->cache[idx];
-    if (g->valid && g->key == key) return g;
+    uint32_t mix = (key ^ (key >> 16)) * 2654435761u;
+    unsigned set_base = ((mix >> 12) & (GLYPH_CACHE_SETS - 1u)) * GLYPH_CACHE_WAYS;
 
+    int free_w = -1;
+    int lru_w = 0;
+    uint32_t lru_clock = UINT32_MAX;
+    for (int w = 0; w < GLYPH_CACHE_WAYS; w++) {
+        CachedGlyph *cand = &f->cache[set_base + (unsigned)w];
+        if (cand->valid) {
+            if (cand->key == key) {
+                cand->last_use = ++f->use_clock;
+                return cand;
+            }
+            if (cand->last_use < lru_clock) {
+                lru_clock = cand->last_use;
+                lru_w = w;
+            }
+        } else if (free_w < 0) {
+            free_w = w;
+        }
+    }
+
+    CachedGlyph *g = &f->cache[set_base + (unsigned)(free_w >= 0 ? free_w : lru_w)];
     free(g->alpha);
     memset(g, 0, sizeof(*g));
     g->key = key;
     g->valid = 1;
+    g->last_use = ++f->use_clock;
 
     FT_UInt gi = FT_Get_Char_Index(f->face, cp);
     if (gi == 0 && cp == 0x3000) {
@@ -173,23 +197,54 @@ static const CachedGlyph *get_glyph(Ai6Font *f, uint32_t cp) {
     return g;
 }
 
+static inline unsigned font_div255_u(unsigned x) {
+    x += 128u;
+    return (x + (x >> 8)) >> 8;
+}
+
 static void blend_glyph(Ai6Image *dst, const CachedGlyph *g, int gx, int gy,
                         uint8_t r, uint8_t gcol, uint8_t b, uint8_t alpha_scale) {
-    if (!g || !g->alpha || !dst || !dst->bgra) return;
-    for (int row = 0; row < g->bh; row++) {
-        int dy = gy + row;
-        if (dy < 0 || dy >= dst->h) continue;
-        for (int col = 0; col < g->bw; col++) {
-            int dx = gx + col;
-            if (dx < 0 || dx >= dst->w) continue;
-            unsigned a = ((unsigned)g->alpha[row * g->bw + col] * alpha_scale + 127u) / 255u;
-            if (a == 0) continue;
-            uint8_t *dp = dst->bgra + ((size_t)dy * (size_t)dst->w + (size_t)dx) * 4u;
-            unsigned inv = 255u - a;
-            dp[0] = (uint8_t)((b * a + dp[0] * inv + 127u) / 255u);
-            dp[1] = (uint8_t)((gcol * a + dp[1] * inv + 127u) / 255u);
-            dp[2] = (uint8_t)((r * a + dp[2] * inv + 127u) / 255u);
-            dp[3] = 255;
+    if (!g || !g->alpha || !dst || !dst->bgra || alpha_scale == 0) return;
+    int r0 = (gy < 0) ? -gy : 0;
+    int r1 = (gy + g->bh > dst->h) ? (dst->h - gy) : g->bh;
+    int c0 = (gx < 0) ? -gx : 0;
+    int c1 = (gx + g->bw > dst->w) ? (dst->w - gx) : g->bw;
+    if (r0 >= r1 || c0 >= c1) return;
+
+    int cols = c1 - c0;
+    if (alpha_scale == 255) {
+        for (int row = r0; row < r1; row++) {
+            const uint8_t *sp = g->alpha + (size_t)row * (size_t)g->bw + (size_t)c0;
+            uint8_t *dp = dst->bgra + ((size_t)(gy + row) * (size_t)dst->w + (size_t)(gx + c0)) * 4u;
+            for (int col = 0; col < cols; col++, dp += 4) {
+                unsigned a = sp[col];
+                if (a == 0u) continue;
+                if (a == 255u) {
+                    dp[0] = b; dp[1] = gcol; dp[2] = r; dp[3] = 255;
+                } else {
+                    unsigned inv = 255u - a;
+                    dp[0] = (uint8_t)font_div255_u(b * a + dp[0] * inv);
+                    dp[1] = (uint8_t)font_div255_u(gcol * a + dp[1] * inv);
+                    dp[2] = (uint8_t)font_div255_u(r * a + dp[2] * inv);
+                    dp[3] = 255;
+                }
+            }
+        }
+    } else {
+        for (int row = r0; row < r1; row++) {
+            const uint8_t *sp = g->alpha + (size_t)row * (size_t)g->bw + (size_t)c0;
+            uint8_t *dp = dst->bgra + ((size_t)(gy + row) * (size_t)dst->w + (size_t)(gx + c0)) * 4u;
+            for (int col = 0; col < cols; col++, dp += 4) {
+                unsigned sa = sp[col];
+                if (sa == 0u) continue;
+                unsigned a = font_div255_u(sa * alpha_scale);
+                if (a == 0u) continue;
+                unsigned inv = 255u - a;
+                dp[0] = (uint8_t)font_div255_u(b * a + dp[0] * inv);
+                dp[1] = (uint8_t)font_div255_u(gcol * a + dp[1] * inv);
+                dp[2] = (uint8_t)font_div255_u(r * a + dp[2] * inv);
+                dp[3] = 255;
+            }
         }
     }
 }

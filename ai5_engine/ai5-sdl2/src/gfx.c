@@ -307,7 +307,7 @@ static SDL_Texture *gfx_create_texture_try(unsigned w, unsigned h)
 	if (!gfx.renderer || !gfx.display || !w || !h)
 		return NULL;
 	SDL_Texture *t = SDL_CreateTexture(gfx.renderer, gfx.display->format->format,
-			SDL_TEXTUREACCESS_STATIC, w, h);
+			SDL_TEXTUREACCESS_STREAMING, w, h);
 	if (!t)
 		WARNING("SDL_CreateTexture(%ux%u): %s", w, h, SDL_GetError());
 	return t;
@@ -317,7 +317,7 @@ static SDL_Texture *gfx_create_texture(unsigned w, unsigned h)
 {
 	SDL_Texture *t;
 	SDL_CTOR(SDL_CreateTexture, t, gfx.renderer, gfx.display->format->format,
-			SDL_TEXTUREACCESS_STATIC, w, h);
+			SDL_TEXTUREACCESS_STREAMING, w, h);
 	return t;
 }
 
@@ -2041,6 +2041,11 @@ static void gfx_direct_draw_cg(SDL_Surface *dst, struct cg *cg)
 	SDL_FreeSurface(src);
 }
 
+static uint8_t  g_rgb555_pal_lut[32768];
+static uint64_t g_rgb555_pal_valid[32768 / 64];
+static SDL_Color g_rgb555_pal_snap[256];
+static bool g_rgb555_pal_ready = false;
+
 static void gfx_direct_to_indexed_draw_cg(SDL_Surface *s, struct cg *cg)
 {
 	unsigned screen_w = s->w;
@@ -2054,26 +2059,44 @@ static void gfx_direct_to_indexed_draw_cg(SDL_Surface *s, struct cg *cg)
 	unsigned copy_w = (cg_x + cg_w > screen_w) ? (screen_w - cg_x) : cg_w;
 	unsigned copy_h = (cg_y + cg_h > screen_h) ? (screen_h - cg_y) : cg_h;
 
+	if (!g_rgb555_pal_ready || memcmp(g_rgb555_pal_snap, gfx.palette, sizeof(g_rgb555_pal_snap)) != 0) {
+		memcpy(g_rgb555_pal_snap, gfx.palette, sizeof(g_rgb555_pal_snap));
+		memset(g_rgb555_pal_valid, 0, sizeof(g_rgb555_pal_valid));
+		g_rgb555_pal_ready = true;
+	}
+
 	uint8_t *base = (uint8_t*)s->pixels + (size_t)cg_y * s->pitch + cg_x;
 	for (unsigned row = 0; row < copy_h; row++) {
 		uint8_t *dst = base + (size_t)row * s->pitch;
 		const uint8_t *src = cg->pixels + (size_t)row * cg_w * 4;
 		for (unsigned col = 0; col < copy_w; col++, src += 4) {
-			uint8_t best = 0;
-			int best_dist = 0x7fffffff;
-			for (int p = 0; p < 256; p++) {
-				int dr = (int)src[0] - (int)gfx.palette[p].r;
-				int dg = (int)src[1] - (int)gfx.palette[p].g;
-				int db = (int)src[2] - (int)gfx.palette[p].b;
-				int d = dr * dr + dg * dg + db * db;
-				if (d < best_dist) {
-					best_dist = d;
-					best = (uint8_t)p;
-					if (d == 0)
-						break;
+			unsigned r5 = src[0] >> 3;
+			unsigned g5 = src[1] >> 3;
+			unsigned b5 = src[2] >> 3;
+			unsigned key = (r5 << 10) | (g5 << 5) | b5;
+			uint64_t bit = 1ULL << (key & 63u);
+			if (unlikely(!(g_rgb555_pal_valid[key >> 6] & bit))) {
+				int qr = (int)((r5 << 3) | (r5 >> 2));
+				int qg = (int)((g5 << 3) | (g5 >> 2));
+				int qb = (int)((b5 << 3) | (b5 >> 2));
+				uint8_t best = 0;
+				int best_dist = 0x7fffffff;
+				for (int p = 0; p < 256; p++) {
+					int dr = qr - (int)gfx.palette[p].r;
+					int dg = qg - (int)gfx.palette[p].g;
+					int db = qb - (int)gfx.palette[p].b;
+					int d = dr * dr + dg * dg + db * db;
+					if (d < best_dist) {
+						best_dist = d;
+						best = (uint8_t)p;
+						if (d == 0)
+							break;
+					}
 				}
+				g_rgb555_pal_lut[key] = best;
+				g_rgb555_pal_valid[key >> 6] |= bit;
 			}
-			dst[col] = best;
+			dst[col] = g_rgb555_pal_lut[key];
 		}
 	}
 }

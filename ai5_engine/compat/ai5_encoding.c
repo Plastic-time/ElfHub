@@ -687,17 +687,80 @@ string sjis_to_utf8(string src)
 	return to_utf8_internal(src, string_length(src), ai5_encoding_effective());
 }
 
+static _Atomic(uint16_t *) g_rev_cp932 = NULL;
+static _Atomic(uint16_t *) g_rev_cp936 = NULL;
+
+static const uint16_t *get_rev_cp932(void)
+{
+	uint16_t *tbl = atomic_load_explicit(&g_rev_cp932, memory_order_acquire);
+	if (tbl)
+		return tbl;
+	uint16_t *nt = calloc(65536, sizeof(uint16_t));
+	if (!nt)
+		return NULL;
+	for (int row = 0; row < 60; row++) {
+		int b1 = (row < 31) ? (0x81 + row) : (0xE0 + (row - 31));
+		for (int col = 0; col < 189; col++) {
+			uint16_t cp = k_cp932_double[row][col];
+			if (cp != 0 && nt[cp] == 0)
+				nt[cp] = (uint16_t)(((unsigned)b1 << 8) | (unsigned)(0x40 + col));
+		}
+	}
+	uint16_t *expected = NULL;
+	if (!atomic_compare_exchange_strong_explicit(&g_rev_cp932, &expected, nt,
+			memory_order_release, memory_order_acquire)) {
+		free(nt);
+		return expected;
+	}
+	return nt;
+}
+
+static const uint16_t *get_rev_cp936(void)
+{
+	uint16_t *tbl = atomic_load_explicit(&g_rev_cp936, memory_order_acquire);
+	if (tbl)
+		return tbl;
+	uint16_t *nt = calloc(65536, sizeof(uint16_t));
+	if (!nt)
+		return NULL;
+	for (int b1 = 0x81; b1 <= 0xFE; b1++) {
+		for (int b2 = 0x40; b2 <= 0xFE; b2++) {
+			uint16_t cp = k_cp936_double[b1 - 0x81][b2 - 0x40];
+			if (cp != 0 && nt[cp] == 0)
+				nt[cp] = (uint16_t)(((unsigned)b1 << 8) | (unsigned)b2);
+		}
+	}
+	uint16_t *expected = NULL;
+	if (!atomic_compare_exchange_strong_explicit(&g_rev_cp936, &expected, nt,
+			memory_order_release, memory_order_acquire)) {
+		free(nt);
+		return expected;
+	}
+	return nt;
+}
+
 unsigned unicode_to_sjis(unsigned u)
 {
+	if (u == 0 || u > 0xFFFFu)
+		return 0;
 	enum ai5_encoding enc = ai5_encoding_effective();
 	if (enc == AI5_ENC_CP936) {
-		for (int b1 = 0x81; b1 <= 0xFE; b1++) {
-			for (int b2 = 0x40; b2 <= 0xFE; b2++) {
-				if (u == k_cp936_double[b1 - 0x81][b2 - 0x40])
-					return ((unsigned)b1 << 8) | (unsigned)b2;
+		const uint16_t *rev936 = get_rev_cp936();
+		if (rev936) {
+			if (rev936[u])
+				return rev936[u];
+		} else {
+			for (int b1 = 0x81; b1 <= 0xFE; b1++) {
+				for (int b2 = 0x40; b2 <= 0xFE; b2++) {
+					if (u == k_cp936_double[b1 - 0x81][b2 - 0x40])
+						return ((unsigned)b1 << 8) | (unsigned)b2;
+				}
 			}
 		}
 	}
+	const uint16_t *rev932 = get_rev_cp932();
+	if (rev932)
+		return rev932[u];
 	for (int row = 0; row < 60; row++) {
 		int b1 = (row < 31) ? (0x81 + row) : (0xE0 + (row - 31));
 		for (int col = 0; col < 189; col++) {

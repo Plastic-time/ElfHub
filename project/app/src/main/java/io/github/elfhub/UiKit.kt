@@ -1,6 +1,7 @@
 package io.github.elfhub
 
 import android.app.AlertDialog
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -46,6 +47,7 @@ import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 interface GameAccentHost {
     fun activeGameAccentColor(): Int?
@@ -387,6 +389,69 @@ internal object UiKit {
             (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
 
+    private val memoryCallbacksRegistered = AtomicBoolean(false)
+
+    private fun ensureMemoryCallbacksRegistered(context: Context) {
+        if (!memoryCallbacksRegistered.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext ?: run {
+            memoryCallbacksRegistered.set(false)
+            return
+        }
+        appCtx.registerComponentCallbacks(object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                ) {
+                    synchronized(iconBitmapCache) {
+                        iconBitmapCache.evictAll()
+                    }
+                }
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() {
+                synchronized(iconBitmapCache) {
+                    iconBitmapCache.evictAll()
+                }
+            }
+        })
+    }
+
+    private fun computeMaxDimSampleSize(srcW: Int, srcH: Int, maxPx: Int): Int {
+        var sample = 1
+        while ((srcW / sample) > maxPx || (srcH / sample) > maxPx) {
+            sample *= 2
+        }
+        return sample
+    }
+
+    private fun decodeFileCapped(path: String, maxPx: Int = 256): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                inSampleSize = computeMaxDimSampleSize(bounds.outWidth, bounds.outHeight, maxPx)
+            }
+        }
+        return BitmapFactory.decodeFile(path, opts)
+    }
+
+    private fun decodeBytesCapped(bytes: ByteArray, maxPx: Int = 256): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                inSampleSize = computeMaxDimSampleSize(bounds.outWidth, bounds.outHeight, maxPx)
+            }
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
     private val failedExeIconKeys = HashSet<String>()
 
     private val iconIoExecutor = Executors.newFixedThreadPool(2) { r ->
@@ -457,21 +522,16 @@ internal object UiKit {
 
         val cachedPng = File(AppStorage.iconCacheDir(context), "${entry.id}_${gameRoot.name.hashCode()}.png")
         if (cachedPng.isFile && cachedPng.length() > 64L) {
-            val bmp = runCatching { BitmapFactory.decodeFile(cachedPng.absolutePath) }.getOrNull()
+            val bmp = runCatching { decodeFileCapped(cachedPng.absolutePath, 256) }.getOrNull()
             if (bmp != null) {
                 synchronized(iconBitmapCache) { iconBitmapCache.put(cacheKey, bmp) }
                 return bmp
             }
         }
 
-        val directIcon = File(gameRoot, "icon.png").takeIf { it.isFile && it.length() > 64L }
-            ?: gameRoot.listFiles()?.firstOrNull {
-                it.isFile && (it.name.equals("icon.png", ignoreCase = true) ||
-                    it.name.equals("cover.webp", ignoreCase = true) ||
-                    it.name.equals("cover.png", ignoreCase = true)) && it.length() > 64L
-            }
-        if (directIcon != null) {
-            val bmp = runCatching { BitmapFactory.decodeFile(directIcon.absolutePath) }.getOrNull()
+        val exactDirectIcon = File(gameRoot, "icon.png").takeIf { it.isFile && it.length() > 64L }
+        if (exactDirectIcon != null) {
+            val bmp = runCatching { decodeFileCapped(exactDirectIcon.absolutePath, 256) }.getOrNull()
             if (bmp != null && bmp.width >= 16 && bmp.height >= 16) {
                 saveCachedIconPng(cachedPng, bmp)
                 synchronized(iconBitmapCache) { iconBitmapCache.put(cacheKey, bmp) }
@@ -479,16 +539,34 @@ internal object UiKit {
             }
         }
 
-        val exeFiles = gameRoot.listFiles()?.filter {
-            it.isFile && it.name.endsWith(".exe", ignoreCase = true)
-        }?.sortedWith(compareByDescending<File> {
-            val n = it.name.lowercase(Locale.ROOT)
-            n.contains("ai6") || n.contains("ai5") || !n.contains("unins")
-        }.thenByDescending { it.length() }).orEmpty()
+        val rootFiles = gameRoot.listFiles()?.filter { it.isFile }.orEmpty()
+        val directIcon = rootFiles.firstOrNull {
+            (it.name.equals("icon.png", ignoreCase = true) ||
+                it.name.equals("cover.webp", ignoreCase = true) ||
+                it.name.equals("cover.png", ignoreCase = true)) && it.length() > 64L
+        }
+        if (directIcon != null) {
+            val bmp = runCatching { decodeFileCapped(directIcon.absolutePath, 256) }.getOrNull()
+            if (bmp != null && bmp.width >= 16 && bmp.height >= 16) {
+                saveCachedIconPng(cachedPng, bmp)
+                synchronized(iconBitmapCache) { iconBitmapCache.put(cacheKey, bmp) }
+                return bmp
+            }
+        }
 
-        for (exe in exeFiles) {
-            val icoBytes = runCatching { PEResourceExtractor.create(exe)?.extractIcon() }.getOrNull() ?: continue
-            val bmp = runCatching { BitmapFactory.decodeByteArray(icoBytes, 0, icoBytes.size) }.getOrNull()
+        data class ExeCandidate(val file: File, val preferred: Boolean, val size: Long)
+        val exeCandidates = rootFiles
+            .filter { it.name.endsWith(".exe", ignoreCase = true) }
+            .map { f ->
+                val n = f.name.lowercase(Locale.ROOT)
+                val preferred = n.contains("ai6") || n.contains("ai5") || !n.contains("unins")
+                ExeCandidate(f, preferred, f.length())
+            }
+            .sortedWith(compareByDescending<ExeCandidate> { it.preferred }.thenByDescending { it.size })
+
+        for (cand in exeCandidates) {
+            val icoBytes = runCatching { PEResourceExtractor.create(cand.file)?.extractIcon() }.getOrNull() ?: continue
+            val bmp = runCatching { decodeBytesCapped(icoBytes, 256) }.getOrNull()
             if (bmp != null && bmp.width >= 16 && bmp.height >= 16) {
                 saveCachedIconPng(cachedPng, bmp)
                 synchronized(iconBitmapCache) { iconBitmapCache.put(cacheKey, bmp) }
@@ -572,6 +650,7 @@ internal object UiKit {
         radiusDp: Float
     ) {
         val ctx = frame.context
+        ensureMemoryCallbacksRegistered(ctx)
         val frameColor = entry.effectiveIconFrameColor()
         val frameTag = "$frameColor:$radiusDp"
         if (frame.tag != frameTag) {
@@ -585,10 +664,58 @@ internal object UiKit {
 
         val frameWidth = frame.layoutParams?.width?.takeIf { it > 0 } ?: dpInt(ctx, 64)
         val coverRes = entry.resolveCoverResId(ctx)
-        val builtInBmp = if (coverRes != 0) decodeCachedBuiltInIcon(ctx, coverRes, frameWidth) else null
-        if (builtInBmp != null) {
-            iconView.tag = "res:${entry.id}:$coverRes"
-            applyFullBleedIcon(frame, iconView, builtInBmp)
+        if (coverRes != 0) {
+            val clampedPx = frameWidth.coerceIn(64, 512)
+            val cacheKey = "res:$coverRes:$clampedPx"
+            iconView.tag = cacheKey
+            val cachedBmp = synchronized(iconBitmapCache) {
+                iconBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }
+            }
+            if (cachedBmp != null) {
+                applyFullBleedIcon(frame, iconView, cachedBmp)
+                return
+            }
+
+            applyFullBleedIcon(frame, iconView, renderMonogramEmblem(entry, installed, frameWidth))
+
+            val target = PendingIconTarget(WeakReference(frame), WeakReference(iconView), frameWidth)
+            val shouldStart = synchronized(inFlightIconLoads) {
+                val existing = inFlightIconLoads[cacheKey]
+                if (existing != null) {
+                    if (existing.none { it.iconRef.get() === iconView }) {
+                        existing.add(target)
+                    }
+                    false
+                } else {
+                    inFlightIconLoads[cacheKey] = mutableListOf(target)
+                    true
+                }
+            }
+            if (!shouldStart) return
+
+            val appCtx = ctx.applicationContext
+            iconIoExecutor.execute {
+                val bmp = try {
+                    decodeCachedBuiltInIcon(appCtx, coverRes, clampedPx)
+                } catch (_: Throwable) {
+                    null
+                }
+                val waiters = synchronized(inFlightIconLoads) {
+                    inFlightIconLoads.remove(cacheKey)
+                }.orEmpty()
+                if (bmp != null && !bmp.isRecycled && waiters.isNotEmpty()) {
+                    iconMainHandler.post {
+                        if (bmp.isRecycled) return@post
+                        for (waiter in waiters) {
+                            val targetFrame = waiter.frameRef.get() ?: continue
+                            val targetIcon = waiter.iconRef.get() ?: continue
+                            if (targetIcon.tag == cacheKey) {
+                                applyFullBleedIcon(targetFrame, targetIcon, bmp)
+                            }
+                        }
+                    }
+                }
+            }
             return
         }
 

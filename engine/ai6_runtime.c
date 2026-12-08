@@ -1071,6 +1071,8 @@ static void char_clear_all(Ai6Runtime *rt) {
     rt->char_dirty = 0;
     rt->char_expr_valid = 0;
     rt->char_blink_valid = 0;
+    rt->char_expr_bank = -1;
+    rt->char_expr_cell = -1;
 }
 
 static void blit_char_ax_desc(Ai6Image *dst, const Ai6Image *src, const Ai6AxDesc *d) {
@@ -1302,6 +1304,19 @@ static int load_rmt_to_layer_ex(Ai6Runtime *rt, int layer, const char *name, int
             }
         }
         ai6_image_free(&decoded);
+    } else if (layer >= 2 && (decoded.w < rt->screen_w || decoded.h < rt->screen_h)) {
+        int need_w = (decoded.w > rt->screen_w) ? decoded.w : rt->screen_w;
+        int need_h = (decoded.h > rt->screen_h) ? decoded.h : rt->screen_h;
+        if (!rt->layers[layer].bgra || rt->layers[layer].w < need_w || rt->layers[layer].h < need_h) {
+            if (need_w > 0 && need_h > 0 && need_w <= 4096 && need_h <= 4096) {
+                ai6_image_alloc(&rt->layers[layer], need_w, need_h);
+            }
+        }
+        if (rt->layers[layer].bgra) {
+            memset(rt->layers[layer].bgra, 0, (size_t)rt->layers[layer].w * (size_t)rt->layers[layer].h * 4u);
+            ai6_image_blit_copy(&rt->layers[layer], 0, 0, &decoded, 0, 0, decoded.w, decoded.h, 1);
+        }
+        ai6_image_free(&decoded);
     } else if (!rt->layers[layer].bgra ||
                layer >= 2 ||
                (decoded.w >= rt->layers[layer].w && decoded.h >= rt->layers[layer].h) ||
@@ -1323,8 +1338,24 @@ static int load_rmt_to_layer_ex(Ai6Runtime *rt, int layer, const char *name, int
         if (v->global_count[0] < 42u) v->global_count[0] = 42u;
     }
 
-    if (layer <= 2) {
-        snprintf(rt->last_bg_rmt, sizeof(rt->last_bg_rmt), "%.127s", name);
+    int is_full = (rx == 0 && ry == 0 && rw >= rt->screen_w && rh >= rt->screen_h);
+    if (is_full && layer <= 2 && rt->layers[layer].bgra) {
+        int corners_opaque = 0;
+        if (layer == 0) {
+            corners_opaque = 1;
+        } else {
+            const Ai6Image *li = &rt->layers[layer];
+            if (li->w > 0 && li->h > 0) {
+                uint8_t a0 = li->bgra[3];
+                uint8_t a1 = li->bgra[((size_t)(li->w - 1)) * 4u + 3u];
+                uint8_t a2 = li->bgra[((size_t)(li->h - 1) * (size_t)li->w) * 4u + 3u];
+                uint8_t a3 = li->bgra[((size_t)(li->h - 1) * (size_t)li->w + (size_t)(li->w - 1)) * 4u + 3u];
+                corners_opaque = (a0 >= 250 && a1 >= 250 && a2 >= 250 && a3 >= 250);
+            }
+        }
+        if (corners_opaque) {
+            snprintf(rt->last_bg_rmt, sizeof(rt->last_bg_rmt), "%.127s", name);
+        }
     }
     rt->layer_loaded[layer] = 1;
     if (layer == 0) rt->map3d_visible = 0;
@@ -1380,6 +1411,27 @@ static void ax_draw_callback(const Ai6AxDesc *desc, unsigned cell_idx, void *ctx
     }
 }
 
+typedef struct {
+    Ai6Runtime *rt;
+    int lid;
+} Ai6AxLayerCtx;
+
+static void ax_draw_layer_cb(const Ai6AxDesc *desc, unsigned cell_idx, void *ctx) {
+    (void)cell_idx;
+    Ai6AxLayerCtx *lc = (Ai6AxLayerCtx *)ctx;
+    if (!lc || !lc->rt || !desc) return;
+    Ai6Runtime *rt = lc->rt;
+    int lid = lc->lid;
+    if (lid < 0 || lid >= AI6_MAX_LAYERS || !rt->layers[5].bgra || !rt->layers[lid].bgra) return;
+    if (desc->kind == 0 || desc->kind == 5) {
+        ai6_image_blit_copy(&rt->layers[lid], desc->dx, desc->dy, &rt->layers[5],
+                            desc->sx, desc->sy, desc->sw, desc->sh, 1);
+    } else if (desc->kind == 1) {
+        ai6_image_blit_colorkey(&rt->layers[lid], desc->dx, desc->dy, &rt->layers[5],
+                                desc->sx, desc->sy, desc->sw, desc->sh, 0x00FF00u);
+    }
+}
+
 static void char_select_expr(Ai6Runtime *rt, int bank, int cell) {
     if (!rt || !rt->ax.data || !rt->ax_is_char || bank < 0 || cell < 0) return;
     ai6_ax_control(&rt->ax, 10, 0, 0);
@@ -1387,6 +1439,8 @@ static void char_select_expr(Ai6Runtime *rt, int bank, int cell) {
         rt->char_expr_valid = 0;
     }
     rt->char_blink_valid = 0;
+    rt->char_expr_bank = bank;
+    rt->char_expr_cell = cell;
     ai6_ax_first_frame(&rt->ax, (unsigned)bank, (unsigned)cell, ax_draw_callback, rt);
     ai6_ax_control(&rt->ax, 1, (unsigned)bank, (unsigned)cell);
     if (bank == 0) {
@@ -1411,20 +1465,21 @@ static void push_backlog(Ai6Runtime *rt, const char *speaker, const char *text,
 
 static void start_transition(Ai6Runtime *rt, int mode, float dur_sec) {
     rt->map3d_visible = 0;
+    rt->fade_visible = 0;
+    rt->fade_alpha = 0.0f;
+    if (rt->profile == AI6_PROFILE_KAWA2 && !rt->ax_is_char && rt->ax.data) {
+        ai6_ax_control(&rt->ax, 10, 0, 0);
+        rt->ax.accum_ms = 0;
+    }
+    if (rt->layers[1].bgra) {
+        ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+    }
     if (dur_sec <= 0.01f || rt->skip_mode) {
-        if (rt->layers[1].bgra) {
-            ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
-        }
-        rt->fade_alpha = 0.0f;
         rt->frame_dirty = 1;
         return;
     }
     ai6_image_blit(&rt->trans_from, 0, 0, &rt->screen, 0, 0, rt->screen_w, rt->screen_h, 0, 255);
-    if (rt->layers[1].bgra) {
-        ai6_image_blit(&rt->trans_to, 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
-        ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
-    }
-    ai6_runtime_composite_char(rt, &rt->trans_to, 0, 0);
+    ai6_ui_composite_scene(rt, &rt->trans_to, 1);
     rt->trans_mode = mode;
     rt->trans_prog = 0.0f;
     rt->trans_dur = dur_sec / (float)(rt->speed_mult > 0 ? rt->speed_mult : 1);
@@ -1451,13 +1506,14 @@ static void start_fade_in(Ai6Runtime *rt, float dur_sec) {
 }
 
 static void start_char_transition(Ai6Runtime *rt, float dur_sec) {
+    rt->fade_visible = 0;
+    rt->fade_alpha = 0.0f;
     if (dur_sec <= 0.01f || rt->skip_mode || !rt->layers[0].bgra) {
         rt->frame_dirty = 1;
         return;
     }
     ai6_image_blit(&rt->trans_from, 0, 0, &rt->screen, 0, 0, rt->screen_w, rt->screen_h, 0, 255);
-    ai6_image_blit(&rt->trans_to, 0, 0, &rt->layers[0], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
-    ai6_runtime_composite_char(rt, &rt->trans_to, 0, 0);
+    ai6_ui_composite_scene(rt, &rt->trans_to, 1);
     rt->trans_mode = 0;
     rt->trans_prog = 0.0f;
     rt->trans_dur = dur_sec / (float)(rt->speed_mult > 0 ? rt->speed_mult : 1);
@@ -1843,6 +1899,56 @@ static void init_archive_loose_fallback(Ai6Archive *arc, const char *dir, const 
     }
 }
 
+static void otto_sync_prefix(Ai6Runtime *rt);
+
+static void rt_remerge_global(Ai6Runtime *rt) {
+    if (!rt || !rt->vm) return;
+    if (rt->is_biniku) {
+        ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000, 0, 1);
+    } else if (rt->is_biniku_gaiden) {
+        ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000, 0, 0);
+    } else if (rt->profile == AI6_PROFILE_KAWA2) {
+        ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000, 7000, 0);
+    } else if (rt->profile == AI6_PROFILE_DEBRIS || rt->profile == AI6_PROFILE_GATENKEI ||
+               rt->profile == AI6_PROFILE_MARO1 || rt->profile == AI6_PROFILE_MARO2 ||
+               rt->profile == AI6_PROFILE_MARO3 || rt->profile == AI6_PROFILE_OTTO) {
+        ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 3000, 4095, 0);
+    } else {
+        ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, -1, 0, 0);
+    }
+}
+
+static void rt_free_gallery_and_dresser_textures(Ai6Runtime *rt) {
+    if (!rt) return;
+    ai6_image_free(&rt->gallery_img);
+    ai6_image_free(&rt->cg_parts);
+    ai6_image_free(&rt->cg_thumbs);
+    ai6_image_free(&rt->sc_parts);
+    ai6_image_free(&rt->sc_thumbs);
+    ai6_image_free(&rt->ng_thumbs);
+    ai6_image_free(&rt->heya_parts);
+    ai6_image_free(&rt->option_parts);
+    ai6_image_free(&rt->dr_kigae_p);
+    ai6_image_free(&rt->dr_dialog05);
+    ai6_image_free(&rt->dr_ui);
+    ai6_image_free(&rt->dr_char_sheet);
+    ai6_image_free(&rt->k2_music_bg);
+    ai6_image_free(&rt->k2_music_parts);
+    ai6_image_free(&rt->k2_cg_bg);
+    ai6_image_free(&rt->k2_cg_parts);
+    ai6_image_free(&rt->k2_cg_thumbs);
+    ai6_image_free(&rt->k2_sc_bg);
+    ai6_image_free(&rt->k2_sc_thumbs);
+    ai6_image_free(&rt->k2_nawa_bg);
+    ai6_image_free(&rt->k2_nawa_parts);
+    rt->cg_thumbs_page = -1;
+    rt->sc_thumbs_page = -1;
+    rt->dr_loaded_char = -1;
+    rt->k2_cg_loaded_tab = -1;
+    rt->k2_cg_loaded_page = -1;
+    rt->k2_sc_loaded_tab = -1;
+}
+
 static int is_patch_arc_name(const char *name) {
     if (!name) return 0;
     return strcasecmp(name, "patch.arc") == 0 ||
@@ -1871,6 +1977,8 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     } else {
         snprintf(rt->save_dir, sizeof(rt->save_dir), "%.500s/save", rt->game_dir);
     }
+    ai6_arc_clear_dir_cache();
+    ai6_arc_set_nocache_dir(rt->save_dir);
     if (game_id && game_id[0]) {
         snprintf(rt->game_id, sizeof(rt->game_id), "%.63s", game_id);
     }
@@ -1899,6 +2007,13 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     rt->dr_reset_hover = -1;
     rt->dr_sel_slot = -1;
     rt->dr_hover = -1;
+    rt->char_expr_bank = -1;
+    rt->char_expr_cell = -1;
+    rt->k2_music_hover = -1;
+    rt->k2_cg_loaded_tab = -1;
+    rt->k2_cg_loaded_page = -1;
+    rt->k2_sc_loaded_tab = -1;
+    rt->k2_nawa_hover = -1;
 
     /* If game_dir has no .arc/.mes files at root (e.g., outer launcher dir with assets in a child folder),
      * descend 1..2 levels to locate the actual AI6WIN asset directory. */
@@ -2196,9 +2311,7 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
 
     /* Load existing global flags, read bitset, persistent SC 26 INI store & user config */
     ai6_save_load_global(rt->save_dir, rt->vm);
-    if (rt->is_biniku || rt->is_biniku_gaiden) {
-        ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
-    }
+    rt_remerge_global(rt);
     ai6_onemes_load(rt->save_dir, rt->onemes, sizeof(rt->onemes));
     ini_store_load(rt);
     ai6_runtime_load_config(rt);
@@ -2318,20 +2431,12 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
     ai6_image_free(&rt->title_btn_sheet);
     ai6_image_free(&rt->kawa2_top_bg);
     ai6_image_free(&rt->kawa2_top_parts);
+    ai6_image_free(&rt->kawa2_52_bg);
+    ai6_image_free(&rt->kawa2_52_parts);
+    ai6_image_free(&rt->kawa2_54_parts);
     for (int i = 0; i < 4; i++) ai6_image_free(&rt->gatenkei_title_bg[i]);
     ai6_image_free(&rt->gatenkei_title_icon);
-    ai6_image_free(&rt->gallery_img);
-    ai6_image_free(&rt->cg_parts);
-    ai6_image_free(&rt->cg_thumbs);
-    ai6_image_free(&rt->sc_parts);
-    ai6_image_free(&rt->sc_thumbs);
-    ai6_image_free(&rt->ng_thumbs);
-    ai6_image_free(&rt->heya_parts);
-    ai6_image_free(&rt->option_parts);
-    ai6_image_free(&rt->dr_kigae_p);
-    ai6_image_free(&rt->dr_dialog05);
-    ai6_image_free(&rt->dr_ui);
-    ai6_image_free(&rt->dr_char_sheet);
+    rt_free_gallery_and_dresser_textures(rt);
     ai6_area_free(&rt->cg_area);
     ai6_area_free(&rt->cg_area_gaiden[0]);
     ai6_area_free(&rt->cg_area_gaiden[1]);
@@ -2339,6 +2444,13 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
     ai6_area_free(&rt->sc_area[1]);
     ai6_area_free(&rt->heya_area);
     ai6_area_free(&rt->option_area);
+    ai6_area_free(&rt->k2_music_area);
+    ai6_area_free(&rt->k2_cg_area);
+    ai6_area_free(&rt->k2_cg_view_area);
+    for (int i = 0; i < 3; i++) ai6_area_free(&rt->k2_sc_area[i]);
+    ai6_area_free(&rt->k2_nawa_area);
+    free(rt->k2_bmptbl);
+    free(rt->k2_cglist);
     ai6_area_free(&rt->dr_char_area);
     ai6_area_free(&rt->dr_dlg_area);
     ai6_area_free(&rt->dr_8_area);
@@ -2360,6 +2472,7 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
     ai6_arc_close(&rt->music_arc);
     ai6_arc_close(&rt->effect_arc);
     ai6_arc_close(&rt->voice_arc);
+    ai6_arc_clear_dir_cache();
     free(rt);
 }
 
@@ -2374,11 +2487,18 @@ static int is_boot_script_rt(const char *s) {
     return s && (strcasecmp(s, "main.mes") == 0 || strcasecmp(s, "start.mes") == 0);
 }
 
+static int is_non_gameplay_mode(Ai6ModalMode m) {
+    return m == AI6_MODE_TITLE || m == AI6_MODE_CG_GALLERY || m == AI6_MODE_NG_GALLERY ||
+           m == AI6_MODE_BGM_MODE || m == AI6_MODE_MOVIE_VIEW || m == AI6_MODE_SCENE_MODE ||
+           m == AI6_MODE_DRESSER_CHAR || m == AI6_MODE_DRESSER || m == AI6_MODE_OPTION ||
+           m == AI6_MODE_CREDITS || m == AI6_MODE_QUIT || m == AI6_MODE_KAWA2_NAWATUNA;
+}
+
 static const char *resolve_save_script_name(const Ai6Runtime *rt, uint32_t *out_ckpt) {
     if (out_ckpt) *out_ckpt = 0xFFFFFFFFu;
     if (!rt || !rt->vm) return NULL;
-    if (rt->mode == AI6_MODE_TITLE || rt->sl_from_title ||
-        (is_overlay_mode(rt->mode) && rt->prev_mode == AI6_MODE_TITLE)) {
+    Ai6ModalMode eff = is_overlay_mode(rt->mode) ? rt->prev_mode : rt->mode;
+    if (rt->sl_from_title || is_non_gameplay_mode(rt->mode) || is_non_gameplay_mode(eff)) {
         return NULL;
     }
     const Ai6Vm *v = rt->vm;
@@ -2421,6 +2541,8 @@ int ai6_runtime_save_slot(Ai6Runtime *rt, int slot) {
 
     Ai6SaveExtV3 ext;
     memset(&ext, 0, sizeof(ext));
+    ext.ch.expr_bank = -1;
+    ext.ch.expr_cell = -1;
     if (slot != 0) {
         ext.map3d.loaded = (rt->map3d.loaded ? 1 : 0) | ((rt->map3d.loaded && rt->map3d_visible) ? 2 : 0);
         snprintf(ext.map3d.map_name, sizeof(ext.map3d.map_name), "%.63s", rt->map3d.map_name);
@@ -2453,11 +2575,24 @@ int ai6_runtime_save_slot(Ai6Runtime *rt, int slot) {
             ds->sw = sp->sw; ds->sh = sp->sh;
             ds->alpha = sp->alpha;
         }
+        if (rt->char_base.bgra && rt->char_base_name[0]) {
+            ext.ch.visible = rt->char_visible ? 1 : 0;
+            snprintf(ext.ch.base_name, sizeof(ext.ch.base_name), "%.127s", rt->char_base_name);
+            snprintf(ext.ch.anim_name, sizeof(ext.ch.anim_name), "%.127s", rt->char_anim_name);
+            snprintf(ext.ch.ax_name, sizeof(ext.ch.ax_name), "%.127s", rt->char_ax_name);
+            ext.ch.expr_bank = rt->char_expr_bank;
+            ext.ch.expr_cell = rt->char_expr_cell;
+        }
+        if (!rt->map3d_visible && rt->layers[0].bgra) {
+            ai6_save_ext_capture_layer(&ext, &rt->layers[0]);
+        }
     }
 
+    const char *save_bg = (rt->map3d.loaded && rt->map3d_visible) ? "" : rt->last_bg_rmt;
     int rc = ai6_save_write_flag_v3(rt->save_dir, slot, rt->vm, sname, ckpt,
-                                    rt->last_bg_rmt, rt->last_bgm,
+                                    save_bg, rt->last_bgm,
                                     (slot != 0) ? &ext : NULL);
+    ai6_save_ext_free(&ext);
     if (rc == 0 && (slot > 0 || slot == AI6_SAVE_QUICKSAVE_SLOT)) {
         /* Render clean game scene (without Save Menu overlay) for save thumbnail */
         Ai6Image thumb_src;
@@ -2472,9 +2607,12 @@ int ai6_runtime_save_slot(Ai6Runtime *rt, int slot) {
         if (slot >= 1 && slot <= 100) {
             rt->sl_slot_exists[slot] = 1;
             rt->sl_cache_valid = 0;
+        } else if (slot == AI6_SAVE_QUICKSAVE_SLOT) {
+            rt->sl_slot_exists[0] = 1;
+            rt->sl_cache_valid = 0;
         }
     }
-    if (rc == 0 && slot != 0 && rt->vm && AI6_VM_GLOBALS_CAP > 53u) {
+    if (rc == 0 && slot != 0 && rt->vm && (rt->is_biniku || rt->is_biniku_gaiden) && AI6_VM_GLOBALS_CAP > 53u) {
         /* Match AI6WIN.exe CSaveDialog (0x4693a7): mark has-saved-game flag in g1[53] */
         ai6_val_free(&rt->vm->globals[1][53]);
         rt->vm->globals[1][53] = ai6_val_int(1);
@@ -2503,25 +2641,40 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     unsigned saved_stack_cnt = 0;
     Ai6SaveExtV3 ext;
     memset(&ext, 0, sizeof(ext));
+    ext.ch.expr_bank = -1;
+    ext.ch.expr_cell = -1;
     if (ai6_save_read_flag_v3(rt->save_dir, slot, rt->vm, sname, sizeof(sname),
                               tr_bg, sizeof(tr_bg), tr_bgm, sizeof(tr_bgm),
                               saved_stack, AI6_VM_MAX_SCRIPTS, &saved_stack_cnt,
-                              &ext, 0) != 0) return -1;
-    if (!ai6_save_is_valid_script_name(sname)) return -1;
+                              &ext, 0) != 0) {
+        ai6_save_ext_free(&ext);
+        return -1;
+    }
+    if (!ai6_save_is_valid_script_name(sname)) {
+        ai6_save_ext_free(&ext);
+        return -1;
+    }
 
     uint32_t ckpt = (uint32_t)rt->vm->globals[0][48].number;
-    if (is_boot_script_rt(sname) && ckpt == 0xFFFFFFFFu) return -1;
+    if (is_boot_script_rt(sname) && ckpt == 0xFFFFFFFFu) {
+        ai6_save_ext_free(&ext);
+        return -1;
+    }
 
-    /* Re-merge persistent FLAG000 global flags (incl. Biniku bytes[2000..4095] CG/Scene/BE unlocks)
-     * so loading older slots never loses CG/BGM/Scene/BE unlocks. */
-    ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm,
-                                       (rt->is_biniku || rt->is_biniku_gaiden) ? 2000 : -1);
+    /* Re-merge persistent FLAG000 global flags so loading older slots never loses unlocks */
+    rt_remerge_global(rt);
+    if (rt->profile == AI6_PROFILE_OTTO) {
+        otto_sync_prefix(rt);
+    }
 
     int mod = ai6_runtime_load_script(rt, sname);
-    if (mod < 0) return -1;
+    if (mod < 0) {
+        ai6_save_ext_free(&ext);
+        return -1;
+    }
     ai6_vm_start(rt->vm, mod);
 
-    /* Restore SC 22 sub 1/2 caller script stack if present in AI6E v2/v3 trailer */
+    /* Restore SC 22 sub 1/2 caller script stack if present in AI6E v2/v3/v4 trailer */
     if (saved_stack_cnt > 0) {
         unsigned restored = 0;
         for (unsigned i = 0; i < saved_stack_cnt && restored < AI6_VM_MAX_SCRIPTS; i++) {
@@ -2549,7 +2702,21 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     }
     snprintf(rt->last_ckpt_script, sizeof(rt->last_ckpt_script), "%.127s", sname);
 
-    /* Reset stale overlays, 3D map, areas, movie, and voice before restoring saved scene */
+    /* Reset ALL stale layers, overlays, audio, 3D map, areas, movie, and UI textures BEFORE restoring */
+    for (int i = 0; i < AI6_MAX_LAYERS; i++) {
+        if (i < 2) {
+            if (rt->layers[i].bgra) ai6_image_fill(&rt->layers[i], 0, 0, 0, 255);
+        } else if (i < 6) {
+            if (rt->layers[i].bgra) {
+                memset(rt->layers[i].bgra, 0, (size_t)rt->layers[i].w * (size_t)rt->layers[i].h * 4u);
+            }
+        } else {
+            ai6_image_free(&rt->layers[i]);
+        }
+    }
+    memset(rt->layer_loaded, 0, sizeof(rt->layer_loaded));
+    rt->last_bg_rmt[0] = 0;
+    rt->last_bgm[0] = 0;
     char_clear_all(rt);
     sprites_clear_all(rt);
     for (int i = 0; i < 4; i++) {
@@ -2557,25 +2724,53 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
         rt->area_names[i][0] = 0;
     }
     ai6_movie_stop(&rt->movie);
-    ai6_audio_se_stop(rt->audio, 2);
+    ai6_audio_bgm_stop(rt->audio);
+    for (int ch = 0; ch < AI6_SE_CHANNELS; ch++) {
+        ai6_audio_se_stop(rt->audio, ch);
+    }
     ai6_audio_voice_stop(rt->audio);
     ai6_3dmap_unload(&rt->map3d);
     rt->map3d_visible = 0;
+    rt->choice_pushes_str = 0;
+    rt->prev_mode = AI6_MODE_RUNNING;
+    rt->title_is_omake = 0;
+    rt->title_subpage = 0;
+    rt->kawa2_title_mode = 0;
+    rt->extra_ret_mode = 0;
+    rt->extra_ret_val = 0;
+    rt->gallery_view_group = -1;
+    rt->ng_view_idx = -1;
+    rt->dr_reset_modal = 0;
+    rt->dr_sel_slot = -1;
+    rt_free_gallery_and_dresser_textures(rt);
 
     int bg_restored = 0;
     int bgm_restored = 0;
+    int want_3d = ((ext.map3d.loaded & 2) != 0) || (ext.map3d.loaded == 1 && !tr_bg[0]);
 
-    /* Restore trailer background FIRST so character/sprite overlays composite on top of the right BG */
-    if (tr_bg[0]) {
-        if (ai6_runtime_load_rmt_to_layer(rt, 2, tr_bg) == 0) {
-            ai6_image_blit(&rt->layers[1], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
-            ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
-            snprintf(rt->last_bg_rmt, sizeof(rt->last_bg_rmt), "%.127s", tr_bg);
+    /* Restore 2D background (zlib RGB24 snapshot or tr_bg) ONLY when !want_3d */
+    if (!want_3d) {
+        if (ext.snap_zbuf && ai6_save_ext_restore_layer(&ext, &rt->layers[0]) == 0) {
+            if (rt->layers[1].bgra) {
+                ai6_image_blit(&rt->layers[1], 0, 0, &rt->layers[0], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+            }
+            rt->layer_loaded[0] = 1;
+            rt->layer_loaded[1] = 1;
+            if (tr_bg[0]) snprintf(rt->last_bg_rmt, sizeof(rt->last_bg_rmt), "%.127s", tr_bg);
             bg_restored = 1;
+        } else if (tr_bg[0]) {
+            if (ai6_runtime_load_rmt_to_layer(rt, 2, tr_bg) == 0) {
+                ai6_image_blit(&rt->layers[1], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+                ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+                rt->layer_loaded[0] = 1;
+                rt->layer_loaded[1] = 1;
+                snprintf(rt->last_bg_rmt, sizeof(rt->last_bg_rmt), "%.127s", tr_bg);
+                bg_restored = 1;
+            }
         }
     }
 
-    /* Restore AI6E v3 extended state: .area/.mov files, SC 20 sprites, and 3D mansion map */
+    /* Restore AI6E v3/v4 extended state: .area/.mov files, SC 20 sprites, and 3D mansion map */
     for (int i = 0; i < 4; i++) {
         if (ext.area_names[i][0]) {
             snprintf(rt->area_names[i], sizeof(rt->area_names[i]), "%.63s", ext.area_names[i]);
@@ -2628,26 +2823,56 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
                 rt->map3d.has_script_floor_y = 1;
             }
             ai6_3dmap_set_pos(&rt->map3d, ext.map3d.tile_x, ext.map3d.tile_z, ext.map3d.dir);
-            /* Only draw 3D onto front layer if 3D was actually visible at save time
-             * (or legacy v3 save with loaded==1 that had no 2D background saved). */
-            int show_3d = ((ext.map3d.loaded & 2) != 0) || (ext.map3d.loaded == 1 && !bg_restored);
-            if (show_3d) {
+            if (!rt->vm->globals[0][10].str && rt->vm->globals[0][10].number != 0) {
+                ai6_3dmap_set_pitch(&rt->map3d, (float)rt->vm->globals[0][10].number / 100.0f);
+            }
+            if (want_3d) {
                 ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
                 ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
                 rt->map3d_visible = 1;
+                rt->last_bg_rmt[0] = 0;
                 bg_restored = 1;
             }
         }
     }
 
-    /* Biniku-specific g1[0]/g1[1]/g1[2]/g1[52] restore (gated by is_biniku!) */
+    /* Restore AI6E v4 standing character portrait directly BEFORE legacy Biniku g1[0] fallback */
+    if (ext.ch.base_name[0]) {
+        Ai6Image dec;
+        if (load_rmt_decoded(rt, ext.ch.base_name, &dec) == 0) {
+            rt->char_base = dec;
+            snprintf(rt->char_base_name, sizeof(rt->char_base_name), "%.127s", ext.ch.base_name);
+            if (ext.ch.anim_name[0] && load_rmt_decoded(rt, ext.ch.anim_name, &dec) == 0) {
+                rt->char_anim = dec;
+                snprintf(rt->char_anim_name, sizeof(rt->char_anim_name), "%.127s", ext.ch.anim_name);
+            }
+            if (ext.ch.ax_name[0]) {
+                uint8_t *raw = NULL; size_t sz = 0;
+                if (ai6_runtime_read_data(rt, ext.ch.ax_name, &raw, &sz) == 0) {
+                    if (ai6_ax_load(&rt->ax, ext.ch.ax_name, raw, sz) == 0) {
+                        rt->ax_is_char = 1;
+                        snprintf(rt->char_ax_name, sizeof(rt->char_ax_name), "%.127s", ext.ch.ax_name);
+                        if (ext.ch.expr_bank >= 0 && ext.ch.expr_cell >= 0) {
+                            char_select_expr(rt, ext.ch.expr_bank, ext.ch.expr_cell);
+                        }
+                    }
+                    free(raw);
+                }
+            }
+            rt->char_visible = ext.ch.visible ? 1 : 0;
+            rt->char_dirty = 1;
+        }
+    }
+
+    /* Legacy Biniku-specific g1[0]/g1[1]/g1[2]/g1[52] restore (char heuristic only when !ext.ch.base_name[0] && !map3d_visible) */
     if (rt->is_biniku) {
         if (rt->vm->globals[1][0].str && rt->vm->globals[1][0].str[0]) {
             const char *g0s = rt->vm->globals[1][0].str;
             const char *g1s = (rt->vm->globals[1][1].str && rt->vm->globals[1][1].str[0])
                               ? rt->vm->globals[1][1].str : NULL;
             size_t g0len = strlen(g0s);
-            if (g1s && strstr(g1s, ".ax") && g0len > 6 &&
+            if (!ext.ch.base_name[0] && !rt->map3d_visible &&
+                g1s && strstr(g1s, ".ax") && g0len > 6 &&
                 strcasecmp(g0s + g0len - 6, "an.rmt") == 0) {
                 char base_name[160], load_base[160], load_anim[160], load_ax[160];
                 size_t stem = g0len - 6;
@@ -2690,9 +2915,11 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
                     rt->char_visible = 1;
                     rt->char_dirty = 1;
                 }
-            } else if (!bg_restored && ai6_runtime_load_rmt_to_layer(rt, 2, g0s) == 0) {
+            } else if (!bg_restored && !want_3d && ai6_runtime_load_rmt_to_layer(rt, 2, g0s) == 0) {
                 ai6_image_blit(&rt->layers[1], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
                 ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+                rt->layer_loaded[0] = 1;
+                rt->layer_loaded[1] = 1;
                 snprintf(rt->last_bg_rmt, sizeof(rt->last_bg_rmt), "%.127s", g0s);
                 bg_restored = 1;
             }
@@ -2708,6 +2935,8 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
         snprintf(rt->last_bgm, sizeof(rt->last_bgm), "%.63s", tr_bgm);
         ai6_audio_bgm_play(rt->audio, tr_bgm, 1);
     }
+
+    ai6_save_ext_free(&ext);
 
     /* Reset all transient modal, playback, and input edge state cleanly */
     rt->cur_speaker[0] = 0;
@@ -2838,12 +3067,12 @@ static void sync_3dmap_globals(Ai6Runtime *rt) {
     Ai6Vm *v = rt->vm;
     int32_t h10 = (int32_t)lroundf((rt->map3d.cam_y - 1.5f) * 10.0f);
     int32_t p100 = (int32_t)lroundf(rt->map3d.cam_pitch * 100.0f);
-    ai6_val_free(&v->globals[0][3]);  v->globals[0][3]  = ai6_val_int(rt->map3d.dir);
     ai6_val_free(&v->globals[0][7]);  v->globals[0][7]  = ai6_val_int(h10);
     ai6_val_free(&v->globals[0][10]); v->globals[0][10] = ai6_val_int(p100);
     ai6_val_free(&v->globals[0][23]); v->globals[0][23] = ai6_val_int(rt->map3d.tile_x);
     ai6_val_free(&v->globals[0][24]); v->globals[0][24] = ai6_val_int(rt->map3d.tile_z);
-    if (v->global_count[0] < 25u) v->global_count[0] = 25u;
+    ai6_val_free(&v->globals[0][25]); v->globals[0][25] = ai6_val_int(rt->map3d.dir);
+    if (v->global_count[0] < 26u) v->global_count[0] = 26u;
     if (strncasecmp(rt->map3d.map_name, "floor02", 7) == 0) {
         int stair_flag = 0;
         if (rt->map3d.tile_x == 5 && rt->map3d.tile_z == 1 && rt->map3d.dir == 3) stair_flag = 1;
@@ -2859,6 +3088,7 @@ static void render_3dmap_to_layers(Ai6Runtime *rt) {
     ai6_3dmap_render(&rt->map3d, &rt->layers[1], rt->font, rt->encoding);
     ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
     rt->map3d_visible = 1;
+    rt->last_bg_rmt[0] = 0;
     rt->frame_dirty = 1;
 }
 
@@ -2879,6 +3109,8 @@ static void handle_3dmap_cmd(Ai6Runtime *rt) {
     case 1: { /* Run interactive 3D exploration -> pushes event_id */
         rt->msg_visible = 0;
         rt->char_visible = 0;
+        if (!rt->fade_visible) rt->fade_alpha = 0.0f;
+        rt->last_bg_rmt[0] = 0;
         if (rt->map3d.loaded) {
             ai6_3dmap_set_tod_and_alt(&rt->map3d, get_3d_tod_mode(rt), rt->map3d.alt_tex,
                                       &rt->layer_arc, rt_zip(rt));
@@ -2941,19 +3173,23 @@ static void handle_3dmap_cmd(Ai6Runtime *rt) {
         render_3dmap_to_layers(rt);
         break;
     }
-    case 9: { /* AI6WIN.exe 0x403160: SetFloorHeight(arg / 10.0f) -> cam_y = floor_y + 1.5f */
+    case 9: { /* AI6WIN.exe 0x403160: SetFloorHeight(arg / 10.0f) -> ONLY update g0[7], never clobber g0[3]/g0[23..25] */
         int h10 = pop_i(v);
         ai6_3dmap_set_floor_y(&rt->map3d, (float)h10 / 10.0f);
-        sync_3dmap_globals(rt);
+        ai6_val_free(&v->globals[0][7]);
+        v->globals[0][7] = ai6_val_int(h10);
+        if (v->global_count[0] < 8u) v->global_count[0] = 8u;
         if (rt->map3d_visible) render_3dmap_to_layers(rt);
         break;
     }
-    case 10: { /* Teleport(tx, tz, dir) & query current tile event ID */
+    case 10: { /* Teleport(tx, tz, dir) & query current tile event ID (AI6WIN.exe 0x4032d6 writes g0[3] too) */
         int tx = pop_i(v);
         int tz = pop_i(v);
         int dir = pop_i(v);
         ai6_3dmap_set_pos(&rt->map3d, tx, tz, dir);
         sync_3dmap_globals(rt);
+        ai6_val_free(&v->globals[0][3]);
+        v->globals[0][3] = ai6_val_int(rt->map3d.dir);
         render_3dmap_to_layers(rt);
         int ev = ai6_3dmap_query_tile_event(&rt->map3d);
         ai6_vm_push_int(v, ev);
@@ -2975,16 +3211,20 @@ static void handle_3dmap_cmd(Ai6Runtime *rt) {
         ai6_vm_push_int(v, ev);
         break;
     }
-    case 14: { /* AI6WIN.exe 0x404920: tilt camera pitch to arg degrees */
+    case 14: { /* AI6WIN.exe 0x404920: tilt camera pitch to arg degrees (ONLY update g0[10]) */
         int deg = pop_i(v);
         ai6_3dmap_set_pitch(&rt->map3d, (float)deg);
-        sync_3dmap_globals(rt);
+        ai6_val_free(&v->globals[0][10]);
+        v->globals[0][10] = ai6_val_int((int32_t)lroundf(rt->map3d.cam_pitch * 100.0f));
+        if (v->global_count[0] < 11u) v->global_count[0] = 11u;
         if (rt->map3d_visible) render_3dmap_to_layers(rt);
         break;
     }
-    case 15: { /* AI6WIN.exe 0x4049d0: reset camera pitch to 0 degrees */
+    case 15: { /* AI6WIN.exe 0x4049d0: reset camera pitch to 0 degrees (ONLY update g0[10]) */
         ai6_3dmap_set_pitch(&rt->map3d, 0.0f);
-        sync_3dmap_globals(rt);
+        ai6_val_free(&v->globals[0][10]);
+        v->globals[0][10] = ai6_val_int((int32_t)lroundf(rt->map3d.cam_pitch * 100.0f));
+        if (v->global_count[0] < 11u) v->global_count[0] = 11u;
         if (rt->map3d_visible) render_3dmap_to_layers(rt);
         break;
     }
@@ -3008,10 +3248,12 @@ static void handle_3dmap_cmd(Ai6Runtime *rt) {
         break;
     case 19: { (void)pop_i(v); break; }
     case 20: { (void)pop_i(v); break; }
-    case 21: { /* AI6WIN.exe 0x4040e0: set camera pitch = arg / 100.0f degrees */
+    case 21: { /* AI6WIN.exe 0x4040e0: set camera pitch = arg / 100.0f degrees (ONLY update g0[10]) */
         int p100 = pop_i(v);
         ai6_3dmap_set_pitch(&rt->map3d, (float)p100 / 100.0f);
-        sync_3dmap_globals(rt);
+        ai6_val_free(&v->globals[0][10]);
+        v->globals[0][10] = ai6_val_int((int32_t)lroundf(rt->map3d.cam_pitch * 100.0f));
+        if (v->global_count[0] < 11u) v->global_count[0] = 11u;
         if (rt->map3d_visible) render_3dmap_to_layers(rt);
         break;
     }
@@ -3109,14 +3351,19 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
         int acmd = pop_i(v);
         if (acmd == 8) { /* Load base character standing portrait .rmt (1 arg: filename in layer.arc) */
             char fn[128]; pop_s(v, fn, sizeof(fn));
-            /* Stop/free any prior .ax & anim sheet so an old character's blink timer can never paste onto new char_base */
+            /* Stop/free any prior .ax, anim sheet, and old char_base before loading new portrait */
             ai6_ax_free(&rt->ax);
             rt->ax_is_char = 0;
+            ai6_image_free(&rt->char_base);
             ai6_image_free(&rt->char_anim);
+            rt->char_base_name[0] = 0;
             rt->char_anim_name[0] = 0;
             rt->char_ax_name[0] = 0;
             rt->char_expr_valid = 0;
             rt->char_blink_valid = 0;
+            rt->char_expr_bank = -1;
+            rt->char_expr_cell = -1;
+            rt->char_dirty = 1;
 
             char load_fn[128];
             snprintf(load_fn, sizeof(load_fn), "%.127s", fn);
@@ -3155,6 +3402,8 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
             rt->char_ax_name[0] = 0;
             rt->char_expr_valid = 0;
             rt->char_blink_valid = 0;
+            rt->char_expr_bank = -1;
+            rt->char_expr_cell = -1;
             rt->char_dirty = 1;
         } else if (acmd == 5) { /* Setup .ax + anim .rmt + initial (bank, cell): top->bot: ax, anim_rmt, bank, cell */
             char ax_fn[128], anim_rmt[128];
@@ -3170,6 +3419,8 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
             rt->char_ax_name[0] = 0;
             rt->char_expr_valid = 0;
             rt->char_blink_valid = 0;
+            rt->char_expr_bank = -1;
+            rt->char_expr_cell = -1;
             rt->char_dirty = 1;
 
             char load_ax[128], load_anim[128];
@@ -3237,6 +3488,8 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
             rt->char_visible = 0;
             rt->char_expr_valid = 0;
             rt->char_blink_valid = 0;
+            rt->char_expr_bank = -1;
+            rt->char_expr_cell = -1;
             rt->ax_is_char = 0;
             ai6_ax_free(&rt->ax);
             ai6_image_free(&rt->char_anim);
@@ -3252,6 +3505,8 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
             rt->char_visible = 0;
             rt->char_expr_valid = 0;
             rt->char_blink_valid = 0;
+            rt->char_expr_bank = -1;
+            rt->char_expr_cell = -1;
             rt->ax_is_char = 0;
             ai6_ax_free(&rt->ax);
             ai6_image_free(&rt->char_anim);
@@ -3344,9 +3599,8 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
         break;
     case 28: /* CMovieView (base biniku) / Bookshelf room (biniku_gaiden heya.area + book_p.rmt) */
         rt->gallery_page = 0;
-        if (rt->is_biniku || rt->is_biniku_gaiden) {
-            ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
-        }
+        rt->extra_ret_mode = 0;
+        rt_remerge_global(rt);
         if (rt->is_biniku_gaiden) {
             if (rt->heya_area.count == 0) {
                 load_area_file(rt, &rt->heya_area, "heya.area");
@@ -3363,6 +3617,7 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
     case 29: /* Credits (staff2.rmt + ev*_end.rmt) */
         rt->credits_scroll = 0.0f;
         rt->credits_img_idx = 0;
+        rt->extra_ret_mode = 0;
         rt->mode = AI6_MODE_CREDITS;
         break;
     case 30: /* CCGMode */
@@ -3371,12 +3626,11 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
         rt->gallery_view_var = 0;
         rt->gallery_scroll_y = 0.0f;
         rt->cg_thumbs_page = -1;
+        rt->extra_ret_mode = 0;
         ai6_image_free(&rt->gallery_img);
         ai6_image_free(&rt->cg_parts);
         ai6_image_free(&rt->cg_thumbs);
-        if (rt->is_biniku || rt->is_biniku_gaiden) {
-            ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
-        }
+        rt_remerge_global(rt);
         if (rt->is_biniku) {
             if (rt->cg_area.count == 0) {
                 load_area_file(rt, &rt->cg_area, "cgmode.area");
@@ -3395,7 +3649,10 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
         rt->frame_dirty = 1;
         break;
     case 31: /* CBGMMode */
+        rt->gallery_page = 0;
+        rt->extra_ret_mode = 0;
         rt->mode = AI6_MODE_BGM_MODE;
+        rt->frame_dirty = 1;
         break;
     case 32: { /* CTitle(page_mode, extra_flag) -> pushes selected button id (or -1 on cancel when arg0!=0) */
         int arg0 = pop_i(v);
@@ -3407,12 +3664,15 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
         rt->title_page = (arg0 == 2) ? 1 : 0;
         rt->title_hover = -1;
         rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
         if (rt->is_biniku_gaiden && !rt->title_btn_gaiden.bgra) {
             ai6_runtime_load_image(rt, "title_p.rmt", &rt->title_btn_gaiden);
         }
         /* AI6-P1-1: main.mes loads title1.rmt into layers[2] when returning from CG Gallery (omake.rmt);
-         * blit layers[2] onto layers[0..1] if layers[2] was populated. */
-        if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+         * blit layers[2] onto layers[0..1] if layers[2] is a full-screen background. */
+        if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra &&
+            rt->layers[2].w >= rt->screen_w && rt->layers[2].h >= rt->screen_h) {
             ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
             if (rt->layers[1].bgra) {
                 ai6_image_blit(&rt->layers[1], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
@@ -3429,13 +3689,12 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
         rt->gallery_page = (arg >= 0 && arg < max_pages) ? arg : 0;
         rt->sc_thumbs_page = -1;
         rt->sc_hover = -1;
+        rt->extra_ret_mode = 0;
         rt->msg_visible = 0;
         rt->char_visible = 0;
         ai6_image_free(&rt->sc_parts);
         ai6_image_free(&rt->sc_thumbs);
-        if (rt->is_biniku || rt->is_biniku_gaiden) {
-            ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
-        }
+        rt_remerge_global(rt);
         if (rt->is_biniku) {
             if (rt->sc_area[0].count == 0) load_area_file(rt, &rt->sc_area[0], "scmode_00.area");
             if (rt->sc_area[1].count == 0) load_area_file(rt, &rt->sc_area[1], "scmode_01.area");
@@ -3459,10 +3718,11 @@ static void handle_exec_syscall_biniku(Ai6Runtime *rt, int sub) {
         rt->gallery_page = 0;
         rt->ng_view_idx = -1;
         rt->ng_view_layer = 0;
+        rt->extra_ret_mode = 0;
         ai6_image_free(&rt->gallery_img);
         ai6_image_free(&rt->ng_thumbs);
         if (rt->is_biniku) {
-            ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000);
+            rt_remerge_global(rt);
             ai6_runtime_load_image(rt, "ng_thumbs.rmt", &rt->ng_thumbs);
         }
         rt->mode = AI6_MODE_NG_GALLERY;
@@ -3607,12 +3867,25 @@ static void handle_exec_syscall_kawa2(Ai6Runtime *rt, int sub) {
     }
     case 11: { /* CMamDataCtrl */
         int cmd = pop_i(v);
-        if (cmd == 0 || cmd == 1 || cmd == 2 || cmd == 5) pop_discard(v, 1);
+        if (cmd == 1) {
+            int expr = pop_i(v);
+            int lid  = resolve_layer_id(rt, pop_i(v));
+            if (rt->ax.data && !rt->ax_is_char && expr >= 0 &&
+                lid >= 0 && lid < AI6_MAX_LAYERS &&
+                rt->layers[5].bgra && rt->layers[lid].bgra) {
+                Ai6AxLayerCtx lctx = { rt, lid };
+                ai6_ax_first_frame(&rt->ax, 0u, (unsigned)expr, ax_draw_layer_cb, &lctx);
+                rt->frame_dirty = 1;
+            }
+        } else if (cmd == 0 || cmd == 2 || cmd == 5) {
+            pop_discard(v, 1);
+        }
         break;
     }
     case 12: { /* CTitle: top_bg.rmt + top.rmt -> pushes 0..4 */
         if (!rt->kawa2_top_bg.bgra) ai6_runtime_load_image(rt, "top_bg.rmt", &rt->kawa2_top_bg);
         if (!rt->kawa2_top_parts.bgra) ai6_runtime_load_image(rt, "top.rmt", &rt->kawa2_top_parts);
+        rt->kawa2_title_mode = 0;
         rt->title_subpage = 0;
         rt->title_hover = 0;
         rt->title_is_omake = 0;
@@ -3666,7 +3939,15 @@ static void handle_exec_syscall_kawa2(Ai6Runtime *rt, int sub) {
         break;
     }
     case 20: /* Credits */
-        ai6_vm_push_int(v, 0);
+        rt->credits_scroll = 0.0f;
+        rt->credits_img_idx = 0;
+        rt->extra_ret_mode = 1;
+        rt->extra_ret_val = 0;
+        rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        rt->mode = AI6_MODE_CREDITS;
+        rt->frame_dirty = 1;
         break;
     case 21: /* CNaviWindow */
         pop_discard(v, 1);
@@ -3680,9 +3961,96 @@ static void handle_exec_syscall_kawa2(Ai6Runtime *rt, int sub) {
     }
     case 24: /* elf logo */
         break;
-    case 25: case 26: case 27: case 28: /* Music / Nawatuna / Scene / CG galleries */
-        ai6_vm_push_int(v, 0);
+    case 25: { /* Kawa2 Music Gallery (sp_bgm.rmt + sp_bgm_p.rmt + music.area) */
+        rt_remerge_global(rt);
+        if (rt->k2_music_area.count == 0) load_area_file(rt, &rt->k2_music_area, "music.area");
+        ai6_image_free(&rt->k2_music_bg);
+        ai6_image_free(&rt->k2_music_parts);
+        ai6_runtime_load_image(rt, "sp_bgm.rmt", &rt->k2_music_bg);
+        ai6_runtime_load_image(rt, "sp_bgm_p.rmt", &rt->k2_music_parts);
+        rt->k2_music_hover = 0;
+        rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        rt->extra_ret_mode = 1;
+        rt->extra_ret_val = 0;
+        rt->mode = AI6_MODE_BGM_MODE;
+        rt->frame_dirty = 1;
         break;
+    }
+    case 26: { /* Kawa2 Nawatuna (nawatuna.rmt + nawatuna_p.rmt + nawatuna.area) */
+        rt_remerge_global(rt);
+        if (rt->k2_nawa_area.count == 0) load_area_file(rt, &rt->k2_nawa_area, "nawatuna.area");
+        ai6_image_free(&rt->k2_nawa_bg);
+        ai6_image_free(&rt->k2_nawa_parts);
+        ai6_runtime_load_image(rt, "nawatuna.rmt", &rt->k2_nawa_bg);
+        ai6_runtime_load_image(rt, "nawatuna_p.rmt", &rt->k2_nawa_parts);
+        rt->k2_nawa_hover = -1;
+        rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        rt->extra_ret_mode = 1;
+        rt->extra_ret_val = 0;
+        rt->mode = AI6_MODE_KAWA2_NAWATUNA;
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 27: { /* Kawa2 Scene Replay (sp_ev_bg05.rmt + sp_ev_{a,e,g,f,i}.rmt + scmode07/09/11.area) */
+        rt_remerge_global(rt);
+        if (rt->k2_sc_area[0].count == 0) load_area_file(rt, &rt->k2_sc_area[0], "scmode07.area");
+        if (rt->k2_sc_area[1].count == 0) load_area_file(rt, &rt->k2_sc_area[1], "scmode09.area");
+        if (rt->k2_sc_area[2].count == 0) load_area_file(rt, &rt->k2_sc_area[2], "scmode11.area");
+        ai6_image_free(&rt->k2_sc_bg);
+        ai6_image_free(&rt->k2_sc_thumbs);
+        ai6_runtime_load_image(rt, "sp_ev_bg05.rmt", &rt->k2_sc_bg);
+        if (!rt->k2_cg_parts.bgra) ai6_runtime_load_image(rt, "sp_cg_p.rmt", &rt->k2_cg_parts);
+        int tab = (v && v->bytes[1] < 5) ? (int)v->bytes[1] : 0;
+        rt->k2_sc_tab = tab;
+        rt->k2_sc_loaded_tab = -1;
+        rt->sc_hover = 0;
+        rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        rt->extra_ret_mode = 1;
+        rt->extra_ret_val = 0;
+        rt->mode = AI6_MODE_SCENE_MODE;
+        rt->frame_dirty = 1;
+        break;
+    }
+    case 28: { /* Kawa2 CG Gallery (bmptbl.dat + cglist.dat + sp_cg_p.rmt + sp_cg_bg14/05.rmt) */
+        rt_remerge_global(rt);
+        if (!rt->k2_bmptbl) {
+            ai6_runtime_read_data(rt, "bmptbl.dat", &rt->k2_bmptbl, &rt->k2_bmptbl_sz);
+        }
+        if (!rt->k2_cglist) {
+            ai6_runtime_read_data(rt, "cglist.dat", &rt->k2_cglist, &rt->k2_cglist_sz);
+        }
+        if (rt->k2_cg_area.count == 0) load_area_file(rt, &rt->k2_cg_area, "cgmode.area");
+        if (rt->k2_cg_view_area.count == 0) load_area_file(rt, &rt->k2_cg_view_area, "cgview.area");
+        ai6_image_free(&rt->gallery_img);
+        ai6_image_free(&rt->k2_cg_bg);
+        ai6_image_free(&rt->k2_cg_parts);
+        ai6_image_free(&rt->k2_cg_thumbs);
+        if (ai6_runtime_load_image(rt, "sp_cg_bg14.rmt", &rt->k2_cg_bg) != 0) {
+            ai6_runtime_load_image(rt, "sp_cg_bg05.rmt", &rt->k2_cg_bg);
+        }
+        ai6_runtime_load_image(rt, "sp_cg_p.rmt", &rt->k2_cg_parts);
+        rt->k2_cg_tab = 0;
+        rt->k2_cg_page = 0;
+        rt->k2_cg_loaded_tab = -1;
+        rt->k2_cg_loaded_page = -1;
+        rt->k2_cg_hover = 0;
+        rt->gallery_view_group = -1;
+        rt->gallery_view_var = 0;
+        rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
+        rt->extra_ret_mode = 1;
+        rt->extra_ret_val = 0;
+        rt->mode = AI6_MODE_CG_GALLERY;
+        rt->frame_dirty = 1;
+        break;
+    }
     case 29: /* CFlagDlg */
         ai6_vm_push_int(v, 0);
         break;
@@ -3693,6 +4061,7 @@ static void handle_exec_syscall_kawa2(Ai6Runtime *rt, int sub) {
         Ai6Value a0;
         if (ai6_vm_pop(v, &a0) == 0) {
             if (a0.str && a0.str[0]) {
+                snprintf(rt->area_names[0], sizeof(rt->area_names[0]), "%.63s", a0.str);
                 load_area_file(rt, &rt->areas[0], a0.str);
                 rt->area_slot = 0;
                 rt->area_hover = -1;
@@ -3703,6 +4072,7 @@ static void handle_exec_syscall_kawa2(Ai6Runtime *rt, int sub) {
                 pop_discard(v, 3);
                 size_t fl = strlen(fn);
                 if (fl >= 5 && strcasecmp(fn + fl - 5, ".area") == 0) {
+                    snprintf(rt->area_names[0], sizeof(rt->area_names[0]), "%.63s", fn);
                     load_area_file(rt, &rt->areas[0], fn);
                     rt->area_slot = 0;
                     rt->area_hover = -1;
@@ -3716,15 +4086,54 @@ static void handle_exec_syscall_kawa2(Ai6Runtime *rt, int sub) {
     case 66: { /* CAreaSelectEx(area_filename) */
         char fn[128];
         pop_s(v, fn, sizeof(fn));
-        if (fn[0]) load_area_file(rt, &rt->areas[0], fn);
+        if (fn[0]) {
+            snprintf(rt->area_names[0], sizeof(rt->area_names[0]), "%.63s", fn);
+            load_area_file(rt, &rt->areas[0], fn);
+        }
         rt->area_slot = 0;
         rt->area_hover = -1;
         rt->mode = AI6_MODE_AREA_SELECT;
         break;
     }
-    case 62: pop_discard(v, 3); break;
+    case 62: { /* 52_open.mes title & fade helper */
+        int cmd = pop_i(v);
+        if (cmd == 0) {
+            if (!rt->kawa2_52_bg.bgra) ai6_runtime_load_image(rt, "52_top_bg.rmt", &rt->kawa2_52_bg);
+            if (!rt->kawa2_52_parts.bgra) ai6_runtime_load_image(rt, "52_top.rmt", &rt->kawa2_52_parts);
+            rt->kawa2_title_mode = 52;
+            rt->title_subpage = 0;
+            rt->title_hover = 0;
+            rt->title_is_omake = 0;
+            rt->msg_visible = 0;
+            rt->fade_visible = 0;
+            rt->fade_alpha = 0.0f;
+            rt->mode = AI6_MODE_TITLE;
+            rt->frame_dirty = 1;
+        } else if (cmd == 1) {
+            pop_discard(v, 3);
+        }
+        break;
+    }
     case 63: pop_discard(v, 1); break;
-    case 64: pop_discard(v, 1); ai6_vm_push_int(v, 0); break;
+    case 64: { /* 54_open.mes title helper */
+        int cmd = pop_i(v);
+        if (cmd == 0) {
+            if (!rt->kawa2_54_parts.bgra) ai6_runtime_load_image(rt, "54_title_p.rmt", &rt->kawa2_54_parts);
+            if (!rt->layer_loaded[0] || !rt->layers[0].bgra) {
+                ai6_runtime_load_rmt_to_layer(rt, 0, "54_title_a.rmt");
+            }
+            rt->kawa2_title_mode = 54;
+            rt->title_subpage = 0;
+            rt->title_hover = 0;
+            rt->title_is_omake = 0;
+            rt->msg_visible = 0;
+            rt->fade_visible = 0;
+            rt->fade_alpha = 0.0f;
+            rt->mode = AI6_MODE_TITLE;
+            rt->frame_dirty = 1;
+        }
+        break;
+    }
     case 65: pop_discard(v, 3); break;
     case 67: pop_discard(v, 1); break;
     default: break;
@@ -3817,7 +4226,8 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
             rt->title_subpage = (page != 0) ? 1 : 0;
             if (rt->title_area[0].count == 0) load_area_file(rt, &rt->title_area[0], "title.area");
             if (!rt->title_btn_sheet.bgra) ai6_runtime_load_image(rt, "title_p.akb", &rt->title_btn_sheet);
-            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra &&
+                rt->layers[2].w >= rt->screen_w && rt->layers[2].h >= rt->screen_h) {
                 ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
             }
         } else if (rt->profile == AI6_PROFILE_MARO3) {
@@ -3830,7 +4240,8 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
                     ai6_runtime_load_image(rt, "title_p.akb", &rt->title_btn_sheet);
                 }
             }
-            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra &&
+                rt->layers[2].w >= rt->screen_w && rt->layers[2].h >= rt->screen_h) {
                 ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
             }
         }
@@ -3838,9 +4249,19 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
         rt->frame_dirty = 1;
         break;
     }
-    case 19: /* DEBRIS pop 0 push 0; GATENKEI pop 0 push 0 (cancel) */
-        if (rt->profile == AI6_PROFILE_GATENKEI || rt->profile == AI6_PROFILE_DEBRIS) {
-            if (rt->profile == AI6_PROFILE_GATENKEI) ai6_vm_push_int(v, 0);
+    case 19: /* DEBRIS -> Config (0 push); GATENKEI -> Config (push 0 on exit) */
+        if (rt->profile == AI6_PROFILE_DEBRIS) {
+            rt->prev_mode = AI6_MODE_RUNNING;
+            rt->extra_ret_mode = 0;
+            rt->extra_ret_val = 0;
+            rt->mode = AI6_MODE_CONFIG;
+            rt->frame_dirty = 1;
+        } else if (rt->profile == AI6_PROFILE_GATENKEI) {
+            rt->prev_mode = AI6_MODE_RUNNING;
+            rt->extra_ret_mode = 1;
+            rt->extra_ret_val = 0;
+            rt->mode = AI6_MODE_CONFIG;
+            rt->frame_dirty = 1;
         }
         break;
     case 21: {
@@ -3881,6 +4302,9 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
     case 31: {
         if (rt->profile == AI6_PROFILE_DEBRIS) {
             pop_discard(v, 1);
+            rt->gallery_page = 0;
+            rt->extra_ret_mode = 1;
+            rt->extra_ret_val = -1;
             rt->mode = AI6_MODE_SCENE_MODE;
             rt->frame_dirty = 1;
         } else if (rt->profile == AI6_PROFILE_MARO2 || rt->profile == AI6_PROFILE_MARO3) {
@@ -3893,6 +4317,8 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
     }
     case 32: {
         if (rt->profile == AI6_PROFILE_DEBRIS) {
+            rt->gallery_page = 0;
+            rt->extra_ret_mode = 0;
             rt->mode = AI6_MODE_CG_GALLERY;
             rt->frame_dirty = 1;
         } else if (rt->profile == AI6_PROFILE_GATENKEI) {
@@ -3900,6 +4326,8 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
             rt->title_is_omake = 1;
             rt->title_hover = 0;
             rt->msg_visible = 0;
+            rt->fade_visible = 0;
+            rt->fade_alpha = 0.0f;
             rt->mode = AI6_MODE_TITLE;
             rt->frame_dirty = 1;
         }
@@ -3907,10 +4335,15 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
     }
     case 33: {
         if (rt->profile == AI6_PROFILE_DEBRIS) {
+            rt->gallery_page = 0;
+            rt->extra_ret_mode = 0;
             rt->mode = AI6_MODE_BGM_MODE;
             rt->frame_dirty = 1;
         } else {
             pop_discard(v, 1);
+            rt->gallery_page = 0;
+            rt->extra_ret_mode = 1;
+            rt->extra_ret_val = -1;
             rt->mode = AI6_MODE_SCENE_MODE;
             rt->frame_dirty = 1;
         }
@@ -3920,12 +4353,16 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
         if (rt->profile == AI6_PROFILE_DEBRIS) {
             /* Credits pop 0 push 0 (no-op) */
         } else {
+            rt->gallery_page = 0;
+            rt->extra_ret_mode = 0;
             rt->mode = AI6_MODE_CG_GALLERY;
             rt->frame_dirty = 1;
         }
         break;
     }
     case 35:
+        rt->gallery_page = 0;
+        rt->extra_ret_mode = 0;
         rt->mode = AI6_MODE_BGM_MODE;
         rt->frame_dirty = 1;
         break;
@@ -3938,10 +4375,17 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
     }
     case 37:
         if (rt->profile == AI6_PROFILE_MARO3) pop_discard(v, 1);
+        rt->extra_ret_mode = 0;
+        rt->mode = AI6_MODE_DRESSER;
+        rt->frame_dirty = 1;
         break;
     case 38:
         pop_discard(v, 1);
-        ai6_vm_push_int(v, -1);
+        rt->gallery_page = 0;
+        rt->extra_ret_mode = 1;
+        rt->extra_ret_val = -1;
+        rt->mode = AI6_MODE_MOVIE_VIEW;
+        rt->frame_dirty = 1;
         break;
     case 39:
         if (rt->profile == AI6_PROFILE_MARO3) {
@@ -3951,7 +4395,11 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
         break;
     case 40: {
         if (rt->profile == AI6_PROFILE_DEBRIS) {
-            ai6_vm_push_int(v, -1);
+            rt->gallery_page = 0;
+            rt->extra_ret_mode = 1;
+            rt->extra_ret_val = -1;
+            rt->mode = AI6_MODE_MOVIE_VIEW;
+            rt->frame_dirty = 1;
         } else {
             int cmd = pop_i(v);
             if (cmd == 1) ai6_vm_push_int(v, 1);
@@ -4007,14 +4455,16 @@ static void handle_exec_syscall_otto(Ai6Runtime *rt, int sub) {
             if (ai6_runtime_load_image(rt, "waka_title_p.akb", &rt->title_btn_sheet) != 0) {
                 ai6_runtime_load_image(rt, "title_p.akb", &rt->title_btn_sheet);
             }
-            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra &&
+                rt->layers[2].w >= rt->screen_w && rt->layers[2].h >= rt->screen_h) {
                 ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
             }
         } else {
             if (ai6_runtime_load_image(rt, "otto_title_p.akb", &rt->title_btn_sheet) != 0) {
                 ai6_runtime_load_image(rt, "title_p.akb", &rt->title_btn_sheet);
             }
-            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+            if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra &&
+                rt->layers[2].w >= rt->screen_w && rt->layers[2].h >= rt->screen_h) {
                 ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
             }
         }
@@ -4046,6 +4496,8 @@ static void handle_exec_syscall_otto(Ai6Runtime *rt, int sub) {
         rt->title_is_omake = 1;
         rt->title_hover = 0;
         rt->msg_visible = 0;
+        rt->fade_visible = 0;
+        rt->fade_alpha = 0.0f;
         rt->mode = AI6_MODE_TITLE;
         rt->frame_dirty = 1;
         break;
@@ -4057,10 +4509,34 @@ static void handle_exec_syscall_otto(Ai6Runtime *rt, int sub) {
     }
     case 20: pop_discard(v, 1); v->bytes[3002] = 1; break;
     case 21: pop_discard(v, 1); v->bytes[3003] = 1; break;
-    case 30: rt->mode = AI6_MODE_CG_GALLERY; rt->frame_dirty = 1; break;
-    case 31: pop_discard(v, 1); ai6_vm_push_int(v, -1); break;
-    case 32: ai6_vm_push_int(v, -1); break;
-    case 33: ai6_vm_push_int(v, 0); break;
+    case 30:
+        rt->gallery_page = 0;
+        rt->extra_ret_mode = 0;
+        rt->mode = AI6_MODE_CG_GALLERY;
+        rt->frame_dirty = 1;
+        break;
+    case 31:
+        pop_discard(v, 1);
+        rt->gallery_page = 0;
+        rt->extra_ret_mode = 1;
+        rt->extra_ret_val = -1;
+        rt->mode = AI6_MODE_SCENE_MODE;
+        rt->frame_dirty = 1;
+        break;
+    case 32:
+        rt->gallery_page = 0;
+        rt->extra_ret_mode = 1;
+        rt->extra_ret_val = -1;
+        rt->mode = AI6_MODE_MOVIE_VIEW;
+        rt->frame_dirty = 1;
+        break;
+    case 33:
+        rt->gallery_page = 0;
+        rt->extra_ret_mode = 1;
+        rt->extra_ret_val = 0;
+        rt->mode = AI6_MODE_BGM_MODE;
+        rt->frame_dirty = 1;
+        break;
     case 34: v->bytes[4090] = 1; break; /* pop 0, push 0 */
     case 40: { /* Sub-game switch + mirror unlock flags */
         int sg = pop_i(v);
@@ -4200,11 +4676,21 @@ static void handle_exec_syscall_ww(Ai6Runtime *rt, int sub) {
     case 22: case 23: case 39: ai6_vm_push_int(v, 1); break;
     case 27: pop_discard(v, 1); ai6_vm_push_int(v, 1); break;
     case 28: pop_discard(v, 3); break;
-    case 37: case 38:
+    case 37:
         pop_discard(v, 2);
-        ai6_val_free(&v->globals[0][15]);
-        v->globals[0][15] = ai6_val_int(-1);
-        if (v->global_count[0] <= 15u) v->global_count[0] = 16u;
+        rt->gallery_page = 0;
+        rt->extra_ret_mode = 2;
+        rt->extra_ret_val = -1;
+        rt->mode = AI6_MODE_SCENE_MODE;
+        rt->frame_dirty = 1;
+        break;
+    case 38:
+        pop_discard(v, 2);
+        rt->gallery_page = 0;
+        rt->extra_ret_mode = 2;
+        rt->extra_ret_val = -1;
+        rt->mode = AI6_MODE_CG_GALLERY;
+        rt->frame_dirty = 1;
         break;
     case 40: { /* CTitle(mode): 0=Main (1..5), 1=Extra (1..4) */
         int mode = pop_i(v);
@@ -4216,7 +4702,8 @@ static void handle_exec_syscall_ww(Ai6Runtime *rt, int sub) {
         rt->fade_alpha = 0.0f;
         ai6_image_free(&rt->title_btn_sheet);
         ai6_runtime_load_image(rt, "title_bt.akb", &rt->title_btn_sheet);
-        if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra) {
+        if (rt->layer_loaded[2] && rt->layers[2].bgra && rt->layers[0].bgra &&
+            rt->layers[2].w >= rt->screen_w && rt->layers[2].h >= rt->screen_h) {
             ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
         } else if (!rt->layer_loaded[0]) {
             ai6_runtime_load_rmt_to_layer(rt, 0, "title.akb");
@@ -4351,6 +4838,7 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         if (sub == 0) {
             char fn[128];
             pop_s(v, fn, sizeof(fn));
+            ai6_ax_free(&rt->ax);
             rt->ax_is_char = 0;
             uint8_t *raw = NULL;
             size_t sz = 0;
@@ -4361,11 +4849,23 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         } else if ((sub >= 1 && sub <= 5) || sub == 8 || sub == 9) {
             int bank = pop_i(v);
             int cell = pop_i(v);
-            if (rt->ax.data && bank >= 0 && cell >= 0) {
-                ai6_ax_control(&rt->ax, sub, (unsigned)bank, (unsigned)cell);
+            if (!rt->ax_is_char && rt->ax.data && bank >= 0 && cell >= 0) {
+                unsigned cmd = (unsigned)sub;
+                if (rt->profile == AI6_PROFILE_KAWA2) {
+                    if (sub == 2) cmd = 1u;      /* kawa2 sub 2 = play/start */
+                    else if (sub == 5) cmd = 3u; /* kawa2 sub 5 = play-and-wait */
+                }
+                ai6_ax_control(&rt->ax, cmd, (unsigned)bank, (unsigned)cell);
             }
         } else if (sub == 6 || sub == 7 || sub == 10 || sub == 11) {
-            if (rt->ax.data) ai6_ax_control(&rt->ax, sub, 0, 0);
+            if (!rt->ax_is_char && rt->ax.data) {
+                if (rt->profile == AI6_PROFILE_KAWA2 && sub == 7) {
+                    ai6_ax_control(&rt->ax, 10u, 0, 0);
+                    rt->ax.accum_ms = 0;
+                } else {
+                    ai6_ax_control(&rt->ax, (unsigned)sub, 0, 0);
+                }
+            }
         }
         break;
     }
@@ -4479,8 +4979,13 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         case 0: { (void)pop_i(v); break; }
         case 1: { /* Load RMT: pop name, pop layer */
             char fn[128]; pop_s(v, fn, sizeof(fn));
-            int lid = resolve_layer_id(rt, pop_i(v));
-            load_rmt_to_layer_ex(rt, lid, fn, 1);
+            int raw_lid = pop_i(v);
+            int lid = resolve_layer_id(rt, raw_lid);
+            if (load_rmt_to_layer_ex(rt, lid, fn, 1) == 0 &&
+                raw_lid == -1 && rt->fade_visible && rt->layers[0].bgra && rt->layers[1].bgra) {
+                ai6_image_blit_copy(&rt->layers[1], 0, 0, &rt->layers[0], 0, 0, rt->screen_w, rt->screen_h, 1);
+                rt->layer_loaded[1] = 1;
+            }
             break;
         }
         case 2: { /* Alloc layer: pop w, h, layer */
@@ -4498,13 +5003,17 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         }
         case 3: { /* Copy rect (AI6WIN.exe 0x44af50 -> 0x44b110): dx, dy, w, h, dst, sx, sy, src, copy_alpha */
             int dx = pop_i(v), dy = pop_i(v), w = pop_i(v), h = pop_i(v);
-            int dst = resolve_layer_id(rt, pop_i(v));
+            int raw_dst = pop_i(v);
+            int dst = resolve_layer_id(rt, raw_dst);
             int sx = pop_i(v), sy = pop_i(v);
             int src = resolve_layer_id(rt, pop_i(v));
             int copy_alpha = pop_i(v);
             if (src >= 0 && src < AI6_MAX_LAYERS && dst >= 0 && dst < AI6_MAX_LAYERS &&
                 rt->layers[src].bgra && rt->layers[dst].bgra) {
                 ai6_image_blit_copy(&rt->layers[dst], dx, dy, &rt->layers[src], sx, sy, w, h, copy_alpha != 0);
+                if (raw_dst == -1 && rt->fade_visible && rt->layers[1].bgra) {
+                    ai6_image_blit_copy(&rt->layers[1], dx, dy, &rt->layers[src], sx, sy, w, h, copy_alpha != 0);
+                }
                 if (dst == 0 && w >= rt->screen_w / 2 && h >= rt->screen_h / 2) {
                     rt->map3d_visible = 0;
                 }
@@ -4514,36 +5023,54 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         }
         case 4: { /* Colorkey blit (AI6WIN.exe 0x44b190 -> 0x458bf0): dx, dy, w, h, dst, sx, sy, src, colorkey */
             int dx = pop_i(v), dy = pop_i(v), w = pop_i(v), h = pop_i(v);
-            int dst = resolve_layer_id(rt, pop_i(v));
+            int raw_dst = pop_i(v);
+            int dst = resolve_layer_id(rt, raw_dst);
             int sx = pop_i(v), sy = pop_i(v);
             int src = resolve_layer_id(rt, pop_i(v));
             uint32_t colorkey = (uint32_t)pop_i(v);
             if (src >= 0 && src < AI6_MAX_LAYERS && dst >= 0 && dst < AI6_MAX_LAYERS &&
                 rt->layers[src].bgra && rt->layers[dst].bgra) {
                 ai6_image_blit_colorkey(&rt->layers[dst], dx, dy, &rt->layers[src], sx, sy, w, h, colorkey);
+                if (raw_dst == -1 && rt->fade_visible && rt->layers[1].bgra) {
+                    ai6_image_blit_colorkey(&rt->layers[1], dx, dy, &rt->layers[src], sx, sy, w, h, colorkey);
+                }
                 rt->frame_dirty = 1;
             }
             break;
         }
         case 5: { /* Alpha-blended blit (AI6WIN.exe 0x44b3d0 -> 0x44b560, 8 args): dx, dy, w, h, dst, sx, sy, src */
             int dx = pop_i(v), dy = pop_i(v), w = pop_i(v), h = pop_i(v);
-            int dst = resolve_layer_id(rt, pop_i(v));
+            int raw_dst = pop_i(v);
+            int dst = resolve_layer_id(rt, raw_dst);
             int sx = pop_i(v), sy = pop_i(v);
             int src = resolve_layer_id(rt, pop_i(v));
             if (src >= 0 && src < AI6_MAX_LAYERS && dst >= 0 && dst < AI6_MAX_LAYERS &&
                 rt->layers[src].bgra && rt->layers[dst].bgra) {
                 ai6_image_blit(&rt->layers[dst], dx, dy, &rt->layers[src], sx, sy, w, h, 1, 255);
+                if (raw_dst == -1 && rt->fade_visible && rt->layers[1].bgra) {
+                    ai6_image_blit(&rt->layers[1], dx, dy, &rt->layers[src], sx, sy, w, h, 1, 255);
+                }
+                if (dst == 0 && w >= rt->screen_w / 2 && h >= rt->screen_h / 2) {
+                    rt->map3d_visible = 0;
+                }
                 rt->frame_dirty = 1;
             }
             break;
         }
         case 6: { /* Fill rect (AI6WIN.exe 0x44b5e0 -> 0x458f50, 7 args): x, y, w, h, dst, color, alpha_mode */
             int x = pop_i(v), y = pop_i(v), w = pop_i(v), h = pop_i(v);
-            int lid = resolve_layer_id(rt, pop_i(v));
+            int raw_lid = pop_i(v);
+            int lid = resolve_layer_id(rt, raw_lid);
             uint32_t color = (uint32_t)pop_i(v);
             int alpha_mode = pop_i(v);
             if (lid >= 0 && lid < AI6_MAX_LAYERS && rt->layers[lid].bgra) {
                 ai6_image_fill_rect_argb(&rt->layers[lid], x, y, w, h, color, alpha_mode != 0);
+                if (raw_lid == -1 && rt->fade_visible && rt->layers[1].bgra) {
+                    ai6_image_fill_rect_argb(&rt->layers[1], x, y, w, h, color, alpha_mode != 0);
+                }
+                if (lid == 0 && w >= rt->screen_w / 2 && h >= rt->screen_h / 2) {
+                    rt->map3d_visible = 0;
+                }
                 rt->frame_dirty = 1;
             }
             break;
@@ -4551,7 +5078,8 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         case 7: { (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); break; }
         case 8: { /* Global opacity blit (AI6WIN.exe 0x44b8d0 -> 0x44ba90): dx, dy, w, h, dst, sx, sy, src, opacity */
             int dx = pop_i(v), dy = pop_i(v), w = pop_i(v), h = pop_i(v);
-            int dst = resolve_layer_id(rt, pop_i(v));
+            int raw_dst = pop_i(v);
+            int dst = resolve_layer_id(rt, raw_dst);
             int sx = pop_i(v), sy = pop_i(v);
             int src = resolve_layer_id(rt, pop_i(v));
             int opacity = pop_i(v);
@@ -4559,6 +5087,12 @@ static void dispatch_syscall(Ai6Runtime *rt) {
                 rt->layers[src].bgra && rt->layers[dst].bgra) {
                 uint8_t op = (opacity < 0) ? 0 : (opacity > 255) ? 255 : (uint8_t)opacity;
                 ai6_image_blit(&rt->layers[dst], dx, dy, &rt->layers[src], sx, sy, w, h, 0, op);
+                if (raw_dst == -1 && rt->fade_visible && rt->layers[1].bgra) {
+                    ai6_image_blit(&rt->layers[1], dx, dy, &rt->layers[src], sx, sy, w, h, 0, op);
+                }
+                if (dst == 0 && w >= rt->screen_w / 2 && h >= rt->screen_h / 2) {
+                    rt->map3d_visible = 0;
+                }
                 rt->frame_dirty = 1;
             }
             break;
@@ -5019,9 +5553,13 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             else if (sub == 2) { pop_discard(v, 1); rt->frame_dirty = 1; }
             break;
         }
-        if (sub == 0) { rt->fade_alpha = 0.0f; rt->frame_dirty = 1; }
-        else if (sub == 1) { rt->fade_alpha = 1.0f; rt->fade_r = rt->fade_g = rt->fade_b = 0; rt->frame_dirty = 1; }
-        else if (sub == 2 || sub == 3) {
+        if (sub == 0) {
+            rt->map3d_visible = 0;
+            if (!rt->fade_visible) rt->fade_alpha = 0.0f;
+            rt->frame_dirty = 1;
+        } else if (sub == 1) {
+            rt->frame_dirty = 1;
+        } else if (sub == 2 || sub == 3) {
             int steps = pop_i(v);
             float dur = (steps > 0) ? (float)steps / 60.0f : 0.25f;
             if (dur > 1.5f) dur = 1.5f;
@@ -5039,7 +5577,10 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             rt->fade_visible = 0;
             rt->fade_alpha = 0.0f;
             start_transition(rt, 0, dur);
-            if (rendered_3d) rt->map3d_visible = 1;
+            if (rendered_3d) {
+                rt->map3d_visible = 1;
+                rt->last_bg_rmt[0] = 0;
+            }
         }
         break;
     }
@@ -5182,7 +5723,12 @@ static void handle_vm_text(Ai6Runtime *rt) {
 static void step_vm(Ai6Runtime *rt) {
     if (!rt || !rt->vm) return;
     for (int iter = 0; iter < 512 && rt->mode == AI6_MODE_RUNNING; iter++) {
+        unsigned prev_sd = rt->vm->script_depth;
         Ai6VmStatus st = ai6_vm_run(rt->vm, 256);
+        if (rt->vm->script_depth < prev_sd) {
+            rt->last_ckpt_valid = 0;
+            rt->last_ckpt_id = 0;
+        }
         if (st == AI6_VM_SYSCALL) {
             ai6_vm_resume(rt->vm);
             dispatch_syscall(rt);
@@ -5263,18 +5809,25 @@ static void blit_scaled_letterbox(Ai6Image *dst, const Ai6Image *src) {
     int ox = (dst->w - out_w) / 2;
     int oy = (dst->h - out_h) / 2;
 
-    ai6_image_fill(dst, 0, 0, 0, 255);
-    for (int y = 0; y < out_h; y++) {
-        int src_y = (int)(((int64_t)y * (int64_t)src->h) / (int64_t)out_h);
-        if (src_y >= src->h) src_y = src->h - 1;
+    if (out_w < dst->w || out_h < dst->h) {
+        ai6_image_fill(dst, 0, 0, 0, 255);
+    }
+    uint32_t step_x = (uint32_t)(((uint64_t)src->w << 16) / (uint64_t)out_w);
+    uint32_t step_y = (uint32_t)(((uint64_t)src->h << 16) / (uint64_t)out_h);
+    uint32_t max_sx = (uint32_t)(src->w - 1);
+    uint32_t max_sy = (uint32_t)(src->h - 1);
+    uint32_t ay = 0;
+    for (int y = 0; y < out_h; y++, ay += step_y) {
+        uint32_t src_y = ay >> 16;
+        if (src_y > max_sy) src_y = max_sy;
         const uint8_t *sr = src->bgra + (size_t)src_y * (size_t)src->w * 4u;
         uint8_t *dr = dst->bgra + ((size_t)(oy + y) * (size_t)dst->w + (size_t)ox) * 4u;
-        for (int x = 0; x < out_w; x++) {
-            int src_x = (int)(((int64_t)x * (int64_t)src->w) / (int64_t)out_w);
-            if (src_x >= src->w) src_x = src->w - 1;
+        uint32_t ax = 0;
+        for (int x = 0; x < out_w; x++, ax += step_x, dr += 4) {
+            uint32_t src_x = ax >> 16;
+            if (src_x > max_sx) src_x = max_sx;
             const uint8_t *sp = sr + (size_t)src_x * 4u;
-            uint8_t *dp = dr + (size_t)x * 4u;
-            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+            dr[0] = sp[0]; dr[1] = sp[1]; dr[2] = sp[2]; dr[3] = 255;
         }
     }
 }
@@ -5291,6 +5844,7 @@ int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
         if (mrc == 1 && rt->movie.bgra && rt->layers[0].bgra) {
             Ai6Image mf = { 0, 0, rt->movie.width, rt->movie.height, rt->movie.bgra };
             blit_scaled_letterbox(&rt->layers[0], &mf);
+            rt->map3d_visible = 0;
             rt->frame_dirty = 1;
         } else if (mrc == 2) {
             ai6_movie_stop(&rt->movie);
@@ -5300,7 +5854,7 @@ int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
     if (rt->audio && (rt->tick_ms / 500u) != ((rt->tick_ms - dt_ms) / 500u)) {
         ai6_audio_reap_stopped(rt->audio);
     }
-    if (rt->ax.data) {
+    if (rt->ax.data && (rt->ax_is_char || (rt->mode != AI6_MODE_TRANSITION && !rt->fade_visible))) {
         rt->ax.accum_ms += dt_ms;
         while (rt->ax.accum_ms >= 33) {
             rt->ax.accum_ms -= 33;
@@ -5447,6 +6001,8 @@ void ai6_runtime_open_save(Ai6Runtime *rt, int is_save) {
 void ai6_runtime_open_config(Ai6Runtime *rt) {
     if (!rt || rt->mode == AI6_MODE_CONFIG) return;
     if (!is_overlay_mode(rt->mode)) rt->prev_mode = rt->mode;
+    rt->extra_ret_mode = 0;
+    rt->extra_ret_val = 0;
     rt->mode = AI6_MODE_CONFIG;
 }
 
@@ -5470,12 +6026,44 @@ void ai6_runtime_return_title(Ai6Runtime *rt) {
     if (!rt || !rt->vm) return;
     ai6_save_merge_global(rt->save_dir, rt->vm);
     ai6_movie_stop(&rt->movie);
-    ai6_audio_se_stop(rt->audio, 2);
+    ai6_audio_bgm_stop(rt->audio);
+    for (int ch = 0; ch < AI6_SE_CHANNELS; ch++) {
+        ai6_audio_se_stop(rt->audio, ch);
+    }
+    ai6_audio_voice_stop(rt->audio);
     ai6_3dmap_unload(&rt->map3d);
     rt->map3d_visible = 0;
     char_clear_all(rt);
     sprites_clear_all(rt);
-    ai6_audio_voice_stop(rt->audio);
+    for (int i = 0; i < AI6_MAX_LAYERS; i++) {
+        if (i < 2) {
+            if (rt->layers[i].bgra) ai6_image_fill(&rt->layers[i], 0, 0, 0, 255);
+        } else if (i < 6) {
+            if (rt->layers[i].bgra) {
+                memset(rt->layers[i].bgra, 0, (size_t)rt->layers[i].w * (size_t)rt->layers[i].h * 4u);
+            }
+        } else {
+            ai6_image_free(&rt->layers[i]);
+        }
+    }
+    memset(rt->layer_loaded, 0, sizeof(rt->layer_loaded));
+    for (int i = 0; i < 4; i++) {
+        ai6_area_free(&rt->areas[i]);
+        rt->area_names[i][0] = 0;
+    }
+    rt_free_gallery_and_dresser_textures(rt);
+    rt->last_bg_rmt[0] = 0;
+    rt->last_bgm[0] = 0;
+    rt->fade_visible = 0;
+    rt->fade_alpha = 0.0f;
+    rt->title_is_omake = 0;
+    rt->title_subpage = 0;
+    rt->kawa2_title_mode = 0;
+    rt->choice_count = 0;
+    rt->choice_pushes_str = 0;
+    rt->extra_ret_mode = 0;
+    rt->extra_ret_val = 0;
+    rt->prev_mode = AI6_MODE_RUNNING;
     rt->cur_speaker[0] = 0;
     rt->cur_text[0] = 0;
     rt->cur_text_len = 0;
@@ -5487,6 +6075,7 @@ void ai6_runtime_return_title(Ai6Runtime *rt) {
     rt->last_ckpt_valid = 0;
     rt->last_ckpt_id = 0;
     rt->last_ckpt_script[0] = 0;
+    rt->frame_dirty = 1;
     int m = -1;
     if (rt->profile == AI6_PROFILE_KAWA2 && ai6_vm_find_module(rt->vm, "liblary.lib") >= 0) {
         m = ai6_runtime_load_script(rt, "open.mes");

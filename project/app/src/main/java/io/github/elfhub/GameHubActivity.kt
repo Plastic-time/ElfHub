@@ -347,6 +347,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
             UiKit.styleActionRow(folderBtn, R.drawable.ic_folder_open, rowAccent)
             UiKit.styleActionRow(findViewById(R.id.btn_hub_save_manager), R.drawable.ic_save, rowAccent)
             UiKit.styleActionRow(findViewById(R.id.btn_hub_gamepad_settings), R.drawable.ic_gamepad, rowAccent)
+            if (installed) {
+                UiKit.styleTonalAccentButton(findViewById(R.id.btn_hub_switch_encoding), item.accentColor)
+                UiKit.styleTonalAccentButton(findViewById(R.id.btn_hub_switch_engine), item.accentColor)
+            }
         }
     }
 
@@ -423,7 +427,6 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
                 g.hasChinesePatch -> getString(R.string.encoding_cn_patch)
                 else -> getString(R.string.encoding_auto)
             }
-            UiKit.styleTonalAccentButton(findViewById(R.id.btn_hub_switch_encoding), item.accentColor)
 
             engineRow.visibility = View.VISIBLE
             val engOverride = AppSettings.getGameEngineOverride(this, item.id)
@@ -432,7 +435,6 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
                 AppSettings.ENGINE_AI5WIN -> getString(R.string.engine_ai5win)
                 else -> getString(R.string.engine_auto, (g.detectedEngine ?: item.engine).displayName)
             }
-            UiKit.styleTonalAccentButton(findViewById(R.id.btn_hub_switch_engine), item.accentColor)
         } else {
             encodingRow.visibility = View.GONE
             engineRow.visibility = View.GONE

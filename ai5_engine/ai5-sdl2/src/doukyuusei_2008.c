@@ -2045,43 +2045,50 @@ static void d2008_show_backlog_ui(void)
 	_input_wait_until_up(INPUT_PAGE_UP);
 	input_wheel_set(0);
 
-	while (!vm_restart_requested()) {
-		SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 10, 14, 24, 224));
-		stroke_rgba32_rect(ov, 16, 16, 608, 448, 80, 180, 240, 255);
-		SDL_Color title_c = { 160, 225, 255, 255 };
-		SDL_Color black_c = { 0, 0, 0, 255 };
-		SDL_Color white_c = { 245, 245, 245, 255 };
-		draw_utf8_on_rgba32(ov, 28, 24, "BACKLOG  (Up/Down/Wheel: Scroll, Click/Esc: Close)", title_c, black_c);
+	int prev_top = -1;
+	bool needs_redraw = true;
 
-		int y = 56;
-		for (int i = top; i < (int)d2008_backlog_count && y < 436; i++) {
-			fill_rgba32_rect(ov, 26, y, 588, 72, 24, 34, 52, 200);
-			stroke_rgba32_rect(ov, 26, y, 588, 72, 60, 120, 180, 220);
-			// Wrap text at ~34 chars per line, up to 3 lines
-			const char *p = d2008_backlog[i].text;
-			int ly = y + 8;
-			for (int line = 0; line < 3 && *p; line++, ly += 20) {
-				char lbuf[128];
-				size_t li = 0;
-				int cols = 0;
-				while (*p && cols < 34 && li + 4 < sizeof(lbuf)) {
-					if (SJIS_2BYTE(*p) && p[1]) {
-						lbuf[li++] = *p++;
-						lbuf[li++] = *p++;
-						cols += 1;
-					} else {
-						lbuf[li++] = *p++;
-						cols += 1;
+	while (!vm_restart_requested()) {
+		if (needs_redraw || top != prev_top) {
+			SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 10, 14, 24, 224));
+			stroke_rgba32_rect(ov, 16, 16, 608, 448, 80, 180, 240, 255);
+			SDL_Color title_c = { 160, 225, 255, 255 };
+			SDL_Color black_c = { 0, 0, 0, 255 };
+			SDL_Color white_c = { 245, 245, 245, 255 };
+			draw_utf8_on_rgba32(ov, 28, 24, "BACKLOG  (Up/Down/Wheel: Scroll, Click/Esc: Close)", title_c, black_c);
+
+			int y = 56;
+			for (int i = top; i < (int)d2008_backlog_count && y < 436; i++) {
+				fill_rgba32_rect(ov, 26, y, 588, 72, 24, 34, 52, 200);
+				stroke_rgba32_rect(ov, 26, y, 588, 72, 60, 120, 180, 220);
+				// Wrap text at ~34 chars per line, up to 3 lines
+				const char *p = d2008_backlog[i].text;
+				int ly = y + 8;
+				for (int line = 0; line < 3 && *p; line++, ly += 20) {
+					char lbuf[128];
+					size_t li = 0;
+					int cols = 0;
+					while (*p && cols < 34 && li + 4 < sizeof(lbuf)) {
+						if (SJIS_2BYTE(*p) && p[1]) {
+							lbuf[li++] = *p++;
+							lbuf[li++] = *p++;
+							cols += 1;
+						} else {
+							lbuf[li++] = *p++;
+							cols += 1;
+						}
 					}
+					lbuf[li] = '\0';
+					draw_encoded_on_rgba32(ov, 36, ly, lbuf, white_c, black_c);
 				}
-				lbuf[li] = '\0';
-				draw_encoded_on_rgba32(ov, 36, ly, lbuf, white_c, black_c);
+				y += 78;
 			}
-			y += 78;
+			gfx_overlay_disable(0);
+			gfx_overlay_enable(1);
+			gfx_screen_dirty();
+			prev_top = top;
+			needs_redraw = false;
 		}
-		gfx_overlay_disable(0);
-		gfx_overlay_enable(1);
-		gfx_screen_dirty();
 		vm_peek();
 
 		int wh = input_wheel_consume();
@@ -2457,6 +2464,9 @@ static void d2008_util_normal_select(struct param_list *params)
 	_input_wait_until_up(INPUT_CANCEL);
 
 	bool prev_up = false, prev_down = false, prev_left = false, prev_right = false;
+	int prev_hovered = -999, prev_sel = -1;
+	unsigned prev_page = ~0u;
+	bool needs_redraw = true;
 
 	while (!vm_restart_requested()) {
 		vm_peek();
@@ -2506,33 +2516,39 @@ static void d2008_util_normal_select(struct param_list *params)
 			}
 		}
 
-		// Render choice boxes using MESFRAME.MMO (Surface 4)
-		SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
-		SDL_Color white = { 255, 255, 255, 255 };
-		SDL_Color yellow = { 255, 240, 120, 255 };
-		SDL_Color black = { 0, 0, 0, 255 };
+		// Re-render choice boxes only when visual state changes
+		if (needs_redraw || hovered != prev_hovered || sel_kb != prev_sel || page != prev_page) {
+			SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+			SDL_Color white = { 255, 255, 255, 255 };
+			SDL_Color yellow = { 255, 240, 120, 255 };
+			SDL_Color black = { 0, 0, 0, 255 };
 
-		if (has_prev) {
-			gfx_alpha_blit_to_rgba32(0, 704, box_w, 32, 4, prev_r.x, prev_r.y, ov, true);
-			draw_utf8_on_rgba32(ov, prev_r.x + 210, prev_r.y + 8, "▲ Prev",
-					hovered == -2 ? yellow : white, black);
-		}
-		for (unsigned i = 0; i < on_page; i++) {
-			bool hi = (hovered == (int)i) || (hovered == -1 && sel_kb == (int)i);
-			int src_y = hi ? 444 : 392; // pink highlight vs gray normal in MESFRAME.MMO
-			gfx_alpha_blit_to_rgba32(0, src_y, box_w, box_h, 4, item_r[i].x, item_r[i].y, ov, true);
-			draw_encoded_on_rgba32(ov, item_r[i].x + 24, item_r[i].y + 18,
-					labels[start_idx + i], hi ? yellow : white, black);
-		}
-		if (has_next) {
-			gfx_alpha_blit_to_rgba32(0, 704, box_w, 32, 4, next_r.x, next_r.y, ov, true);
-			draw_utf8_on_rgba32(ov, next_r.x + 210, next_r.y + 8, "▼ Next",
-					hovered == -3 ? yellow : white, black);
-		}
+			if (has_prev) {
+				gfx_alpha_blit_to_rgba32(0, 704, box_w, 32, 4, prev_r.x, prev_r.y, ov, true);
+				draw_utf8_on_rgba32(ov, prev_r.x + 210, prev_r.y + 8, "▲ Prev",
+						hovered == -2 ? yellow : white, black);
+			}
+			for (unsigned i = 0; i < on_page; i++) {
+				bool hi = (hovered == (int)i) || (hovered == -1 && sel_kb == (int)i);
+				int src_y = hi ? 444 : 392; // pink highlight vs gray normal in MESFRAME.MMO
+				gfx_alpha_blit_to_rgba32(0, src_y, box_w, box_h, 4, item_r[i].x, item_r[i].y, ov, true);
+				draw_encoded_on_rgba32(ov, item_r[i].x + 24, item_r[i].y + 18,
+						labels[start_idx + i], hi ? yellow : white, black);
+			}
+			if (has_next) {
+				gfx_alpha_blit_to_rgba32(0, 704, box_w, 32, 4, next_r.x, next_r.y, ov, true);
+				draw_utf8_on_rgba32(ov, next_r.x + 210, next_r.y + 8, "▼ Next",
+						hovered == -3 ? yellow : white, black);
+			}
 
-		gfx_overlay_enable(1);
-		gfx_screen_dirty();
-		vm_peek();
+			gfx_overlay_enable(1);
+			gfx_screen_dirty();
+			vm_peek();
+			prev_hovered = hovered;
+			prev_sel = sel_kb;
+			prev_page = page;
+			needs_redraw = false;
+		}
 
 		bool up = input_down(INPUT_UP);
 		bool down = input_down(INPUT_DOWN);
@@ -2656,6 +2672,11 @@ static void d2008_util_bg_select(struct param_list *params)
 	int cur_idx = -1;
 	bool kb_nav = false;
 	bool prev_left = false, prev_right = false, prev_up = false, prev_down = false;
+	uint16_t prev_hit_id = 0xfffe;
+	int prev_pill_y = -1;
+	int prev_cur_idx = -2;
+	bool prev_kb_nav = false;
+	bool needs_redraw = true;
 
 	while (!vm_restart_requested()) {
 		vm_peek();
@@ -2687,14 +2708,7 @@ static void d2008_util_bg_select(struct param_list *params)
 		}
 		prev_left = left; prev_right = right; prev_up = up; prev_down = down;
 
-		// Draw authentic bottom verb pill (dodging up when mouse overlaps it)
-		SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
-		if (kb_nav && hit_id != 0xffff && cur_idx >= 0 && cur_idx < (int)nspots) {
-			stroke_rgba32_rect(ov, spots[cur_idx].x1, spots[cur_idx].y1,
-					spots[cur_idx].x2 - spots[cur_idx].x1 + 1,
-					spots[cur_idx].y2 - spots[cur_idx].y1 + 1,
-					120, 220, 255, 180);
-		}
+		// Compute bottom verb pill placement (dodging up when mouse overlaps it)
 		const char *label = verb_labels[13];
 		int pill_w = 240;
 		if (hit_id != 0xffff) {
@@ -2709,24 +2723,40 @@ static void d2008_util_bg_select(struct param_list *params)
 		    (int)my >= pill_y && (int)my < pill_y + pill_h) {
 			pill_y = 404;
 		}
-		fill_rgba32_rect(ov, pill_x, pill_y, pill_w, pill_h, 24, 34, 60, 215);
-		stroke_rgba32_rect(ov, pill_x, pill_y, pill_w, pill_h, 110, 195, 255, 240);
-		// Center label horizontally
-		int char_cols = 0;
-		for (const unsigned char *p = (const unsigned char *)label; *p; ) {
-			if (*p < 0x80) { char_cols += 1; p += 1; }
-			else if ((*p & 0xE0) == 0xC0 && p[1]) { char_cols += 2; p += 2; }
-			else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { char_cols += 2; p += 3; }
-			else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) { char_cols += 2; p += 4; }
-			else { p += 1; }
+
+		if (needs_redraw || hit_id != prev_hit_id || pill_y != prev_pill_y ||
+		    kb_nav != prev_kb_nav || (kb_nav && cur_idx != prev_cur_idx)) {
+			SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+			if (kb_nav && hit_id != 0xffff && cur_idx >= 0 && cur_idx < (int)nspots) {
+				stroke_rgba32_rect(ov, spots[cur_idx].x1, spots[cur_idx].y1,
+						spots[cur_idx].x2 - spots[cur_idx].x1 + 1,
+						spots[cur_idx].y2 - spots[cur_idx].y1 + 1,
+						120, 220, 255, 180);
+			}
+			fill_rgba32_rect(ov, pill_x, pill_y, pill_w, pill_h, 24, 34, 60, 215);
+			stroke_rgba32_rect(ov, pill_x, pill_y, pill_w, pill_h, 110, 195, 255, 240);
+			// Center label horizontally
+			int char_cols = 0;
+			for (const unsigned char *p = (const unsigned char *)label; *p; ) {
+				if (*p < 0x80) { char_cols += 1; p += 1; }
+				else if ((*p & 0xE0) == 0xC0 && p[1]) { char_cols += 2; p += 2; }
+				else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { char_cols += 2; p += 3; }
+				else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) { char_cols += 2; p += 4; }
+				else { p += 1; }
+			}
+			int tx = pill_x + (pill_w - char_cols * 8) / 2;
+			if (tx < pill_x + 6) tx = pill_x + 6;
+			draw_utf8_on_rgba32(ov, tx, pill_y + 9, label,
+					(SDL_Color){255, 255, 255, 255}, (SDL_Color){0, 0, 0, 255});
+			gfx_overlay_enable(1);
+			gfx_screen_dirty();
+			vm_peek();
+			prev_hit_id = hit_id;
+			prev_pill_y = pill_y;
+			prev_cur_idx = cur_idx;
+			prev_kb_nav = kb_nav;
+			needs_redraw = false;
 		}
-		int tx = pill_x + (pill_w - char_cols * 8) / 2;
-		if (tx < pill_x + 6) tx = pill_x + 6;
-		draw_utf8_on_rgba32(ov, tx, pill_y + 9, label,
-				(SDL_Color){255, 255, 255, 255}, (SDL_Color){0, 0, 0, 255});
-		gfx_overlay_enable(1);
-		gfx_screen_dirty();
-		vm_peek();
 
 		if (input_down(INPUT_ACTIVATE)) {
 			_input_wait_until_up(INPUT_ACTIVATE);
@@ -3054,6 +3084,8 @@ static void d2008_saveload_dialog(bool is_load)
 	_input_wait_until_up(INPUT_CANCEL);
 
 	int sel = 0; // 0..7 = slot, 8 = EXIT
+	int prev_sel = -1;
+	bool needs_redraw = true;
 	uint16_t chosen = 0;
 	bool prev_up = false, prev_down = false;
 
@@ -3073,62 +3105,66 @@ static void d2008_saveload_dialog(bool is_load)
 			sel = 8;
 		}
 
-		// Draw background
-		if (bg_cg && bg_cg->pixels) {
-			SDL_Surface *bgs = SDL_CreateRGBSurfaceWithFormatFrom(bg_cg->pixels,
-					bg_cg->metrics.w, bg_cg->metrics.h, 32, bg_cg->metrics.w * 4,
-					SDL_PIXELFORMAT_RGBA32);
-			if (bgs) {
-				SDL_SetSurfaceBlendMode(bgs, SDL_BLENDMODE_NONE);
-				SDL_BlitSurface(bgs, NULL, ov, NULL);
-				SDL_FreeSurface(bgs);
-			}
-		} else {
-			SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 24, 28, 44, 245));
-		}
-
-		SDL_Color white = { 255, 255, 255, 255 };
-		SDL_Color yellow = { 255, 240, 120, 255 };
-		SDL_Color gray = { 180, 190, 205, 255 };
-		SDL_Color black = { 0, 0, 0, 255 };
-
-		for (int i = 0; i < 8; i++) {
-			bool hi = (sel == i);
-			fill_rgba32_rect(ov, slot_r[i].x, slot_r[i].y, slot_r[i].w, slot_r[i].h,
-					hi ? 190 : (slots[i].exists ? 55 : 42),
-					hi ? 110 : (slots[i].exists ? 90 : 48),
-					hi ? 140 : (slots[i].exists ? 135 : 62), 220);
-			stroke_rgba32_rect(ov, slot_r[i].x, slot_r[i].y, slot_r[i].w, slot_r[i].h,
-					hi ? 255 : 100, hi ? 225 : 185, hi ? 130 : 235, 255);
-			char line[128];
-			if (slots[i].exists) {
-				int m = slots[i].date / 100;
-				int d = slots[i].date % 100;
-				int hh = slots[i].hhmm / 100;
-				int mm = slots[i].hhmm % 100;
-				snprintf(line, sizeof(line), "Diary %d :  %d/%02d  %02d:%02d   ¥%u00",
-						i + 1, m ? m : 8, d, hh, mm, (unsigned)slots[i].money);
-				draw_utf8_on_rgba32(ov, slot_r[i].x + 20, slot_r[i].y + 15, line,
-						hi ? yellow : white, black);
+		if (needs_redraw || sel != prev_sel) {
+			// Draw background
+			if (bg_cg && bg_cg->pixels) {
+				SDL_Surface *bgs = SDL_CreateRGBSurfaceWithFormatFrom(bg_cg->pixels,
+						bg_cg->metrics.w, bg_cg->metrics.h, 32, bg_cg->metrics.w * 4,
+						SDL_PIXELFORMAT_RGBA32);
+				if (bgs) {
+					SDL_SetSurfaceBlendMode(bgs, SDL_BLENDMODE_NONE);
+					SDL_BlitSurface(bgs, NULL, ov, NULL);
+					SDL_FreeSurface(bgs);
+				}
 			} else {
-				snprintf(line, sizeof(line), "Diary %d :  ---- Empty ----", i + 1);
-				draw_utf8_on_rgba32(ov, slot_r[i].x + 20, slot_r[i].y + 15, line,
-						hi ? yellow : gray, black);
+				SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 24, 28, 44, 245));
 			}
+
+			SDL_Color white = { 255, 255, 255, 255 };
+			SDL_Color yellow = { 255, 240, 120, 255 };
+			SDL_Color gray = { 180, 190, 205, 255 };
+			SDL_Color black = { 0, 0, 0, 255 };
+
+			for (int i = 0; i < 8; i++) {
+				bool hi = (sel == i);
+				fill_rgba32_rect(ov, slot_r[i].x, slot_r[i].y, slot_r[i].w, slot_r[i].h,
+						hi ? 190 : (slots[i].exists ? 55 : 42),
+						hi ? 110 : (slots[i].exists ? 90 : 48),
+						hi ? 140 : (slots[i].exists ? 135 : 62), 220);
+				stroke_rgba32_rect(ov, slot_r[i].x, slot_r[i].y, slot_r[i].w, slot_r[i].h,
+						hi ? 255 : 100, hi ? 225 : 185, hi ? 130 : 235, 255);
+				char line[128];
+				if (slots[i].exists) {
+					int m = slots[i].date / 100;
+					int d = slots[i].date % 100;
+					int hh = slots[i].hhmm / 100;
+					int mm = slots[i].hhmm % 100;
+					snprintf(line, sizeof(line), "Diary %d :  %d/%02d  %02d:%02d   ¥%u00",
+							i + 1, m ? m : 8, d, hh, mm, (unsigned)slots[i].money);
+					draw_utf8_on_rgba32(ov, slot_r[i].x + 20, slot_r[i].y + 15, line,
+							hi ? yellow : white, black);
+				} else {
+					snprintf(line, sizeof(line), "Diary %d :  ---- Empty ----", i + 1);
+					draw_utf8_on_rgba32(ov, slot_r[i].x + 20, slot_r[i].y + 15, line,
+							hi ? yellow : gray, black);
+				}
+			}
+
+			// EXIT button
+			bool exit_hi = (sel == 8);
+			fill_rgba32_rect(ov, exit_r.x, exit_r.y, exit_r.w, exit_r.h,
+					exit_hi ? 185 : 50, exit_hi ? 75 : 62, exit_hi ? 95 : 88, 240);
+			stroke_rgba32_rect(ov, exit_r.x, exit_r.y, exit_r.w, exit_r.h,
+					exit_hi ? 255 : 120, exit_hi ? 220 : 190, exit_hi ? 130 : 240, 255);
+			draw_utf8_on_rgba32(ov, exit_r.x + 36, exit_r.y + 6, "EXIT",
+					exit_hi ? yellow : white, black);
+
+			gfx_overlay_enable(1);
+			gfx_screen_dirty();
+			vm_peek();
+			prev_sel = sel;
+			needs_redraw = false;
 		}
-
-		// EXIT button
-		bool exit_hi = (sel == 8);
-		fill_rgba32_rect(ov, exit_r.x, exit_r.y, exit_r.w, exit_r.h,
-				exit_hi ? 185 : 50, exit_hi ? 75 : 62, exit_hi ? 95 : 88, 240);
-		stroke_rgba32_rect(ov, exit_r.x, exit_r.y, exit_r.w, exit_r.h,
-				exit_hi ? 255 : 120, exit_hi ? 220 : 190, exit_hi ? 130 : 240, 255);
-		draw_utf8_on_rgba32(ov, exit_r.x + 36, exit_r.y + 6, "EXIT",
-				exit_hi ? yellow : white, black);
-
-		gfx_overlay_enable(1);
-		gfx_screen_dirty();
-		vm_peek();
 
 		bool up = input_down(INPUT_UP);
 		bool down = input_down(INPUT_DOWN);

@@ -108,6 +108,7 @@ internal object ErrorReportKit {
     private val timestampLineRegex = Regex("""^Timestamp\s*:\s*(.+?)\s*$""", RegexOption.MULTILINE)
     private val nativeCrashLineRegex = Regex("""^\[(AI6WIN|AI5WIN|AI6|AI5|NATIVE)\]|^=== ElfHub Crash Report ===""", RegexOption.MULTILINE)
     private val whitespaceRegex = Regex("""\s+""")
+    private val safeFileNameRegex = Regex("""[^A-Za-z0-9._\-]""")
 
     fun isLogFile(file: File): Boolean = file.name.endsWith(".log", ignoreCase = true)
 
@@ -146,17 +147,23 @@ internal object ErrorReportKit {
      * Never runs while a game process is active so genuine live crashes are not masked.
      */
     fun markExistingCrashesSeen(context: Context) {
-        if (ElfRuntimeUtils.isGameProcessRunning(context)) return
-        val now = System.currentTimeMillis()
-        val seen = readSeenCrashMtime(context)
-        var maxObserved = 0L
-        for (f in collectCrashLogCandidates(context)) {
-            if (f.isFile && f.length() > 0L) {
-                val m = minOf(f.lastModified(), now + 60_000L)
-                if (m > maxObserved) maxObserved = m
+        val appCtx = context.applicationContext
+        val submitTime = System.currentTimeMillis()
+        scanExecutor.execute {
+            runCatching {
+                if (ElfRuntimeUtils.isGameProcessRunning(appCtx)) return@execute
+                val now = maxOf(submitTime, System.currentTimeMillis())
+                val seen = readSeenCrashMtime(appCtx)
+                var maxObserved = 0L
+                for (f in collectCrashLogCandidates(appCtx)) {
+                    if (f.isFile && f.length() > 0L) {
+                        val m = minOf(f.lastModified(), now + 60_000L)
+                        if (m > maxObserved) maxObserved = m
+                    }
+                }
+                writeSeenCrashMtime(appCtx, maxOf(seen, now, maxObserved))
             }
         }
-        writeSeenCrashMtime(context, maxOf(seen, now, maxObserved))
     }
 
     private fun parseTimestampValueUpperBoundMs(rawTs: String): Long? {
@@ -233,12 +240,14 @@ internal object ErrorReportKit {
         var newestFile: File? = null
         var newestEffectiveTime = 0L
         for (f in candidates) {
-            if (f.isFile && f.length() > 0L) {
-                val effective = effectiveCrashTimeMs(f)
-                if (effective > seenMtime && effective > newestEffectiveTime) {
-                    newestEffectiveTime = effective
-                    newestFile = f
-                }
+            if (!f.isFile) continue
+            val mtime = f.lastModified()
+            if (mtime <= seenMtime || mtime <= newestEffectiveTime) continue
+            if (f.length() <= 0L) continue
+            val effective = effectiveCrashTimeMs(f)
+            if (effective > seenMtime && effective > newestEffectiveTime) {
+                newestEffectiveTime = effective
+                newestFile = f
             }
         }
         val targetFile = newestFile ?: return null
@@ -607,30 +616,38 @@ internal object ErrorReportKit {
     }
 
     fun startExport(activity: Activity, text: String, suggestedName: String) {
-        val lctx = AppSettings.wrapThemeContext(activity)
-        val stagedFile = File(activity.applicationContext.filesDir, PENDING_EXPORT_FILE)
-        try {
-            pendingExportPayload = text
-            try {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val appCtx = activity.applicationContext
+        val actRef = WeakReference(activity)
+        val stagedFile = File(appCtx.filesDir, PENDING_EXPORT_FILE)
+        pendingExportPayload = text
+        scanExecutor.execute {
+            runCatching {
                 stagedFile.writeText(text, Charsets.UTF_8)
-            } catch (_: Throwable) {
             }
-            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TITLE, suggestedName)
+            mainHandler.post {
+                val target = actRef.get() ?: return@post
+                if (target.isFinishing || target.isDestroyed) return@post
+                val lctx = AppSettings.wrapThemeContext(target)
+                try {
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TITLE, suggestedName)
+                    }
+                    @Suppress("DEPRECATION")
+                    target.startActivityForResult(intent, REQ_EXPORT_ERROR_REPORT)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed to launch SAF create document for error report", t)
+                    pendingExportPayload = null
+                    scanExecutor.execute { runCatching { stagedFile.delete() } }
+                    Toast.makeText(
+                        lctx,
+                        R.string.error_report_export_failed_toast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
-            @Suppress("DEPRECATION")
-            activity.startActivityForResult(intent, REQ_EXPORT_ERROR_REPORT)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to launch SAF create document for error report", t)
-            pendingExportPayload = null
-            runCatching { stagedFile.delete() }
-            Toast.makeText(
-                lctx,
-                R.string.error_report_export_failed_toast,
-                Toast.LENGTH_SHORT
-            ).show()
         }
     }
 
@@ -646,11 +663,11 @@ internal object ErrorReportKit {
         val inMemoryPayload = pendingExportPayload
         pendingExportPayload = null
         if (resultCode != Activity.RESULT_OK || data?.data == null) {
-            runCatching { stagedFile.delete() }
+            scanExecutor.execute { runCatching { stagedFile.delete() } }
             return true
         }
         val destUri = data.data ?: run {
-            runCatching { stagedFile.delete() }
+            scanExecutor.execute { runCatching { stagedFile.delete() } }
             return true
         }
         Thread {
@@ -686,55 +703,77 @@ internal object ErrorReportKit {
     }
 
     fun shareReport(activity: Activity, report: ReportData) {
-        val lctx = AppSettings.wrapThemeContext(activity)
-        try {
-            val sharedDir = File(activity.cacheDir, ErrorReportProvider.SHARE_DIR_NAME)
-            sharedDir.mkdirs()
-            val cutoff = System.currentTimeMillis() - STALE_SHARE_MS
-            sharedDir.listFiles()?.forEach { f ->
-                if (f.isFile && f.lastModified() < cutoff) {
-                    f.delete()
+        if (activity.isFinishing || activity.isDestroyed) return
+        val appCtx = activity.applicationContext
+        val actRef = WeakReference(activity)
+        scanExecutor.execute {
+            val prepared = try {
+                val sharedDir = File(appCtx.cacheDir, ErrorReportProvider.SHARE_DIR_NAME)
+                sharedDir.mkdirs()
+                val cutoff = System.currentTimeMillis() - STALE_SHARE_MS
+                sharedDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.lastModified() < cutoff) {
+                        f.delete()
+                    }
+                }
+                val safeBase = report.suggestedFileName
+                    .replace(safeFileNameRegex, "_")
+                    .removeSuffix(".txt")
+                    .removeSuffix(".TXT")
+                    .ifBlank { "elfhub_error" }
+                val nonce = UUID.randomUUID().toString().replace("-", "").take(8)
+                val safeName = "${safeBase}_${nonce}.txt"
+                val outFile = File(sharedDir, safeName)
+                outFile.writeText(report.exportText, Charsets.UTF_8)
+                outFile
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to prepare shared error report", t)
+                null
+            }
+            mainHandler.post {
+                val target = actRef.get() ?: return@post
+                if (target.isFinishing || target.isDestroyed) return@post
+                val lctx = AppSettings.wrapThemeContext(target)
+                if (prepared == null) {
+                    Toast.makeText(
+                        lctx,
+                        R.string.error_report_share_failed_toast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@post
+                }
+                try {
+                    val uri = Uri.Builder()
+                        .scheme("content")
+                        .authority(ErrorReportProvider.authority(target))
+                        .appendPath(prepared.name)
+                        .build()
+
+                    val clip = ClipData.newRawUri(prepared.name, uri)
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, prepared.name.removeSuffix(".txt"))
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        clipData = clip
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    val chooser = Intent.createChooser(
+                        sendIntent,
+                        lctx.getString(R.string.error_report_btn_share)
+                    ).apply {
+                        clipData = clip
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    target.startActivity(chooser)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed to share error report", t)
+                    Toast.makeText(
+                        lctx,
+                        R.string.error_report_share_failed_toast,
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
-            val safeBase = report.suggestedFileName
-                .replace(Regex("""[^A-Za-z0-9._\-]"""), "_")
-                .removeSuffix(".txt")
-                .removeSuffix(".TXT")
-                .ifBlank { "elfhub_error" }
-            val nonce = UUID.randomUUID().toString().replace("-", "").take(8)
-            val safeName = "${safeBase}_${nonce}.txt"
-            val outFile = File(sharedDir, safeName)
-            outFile.writeText(report.exportText, Charsets.UTF_8)
-
-            val uri = Uri.Builder()
-                .scheme("content")
-                .authority(ErrorReportProvider.authority(activity))
-                .appendPath(outFile.name)
-                .build()
-
-            val clip = ClipData.newRawUri(outFile.name, uri)
-            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, outFile.name.removeSuffix(".txt"))
-                putExtra(Intent.EXTRA_STREAM, uri)
-                clipData = clip
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooser = Intent.createChooser(
-                sendIntent,
-                lctx.getString(R.string.error_report_btn_share)
-            ).apply {
-                clipData = clip
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            activity.startActivity(chooser)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to share error report", t)
-            Toast.makeText(
-                lctx,
-                R.string.error_report_share_failed_toast,
-                Toast.LENGTH_SHORT
-            ).show()
         }
     }
 

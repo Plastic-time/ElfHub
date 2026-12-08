@@ -6,6 +6,93 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
+
+void ai6_save_ext_free(Ai6SaveExtV3 *ext) {
+    if (!ext) return;
+    free(ext->snap_zbuf);
+    ext->snap_zbuf = NULL;
+    ext->snap_w = 0;
+    ext->snap_h = 0;
+    ext->snap_zlen = 0;
+}
+
+int ai6_save_ext_capture_layer(Ai6SaveExtV3 *ext, const Ai6Image *img) {
+    if (!ext || !img || !img->bgra || img->w <= 0 || img->h <= 0 ||
+        img->w > 1920 || img->h > 1200) return -1;
+    ai6_save_ext_free(ext);
+    size_t px_cnt = (size_t)img->w * (size_t)img->h;
+    size_t rgb_len = px_cnt * 3u;
+    uint8_t *rgb = (uint8_t *)malloc(rgb_len);
+    if (!rgb) return -1;
+    const uint8_t *sp = img->bgra;
+    uint8_t *dp = rgb;
+    for (size_t i = 0; i < px_cnt; i++, sp += 4, dp += 3) {
+        dp[0] = sp[2];
+        dp[1] = sp[1];
+        dp[2] = sp[0];
+    }
+    uLongf zcap = compressBound((uLong)rgb_len);
+    uint8_t *zbuf = (uint8_t *)malloc((size_t)zcap);
+    if (!zbuf) { free(rgb); return -1; }
+    int zrc = compress2(zbuf, &zcap, rgb, (uLong)rgb_len, 1);
+    free(rgb);
+    if (zrc != Z_OK || zcap == 0 || zcap > 8u * 1024u * 1024u) {
+        free(zbuf);
+        return -1;
+    }
+    ext->snap_w = (uint32_t)img->w;
+    ext->snap_h = (uint32_t)img->h;
+    ext->snap_zlen = (uint32_t)zcap;
+    ext->snap_zbuf = zbuf;
+    return 0;
+}
+
+int ai6_save_ext_restore_layer(const Ai6SaveExtV3 *ext, Ai6Image *dst) {
+    if (!ext || !ext->snap_zbuf || ext->snap_zlen == 0 ||
+        ext->snap_w == 0 || ext->snap_h == 0 ||
+        ext->snap_w > 1920u || ext->snap_h > 1200u || !dst) return -1;
+    int sw = (int)ext->snap_w, sh = (int)ext->snap_h;
+    size_t rgb_len = (size_t)sw * (size_t)sh * 3u;
+    uint8_t *rgb = (uint8_t *)malloc(rgb_len);
+    if (!rgb) return -1;
+    uLongf out_len = (uLongf)rgb_len;
+    int zrc = uncompress(rgb, &out_len, ext->snap_zbuf, (uLong)ext->snap_zlen);
+    if (zrc != Z_OK || (size_t)out_len != rgb_len) {
+        free(rgb);
+        return -1;
+    }
+    if (!dst->bgra) {
+        if (ai6_image_alloc(dst, sw, sh) != 0) { free(rgb); return -1; }
+    }
+    if (dst->w == sw && dst->h == sh) {
+        size_t px_cnt = (size_t)sw * (size_t)sh;
+        const uint8_t *sp = rgb;
+        uint8_t *dp = dst->bgra;
+        for (size_t i = 0; i < px_cnt; i++, sp += 3, dp += 4) {
+            dp[0] = sp[2];
+            dp[1] = sp[1];
+            dp[2] = sp[0];
+            dp[3] = 255;
+        }
+    } else {
+        ai6_image_fill(dst, 0, 0, 0, 255);
+        int cw = (sw < dst->w) ? sw : dst->w;
+        int ch = (sh < dst->h) ? sh : dst->h;
+        for (int y = 0; y < ch; y++) {
+            const uint8_t *sp = rgb + (size_t)y * (size_t)sw * 3u;
+            uint8_t *dp = dst->bgra + (size_t)y * (size_t)dst->w * 4u;
+            for (int x = 0; x < cw; x++, sp += 3, dp += 4) {
+                dp[0] = sp[2];
+                dp[1] = sp[1];
+                dp[2] = sp[0];
+                dp[3] = 255;
+            }
+        }
+    }
+    free(rgb);
+    return 0;
+}
 
 static int w_u16(FILE *fp, uint16_t v) {
     uint8_t b[2] = { (uint8_t)v, (uint8_t)(v >> 8) };
@@ -228,7 +315,7 @@ static int write_flag_internal(const char *save_dir, int slot, const Ai6Vm *vm,
     if (gbc > AI6_VM_GBYTES_CAP) gbc = AI6_VM_GBYTES_CAP;
     if (ok && (w_u32(fp, gbc) != 0 || fwrite(vm->gbytes, 1, gbc, fp) != gbc)) ok = 0;
 
-    /* Backward-compatible AI6E v3 trailer: v1+v2 fields + optional v3 3D/area/sprite state */
+    /* Backward-compatible AI6E v4 trailer: v1+v2+v3 fields + v4 char portrait & optional layer0 RGB24 snapshot */
     uint32_t gwc  = effective_gword_count(vm);
     uint32_t gdwc = effective_gdword_count(vm);
     const char *bg_s  = bg_name  ? bg_name  : "";
@@ -238,7 +325,7 @@ static int write_flag_internal(const char *save_dir, int slot, const Ai6Vm *vm,
     if (bg_len > 256u) bg_len = 256u;
     if (bgm_len > 256u) bgm_len = 256u;
 
-    if (ok && (fwrite("AI6E", 1, 4, fp) != 4 || w_u32(fp, 3u) != 0)) ok = 0;
+    if (ok && (fwrite("AI6E", 1, 4, fp) != 4 || w_u32(fp, 4u) != 0)) ok = 0;
     if (ok && w_u32(fp, gwc) != 0) ok = 0;
     for (uint32_t i = 0; ok && i < gwc; i++) {
         if (w_u16(fp, vm->gwords[i]) != 0) ok = 0;
@@ -322,6 +409,32 @@ static int write_flag_internal(const char *save_dir, int slot, const Ai6Vm *vm,
                 w_u32(fp, (uint32_t)sp->sh) != 0 ||
                 w_u32(fp, (uint32_t)sp->alpha) != 0) ok = 0;
         }
+
+        /* AI6E v4 extension: standing portrait state + optional zlib RGB24 layers[0] snapshot */
+        const Ai6SavedCharState *ch = &ext->ch;
+        uint32_t blen = (uint32_t)strlen(ch->base_name);
+        uint32_t alen = (uint32_t)strlen(ch->anim_name);
+        uint32_t xlen = (uint32_t)strlen(ch->ax_name);
+        if (blen > 127u) blen = 127u;
+        if (alen > 127u) alen = 127u;
+        if (xlen > 127u) xlen = 127u;
+        if (ok && (w_u32(fp, (uint32_t)ch->visible) != 0 ||
+                   w_u32(fp, blen) != 0 || (blen > 0 && fwrite(ch->base_name, 1, blen, fp) != blen) ||
+                   w_u32(fp, alen) != 0 || (alen > 0 && fwrite(ch->anim_name, 1, alen, fp) != alen) ||
+                   w_u32(fp, xlen) != 0 || (xlen > 0 && fwrite(ch->ax_name, 1, xlen, fp) != xlen) ||
+                   w_u32(fp, (uint32_t)ch->expr_bank) != 0 ||
+                   w_u32(fp, (uint32_t)ch->expr_cell) != 0)) ok = 0;
+
+        if (ok) {
+            if (ext->snap_zbuf && ext->snap_w > 0 && ext->snap_h > 0 &&
+                ext->snap_zlen > 0 && ext->snap_zlen <= 8u * 1024u * 1024u) {
+                if (w_u32(fp, ext->snap_w) != 0 || w_u32(fp, ext->snap_h) != 0 ||
+                    w_u32(fp, ext->snap_zlen) != 0 ||
+                    fwrite(ext->snap_zbuf, 1, ext->snap_zlen, fp) != ext->snap_zlen) ok = 0;
+            } else {
+                if (w_u32(fp, 0u) != 0 || w_u32(fp, 0u) != 0 || w_u32(fp, 0u) != 0) ok = 0;
+            }
+        }
     }
 
     if (ok && (fflush(fp) != 0 || ferror(fp))) ok = 0;
@@ -368,7 +481,11 @@ int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
     if (out_bg_name && bg_cap > 0) out_bg_name[0] = 0;
     if (out_bgm_name && bgm_cap > 0) out_bgm_name[0] = 0;
     if (out_stack_count) *out_stack_count = 0;
-    if (out_ext) memset(out_ext, 0, sizeof(*out_ext));
+    if (out_ext) {
+        memset(out_ext, 0, sizeof(*out_ext));
+        out_ext->ch.expr_bank = -1;
+        out_ext->ch.expr_cell = -1;
+    }
     if (!vm) return -1;
     char p[768];
     if (format_flag_path(save_dir, slot, p, sizeof(p)) != 0) return -1;
@@ -417,7 +534,7 @@ int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
         has_gbytes = 1;
     }
 
-    /* Optional backward-compatible AI6E trailer (v1, v2, or v3) */
+    /* Optional backward-compatible AI6E trailer (v1, v2, v3, or v4) */
     int has_trailer = 0;
     char tr_bg[257] = "";
     char tr_bgm[257] = "";
@@ -425,12 +542,14 @@ int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
     unsigned tr_stack_cnt = 0;
     Ai6SaveExtV3 tr_ext;
     memset(&tr_ext, 0, sizeof(tr_ext));
+    tr_ext.ch.expr_bank = -1;
+    tr_ext.ch.expr_cell = -1;
     int tr_has_ext = 0;
 
     char magic[4];
     if (has_gbytes && fread(magic, 1, 4, fp) == 4 && memcmp(magic, "AI6E", 4) == 0) {
         uint32_t ver = 0, gwc = 0, gdwc = 0, bgl = 0, bgml = 0;
-        if (r_u32(fp, &ver) == 0 && (ver == 1u || ver == 2u || ver == 3u) &&
+        if (r_u32(fp, &ver) == 0 && (ver >= 1u && ver <= 4u) &&
             r_u32(fp, &gwc) == 0 && gwc <= AI6_VM_WORDS_CAP) {
             int ok_tr = 1;
             for (uint32_t i = 0; ok_tr && i < gwc; i++) {
@@ -544,13 +663,62 @@ int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
                         sp->sw = (int32_t)usw; sp->sh = (int32_t)ush;
                         sp->alpha = (uint8_t)(ua & 0xFFu);
                     }
+                    if (ok_tr && ver >= 4u) {
+                        uint32_t u_cvis = 0, blen = 0, alen = 0, xlen = 0, u_eb = 0, u_ec = 0;
+                        if (r_u32(fp, &u_cvis) != 0 || r_u32(fp, &blen) != 0 || blen > 127u) {
+                            ok_tr = 0;
+                        } else {
+                            tr_ext.ch.visible = (int32_t)u_cvis;
+                            if (blen > 0 && fread(tr_ext.ch.base_name, 1, blen, fp) != blen) ok_tr = 0;
+                            tr_ext.ch.base_name[blen] = 0;
+                        }
+                        if (ok_tr && (r_u32(fp, &alen) != 0 || alen > 127u)) {
+                            ok_tr = 0;
+                        } else if (ok_tr) {
+                            if (alen > 0 && fread(tr_ext.ch.anim_name, 1, alen, fp) != alen) ok_tr = 0;
+                            tr_ext.ch.anim_name[alen] = 0;
+                        }
+                        if (ok_tr && (r_u32(fp, &xlen) != 0 || xlen > 127u)) {
+                            ok_tr = 0;
+                        } else if (ok_tr) {
+                            if (xlen > 0 && fread(tr_ext.ch.ax_name, 1, xlen, fp) != xlen) ok_tr = 0;
+                            tr_ext.ch.ax_name[xlen] = 0;
+                        }
+                        if (ok_tr && (r_u32(fp, &u_eb) != 0 || r_u32(fp, &u_ec) != 0)) {
+                            ok_tr = 0;
+                        } else if (ok_tr) {
+                            tr_ext.ch.expr_bank = (int32_t)u_eb;
+                            tr_ext.ch.expr_cell = (int32_t)u_ec;
+                        }
+                        uint32_t sw = 0, sh = 0, zlen = 0;
+                        if (ok_tr && (r_u32(fp, &sw) != 0 || r_u32(fp, &sh) != 0 || r_u32(fp, &zlen) != 0)) {
+                            ok_tr = 0;
+                        } else if (ok_tr && zlen > 0) {
+                            if (sw == 0 || sh == 0 || sw > 1920u || sh > 1200u || zlen > 8u * 1024u * 1024u) {
+                                ok_tr = 0;
+                            } else {
+                                tr_ext.snap_zbuf = (uint8_t *)malloc(zlen);
+                                if (!tr_ext.snap_zbuf || fread(tr_ext.snap_zbuf, 1, zlen, fp) != zlen) {
+                                    ai6_save_ext_free(&tr_ext);
+                                    ok_tr = 0;
+                                } else {
+                                    tr_ext.snap_w = sw;
+                                    tr_ext.snap_h = sh;
+                                    tr_ext.snap_zlen = zlen;
+                                }
+                            }
+                        }
+                    }
                     if (ok_tr) tr_has_ext = 1;
+                    else ai6_save_ext_free(&tr_ext);
                 }
             }
             if (ok_tr) {
                 tmp->gword_count = gwc;
                 tmp->gdword_count = gdwc;
                 has_trailer = 1;
+            } else {
+                ai6_save_ext_free(&tr_ext);
             }
         }
     }
@@ -625,9 +793,11 @@ int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
         }
         if (out_ext && tr_has_ext) {
             *out_ext = tr_ext;
+            tr_ext.snap_zbuf = NULL;
         }
     }
 
+    ai6_save_ext_free(&tr_ext);
     ai6_vm_destroy(tmp);
     return 0;
 
@@ -744,35 +914,46 @@ int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm) {
     return rc;
 }
 
-int ai6_save_remerge_global_into_vm_ex(const char *save_dir, Ai6Vm *vm, int merge_bytes_from) {
+int ai6_save_remerge_global_into_vm_ex(const char *save_dir, Ai6Vm *vm,
+                                       int merge_bytes_from, int merge_bytes_to,
+                                       int biniku_dresser_keys) {
     if (!save_dir || !save_dir[0] || !vm) return -1;
     Ai6Vm *tmp = ai6_vm_create();
     if (!tmp) return -1;
-    int load_global_only = (merge_bytes_from < 0) ? 1 : 0;
+    int load_global_only = (merge_bytes_from < 0 && !biniku_dresser_keys) ? 1 : 0;
     int rc = ai6_save_read_flag(save_dir, 0, tmp, NULL, 0, load_global_only);
     if (rc == 0) {
-        if (merge_bytes_from >= 0) {
+        if (merge_bytes_from >= 0 || biniku_dresser_keys) {
             unsigned bc = tmp->byte_count < AI6_VM_BYTES_CAP ? tmp->byte_count : AI6_VM_BYTES_CAP;
-            if (bc > vm->byte_count) vm->byte_count = bc;
-            /* Biniku persistent global flags outside [2000..4095]:
-             * - bytes[800..810]: Mansion Keys 1..3 + Route/Ending clear flags (Otoha/Kaori/End15/Bangai)
-             * - globals[1][53]: has-saved-game flag used by Title Load button
-             * - words[0..89]: Dresser outfit unlocks persisted via SC 14 sub 8 in kigae.mes */
-            for (unsigned i = 800u; i <= 810u && i < bc; i++) {
-                if (tmp->bytes[i] > vm->bytes[i]) vm->bytes[i] = tmp->bytes[i];
+            unsigned end = bc;
+            if (merge_bytes_to > 0 && (unsigned)merge_bytes_to < end) {
+                end = (unsigned)merge_bytes_to;
             }
-            for (unsigned i = (unsigned)merge_bytes_from; i < bc; i++) {
-                if (tmp->bytes[i] > vm->bytes[i]) vm->bytes[i] = tmp->bytes[i];
+            if (biniku_dresser_keys) {
+                /* Biniku-ONLY persistent global flags outside [2000..4095]:
+                 * - bytes[800..810]: Mansion Keys 1..3 + Route/Ending clear flags (Otoha/Kaori/End15/Bangai)
+                 * - globals[1][53]: has-saved-game flag used by Title Load button
+                 * - words[0..89]: Dresser outfit unlocks persisted via SC 14 sub 8 in kigae.mes */
+                if (bc > vm->byte_count) vm->byte_count = bc;
+                for (unsigned i = 800u; i <= 810u && i < bc; i++) {
+                    if (tmp->bytes[i] > vm->bytes[i]) vm->bytes[i] = tmp->bytes[i];
+                }
+                if (tmp->global_count[1] > 53u && !tmp->globals[1][53].str &&
+                    !vm->globals[1][53].str && tmp->globals[1][53].number > vm->globals[1][53].number) {
+                    vm->globals[1][53].number = tmp->globals[1][53].number;
+                    if (vm->global_count[1] <= 53u) vm->global_count[1] = 54u;
+                }
+                if (tmp->word_count >= 90u) {
+                    /* FLAG000 exists and holds persisted Dresser outfit mappings (even if all 0). */
+                    memcpy(vm->words, tmp->words, 90u * sizeof(uint16_t));
+                    if (vm->word_count < 90u) vm->word_count = 90u;
+                }
             }
-            if (tmp->global_count[1] > 53u && !tmp->globals[1][53].str &&
-                !vm->globals[1][53].str && tmp->globals[1][53].number > vm->globals[1][53].number) {
-                vm->globals[1][53].number = tmp->globals[1][53].number;
-                if (vm->global_count[1] <= 53u) vm->global_count[1] = 54u;
-            }
-            if (tmp->word_count >= 90u) {
-                /* FLAG000 exists and holds persisted Dresser outfit mappings (even if all 0). */
-                memcpy(vm->words, tmp->words, 90u * sizeof(uint16_t));
-                if (vm->word_count < 90u) vm->word_count = 90u;
+            if (merge_bytes_from >= 0 && (unsigned)merge_bytes_from < end) {
+                if (end > vm->byte_count) vm->byte_count = end;
+                for (unsigned i = (unsigned)merge_bytes_from; i < end; i++) {
+                    if (tmp->bytes[i] > vm->bytes[i]) vm->bytes[i] = tmp->bytes[i];
+                }
             }
         }
         unsigned gbc = tmp->gbyte_count < AI6_VM_GBYTES_CAP ? tmp->gbyte_count : AI6_VM_GBYTES_CAP;
@@ -796,7 +977,7 @@ int ai6_save_remerge_global_into_vm_ex(const char *save_dir, Ai6Vm *vm, int merg
 }
 
 int ai6_save_remerge_global_into_vm(const char *save_dir, Ai6Vm *vm) {
-    return ai6_save_remerge_global_into_vm_ex(save_dir, vm, -1);
+    return ai6_save_remerge_global_into_vm_ex(save_dir, vm, -1, 0, 0);
 }
 
 int ai6_save_read_range(const char *save_dir, int slot, Ai6Vm *vm, int kind, int start, int count) {
@@ -913,6 +1094,7 @@ int ai6_save_write_range(const char *save_dir, int slot, const Ai6Vm *vm, int ki
                                  tr_bg, tr_bgm,
                                  saved_stack, saved_stack_cnt,
                                  (slot != 0 && existed) ? &ext : NULL);
+    ai6_save_ext_free(&ext);
     ai6_vm_destroy(tmp);
     return rc;
 }

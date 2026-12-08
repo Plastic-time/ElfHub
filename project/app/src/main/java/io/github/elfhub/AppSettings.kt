@@ -19,6 +19,7 @@ import android.os.Looper
 import android.widget.Toast
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -112,6 +113,9 @@ object AppSettings {
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    private val SAFE_PREF_REGEX = Regex("[^A-Za-z0-9._-]")
+    private const val MISSING_PREF_SENTINEL = "\u0000__MISSING__"
+
     @Volatile private var cachedThemeMode: Int? = null
     @Volatile private var cachedThemeStamp: Long = Long.MIN_VALUE
     @Volatile private var cachedColorPalette: String? = null
@@ -120,6 +124,27 @@ object AppSettings {
     @Volatile private var cachedCustomColorStamp: Long = Long.MIN_VALUE
     @Volatile private var cachedLanguageMode: String? = null
     @Volatile private var cachedLangStamp: Long = Long.MIN_VALUE
+    @Volatile private var cachedPrefersPublicStorage: Boolean? = null
+    @Volatile private var cachedPublicStorageStamp: Long = Long.MIN_VALUE
+    @Volatile private var cachedFloatingMenu: Boolean? = null
+    @Volatile private var cachedFloatingMenuStamp: Long = Long.MIN_VALUE
+    private val gamePrefCache = ConcurrentHashMap<String, String>()
+
+    fun refreshFromDisk(@Suppress("UNUSED_PARAMETER") context: Context? = null) {
+        cachedThemeMode = null
+        cachedThemeStamp = Long.MIN_VALUE
+        cachedColorPalette = null
+        cachedPaletteStamp = Long.MIN_VALUE
+        cachedCustomPaletteColor = null
+        cachedCustomColorStamp = Long.MIN_VALUE
+        cachedLanguageMode = null
+        cachedLangStamp = Long.MIN_VALUE
+        cachedPrefersPublicStorage = null
+        cachedPublicStorageStamp = Long.MIN_VALUE
+        cachedFloatingMenu = null
+        cachedFloatingMenuStamp = Long.MIN_VALUE
+        gamePrefCache.clear()
+    }
 
     private fun appFilesDir(context: Context): File =
         (context.applicationContext ?: context).filesDir
@@ -149,9 +174,10 @@ object AppSettings {
     // --- Theme (Day / Night / Auto) ---
 
     fun getThemeMode(context: Context): Int {
+        val cached = cachedThemeMode
+        if (cached != null && !isGameProcess()) return cached
         val f = File(appFilesDir(context), THEME_FILE_NAME)
         val stamp = fileStamp(f)
-        val cached = cachedThemeMode
         if (cached != null && stamp == cachedThemeStamp) return cached
         val resolved = try {
             if (f.isFile) {
@@ -234,9 +260,10 @@ object AppSettings {
     }
 
     fun getCustomPaletteColor(context: Context): Int {
+        val cached = cachedCustomPaletteColor
+        if (cached != null && !isGameProcess()) return cached
         val f = File(appFilesDir(context), CUSTOM_PALETTE_COLOR_FILE_NAME)
         val stamp = fileStamp(f)
-        val cached = cachedCustomPaletteColor
         if (cached != null && stamp == cachedCustomColorStamp) return cached
         val resolved = try {
             val fromFile = if (f.isFile) CustomPalette.parseHex(f.readText(Charsets.UTF_8)) else null
@@ -266,9 +293,10 @@ object AppSettings {
     }
 
     fun getColorPalette(context: Context): String {
+        val cached = cachedColorPalette
+        if (cached != null && !isGameProcess()) return cached
         val f = File(appFilesDir(context), PALETTE_FILE_NAME)
         val stamp = fileStamp(f)
-        val cached = cachedColorPalette
         if (cached != null && stamp == cachedPaletteStamp) return cached
         val resolved = try {
             if (f.isFile) {
@@ -315,9 +343,10 @@ object AppSettings {
     }
 
     fun getLanguageMode(context: Context): String {
+        val cached = cachedLanguageMode
+        if (cached != null && !isGameProcess()) return cached
         val f = File(appFilesDir(context), LANG_FILE_NAME)
         val stamp = fileStamp(f)
-        val cached = cachedLanguageMode
         if (cached != null && stamp == cachedLangStamp) return cached
         val resolved = try {
             if (f.isFile) normalizeLang(f.readText(Charsets.UTF_8)) else null
@@ -440,22 +469,34 @@ object AppSettings {
     }
 
     fun prefersPublicStorage(context: Context): Boolean {
+        val cached = cachedPrefersPublicStorage
+        if (cached != null && !isGameProcess()) return cached
         val f = File(appFilesDir(context), PUBLIC_STORAGE_FILE_NAME)
+        val stamp = fileStamp(f)
+        if (cached != null && stamp == cachedPublicStorageStamp) return cached
         val fromFile = try {
             if (f.isFile) f.readText(Charsets.UTF_8).trim() else null
         } catch (_: Throwable) {
             null
         }
-        if (fromFile == "true") return true
-        if (fromFile == "false") return false
-        return prefs(context).getBoolean(KEY_PUBLIC_STORAGE, true)
+        val resolved = when (fromFile) {
+            "true" -> true
+            "false" -> false
+            else -> prefs(context).getBoolean(KEY_PUBLIC_STORAGE, true)
+        }
+        cachedPrefersPublicStorage = resolved
+        cachedPublicStorageStamp = fileStamp(f)
+        return resolved
     }
 
     fun setPublicStorage(context: Context, enabled: Boolean) {
+        cachedPrefersPublicStorage = enabled
+        val f = File(appFilesDir(context), PUBLIC_STORAGE_FILE_NAME)
         try {
-            writeFileAtomically(File(appFilesDir(context), PUBLIC_STORAGE_FILE_NAME), enabled.toString())
+            writeFileAtomically(f, enabled.toString())
         } catch (_: Throwable) {
         }
+        cachedPublicStorageStamp = fileStamp(f)
         if (!isGameProcess()) {
             prefs(context).edit().putBoolean(KEY_PUBLIC_STORAGE, enabled).apply()
         }
@@ -501,6 +542,19 @@ object AppSettings {
         prefs(context).edit().putLong(KEY_BASE_SIZE_PREFIX + clean, totalBytes).apply()
     }
 
+    fun setCachedBaseGameSizes(context: Context, sizes: Map<String, Long>) {
+        if (sizes.isEmpty()) return
+        val editor = prefs(context).edit()
+        var any = false
+        for ((cdnBaseUrl, totalBytes) in sizes) {
+            if (totalBytes <= 0L) continue
+            val clean = cdnBaseUrl.trimEnd('/')
+            editor.putLong(KEY_BASE_SIZE_PREFIX + clean, totalBytes)
+            any = true
+        }
+        if (any) editor.apply()
+    }
+
     fun getOnlineCatalogJson(context: Context): String? =
         prefs(context).getString(KEY_ONLINE_CATALOG_JSON, null)?.takeIf { it.isNotBlank() }
 
@@ -517,12 +571,17 @@ object AppSettings {
     // --- Cross-process atomic file-backed settings ---
 
     private fun safePrefFileName(key: String): String {
-        val safe = key.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val safe = key.replace(SAFE_PREF_REGEX, "_")
         if (safe == key && safe.isNotEmpty() && safe != "." && safe != "..") return safe
         val crc = java.util.zip.CRC32()
         crc.update(key.toByteArray(Charsets.UTF_8))
         val suffix = String.format(Locale.ROOT, "%08x", crc.value)
         return "${safe.take(64)}_u$suffix"
+    }
+
+    private fun shouldUseGamePrefCache(key: String): Boolean {
+        val isSpeedKey = key.startsWith(KEY_SPEED_MULT_PREFIX)
+        return if (isGameProcess()) isSpeedKey else !isSpeedKey
     }
 
     private fun writeFileAtomically(target: File, value: String) {
@@ -543,18 +602,34 @@ object AppSettings {
         try {
             val dir = File(context.applicationContext.filesDir, GAME_PREFS_DIR_NAME)
             writeFileAtomically(File(dir, safePrefFileName(key)), value)
+            if (shouldUseGamePrefCache(key)) {
+                gamePrefCache[key] = value.trim()
+            } else {
+                gamePrefCache.remove(key)
+            }
         } catch (_: Throwable) {
+            gamePrefCache.remove(key)
         }
     }
 
     private fun readGamePrefFile(context: Context, key: String): String? {
-        return try {
+        val useCache = shouldUseGamePrefCache(key)
+        if (useCache) {
+            gamePrefCache[key]?.let { cached ->
+                return if (cached == MISSING_PREF_SENTINEL) null else cached
+            }
+        }
+        val resolved = try {
             val dir = File(context.applicationContext.filesDir, GAME_PREFS_DIR_NAME)
             val f = File(dir, safePrefFileName(key))
             if (f.isFile) f.readText(Charsets.UTF_8).trim() else null
         } catch (_: Throwable) {
             null
         }
+        if (useCache) {
+            gamePrefCache[key] = resolved ?: MISSING_PREF_SENTINEL
+        }
+        return resolved
     }
 
     private fun deleteGamePrefFile(context: Context, key: String) {
@@ -562,7 +637,13 @@ object AppSettings {
             val dir = File(context.applicationContext.filesDir, GAME_PREFS_DIR_NAME)
             val f = File(dir, safePrefFileName(key))
             if (f.isFile) f.delete()
+            if (shouldUseGamePrefCache(key)) {
+                gamePrefCache[key] = MISSING_PREF_SENTINEL
+            } else {
+                gamePrefCache.remove(key)
+            }
         } catch (_: Throwable) {
+            gamePrefCache.remove(key)
         }
     }
 
@@ -583,6 +664,11 @@ object AppSettings {
     private fun writeGamePrefFileOrThrow(context: Context, key: String, value: String) {
         val dir = File(appFilesDir(context), GAME_PREFS_DIR_NAME)
         writeFileAtomically(File(dir, safePrefFileName(key)), value)
+        if (shouldUseGamePrefCache(key)) {
+            gamePrefCache[key] = value.trim()
+        } else {
+            gamePrefCache.remove(key)
+        }
     }
 
     fun migratePerGamePrefs(context: Context, fromGameId: String, toGameId: String): Boolean {
@@ -727,26 +813,39 @@ object AppSettings {
     // --- In-Game Floating Menu & Speed ---
 
     fun isFloatingMenuEnabled(context: Context): Boolean {
+        val cached = cachedFloatingMenu
+        if (cached != null && !isGameProcess()) return cached
+        val f = File(context.applicationContext.filesDir, FLOATING_MENU_FILE_NAME)
+        val stamp = fileStamp(f)
+        if (cached != null && stamp == cachedFloatingMenuStamp) return cached
         val fromRoot = try {
-            val f = File(context.applicationContext.filesDir, FLOATING_MENU_FILE_NAME)
             if (f.isFile) f.readText(Charsets.UTF_8).trim() else null
         } catch (_: Throwable) {
             null
         }
-        if (fromRoot == "true") return true
-        if (fromRoot == "false") return false
-        val legacy = readGamePrefFile(context, KEY_FLOATING_MENU)
-        if (legacy == "true") return true
-        if (legacy == "false") return false
-        return prefs(context).getBoolean(KEY_FLOATING_MENU, true)
+        val resolved = when (fromRoot) {
+            "true" -> true
+            "false" -> false
+            else -> when (readGamePrefFile(context, KEY_FLOATING_MENU)) {
+                "true" -> true
+                "false" -> false
+                else -> prefs(context).getBoolean(KEY_FLOATING_MENU, true)
+            }
+        }
+        cachedFloatingMenu = resolved
+        cachedFloatingMenuStamp = fileStamp(f)
+        return resolved
     }
 
     fun setFloatingMenuEnabled(context: Context, enabled: Boolean) {
+        cachedFloatingMenu = enabled
         val str = enabled.toString()
+        val f = File(context.applicationContext.filesDir, FLOATING_MENU_FILE_NAME)
         try {
-            writeFileAtomically(File(context.applicationContext.filesDir, FLOATING_MENU_FILE_NAME), str)
+            writeFileAtomically(f, str)
         } catch (_: Throwable) {
         }
+        cachedFloatingMenuStamp = fileStamp(f)
         writeGamePrefFile(context, KEY_FLOATING_MENU, str)
         prefs(context).edit().putBoolean(KEY_FLOATING_MENU, enabled).apply()
     }
@@ -1224,7 +1323,7 @@ object AppStorage {
         val tmp = File(parent, ".migrating_${dst.name}_${System.nanoTime()}.tmp")
         val srcMtime = src.lastModified()
         return try {
-            src.copyTo(tmp, overwrite = true)
+            src.copyTo(tmp, overwrite = true, bufferSize = 256 * 1024)
             if (tmp.length() != src.length()) {
                 tmp.delete()
                 return false
@@ -1233,7 +1332,7 @@ object AppStorage {
                 runCatching { tmp.setLastModified(srcMtime) }
             }
             val placed = tmp.renameTo(dst) || run {
-                tmp.copyTo(dst, overwrite = true)
+                tmp.copyTo(dst, overwrite = true, bufferSize = 256 * 1024)
                 if (srcMtime > 0L) runCatching { dst.setLastModified(srcMtime) }
                 tmp.length() == dst.length()
             }

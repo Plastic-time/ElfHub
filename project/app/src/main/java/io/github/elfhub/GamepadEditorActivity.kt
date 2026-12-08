@@ -11,6 +11,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -36,7 +37,6 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONObject
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -149,12 +149,57 @@ class GamepadEditorActivity : Activity() {
     private val slotTiles = HashMap<Int, SlotTileRefs>()
 
     private var syncingUi = false
+    private var isResumedState = false
+    private var inputDeviceListener: InputManager.InputDeviceListener? = null
+    private var cachedHasConnectedPad = false
+    private var lastStatusConnected: Boolean? = null
+    private var lastStatusText: String? = null
+    private val telemetryAxesScratch = FloatArray(6)
     private val uiHandler = Handler(Looper.getMainLooper())
     private val livePollRunnable = object : Runnable {
         override fun run() {
+            if (!isResumedState || activeTab != TAB_PHYSICAL) return
             pollControllerTelemetry()
             uiHandler.postDelayed(this, 60L)
         }
+    }
+
+    private fun updateLivePollSchedule() {
+        uiHandler.removeCallbacks(livePollRunnable)
+        if (isResumedState && activeTab == TAB_PHYSICAL) {
+            uiHandler.post(livePollRunnable)
+        }
+    }
+
+    private fun registerInputDeviceListener() {
+        if (inputDeviceListener != null) return
+        val im = getSystemService(Context.INPUT_SERVICE) as? InputManager ?: return
+        val listener = object : InputManager.InputDeviceListener {
+            override fun onInputDeviceAdded(deviceId: Int) {
+                GamepadBridge.invalidateDeviceCaps(deviceId)
+                refreshConnectedControllerStatus()
+            }
+            override fun onInputDeviceChanged(deviceId: Int) {
+                GamepadBridge.invalidateDeviceCaps(deviceId)
+                refreshConnectedControllerStatus()
+            }
+            override fun onInputDeviceRemoved(deviceId: Int) {
+                GamepadBridge.onAndroidControllerRemoved(deviceId)
+                refreshConnectedControllerStatus()
+                if (activeTab == TAB_PHYSICAL) {
+                    pollControllerTelemetry()
+                }
+            }
+        }
+        inputDeviceListener = listener
+        runCatching { im.registerInputDeviceListener(listener, uiHandler) }
+    }
+
+    private fun unregisterInputDeviceListener() {
+        val listener = inputDeviceListener ?: return
+        inputDeviceListener = null
+        val im = getSystemService(Context.INPUT_SERVICE) as? InputManager ?: return
+        runCatching { im.unregisterInputDeviceListener(listener) }
     }
 
     override fun attachBaseContext(newBase: Context) {
@@ -210,14 +255,18 @@ class GamepadEditorActivity : Activity() {
     override fun onResume() {
         traceEditor("onResume")
         super.onResume()
+        isResumedState = true
         applyImmersiveDarkWindow()
-        uiHandler.removeCallbacks(livePollRunnable)
-        uiHandler.post(livePollRunnable)
+        registerInputDeviceListener()
+        refreshConnectedControllerStatus()
+        updateLivePollSchedule()
     }
 
     override fun onPause() {
         traceEditor("onPause")
+        isResumedState = false
         super.onPause()
+        unregisterInputDeviceListener()
         uiHandler.removeCallbacks(livePollRunnable)
     }
 
@@ -880,6 +929,11 @@ class GamepadEditorActivity : Activity() {
         styleSegmentItem(tabVirtualBtn, isVirtual)
         styleSegmentItem(tabPhysicalBtn, !isVirtual)
         updateTopBarState()
+        if (!isVirtual) {
+            refreshConnectedControllerStatus()
+            pollControllerTelemetry()
+        }
+        updateLivePollSchedule()
     }
 
     private fun refreshAllUi() {
@@ -916,6 +970,7 @@ class GamepadEditorActivity : Activity() {
 
         stylePill(listenBtn, listenPhysicalKey)
         updateSlotTilesUi()
+        refreshConnectedControllerStatus()
         pollControllerTelemetry()
     }
 
@@ -1667,52 +1722,44 @@ class GamepadEditorActivity : Activity() {
         return super.dispatchGenericMotionEvent(ev)
     }
 
+    private fun refreshConnectedControllerStatus() {
+        if (!::physStatusTv.isInitialized) return
+        val pads = GamepadBridge.queryConnectedControllers(this)
+        val connected = pads.isNotEmpty()
+        cachedHasConnectedPad = connected
+        val text = if (connected) {
+            "● ${pads.first().name}"
+        } else {
+            "○ ${tr("未接入手柄", "未接続", "No controller")}"
+        }
+        if (lastStatusConnected != connected || lastStatusText != text) {
+            lastStatusConnected = connected
+            lastStatusText = text
+            physStatusTv.text = text
+            physStatusTv.setTextColor(if (connected) COL_SUCCESS else COL_TEXT_DIM)
+        }
+    }
+
     private fun pollControllerTelemetry() {
         if (activeTab != TAB_PHYSICAL) return
-        val pads = GamepadBridge.queryConnectedControllers(this)
-        if (pads.isNotEmpty()) {
-            physStatusTv.text = "● ${pads.first().name}"
-            physStatusTv.setTextColor(COL_SUCCESS)
-        } else {
-            physStatusTv.text = "○ ${tr("未接入手柄", "未接続", "No controller")}"
-            physStatusTv.setTextColor(COL_TEXT_DIM)
+        val mask = GamepadBridge.getPhysicalButtonsMask()
+        if (mask != 0 || cachedHasConnectedPad) {
+            pressedMask = mask
         }
-        try {
-            val raw = GamepadBridge.nativeGetControllerStatusJson()
-            if (raw.isNotBlank()) {
-                val obj = JSONObject(raw)
-                val mask = obj.optInt("buttonsMask", 0)
-                val nativeCount = obj.optInt("connectedCount", 0)
-                if (pads.isEmpty() && nativeCount > 0) {
-                    val cArr = obj.optJSONArray("controllers")
-                    val cName = cArr?.optJSONObject(0)?.optString("name")?.takeIf { it.isNotBlank() }
-                        ?: "Game Controller"
-                    physStatusTv.text = "● $cName"
-                    physStatusTv.setTextColor(COL_SUCCESS)
-                }
-                if (mask != 0 || pads.isNotEmpty() || nativeCount > 0) {
-                    pressedMask = mask
-                }
-                val axesArr = obj.optJSONArray("axes")
-                if (axesArr != null && axesArr.length() >= 6) {
-                    for (i in 0 until 6) {
-                        stickScopeView.axes[i] = axesArr.optDouble(i, 0.0).toFloat()
-                    }
-                } else if (obj.has("lx") || obj.has("ly") || obj.has("rx") || obj.has("ry") || obj.has("lt") || obj.has("rt")) {
-                    stickScopeView.axes[0] = obj.optDouble("lx", 0.0).toFloat()
-                    stickScopeView.axes[1] = obj.optDouble("ly", 0.0).toFloat()
-                    stickScopeView.axes[2] = obj.optDouble("rx", 0.0).toFloat()
-                    stickScopeView.axes[3] = obj.optDouble("ry", 0.0).toFloat()
-                    stickScopeView.axes[4] = obj.optDouble("lt", 0.0).toFloat()
-                    stickScopeView.axes[5] = obj.optDouble("rt", 0.0).toFloat()
-                }
-                stickScopeView.invalidate()
-                if (pressedMask != prevVisualPressedMask) {
-                    prevVisualPressedMask = pressedMask
-                    updateSlotTilesUi()
-                }
+        GamepadBridge.copyPhysicalAxes(telemetryAxesScratch)
+        var axesChanged = false
+        for (i in 0 until 6) {
+            if (stickScopeView.axes[i] != telemetryAxesScratch[i]) {
+                stickScopeView.axes[i] = telemetryAxesScratch[i]
+                axesChanged = true
             }
-        } catch (_: Throwable) {
+        }
+        if (axesChanged) {
+            stickScopeView.invalidate()
+        }
+        if (pressedMask != prevVisualPressedMask) {
+            prevVisualPressedMask = pressedMask
+            updateSlotTilesUi()
         }
     }
 

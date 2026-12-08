@@ -225,6 +225,22 @@ static int extract_mpeg_from_buffer(uint8_t *raw, size_t raw_size, uint8_t **out
     return -1;
 }
 
+static int alloc_movie_bgra(Ai6MoviePlayer *mp, int w, int h) {
+    if (w == mp->width && h == mp->height && mp->bgra) return 1;
+    size_t npix = (size_t)w * (size_t)h;
+    uint8_t *nb = (uint8_t *)calloc(npix, 4u);
+    if (!nb) return 0;
+    /* plm_frame_to_bgra never modifies byte 3 (alpha), so initialize alpha=255 once on allocation */
+    for (size_t i = 0; i < npix; i++) {
+        nb[i * 4u + 3u] = 255;
+    }
+    free(mp->bgra);
+    mp->bgra = nb;
+    mp->width = w;
+    mp->height = h;
+    return 1;
+}
+
 static int open_vsd_file(Ai6MoviePlayer *mp, const char *game_dir, const char *vsd_name) {
     if (mp->plm && strcasecmp(mp->loaded_vsd, vsd_name) == 0) {
         return 0; /* already loaded */
@@ -265,17 +281,10 @@ static int open_vsd_file(Ai6MoviePlayer *mp, const char *game_dir, const char *v
         return -1;
     }
 
-    if (w != mp->width || h != mp->height || !mp->bgra) {
-        uint8_t *nb = (uint8_t *)calloc((size_t)w * (size_t)h, 4u);
-        if (!nb) {
-            plm_destroy(plm);
-            free(buf);
-            return -1;
-        }
-        free(mp->bgra);
-        mp->bgra = nb;
-        mp->width = w;
-        mp->height = h;
+    if (!alloc_movie_bgra(mp, w, h)) {
+        plm_destroy(plm);
+        free(buf);
+        return -1;
     }
     mp->vsd_mpg = buf;
     mp->vsd_mpg_size = mpg_len;
@@ -292,32 +301,13 @@ static int convert_frame_to_bgra(Ai6MoviePlayer *mp, plm_frame_t *frame) {
     int fw = (int)frame->width;
     int fh = (int)frame->height;
     if (fw <= 0 || fh <= 0 || fw > AI6_MOV_MAX_DIM || fh > AI6_MOV_MAX_DIM) return 0;
-    if (fw != mp->width || fh != mp->height || !mp->bgra) {
-        uint8_t *nb = (uint8_t *)calloc((size_t)fw * (size_t)fh, 4u);
-        if (!nb) return 0;
-        free(mp->bgra);
-        mp->bgra = nb;
-        mp->width = fw;
-        mp->height = fh;
-    }
+    if (!alloc_movie_bgra(mp, fw, fh)) return 0;
     plm_frame_to_bgra(frame, mp->bgra, mp->width * 4);
-    size_t npix = (size_t)mp->width * (size_t)mp->height;
-    for (size_t i = 0; i < npix; i++) {
-        mp->bgra[i * 4u + 3u] = 255;
-    }
     return 1;
 }
 
-static int decode_one_frame(Ai6MoviePlayer *mp) {
-    if (!mp->plm) return 0;
-    plm_frame_t *frame = plm_decode_video(mp->plm);
-    if (!frame) return 0;
-    mp->frame_index++;
-    return convert_frame_to_bgra(mp, frame);
-}
-
-static void rewind_to_frame(Ai6MoviePlayer *mp, int target_frame) {
-    if (!mp->plm) return;
+static plm_frame_t *rewind_to_frame_raw(Ai6MoviePlayer *mp, int target_frame) {
+    if (!mp->plm) return NULL;
     if (target_frame < 0) target_frame = 0;
     if (mp->frame_index < 0 || target_frame <= mp->frame_index) {
         plm_rewind(mp->plm);
@@ -330,9 +320,7 @@ static void rewind_to_frame(Ai6MoviePlayer *mp, int target_frame) {
         mp->frame_index++;
         last_frame = frame;
     }
-    if (last_frame) {
-        convert_frame_to_bgra(mp, last_frame);
-    }
+    return last_frame;
 }
 
 int ai6_movie_play_entry(Ai6MoviePlayer *mp, const char *game_dir, int entry_idx) {
@@ -345,7 +333,8 @@ int ai6_movie_play_entry(Ai6MoviePlayer *mp, const char *game_dir, int entry_idx
     mp->active = 1;
     mp->paused = 0;
     mp->frame_accum_sec = 0.0;
-    rewind_to_frame(mp, e->start_frame);
+    plm_frame_t *f = rewind_to_frame_raw(mp, e->start_frame);
+    if (f) convert_frame_to_bgra(mp, f);
     return 0;
 }
 
@@ -368,32 +357,37 @@ int ai6_movie_update(Ai6MoviePlayer *mp, double dt_sec) {
     const Ai6MovEntry *e = &mp->table.entries[mp->cur_entry];
     double frame_dur = 1.0 / (mp->fps > 1.0 ? mp->fps : 60.0);
     mp->frame_accum_sec += dt_sec;
-    int decoded = 0;
+    plm_frame_t *last_frame = NULL;
     int steps = 0;
     while (mp->frame_accum_sec >= frame_dur && steps < 4) {
         mp->frame_accum_sec -= frame_dur;
         steps++;
         if (e->end_frame > 0 && mp->frame_index >= e->end_frame) {
             if (e->loop) {
-                rewind_to_frame(mp, e->start_frame);
-                decoded = 1;
+                plm_frame_t *rf = rewind_to_frame_raw(mp, e->start_frame);
+                if (rf) last_frame = rf;
             } else {
                 mp->active = 0;
                 return 2;
             }
         } else {
-            if (!decode_one_frame(mp)) {
+            plm_frame_t *f = plm_decode_video(mp->plm);
+            if (!f) {
                 if (e->loop) {
-                    rewind_to_frame(mp, e->start_frame);
-                    decoded = 1;
+                    plm_frame_t *rf = rewind_to_frame_raw(mp, e->start_frame);
+                    if (rf) last_frame = rf;
                 } else {
                     mp->active = 0;
                     return 2;
                 }
             } else {
-                decoded = 1;
+                mp->frame_index++;
+                last_frame = f;
             }
         }
     }
-    return decoded;
+    if (last_frame) {
+        return convert_frame_to_bgra(mp, last_frame);
+    }
+    return 0;
 }

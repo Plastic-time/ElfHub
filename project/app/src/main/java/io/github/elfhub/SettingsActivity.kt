@@ -74,6 +74,8 @@ class SettingsActivity : ThemedActivity() {
     }
     private val mainHandler = Handler(Looper.getMainLooper())
     private var clearingCache: Boolean = false
+    private var skipNextResumeRefresh: Boolean = false
+    private var lastBuiltPaletteKey: String? = null
     private val trackedDialogs = mutableListOf<Dialog>()
     private var migrationDialog: Dialog? = null
     private val migrationListener: (StorageMigrationState) -> Unit = { st ->
@@ -163,7 +165,7 @@ class SettingsActivity : ThemedActivity() {
         findViewById<View>(R.id.row_settings_default_encoding).setOnClickListener { showDefaultEncodingDialog() }
         findViewById<View>(R.id.row_settings_floating_menu).setOnClickListener {
             AppSettings.setFloatingMenuEnabled(this, !AppSettings.isFloatingMenuEnabled(this))
-            refreshSettingsUi()
+            refreshSettingsValuesUi()
         }
         findViewById<View>(R.id.row_settings_gamepad).setOnClickListener {
             startActivity(Intent(this, GamepadSettingsActivity::class.java))
@@ -171,7 +173,7 @@ class SettingsActivity : ThemedActivity() {
         findViewById<View>(R.id.row_settings_online_install).setOnClickListener { onOnlineInstallClicked() }
         findViewById<View>(R.id.row_settings_updates).setOnClickListener {
             AppSettings.setUpdateCheckEnabled(this, !AppSettings.isUpdateCheckEnabled(this))
-            refreshSettingsUi()
+            refreshSettingsValuesUi()
         }
         findViewById<View>(R.id.row_settings_check_update_now).setOnClickListener {
             AppUpdater.checkManually(
@@ -188,13 +190,18 @@ class SettingsActivity : ThemedActivity() {
         btnLicenses.setOnClickListener { startActivity(Intent(this, LicensesMenuActivity::class.java)) }
 
         refreshSettingsUi()
+        skipNextResumeRefresh = true
     }
 
     override fun onResume() {
         super.onResume()
         AppStorage.addMigrationListener(migrationListener)
         renderMigrationState(AppStorage.migrationState)
-        refreshSettingsUi()
+        if (skipNextResumeRefresh) {
+            skipNextResumeRefresh = false
+        } else {
+            refreshSettingsUi()
+        }
         maybeMigrateToPublicStorage()
         AppUpdater.resumePendingInstall(this)
     }
@@ -320,19 +327,26 @@ class SettingsActivity : ThemedActivity() {
         AppStorage.startMigrationIfNeeded(this, markSeenIfNoMigration = markSeenIfNoMigration)
     }
 
-    private fun refreshSettingsUi() {
+    private fun refreshPaletteUiIfNeeded() {
+        val activePalette = AppSettings.getColorPalette(this)
+        val customColor = if (activePalette == AppSettings.PALETTE_CUSTOM) AppSettings.getCustomPaletteColor(this) else 0
+        val key = "$activePalette:$customColor:${UiKit.isNight(this)}"
+        if (lastBuiltPaletteKey == key) return
+        lastBuiltPaletteKey = key
+        findViewById<TextView>(R.id.value_settings_palette)?.let { badge ->
+            badge.text = colorPaletteLabel(activePalette)
+            UiKit.styleChip(badge, UiKit.Tone.PRIMARY)
+        }
+        rebuildPaletteStrip(activePalette)
+    }
+
+    private fun refreshSettingsValuesUi() {
         val mode = AppSettings.getThemeMode(this)
         findViewById<TextView>(R.id.value_settings_theme).text = when (mode) {
             AppSettings.THEME_LIGHT -> getString(R.string.theme_light)
             AppSettings.THEME_DARK -> getString(R.string.theme_dark)
             else -> getString(R.string.theme_auto)
         }
-        val activePalette = AppSettings.getColorPalette(this)
-        findViewById<TextView>(R.id.value_settings_palette)?.let { badge ->
-            badge.text = colorPaletteLabel(activePalette)
-            UiKit.styleChip(badge, UiKit.Tone.PRIMARY)
-        }
-        rebuildPaletteStrip(activePalette)
 
         findViewById<TextView>(R.id.value_settings_game_sort).text =
             gameSortSummaryLabel(AppSettings.getGameSortMode(this))
@@ -379,6 +393,11 @@ class SettingsActivity : ThemedActivity() {
         }
 
         refreshStorageLabel()
+    }
+
+    private fun refreshSettingsUi() {
+        refreshPaletteUiIfNeeded()
+        refreshSettingsValuesUi()
         refreshCacheSizeAsync()
     }
 
@@ -402,7 +421,7 @@ class SettingsActivity : ThemedActivity() {
                 .setSingleChoiceItems(labels, cur) { dlg, which ->
                     AppSettings.setDefaultEncoding(this, values[which])
                     dlg.dismiss()
-                    refreshSettingsUi()
+                    refreshSettingsValuesUi()
                 }
                 .setNegativeButton(R.string.cancel, null)
                 .show()
@@ -586,33 +605,64 @@ class SettingsActivity : ThemedActivity() {
         val nowMs = System.currentTimeMillis()
         val routine = LinkedHashSet<File>()
         val resumable = LinkedHashSet<File>()
-        collectCacheRootChildren(context.cacheDir, nowMs, routine)
-        context.externalCacheDirs?.filterNotNull()?.forEach { dir ->
-            collectCacheRootChildren(dir, nowMs, routine)
+        val seenPaths = HashSet<String>()
+        var routineBytes = 0L
+        var resumableBytes = 0L
+
+        fun addRoutine(f: File, precomputedBytes: Long? = null) {
+            val key = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+            if (seenPaths.add(key)) {
+                routine.add(f)
+                routineBytes += precomputedBytes ?: computeFileTreeBytes(f)
+            }
         }
+
+        fun addResumable(f: File, bytes: Long) {
+            val key = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+            if (seenPaths.add(key)) {
+                resumable.add(f)
+                resumableBytes += bytes
+            }
+        }
+
+        val cacheCandidates = LinkedHashSet<File>()
+        collectCacheRootChildren(context.cacheDir, nowMs, cacheCandidates)
+        context.externalCacheDirs?.filterNotNull()?.forEach { dir ->
+            collectCacheRootChildren(dir, nowMs, cacheCandidates)
+        }
+        for (c in cacheCandidates) {
+            addRoutine(c)
+        }
+
+        val seenGameRoots = HashSet<String>()
         for (root in AppStorage.gameRoots(context)) {
+            val rootKey = runCatching { root.canonicalPath }.getOrDefault(root.absolutePath)
+            if (!seenGameRoots.add(rootKey)) continue
             root.listFiles()?.forEach { f ->
                 val n = f.name
                 if (n.startsWith(".staging_")) {
+                    val fKey = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                    if (fKey in seenPaths) return@forEach
                     when (OnlineInstaller.inspectStagingDir(f)) {
                         OnlineInstaller.StagingDirState.ACTIVE -> Unit
                         OnlineInstaller.StagingDirState.RESUMABLE -> {
-                            if (computeFileTreeBytes(f) > 0L) resumable.add(f) else routine.add(f)
+                            val bytes = computeFileTreeBytes(f)
+                            if (bytes > 0L) addResumable(f, bytes) else addRoutine(f, 0L)
                         }
                         OnlineInstaller.StagingDirState.CANCELLED_OR_ORPHAN -> {
-                            routine.add(f)
+                            addRoutine(f)
                         }
                     }
                 } else if (n.startsWith(".import_") || n.endsWith(".tmp")) {
-                    routine.add(f)
+                    addRoutine(f)
                 }
             }
         }
         return CacheScanResult(
             routineTargets = routine.toList(),
-            routineBytes = routine.sumOf { computeFileTreeBytes(it) },
+            routineBytes = routineBytes,
             resumableTargets = resumable.toList(),
-            resumableBytes = resumable.sumOf { computeFileTreeBytes(it) }
+            resumableBytes = resumableBytes
         )
     }
 
@@ -645,7 +695,7 @@ class SettingsActivity : ThemedActivity() {
                 ) { dlg, which ->
                     AppSettings.setGameSortMode(this, modes[which])
                     dlg.dismiss()
-                    refreshSettingsUi()
+                    refreshSettingsValuesUi()
                 }
                 .setNegativeButton(R.string.cancel, null)
                 .show()
@@ -851,7 +901,7 @@ class SettingsActivity : ThemedActivity() {
                         } else {
                             AppSettings.setThemeMode(this, nextMode)
                             syncAppliedThemeMode(nextMode)
-                            refreshSettingsUi()
+                            refreshSettingsValuesUi()
                         }
                     }
                 }
@@ -1175,11 +1225,11 @@ class SettingsActivity : ThemedActivity() {
                 .setView(container)
                 .setPositiveButton(R.string.ok) { _, _ ->
                     AppSettings.setDownloadConcurrency(this, selected)
-                    refreshSettingsUi()
+                    refreshSettingsValuesUi()
                 }
                 .setNeutralButton(R.string.download_concurrency_reset) { _, _ ->
                     AppSettings.setDownloadConcurrency(this, AppSettings.DEFAULT_DOWNLOAD_CONCURRENCY)
-                    refreshSettingsUi()
+                    refreshSettingsValuesUi()
                 }
                 .setNegativeButton(R.string.cancel, null)
                 .show()
@@ -1190,7 +1240,7 @@ class SettingsActivity : ThemedActivity() {
         val currentlyEnabled = AppSettings.isOnlineInstallEnabled(this)
         if (currentlyEnabled) {
             AppSettings.setOnlineInstallEnabled(this, false)
-            refreshSettingsUi()
+            refreshSettingsValuesUi()
             return
         }
         trackDialog(
@@ -1200,10 +1250,10 @@ class SettingsActivity : ThemedActivity() {
                 .setPositiveButton(R.string.online_disclaimer_agree) { _, _ ->
                     AppSettings.setOnlineInstallEnabled(this, true)
                     OnlineInstaller.refreshCatalogAsync(this, force = true)
-                    refreshSettingsUi()
+                    refreshSettingsValuesUi()
                 }
-                .setNegativeButton(R.string.cancel) { _, _ -> refreshSettingsUi() }
-                .setOnCancelListener { refreshSettingsUi() }
+                .setNegativeButton(R.string.cancel) { _, _ -> refreshSettingsValuesUi() }
+                .setOnCancelListener { refreshSettingsValuesUi() }
                 .show()
                 .applyOnlineDisclaimerTypography()
         )

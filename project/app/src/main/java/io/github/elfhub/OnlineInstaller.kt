@@ -6,6 +6,7 @@ import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -84,7 +85,18 @@ object OnlineInstaller {
 
     private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
     private val SAFE_GAME_ID_REGEX = Regex("^[a-z0-9_-]+$")
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val activeStagingPaths = ConcurrentHashMap<String, CountDownLatch>()
+
+    private fun toHexLower(bytes: ByteArray): String {
+        val chars = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            chars[i * 2] = HEX_CHARS[v ushr 4]
+            chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(chars)
+    }
 
     private class StagingSessionLease(
         val staging: File,
@@ -335,12 +347,14 @@ object OnlineInstaller {
                 val (raw, parsed) = fetchCatalog()
                 memCatalog = parsed
                 AppSettings.setOnlineCatalogCache(appCtx, raw, System.currentTimeMillis())
+                val sizesToCache = HashMap<String, Long>(parsed.size)
                 for ((slug, item) in parsed) {
                     val sz = if (item.baseBytes > 0L) item.baseBytes else item.totalBytes
                     if (sz > 0L) {
-                        AppSettings.setCachedBaseGameSize(appCtx, "$CDN_ROOT/$slug", sz)
+                        sizesToCache["$CDN_ROOT/$slug"] = sz
                     }
                 }
+                AppSettings.setCachedBaseGameSizes(appCtx, sizesToCache)
                 succeeded = true
             } catch (_: Throwable) {
             } finally {
@@ -392,7 +406,7 @@ object OnlineInstaller {
             URLEncoder.encode(it, "UTF-8").replace("+", "%20")
         }
         val fileUrl = "${cdnBase.trimEnd('/')}/files/$encodedKey"
-        downloadWithResume(
+        val inlineSha = downloadWithResume(
             url = fileUrl,
             partFile = partFile,
             expectedSize = entry.size,
@@ -403,14 +417,14 @@ object OnlineInstaller {
         }
         checkAbort()
         onProgress(entry.size, entry.size, "verify")
-        val actualSha = sha256Hex(partFile, ::checkAbort)
+        val actualSha = inlineSha ?: sha256Hex(partFile, ::checkAbort)
         if (actualSha != entry.sha256) {
             partFile.delete()
             throw IOException("SHA-256 mismatch for ${entry.path}")
         }
         if (destZip.exists()) destZip.delete()
         if (!partFile.renameTo(destZip)) {
-            partFile.copyTo(destZip, overwrite = true)
+            partFile.copyTo(destZip, overwrite = true, bufferSize = 256 * 1024)
             partFile.delete()
         }
     }
@@ -693,7 +707,7 @@ object OnlineInstaller {
         val totalBytes = baseTotalBytes
         val fileCount = baseFiles.size
         val completedFiles = AtomicInteger(0)
-        val fileBytesMap = ConcurrentHashMap<String, Long>()
+        val totalDoneBytes = AtomicLong(0L)
         val windowStartMs = AtomicLong(SystemClock.elapsedRealtime())
         val windowBytes = AtomicLong(0L)
         val lastSpeedBps = AtomicLong(0L)
@@ -703,6 +717,7 @@ object OnlineInstaller {
         fun reportProgress(currentFile: String, phase: String, deltaBytes: Long = 0L, force: Boolean = false) {
             if (deltaBytes > 0L) windowBytes.addAndGet(deltaBytes)
             val now = SystemClock.elapsedRealtime()
+            if (!force && now - lastReportMs.get() < 250L) return
             synchronized(reportLock) {
                 if (!force && now - lastReportMs.get() < 250L) return
                 lastReportMs.set(now)
@@ -712,7 +727,7 @@ object OnlineInstaller {
                     lastSpeedBps.set((wb * 1000L) / dt.coerceAtLeast(1L))
                     windowStartMs.set(now)
                 }
-                val sum = fileBytesMap.values.sum().coerceAtMost(totalBytes)
+                val sum = totalDoneBytes.get().coerceIn(0L, totalBytes)
                 val idx = completedFiles.get().coerceIn(0, fileCount).let { if (it < fileCount) it + 1 else fileCount }
                 onProgress(
                     OnlineInstallProgress(
@@ -760,6 +775,7 @@ object OnlineInstaller {
                         try {
                             if (stopWorkers.get()) return@submit
                             checkAbort()
+                            var lastEntryBytes = 0L
                             val alreadyDone = downloadAndVerifyEntry(
                                 cdnBase = cdnBase,
                                 staging = staging,
@@ -771,11 +787,20 @@ object OnlineInstaller {
                                 },
                                 activeConnections = activeConnections,
                                 onFileProgress = { bytesInFile, delta, phase ->
-                                    fileBytesMap[entry.path] = bytesInFile.coerceAtMost(entry.size)
+                                    val clamped = bytesInFile.coerceIn(0L, entry.size)
+                                    val diff = clamped - lastEntryBytes
+                                    if (diff != 0L) {
+                                        lastEntryBytes = clamped
+                                        totalDoneBytes.addAndGet(diff)
+                                    }
                                     reportProgress(entry.path, phase, delta, force = phase != "download")
                                 }
                             )
-                            fileBytesMap[entry.path] = entry.size
+                            val remainingDiff = entry.size - lastEntryBytes
+                            if (remainingDiff != 0L) {
+                                lastEntryBytes = entry.size
+                                totalDoneBytes.addAndGet(remainingDiff)
+                            }
                             if (!entry.extract || alreadyDone) {
                                 completedFiles.incrementAndGet()
                             }
@@ -971,7 +996,7 @@ object OnlineInstaller {
         }
         val fileUrl = "${cdnBase.trimEnd('/')}/files/$encodedKey"
 
-        downloadWithResume(
+        val inlineSha = downloadWithResume(
             url = fileUrl,
             partFile = partFile,
             expectedSize = entry.size,
@@ -983,7 +1008,7 @@ object OnlineInstaller {
 
         checkAbort()
         onFileProgress(entry.size, 0L, "verify")
-        val actualSha = sha256Hex(partFile, checkAbort)
+        val actualSha = inlineSha ?: sha256Hex(partFile, checkAbort)
         if (actualSha != entry.sha256) {
             partFile.delete()
             throw IOException("SHA-256 mismatch for ${entry.path}")
@@ -992,7 +1017,7 @@ object OnlineInstaller {
         val dest = if (entry.extract) pendingZip else target
         if (dest.exists()) dest.delete()
         if (!partFile.renameTo(dest)) {
-            partFile.copyTo(dest, overwrite = true)
+            partFile.copyTo(dest, overwrite = true, bufferSize = 256 * 1024)
             partFile.delete()
         }
         return !entry.extract
@@ -1005,7 +1030,7 @@ object OnlineInstaller {
         checkAbort: () -> Unit,
         activeConnections: MutableSet<HttpURLConnection>?,
         onBytes: (doneInFile: Long, deltaBytes: Long) -> Unit
-    ) {
+    ): String? {
         var lastErr: Exception? = null
         var rangeResets = 0
         for (attempt in 0 until 5) {
@@ -1017,7 +1042,7 @@ object OnlineInstaller {
             }
             if (existing == expectedSize && expectedSize > 0L) {
                 onBytes(expectedSize, 0L)
-                return
+                return null
             }
             if (existing > 0L) {
                 onBytes(existing, 0L)
@@ -1071,14 +1096,17 @@ object OnlineInstaller {
                     else -> throw IOException("HTTP $code for $url")
                 }
 
+                val digest: MessageDigest? = if (!append) MessageDigest.getInstance("SHA-256") else null
                 val buf = ByteArray(128 * 1024)
                 BufferedInputStream(conn.inputStream, 128 * 1024).use { input ->
-                    FileOutputStream(partFile, append).use { output ->
+                    BufferedOutputStream(FileOutputStream(partFile, append), 256 * 1024).use { output ->
                         while (true) {
                             checkAbort()
                             val n = input.read(buf)
                             if (n < 0) break
+                            if (n == 0) continue
                             output.write(buf, 0, n)
+                            digest?.update(buf, 0, n)
                             written += n
                             onBytes(written, n.toLong())
                         }
@@ -1089,7 +1117,7 @@ object OnlineInstaller {
                     throw IOException("Truncated download: got $written / $expectedSize bytes")
                 }
                 onBytes(written, 0L)
-                return
+                return digest?.let { toHexLower(it.digest()) }
             } catch (e: InstallPausedException) {
                 throw e
             } catch (e: InstallCancelledException) {
@@ -1152,7 +1180,7 @@ object OnlineInstaller {
         }
         if (extractedByNative) return
 
-        val buf = ByteArray(64 * 1024)
+        val buf = ByteArray(256 * 1024)
         val charsets = listOfNotNull(
             Charsets.UTF_8,
             runCatching { java.nio.charset.Charset.forName("Shift_JIS") }.getOrNull(),
@@ -1171,7 +1199,7 @@ object OnlineInstaller {
             var lastSpaceCheck = 0L
             var attemptSucceeded = false
             try {
-                ZipInputStream(BufferedInputStream(FileInputStream(zipFile), 64 * 1024), cs).use { zis ->
+                ZipInputStream(BufferedInputStream(FileInputStream(zipFile), 256 * 1024), cs).use { zis ->
                     while (true) {
                         checkAbort()
                         val entry = zis.nextEntry ?: break
@@ -1200,7 +1228,7 @@ object OnlineInstaller {
                                 createParentDirs = true
                             ) ?: throw IOException("Zip slip detected: ${entry.name}")
                             outFile.parentFile?.mkdirs()
-                            FileOutputStream(outFile).use { fos ->
+                            BufferedOutputStream(FileOutputStream(outFile), 256 * 1024).use { fos ->
                                 while (true) {
                                     checkAbort()
                                     val n = zis.read(buf)
@@ -1230,7 +1258,7 @@ object OnlineInstaller {
                     dst.parentFile?.mkdirs()
                     if (dst.exists()) dst.delete()
                     if (!src.renameTo(dst)) {
-                        src.copyTo(dst, overwrite = true)
+                        src.copyTo(dst, overwrite = true, bufferSize = 256 * 1024)
                         src.delete()
                     }
                 }
@@ -1321,9 +1349,6 @@ object OnlineInstaller {
                 md.update(buf, 0, n)
             }
         }
-        val digest = md.digest()
-        val sb = StringBuilder(digest.size * 2)
-        for (b in digest) sb.append(String.format(Locale.US, "%02x", b))
-        return sb.toString()
+        return toHexLower(md.digest())
     }
 }

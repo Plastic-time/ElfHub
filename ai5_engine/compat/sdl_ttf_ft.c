@@ -17,8 +17,30 @@
 #define FT_FLOOR(X) (((X) & -64) / 64)
 #define FT_CEIL(X)  ((((X) + 63) & -64) / 64)
 
+#define TTF_CACHE_WAYS  4
+#define TTF_CACHE_SETS  128
+#define TTF_CACHE_SLOTS (TTF_CACHE_WAYS * TTF_CACHE_SETS)
+
+typedef struct {
+	bool valid;
+	bool load_ok;
+	Uint32 ch;
+	int style;
+	int outline;
+	int hinting;
+	uint32_t last_use;
+	int minx, maxx, miny, maxy, advance;
+	int render_advance;
+	int bmp_left, bmp_top;
+	int bmp_w, bmp_h;
+	int dilate;
+	uint8_t *alpha;
+} CachedFTGlyph;
+
 struct _TTF_Font {
 	FT_Face face;
+	FT_Stroker stroker;
+	int stroker_outline;
 	unsigned char *mem_buf;
 	int ptsize;
 	int style;
@@ -27,6 +49,8 @@ struct _TTF_Font {
 	int descent;
 	int height;
 	int line_skip;
+	uint32_t cache_clock;
+	CachedFTGlyph cache[TTF_CACHE_SLOTS];
 };
 
 static FT_Library g_ft_lib = NULL;
@@ -158,6 +182,7 @@ TTF_Font *TTF_OpenFontIndex(const char *file, int ptsize, long index)
 		free(font);
 		return NULL;
 	}
+	font->stroker_outline = -1;
 	return font;
 }
 
@@ -222,6 +247,7 @@ TTF_Font *TTF_OpenFontIndexRW(SDL_RWops *src, int freesrc, int ptsize, long inde
 		free(font);
 		return NULL;
 	}
+	font->stroker_outline = -1;
 	return font;
 }
 
@@ -229,6 +255,10 @@ void TTF_CloseFont(TTF_Font *font)
 {
 	if (!font)
 		return;
+	for (int i = 0; i < TTF_CACHE_SLOTS; i++)
+		free(font->cache[i].alpha);
+	if (font->stroker)
+		FT_Stroker_Done(font->stroker);
 	if (font->face)
 		FT_Done_Face(font->face);
 	free(font->mem_buf);
@@ -280,48 +310,6 @@ static FT_UInt lookup_glyph_index(FT_Face face, Uint32 ch)
 	return idx;
 }
 
-int TTF_GlyphMetrics32(TTF_Font *font, Uint32 ch,
-		int *minx, int *maxx, int *miny, int *maxy, int *advance)
-{
-	if (!font || !font->face) {
-		set_error("Invalid font");
-		return -1;
-	}
-
-	FT_Face face = font->face;
-	FT_UInt idx = lookup_glyph_index(face, ch);
-	FT_Int32 flags = FT_LOAD_DEFAULT;
-	if (font->outline > 0 && FT_IS_SCALABLE(face))
-		flags |= FT_LOAD_NO_BITMAP;
-
-	if (FT_Load_Glyph(face, idx, flags) != 0) {
-		if (minx) *minx = 0;
-		if (maxx) *maxx = 0;
-		if (miny) *miny = 0;
-		if (maxy) *maxy = 0;
-		if (advance) *advance = font->ptsize / 2;
-		return 0;
-	}
-
-	FT_Glyph_Metrics *m = &face->glyph->metrics;
-	int bold_extra = (font->style & TTF_STYLE_BOLD) ? 1 : 0;
-	int out_extra = font->outline * 2;
-	int lx = FT_FLOOR(m->horiBearingX);
-	int rx = FT_CEIL(m->horiBearingX + m->width) + bold_extra + out_extra;
-	int ty = FT_CEIL(m->horiBearingY);
-	int by = FT_FLOOR(m->horiBearingY - m->height) - out_extra;
-	int adv = FT_CEIL(m->horiAdvance);
-	if (ch == 0x3000 && adv < font->ptsize)
-		adv = font->ptsize;
-
-	if (minx) *minx = lx;
-	if (maxx) *maxx = rx;
-	if (miny) *miny = by;
-	if (maxy) *maxy = ty;
-	if (advance) *advance = adv;
-	return 0;
-}
-
 static inline uint8_t ft_bitmap_sample(const FT_Bitmap *bm, int x, int y)
 {
 	if (x < 0 || y < 0 || x >= (int)bm->width || y >= (int)bm->rows)
@@ -336,6 +324,157 @@ static inline uint8_t ft_bitmap_sample(const FT_Bitmap *bm, int x, int y)
 	if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) {
 		return row[x];
 	}
+	return 0;
+}
+
+static const CachedFTGlyph *get_cached_glyph(TTF_Font *font, Uint32 ch, int outline)
+{
+	int style = font->style;
+	int hinting = 0;
+	uint32_t h = ((uint32_t)ch * 2654435761u) ^ ((uint32_t)style * 40503u) ^ ((uint32_t)outline * 65537u);
+	unsigned set_base = ((h ^ (h >> 16)) & (TTF_CACHE_SETS - 1u)) * TTF_CACHE_WAYS;
+
+	int free_w = -1;
+	int lru_w = 0;
+	uint32_t lru_clock = UINT32_MAX;
+	for (int w = 0; w < TTF_CACHE_WAYS; w++) {
+		CachedFTGlyph *cand = &font->cache[set_base + (unsigned)w];
+		if (cand->valid) {
+			if (cand->ch == ch && cand->style == style &&
+			    cand->outline == outline && cand->hinting == hinting) {
+				cand->last_use = ++font->cache_clock;
+				return cand;
+			}
+			if (cand->last_use < lru_clock) {
+				lru_clock = cand->last_use;
+				lru_w = w;
+			}
+		} else if (free_w < 0) {
+			free_w = w;
+		}
+	}
+
+	CachedFTGlyph *e = &font->cache[set_base + (unsigned)(free_w >= 0 ? free_w : lru_w)];
+	free(e->alpha);
+	memset(e, 0, sizeof(*e));
+	e->valid = true;
+	e->ch = ch;
+	e->style = style;
+	e->outline = outline;
+	e->hinting = hinting;
+	e->last_use = ++font->cache_clock;
+
+	FT_Face face = font->face;
+	FT_UInt idx = lookup_glyph_index(face, ch);
+	FT_Int32 load_flags = FT_LOAD_DEFAULT;
+	if (outline > 0 && FT_IS_SCALABLE(face))
+		load_flags |= FT_LOAD_NO_BITMAP;
+
+	if (FT_Load_Glyph(face, idx, load_flags) != 0) {
+		e->load_ok = false;
+		e->advance = font->ptsize / 2;
+		e->render_advance = font->ptsize > 0 ? font->ptsize / 2 : 8;
+		return e;
+	}
+	e->load_ok = true;
+
+	FT_Glyph_Metrics *m = &face->glyph->metrics;
+	int bold_extra = (style & TTF_STYLE_BOLD) ? 1 : 0;
+	int out_extra = outline * 2;
+	e->minx = FT_FLOOR(m->horiBearingX);
+	e->maxx = FT_CEIL(m->horiBearingX + m->width) + bold_extra + out_extra;
+	e->maxy = FT_CEIL(m->horiBearingY);
+	e->miny = FT_FLOOR(m->horiBearingY - m->height) - out_extra;
+	e->advance = FT_CEIL(m->horiAdvance);
+	if (ch == 0x3000 && e->advance < font->ptsize)
+		e->advance = font->ptsize;
+
+	if (style & TTF_STYLE_BOLD)
+		FT_GlyphSlot_Embolden(face->glyph);
+
+	int radv = FT_CEIL(face->glyph->metrics.horiAdvance);
+	if (ch == 0x3000 && radv < font->ptsize)
+		radv = font->ptsize;
+	e->render_advance = radv;
+
+	FT_Glyph glyph = NULL;
+	if (FT_Get_Glyph(face->glyph, &glyph) != 0) {
+		return e;
+	}
+
+	bool used_stroker = false;
+	if (outline > 0 && glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+		if (!font->stroker) {
+			if (FT_Stroker_New(g_ft_lib, &font->stroker) != 0)
+				font->stroker = NULL;
+			font->stroker_outline = -1;
+		}
+		if (font->stroker) {
+			if (font->stroker_outline != outline) {
+				FT_Stroker_Set(font->stroker, (FT_Fixed)outline * 64,
+						FT_STROKER_LINECAP_ROUND, FT_STROKER_LINEJOIN_ROUND, 0);
+				font->stroker_outline = outline;
+			}
+			if (FT_Glyph_StrokeBorder(&glyph, font->stroker, 0, 1) == 0)
+				used_stroker = true;
+		}
+	}
+
+	if (glyph->format != FT_GLYPH_FORMAT_BITMAP) {
+		if (FT_Glyph_To_Bitmap(&glyph, FT_RENDER_MODE_NORMAL, NULL, 1) != 0) {
+			FT_Done_Glyph(glyph);
+			return e;
+		}
+	}
+
+	FT_BitmapGlyph bg = (FT_BitmapGlyph)glyph;
+	e->bmp_left = bg->left;
+	e->bmp_top = bg->top;
+	e->dilate = (outline > 0 && !used_stroker) ? outline : 0;
+
+	int bw = (int)bg->bitmap.width;
+	int bh = (int)bg->bitmap.rows;
+	if (bw > 0 && bh > 0 && bw <= 1024 && bh <= 1024 && bg->bitmap.buffer) {
+		uint8_t *alpha = (uint8_t *)malloc((size_t)bw * (size_t)bh);
+		if (alpha) {
+			if (bg->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+				int pitch = bg->bitmap.pitch;
+				for (int y = 0; y < bh; y++) {
+					const uint8_t *src_row = (pitch >= 0)
+						? (bg->bitmap.buffer + (size_t)y * (size_t)pitch)
+						: (bg->bitmap.buffer + (size_t)(bh - 1 - y) * (size_t)(-pitch));
+					memcpy(alpha + (size_t)y * (size_t)bw, src_row, (size_t)bw);
+				}
+			} else {
+				for (int y = 0; y < bh; y++) {
+					uint8_t *dst_row = alpha + (size_t)y * (size_t)bw;
+					for (int x = 0; x < bw; x++)
+						dst_row[x] = ft_bitmap_sample(&bg->bitmap, x, y);
+				}
+			}
+			e->bmp_w = bw;
+			e->bmp_h = bh;
+			e->alpha = alpha;
+		}
+	}
+
+	FT_Done_Glyph(glyph);
+	return e;
+}
+
+int TTF_GlyphMetrics32(TTF_Font *font, Uint32 ch,
+		int *minx, int *maxx, int *miny, int *maxy, int *advance)
+{
+	if (!font || !font->face) {
+		set_error("Invalid font");
+		return -1;
+	}
+	const CachedFTGlyph *g = get_cached_glyph(font, ch, font->outline);
+	if (minx) *minx = g->minx;
+	if (maxx) *maxx = g->maxx;
+	if (miny) *miny = g->miny;
+	if (maxy) *maxy = g->maxy;
+	if (advance) *advance = g->advance;
 	return 0;
 }
 
@@ -371,19 +510,54 @@ static SDL_Surface *create_blended_surface(int w, int h)
 	return s;
 }
 
-static void blit_ft_bitmap_to_surface(const FT_Bitmap *bm, int dst_x, int dst_y,
+static void blit_cached_alpha_to_surface(const CachedFTGlyph *g, int dst_x, int dst_y,
 		int dilate, bool solid, SDL_Color fg, SDL_Surface *s)
 {
-	int bw = (int)bm->width;
-	int bh = (int)bm->rows;
-	if (bw <= 0 || bh <= 0 || !bm->buffer)
+	int bw = g->bmp_w;
+	int bh = g->bmp_h;
+	if (bw <= 0 || bh <= 0 || !g->alpha)
 		return;
 
 	uint32_t fg_rgb = ((uint32_t)fg.r << 16) | ((uint32_t)fg.g << 8) | (uint32_t)fg.b;
 
+	if (dilate == 0) {
+		int sy0 = (dst_y < 0) ? -dst_y : 0;
+		int sy1 = (dst_y + bh > s->h) ? (s->h - dst_y) : bh;
+		int sx0 = (dst_x < 0) ? -dst_x : 0;
+		int sx1 = (dst_x + bw > s->w) ? (s->w - dst_x) : bw;
+		if (sy0 >= sy1 || sx0 >= sx1)
+			return;
+		if (solid) {
+			for (int sy = sy0; sy < sy1; sy++) {
+				const uint8_t *src_row = g->alpha + (size_t)sy * (size_t)bw;
+				uint8_t *dst_row = (uint8_t *)s->pixels + (size_t)(dst_y + sy) * (size_t)s->pitch;
+				for (int sx = sx0; sx < sx1; sx++) {
+					if (src_row[sx] >= 96)
+						dst_row[dst_x + sx] = 1;
+				}
+			}
+		} else {
+			for (int sy = sy0; sy < sy1; sy++) {
+				const uint8_t *src_row = g->alpha + (size_t)sy * (size_t)bw;
+				uint32_t *dst_row = (uint32_t *)((uint8_t *)s->pixels + (size_t)(dst_y + sy) * (size_t)s->pitch);
+				for (int sx = sx0; sx < sx1; sx++) {
+					uint8_t cov = src_row[sx];
+					if (cov == 0)
+						continue;
+					int px = dst_x + sx;
+					uint8_t old_a = (uint8_t)(dst_row[px] >> 24);
+					uint8_t new_a = cov > old_a ? cov : old_a;
+					dst_row[px] = ((uint32_t)new_a << 24) | fg_rgb;
+				}
+			}
+		}
+		return;
+	}
+
 	for (int sy = 0; sy < bh; sy++) {
+		const uint8_t *src_row = g->alpha + (size_t)sy * (size_t)bw;
 		for (int sx = 0; sx < bw; sx++) {
-			uint8_t cov = ft_bitmap_sample(bm, sx, sy);
+			uint8_t cov = src_row[sx];
 			if (solid) {
 				if (cov < 96)
 					continue;
@@ -427,60 +601,26 @@ static SDL_Surface *render_glyph_internal(TTF_Font *font, Uint32 ch, SDL_Color f
 		return NULL;
 	}
 
-	FT_Face face = font->face;
-	FT_UInt idx = lookup_glyph_index(face, ch);
-	FT_Int32 load_flags = FT_LOAD_DEFAULT;
-	if (font->outline > 0 && FT_IS_SCALABLE(face))
-		load_flags |= FT_LOAD_NO_BITMAP;
-
 	int outline = font->outline;
 	int base_h = font->height > 0 ? font->height : font->ptsize;
 	int surf_h = base_h + outline * 2;
 
-	if (FT_Load_Glyph(face, idx, load_flags) != 0) {
+	const CachedFTGlyph *g = get_cached_glyph(font, ch, outline);
+	if (!g->load_ok) {
 		int w = (font->ptsize > 0 ? font->ptsize / 2 : 8) + outline * 2;
 		return solid ? create_solid_surface(w, surf_h, fg) : create_blended_surface(w, surf_h);
 	}
 
-	if (font->style & TTF_STYLE_BOLD)
-		FT_GlyphSlot_Embolden(face->glyph);
-
-	int adv = FT_CEIL(face->glyph->metrics.horiAdvance);
-	if (ch == 0x3000 && adv < font->ptsize)
-		adv = font->ptsize;
-
-	FT_Glyph glyph = NULL;
-	bool used_stroker = false;
-	if (FT_Get_Glyph(face->glyph, &glyph) != 0) {
+	int adv = g->render_advance;
+	if (!g->alpha) {
 		int w = (adv > 0 ? adv : 1) + outline * 2;
 		return solid ? create_solid_surface(w, surf_h, fg) : create_blended_surface(w, surf_h);
 	}
 
-	if (outline > 0 && glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
-		FT_Stroker stroker = NULL;
-		if (FT_Stroker_New(g_ft_lib, &stroker) == 0) {
-			FT_Stroker_Set(stroker, (FT_Fixed)outline * 64,
-					FT_STROKER_LINECAP_ROUND, FT_STROKER_LINEJOIN_ROUND, 0);
-			if (FT_Glyph_StrokeBorder(&glyph, stroker, 0, 1) == 0)
-				used_stroker = true;
-			FT_Stroker_Done(stroker);
-		}
-	}
-
-	if (glyph->format != FT_GLYPH_FORMAT_BITMAP) {
-		FT_Render_Mode mode = FT_RENDER_MODE_NORMAL;
-		if (FT_Glyph_To_Bitmap(&glyph, mode, NULL, 1) != 0) {
-			FT_Done_Glyph(glyph);
-			int w = (adv > 0 ? adv : 1) + outline * 2;
-			return solid ? create_solid_surface(w, surf_h, fg) : create_blended_surface(w, surf_h);
-		}
-	}
-
-	FT_BitmapGlyph bg = (FT_BitmapGlyph)glyph;
-	int bmp_left = bg->left;
-	int bmp_top = bg->top;
-	int bmp_w = (int)bg->bitmap.width;
-	int dilate = (outline > 0 && !used_stroker) ? outline : 0;
+	int bmp_left = g->bmp_left;
+	int bmp_top = g->bmp_top;
+	int bmp_w = g->bmp_w;
+	int dilate = g->dilate;
 
 	/* Match SDL2_ttf width calculation: preserve exact alignment between base glyph
 	 * drawn at (x, y) and outline glyph drawn at (x - outline, y - outline).
@@ -499,10 +639,8 @@ static SDL_Surface *render_glyph_internal(TTF_Font *font, Uint32 ch, SDL_Color f
 	if (s) {
 		int dst_x = bmp_left + x_shift + outline;
 		int dst_y = font->ascent - bmp_top + outline;
-		blit_ft_bitmap_to_surface(&bg->bitmap, dst_x, dst_y, dilate, solid, fg, s);
+		blit_cached_alpha_to_surface(g, dst_x, dst_y, dilate, solid, fg, s);
 	}
-
-	FT_Done_Glyph(glyph);
 	return s;
 }
 
@@ -587,25 +725,19 @@ SDL_Surface *TTF_RenderUTF8_Solid(TTF_Font *font, const char *text, SDL_Color fg
 
 	int pen_x = font->outline;
 	const char *p = text;
-	FT_Face face = font->face;
 	while (*p) {
 		Uint32 ch = next_utf8(&p);
 		if (!ch)
 			break;
-		FT_UInt idx = lookup_glyph_index(face, ch);
-		if (FT_Load_Glyph(face, idx, FT_LOAD_DEFAULT) != 0)
+		const CachedFTGlyph *g = get_cached_glyph(font, ch, 0);
+		if (!g->load_ok)
 			continue;
-		if (font->style & TTF_STYLE_BOLD)
-			FT_GlyphSlot_Embolden(face->glyph);
-		if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) == 0) {
-			int dst_x = pen_x + face->glyph->bitmap_left;
-			int dst_y = font->ascent - face->glyph->bitmap_top + font->outline;
-			blit_ft_bitmap_to_surface(&face->glyph->bitmap, dst_x, dst_y, 0, true, fg, s);
+		if (g->alpha) {
+			int dst_x = pen_x + g->bmp_left;
+			int dst_y = font->ascent - g->bmp_top + font->outline;
+			blit_cached_alpha_to_surface(g, dst_x, dst_y, 0, true, fg, s);
 		}
-		int adv = FT_CEIL(face->glyph->metrics.horiAdvance);
-		if (ch == 0x3000 && adv < font->ptsize)
-			adv = font->ptsize;
-		pen_x += adv;
+		pen_x += g->render_advance;
 	}
 	return s;
 }

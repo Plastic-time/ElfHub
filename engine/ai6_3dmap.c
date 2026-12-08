@@ -94,6 +94,12 @@ static int make_time_variant_name(const char *bn, char suf, int alt_tex, char *o
     return 0;
 }
 
+static void invalidate_3d_cache(Ai63dMap *m) {
+    if (!m) return;
+    m->fb_cache_valid = 0;
+    m->state_gen++;
+}
+
 void ai6_3dmap_init(Ai63dMap *m) {
     memset(m, 0, sizeof(*m));
     m->last_event_id = 0xFFFF;
@@ -102,9 +108,14 @@ void ai6_3dmap_init(Ai63dMap *m) {
 
 void ai6_3dmap_unload(Ai63dMap *m) {
     if (!m) return;
-    for (int i = 0; i < m->obj_count; i++) ai6_xmesh_free(&m->objs[i].mesh);
-    for (int i = 0; i < m->bg_count; i++) ai6_xmesh_free(&m->bg_meshes[i].mesh);
+    for (int i = 0; i < m->obj_count; i++) {
+        if (!m->objs[i].mesh_shared) ai6_xmesh_free(&m->objs[i].mesh);
+    }
+    for (int i = 0; i < m->bg_count; i++) {
+        if (!m->bg_meshes[i].mesh_shared) ai6_xmesh_free(&m->bg_meshes[i].mesh);
+    }
     for (int i = 0; i < m->tex_count; i++) ai6_image_free(&m->textures[i].img);
+    ai6_image_free(&m->fb_cache);
     free(m->walk_grid);
     free(m->visited);
     free(m->zbuf);
@@ -254,11 +265,32 @@ void ai6_3dmap_set_tod_and_alt(Ai63dMap *m, int tod_mode, int alt_tex,
     }
     m->tex_count = 0;
     for (int i = 0; i < m->bg_count; i++) {
-        bind_mesh_textures(m, &m->bg_meshes[i].mesh, layer_arc, zip_overlay);
+        if (!m->bg_meshes[i].mesh_shared) {
+            bind_mesh_textures(m, &m->bg_meshes[i].mesh, layer_arc, zip_overlay);
+        }
     }
     for (int i = 0; i < m->obj_count; i++) {
-        bind_mesh_textures(m, &m->objs[i].mesh, layer_arc, zip_overlay);
+        if (!m->objs[i].mesh_shared) {
+            bind_mesh_textures(m, &m->objs[i].mesh, layer_arc, zip_overlay);
+        }
     }
+    invalidate_3d_cache(m);
+}
+
+static const Ai6XMesh *find_existing_xmesh(const Ai63dMap *m, const char *bn) {
+    for (int i = 0; i < m->obj_count; i++) {
+        if (!m->objs[i].mesh_shared && m->objs[i].mesh.verts &&
+            strcasecmp(m->objs[i].mesh_name, bn) == 0) {
+            return &m->objs[i].mesh;
+        }
+    }
+    for (int i = 0; i < m->bg_count; i++) {
+        if (!m->bg_meshes[i].mesh_shared && m->bg_meshes[i].mesh.verts &&
+            strcasecmp(m->bg_meshes[i].mesh_name, bn) == 0) {
+            return &m->bg_meshes[i].mesh;
+        }
+    }
+    return NULL;
 }
 
 void ai6_3dmap_set_light_mode(Ai63dMap *m, int light_mode, Ai6Archive *layer_arc,
@@ -326,14 +358,21 @@ int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
         o->is_tone = is_tone;
 
         if (!is_tone) {
-            uint8_t *xd = NULL;
-            size_t xsz = 0;
-            if (ai6_arc_read_name(data_arc, zip_overlay, bn, &xd, &xsz) == 0) {
-                if (ai6_xmesh_parse(bn, xd, xsz, &o->mesh) == 0) {
-                    bind_mesh_textures(m, &o->mesh, layer_arc, zip_overlay);
-                    m->obj_count++;
+            const Ai6XMesh *shared = find_existing_xmesh(m, bn);
+            if (shared) {
+                o->mesh = *shared;
+                o->mesh_shared = 1;
+                m->obj_count++;
+            } else {
+                uint8_t *xd = NULL;
+                size_t xsz = 0;
+                if (ai6_arc_read_name(data_arc, zip_overlay, bn, &xd, &xsz) == 0) {
+                    if (ai6_xmesh_parse(bn, xd, xsz, &o->mesh) == 0) {
+                        bind_mesh_textures(m, &o->mesh, layer_arc, zip_overlay);
+                        m->obj_count++;
+                    }
+                    free(xd);
                 }
-                free(xd);
             }
         }
     }
@@ -377,18 +416,25 @@ int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
         if (strstr(bn, "_tone") != NULL) continue; /* skip silhouette pass */
         if (m->bg_count >= AI6_3DM_MAX_BGMESH) continue;
 
-        uint8_t *xd = NULL;
-        size_t xsz = 0;
-        if (ai6_arc_read_name(data_arc, zip_overlay, bn, &xd, &xsz) == 0) {
-            Ai63dObj *o = &m->bg_meshes[m->bg_count];
-            memset(o, 0, sizeof(*o));
-            snprintf(o->mesh_name, sizeof(o->mesh_name), "%.63s", bn);
-            o->visible = 1;
-            if (ai6_xmesh_parse(bn, xd, xsz, &o->mesh) == 0) {
-                bind_mesh_textures(m, &o->mesh, layer_arc, zip_overlay);
-                m->bg_count++;
+        Ai63dObj *o = &m->bg_meshes[m->bg_count];
+        memset(o, 0, sizeof(*o));
+        snprintf(o->mesh_name, sizeof(o->mesh_name), "%.63s", bn);
+        o->visible = 1;
+        const Ai6XMesh *shared = find_existing_xmesh(m, bn);
+        if (shared) {
+            o->mesh = *shared;
+            o->mesh_shared = 1;
+            m->bg_count++;
+        } else {
+            uint8_t *xd = NULL;
+            size_t xsz = 0;
+            if (ai6_arc_read_name(data_arc, zip_overlay, bn, &xd, &xsz) == 0) {
+                if (ai6_xmesh_parse(bn, xd, xsz, &o->mesh) == 0) {
+                    bind_mesh_textures(m, &o->mesh, layer_arc, zip_overlay);
+                    m->bg_count++;
+                }
+                free(xd);
             }
-            free(xd);
         }
     }
 
@@ -414,6 +460,7 @@ int ai6_3dmap_load(Ai63dMap *m, Ai6Archive *data_arc, Ai6Archive *layer_arc,
     m->zbuf_h = 0;
     m->loaded = 1;
     m->last_event_id = 0xFFFF;
+    invalidate_3d_cache(m);
     return 0;
 }
 
@@ -476,6 +523,7 @@ void ai6_3dmap_set_floor_y(Ai63dMap *m, float floor_y) {
     m->has_script_floor_y = 1;
     float fy = tile_floor_y(m, m->tile_x, m->tile_z);
     m->cam_y = m->target_y = fy + 1.5f;
+    invalidate_3d_cache(m);
 }
 
 void ai6_3dmap_set_pitch(Ai63dMap *m, float pitch_deg) {
@@ -483,6 +531,7 @@ void ai6_3dmap_set_pitch(Ai63dMap *m, float pitch_deg) {
     if (pitch_deg < -45.0f) pitch_deg = -45.0f;
     if (pitch_deg > 45.0f) pitch_deg = 45.0f;
     m->cam_pitch = pitch_deg;
+    invalidate_3d_cache(m);
 }
 
 void ai6_3dmap_set_pos(Ai63dMap *m, int tx, int tz, int dir) {
@@ -508,12 +557,14 @@ void ai6_3dmap_set_pos(Ai63dMap *m, int tx, int tz, int dir) {
             break;
         }
     }
+    invalidate_3d_cache(m);
 }
 
 void ai6_3dmap_set_dir(Ai63dMap *m, int dir) {
     if (!m) return;
     m->dir = dir & 3;
     m->cam_yaw = m->target_yaw = dir_to_yaw(m->dir);
+    invalidate_3d_cache(m);
 }
 
 void ai6_3dmap_set_tile_walkable(Ai63dMap *m, int tx, int tz, int blocked) {
@@ -521,6 +572,7 @@ void ai6_3dmap_set_tile_walkable(Ai63dMap *m, int tx, int tz, int blocked) {
     if (tx >= 0 && tx < m->grid_w && tz >= 0 && tz < m->grid_h) {
         uint8_t val = blocked ? 1u : 0u;
         m->walk_grid[(size_t)tz * (size_t)m->grid_w + (size_t)tx] = val;
+        invalidate_3d_cache(m);
         for (int i = 0; i < m->override_count; i++) {
             if (m->overrides[i].tx == (int16_t)tx && m->overrides[i].tz == (int16_t)tz) {
                 m->overrides[i].val = val;
@@ -620,6 +672,7 @@ void ai6_3dmap_snap_anim(Ai63dMap *m) {
     m->cam_yaw = dir_to_yaw(m->dir);
     m->target_yaw = m->cam_yaw;
     m->moving = 0;
+    invalidate_3d_cache(m);
 }
 
 void ai6_3dmap_step_anim(Ai63dMap *m, float dt_sec) {
@@ -897,6 +950,24 @@ static void draw_rect_alpha(Ai6Image *dst, int x, int y, int w, int h,
 
 void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc) {
     if (!m || !m->loaded || !dst || !dst->bgra || dst->w <= 0 || dst->h <= 0) return;
+
+    int has_font = (font != NULL);
+    if (!m->moving && m->fb_cache_valid && m->fb_cache.bgra &&
+        m->fb_cache_w == dst->w && m->fb_cache_h == dst->h &&
+        m->fb_cache_gen == m->state_gen &&
+        m->fb_cache_has_font == has_font && m->fb_cache_enc == enc &&
+        m->fb_cache_tile_x == m->tile_x && m->fb_cache_tile_z == m->tile_z &&
+        m->fb_cache_dir == m->dir &&
+        m->fb_cache_show_minimap == m->show_minimap &&
+        m->fb_cache_light_mode == m->light_mode &&
+        m->fb_cache_alt_tex == m->alt_tex &&
+        m->fb_cache_cam_x == m->cam_x && m->fb_cache_cam_y == m->cam_y &&
+        m->fb_cache_cam_z == m->cam_z && m->fb_cache_cam_yaw == m->cam_yaw &&
+        m->fb_cache_cam_pitch == m->cam_pitch) {
+        memcpy(dst->bgra, m->fb_cache.bgra, (size_t)dst->w * (size_t)dst->h * 4u);
+        return;
+    }
+
     if (!m->zbuf || m->zbuf_w != dst->w || m->zbuf_h != dst->h) {
         size_t need = (size_t)dst->w * (size_t)dst->h;
         float *nz = (float *)malloc(need * sizeof(float));
@@ -1029,6 +1100,33 @@ void ai6_3dmap_render(Ai63dMap *m, Ai6Image *dst, Ai6Font *font, Ai6Encoding enc
             Ai6Encoding room_enc = ai6_detect_text_encoding(room, strlen(room), AI6_ENC_CP932);
             draw_rect_alpha(dst, 14, 50, hud_w, 28, 10, 12, 18, 165);
             ai6_font_draw_text(font, dst, 22, 54, hud_w - 16, 20, room, room_enc, 255, 220, 140, 1);
+        }
+    }
+
+    /* Cache completed static frame so stationary 3D views avoid 60Hz full software rasterization */
+    if (!m->moving && (has_font || !m->fb_cache_valid)) {
+        if (!m->fb_cache.bgra || m->fb_cache.w != dst->w || m->fb_cache.h != dst->h) {
+            ai6_image_alloc(&m->fb_cache, dst->w, dst->h);
+        }
+        if (m->fb_cache.bgra && m->fb_cache.w == dst->w && m->fb_cache.h == dst->h) {
+            memcpy(m->fb_cache.bgra, dst->bgra, (size_t)dst->w * (size_t)dst->h * 4u);
+            m->fb_cache_w = dst->w;
+            m->fb_cache_h = dst->h;
+            m->fb_cache_has_font = has_font;
+            m->fb_cache_enc = enc;
+            m->fb_cache_tile_x = m->tile_x;
+            m->fb_cache_tile_z = m->tile_z;
+            m->fb_cache_dir = m->dir;
+            m->fb_cache_show_minimap = m->show_minimap;
+            m->fb_cache_light_mode = m->light_mode;
+            m->fb_cache_alt_tex = m->alt_tex;
+            m->fb_cache_cam_x = m->cam_x;
+            m->fb_cache_cam_y = m->cam_y;
+            m->fb_cache_cam_z = m->cam_z;
+            m->fb_cache_cam_yaw = m->cam_yaw;
+            m->fb_cache_cam_pitch = m->cam_pitch;
+            m->fb_cache_gen = m->state_gen;
+            m->fb_cache_valid = 1;
         }
     }
 }

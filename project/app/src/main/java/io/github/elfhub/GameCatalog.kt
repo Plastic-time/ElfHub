@@ -582,7 +582,7 @@ object GameCatalog {
             height = 400,
             coverResName = "cover_kakyuusei",
             summaryZh = "继承《同级生》地图移动系统的四季长篇恋爱冒险。主人公健太郎在一整年的校园生活中，与结城瑞穗等女主角随季节流转逐渐培育深厚感情。",
-            tags = listOf("恋爱模拟", "校园", "四季事件", "经典名作"),
+            tags = listOf("恋爱模拟", "校园", "四季事件", "经典名作", "汉化"),
             matchKeywords = listOf(
                 "kakyuusei",
                 "kakyusei",
@@ -1261,10 +1261,19 @@ object GameCatalog {
 
     private val CHINESE_EXACT_FILENAMES = setOf(
         "xermaoarchive.bin",
+        "xermaohook.dll",
+        "hookcreatfilea.dll",
         "debris_chs.dat",
         "debris_chs.exe",
         "sf-express.exe",
+        "sf-express.ini",
         "hanclub.ini",
+        "ai5han.ini",
+        "syuusak2.ini",
+        "msg2chs.arc",
+        "ai5win.cini",
+        "ai5win_chs.cpk",
+        "liblary.lib",
         "ai6win_cn.ini",
         "ai6win_chs.ini",
         "ai6win_sc.ini",
@@ -1310,8 +1319,55 @@ object GameCatalog {
     )
 
     private val CHINESE_ASSET_EXTENSIONS = setOf(
-        "exe", "ini", "arc", "bin", "dat", "mes", "dll", "ttf", "otf", "ttc", "tbl", "pak", "zip", "cfg", "json"
+        "exe", "ini", "cini", "arc", "bin", "dat", "mes", "dll", "ttf", "otf", "ttc", "tbl", "pak", "cpk", "lib", "bat", "zip", "cfg", "json"
     )
+
+    private val CHINESE_CHS_STEM_EXTENSIONS = setOf("ini", "exe", "arc", "bin", "tbl", "dll")
+
+    private val CHINESE_PATCH_SKIP_SUBDIRS = setOf(
+        "voice", "bgm", "se", "movie",
+        "save", "savedata", "save52", "save53", "save54",
+        "ie501", "delenv", "directx", "redist",
+        ".elfhub_backup", ".git"
+    )
+
+    private class NormalizedKeyword(
+        val kw: String,
+        val compactKw: String,
+        val isPureAscii: Boolean,
+        val endsWithDigit: Boolean,
+        val baseScore: Int
+    )
+
+    private class NormalizedCatalogEntry(
+        val entry: ElfCatalogEntry,
+        val jaNorm: String,
+        val zhNorm: String,
+        val keywords: List<NormalizedKeyword>
+    )
+
+    private val normalizedCatalog: List<NormalizedCatalogEntry> by lazy {
+        entries.map { entry ->
+            val jaNorm = normalizeForMatch(entry.titleJa)
+            val zhNorm = normalizeForMatch(entry.titleZh)
+            val seen = LinkedHashSet<String>()
+            seen.add(normalizeForMatch(entry.id))
+            seen.add(jaNorm)
+            seen.add(zhNorm)
+            entry.matchKeywords.forEach { seen.add(normalizeForMatch(it)) }
+            val keywords = ArrayList<NormalizedKeyword>(seen.size)
+            for (kw in seen) {
+                if (kw.length < 2) continue
+                val isPureAscii = kw.all { it.code < 128 }
+                val compactKw = if (isPureAscii) "" else kw.replace(" ", "")
+                val hasDigit = kw.any { it.isDigit() }
+                val endsWithDigit = kw.last().isDigit()
+                val baseScore = kw.length * 12 + if (hasDigit) 36 else 0
+                keywords.add(NormalizedKeyword(kw, compactKw, isPureAscii, endsWithDigit, baseScore))
+            }
+            NormalizedCatalogEntry(entry, jaNorm, zhNorm, keywords)
+        }
+    }
 
     private val GENERIC_SUBDIR_NAMES = setOf(
         "game", "data", "bin", "files", "install", "disc", "disc1", "cd", "cd1", "dvd", "win", "windows", "app"
@@ -1529,15 +1585,104 @@ object GameCatalog {
         return scoreCorpus(corpus, corpus, emptyList(), detectedEngine)
     }
 
+    private val VARIANT_AI5_GAME_IDS = setOf("yuno", "shangrlia", "doukyuusei2", "kisaku")
+
     /**
      * Resolves the exact `nunuhara/ai5-sdl2` `--game` ID for an AI5WIN directory, including
      * special edition variants (`yuno-eng`, `doukyuusei2-dl`, `shangrlia2`, `kisaku-anim`)
      * even after import renames the parent folder to the canonical catalog slug.
+     *
+     * When [knownEntry] is already known (e.g. during launcher scanning for built-in catalog IDs),
+     * non-variant games return immediately with zero disk I/O and variant games skip expensive
+     * full-directory/PE-executable matching.
      */
-    fun detectAi5GameId(gameDir: File): String? {
+    fun detectAi5GameId(gameDir: File, knownEntry: ElfCatalogEntry? = null): String? {
+        if (knownEntry != null && knownEntry.id !in VARIANT_AI5_GAME_IDS) {
+            return knownEntry.ai5GameId ?: knownEntry.id
+        }
+
         val scanDir = resolveEffectiveGameDir(gameDir)
         val files = scanDir.listFiles()?.filter { it.isFile }.orEmpty()
         val namesLower = files.map { it.name.lowercase(Locale.ROOT) }.toSet()
+
+        if (knownEntry != null) {
+            val dirNamesNorm = buildList {
+                if (!gameDir.name.startsWith(".import_")) add(normalizeForMatch(gameDir.name))
+                if (scanDir != gameDir && !scanDir.name.startsWith(".import_")) add(normalizeForMatch(scanDir.name))
+            }.joinToString(" | ")
+
+            return when (knownEntry.id) {
+                "yuno" -> if ("ai5eng.exe" in namesLower || "ai5eng.ini" in namesLower ||
+                    dirNamesNorm.contains("yuno eng") || dirNamesNorm.contains("ai5eng") ||
+                    extractIniTitles(files).any { raw ->
+                        val t = raw.trim()
+                        val n = normalizeForMatch(t)
+                        t.equals("YU-NO - The Girl that Chants Love at the Edge of the World", ignoreCase = true) ||
+                            n.contains("yuno eng") || n.contains("ai5eng")
+                    }
+                ) {
+                    "yuno-eng"
+                } else {
+                    knownEntry.ai5GameId
+                }
+                "shangrlia" -> if (dirNamesNorm.contains("shangrlia2") || dirNamesNorm.contains("shangrlia 2") ||
+                    dirNamesNorm.contains("ｼｬﾝｸﾞﾘﾗ2") || dirNamesNorm.contains("シャングリラ2") ||
+                    namesLower.any { it.contains("shangrlia2") } ||
+                    extractIniTitles(files).any { raw ->
+                        val t = raw.trim()
+                        val n = normalizeForMatch(t)
+                        t.contains("ｼｬﾝｸﾞﾘﾗ2") || t.contains("ｼｬﾝｸﾞﾘﾗ２") ||
+                            t.contains("シャングリラ2") || t.contains("シャングリラ２") ||
+                            n.contains("shangrlia2") || n.contains("shangrlia 2")
+                    }
+                ) {
+                    "shangrlia2"
+                } else {
+                    knownEntry.ai5GameId
+                }
+                "doukyuusei2" -> if (containsAsciiKeyword(dirNamesNorm, "dl") || containsAsciiKeyword(dirNamesNorm, "dmm") ||
+                    dirNamesNorm.contains("復刻") || hasDoukyuusei2DlArchive(files) ||
+                    extractIniTitles(files).any { raw ->
+                        val t = raw.trim()
+                        val n = normalizeForMatch(t)
+                        (t.contains("同級生2") || t.contains("同級生２") ||
+                            t.contains("同级生2") || t.contains("同级生２") ||
+                            n.contains("doukyuusei2") || n.contains("doukyusei2") ||
+                            n.contains("doukyuusei 2") || n.contains("doukyusei 2")) &&
+                            (containsAsciiKeyword(n, "dl") || t.contains("ＤＬ") ||
+                                t.contains("ダウンロード") || t.contains("復刻") ||
+                                containsAsciiKeyword(n, "dmm"))
+                    }
+                ) {
+                    "doukyuusei2-dl"
+                } else {
+                    knownEntry.ai5GameId
+                }
+                "kisaku" -> {
+                    val hasAiwinDat = "mes.dat" in namesLower || "pic.dat" in namesLower || "seq.dat" in namesLower
+                    val hasKisakuAnimArc = files.any {
+                        it.name.lowercase(Locale.ROOT).endsWith(".arc") && looksLikeKisakuAnimArchive(it)
+                    }
+                    val has24BitExt = namesLower.any {
+                        it.endsWith(".g24") || it.endsWith(".akb") || it.endsWith(".gcc")
+                    }
+                    if (dirNamesNorm.contains("anim") || dirNamesNorm.contains("アニメーション") ||
+                        dirNamesNorm.contains("完全版") || hasKisakuAnimArc || (!hasAiwinDat && has24BitExt) ||
+                        extractIniTitles(files).any { raw ->
+                            val t = raw.trim()
+                            val n = normalizeForMatch(t)
+                            (t.contains("鬼作") && (t.contains("アニメ") || t.contains("完全版"))) ||
+                                n.contains("kisaku anim")
+                        }
+                    ) {
+                        "kisaku-anim"
+                    } else {
+                        knownEntry.ai5GameId
+                    }
+                }
+                else -> knownEntry.ai5GameId ?: knownEntry.id
+            }
+        }
 
         if ("ai5eng.ini" in namesLower || "ai5eng.exe" in namesLower) return "yuno-eng"
         if ("syuusaku.ini" in namesLower || "shuusaku.ini" in namesLower ||
@@ -1650,47 +1795,81 @@ object GameCatalog {
      */
     fun hasChinesePatch(gameDir: File): Boolean {
         val scanDir = resolveEffectiveGameDir(gameDir)
-        if (!scanDir.isDirectory) return false
+        if (!scanDir.isDirectory && !gameDir.isDirectory) return false
 
-        val children = scanDir.listFiles().orEmpty()
-        val topFiles = children.filter { it.isFile }
-        if (hasChinesePatchFiles(topFiles)) return true
+        val candidateDirs = LinkedHashSet<File>()
+        if (gameDir.isDirectory) candidateDirs += gameDir
+        if (scanDir.isDirectory) candidateDirs += scanDir
 
-        // Check known CN patch subdirectories one level deep.
-        for (sub in children) {
-            if (!sub.isDirectory) continue
-            val subLower = sub.name.lowercase(Locale.ROOT)
-            val subFiles = sub.listFiles()?.filter { it.isFile }.orEmpty()
-            if (subFiles.isEmpty()) continue
-            if (hasChinesePatchFiles(subFiles)) return true
-            if ((subLower == "cn" || subLower == "chs" || subLower == "cht" || subLower == "zh" ||
-                    subLower.contains("汉化") || subLower.contains("漢化")) &&
-                subFiles.any { file ->
-                    val ext = file.name.lowercase(Locale.ROOT).substringAfterLast('.', "")
-                    ext in CHINESE_ASSET_EXTENSIONS
+        for (baseDir in candidateDirs) {
+            val children = baseDir.listFiles().orEmpty()
+            val topFiles = children.filter { it.isFile }
+            if (hasChinesePatchFiles(topFiles)) return true
+
+            val iniFilesToCheck = ArrayList<File>(topFiles)
+            val hasRmtArc = topFiles.any { it.name.equals("rmt.arc", ignoreCase = true) }
+
+            // Check known CN patch and nested asset subdirectories one level deep.
+            for (sub in children) {
+                if (!sub.isDirectory) continue
+                val subLower = sub.name.lowercase(Locale.ROOT)
+                if (subLower in CHINESE_PATCH_SKIP_SUBDIRS) continue
+                val subChildren = sub.listFiles().orEmpty()
+                val subFiles = subChildren.filter { it.isFile }
+                if (subFiles.isNotEmpty()) {
+                    if (hasChinesePatchFiles(subFiles)) return true
+                    if ((subLower == "cn" || subLower == "chs" || subLower == "cht" || subLower == "zh" ||
+                            subLower.contains("汉化") || subLower.contains("漢化")) &&
+                        subFiles.any { file ->
+                            val ext = file.name.lowercase(Locale.ROOT).substringAfterLast('.', "")
+                            ext in CHINESE_ASSET_EXTENSIONS
+                        }
+                    ) {
+                        return true
+                    }
+                    // Kawarazakike 2 Chinese patch places loose translated UI .rmt files alongside rmt.arc.
+                    if (hasRmtArc && subLower == "rmt" &&
+                        subFiles.any { it.name.lowercase(Locale.ROOT).endsWith(".rmt") }
+                    ) {
+                        return true
+                    }
+                    if (subLower == "elfimage" || subLower == "data") {
+                        iniFilesToCheck.addAll(subFiles)
+                    }
                 }
-            ) {
-                return true
+                if (subLower == "elfimage" &&
+                    subFiles.any { it.name.equals("rmt.arc", ignoreCase = true) }
+                ) {
+                    val rmtDir = subChildren.firstOrNull {
+                        it.isDirectory && it.name.equals("rmt", ignoreCase = true)
+                    }
+                    if (rmtDir?.listFiles()?.any {
+                            it.isFile && it.name.lowercase(Locale.ROOT).endsWith(".rmt")
+                        } == true
+                    ) {
+                        return true
+                    }
+                }
             }
-        }
 
-        // Check INI files for explicit Chinese codepage / GBK / SimHei font declarations.
-        for (ini in topFiles) {
-            val lower = ini.name.lowercase(Locale.ROOT)
-            if (!lower.endsWith(".ini") || ini.length() > 128L * 1024L) continue
-            val text = readTextCandidates(ini).joinToString("\n").lowercase(Locale.ROOT)
-            if (text.contains("codepage=936") ||
-                text.contains("cp=936") ||
-                text.contains("encoding=gbk") ||
-                text.contains("encoding=cp936") ||
-                text.contains("simhei") ||
-                text.contains("simsun") ||
-                text.contains("microsoft yahei") ||
-                text.contains("黑体") ||
-                text.contains("宋体") ||
-                text.contains("微软雅黑")
-            ) {
-                return true
+            // Check INI files for explicit Chinese codepage / GBK / SimHei font declarations.
+            for (ini in iniFilesToCheck) {
+                val lower = ini.name.lowercase(Locale.ROOT)
+                if (!lower.endsWith(".ini") || ini.length() > 128L * 1024L) continue
+                val text = readTextCandidates(ini).joinToString("\n").lowercase(Locale.ROOT)
+                if (text.contains("codepage=936") ||
+                    text.contains("cp=936") ||
+                    text.contains("encoding=gbk") ||
+                    text.contains("encoding=cp936") ||
+                    text.contains("simhei") ||
+                    text.contains("simsun") ||
+                    text.contains("microsoft yahei") ||
+                    text.contains("黑体") ||
+                    text.contains("宋体") ||
+                    text.contains("微软雅黑")
+                ) {
+                    return true
+                }
             }
         }
 
@@ -1716,7 +1895,7 @@ object GameCatalog {
                 stem.endsWith("_zh") ||
                 stem.endsWith("-cn") ||
                 stem.endsWith("-chs") ||
-                stem.endsWith("chs") && ext in setOf("ini", "exe", "arc", "bin", "tbl", "dll") ||
+                stem.endsWith("chs") && ext in CHINESE_CHS_STEM_EXTENSIONS ||
                 lower.contains("_cn_") ||
                 lower.contains("_chs_") ||
                 lower.contains("_cht_") ||
@@ -1910,35 +2089,27 @@ object GameCatalog {
         var bestEntry: ElfCatalogEntry? = null
         var bestScore = 0
 
-        for (entry in entries) {
+        for (norm in normalizedCatalog) {
+            val entry = norm.entry
             var score = 0
             var matchedAny = false
 
             // Check authoritative INI/EXE titles first for exact match.
             for (titleNorm in normalizedTitleCorpus) {
-                val jaNorm = normalizeForMatch(entry.titleJa)
-                val zhNorm = normalizeForMatch(entry.titleZh)
-                if (titleNorm == jaNorm || titleNorm == zhNorm) {
+                if (titleNorm == norm.jaNorm || titleNorm == norm.zhNorm) {
                     score = maxOf(score, 600 + titleNorm.length * 10)
                     matchedAny = true
                 }
             }
 
-            // Score all curated keywords plus normalized catalog slug ID.
-            val candidates = LinkedHashSet<String>().apply {
-                add(normalizeForMatch(entry.id))
-                add(normalizeForMatch(entry.titleJa))
-                add(normalizeForMatch(entry.titleZh))
-                entry.matchKeywords.forEach { add(normalizeForMatch(it)) }
-            }
-            for (kw in candidates) {
-                if (kw.length < 2) continue
-                if (containsKeyword(fullCorpus, compactCorpus, kw)) {
+            // Score all pre-normalized curated keywords plus catalog slug ID.
+            for (nkw in norm.keywords) {
+                if (containsNormalizedKeyword(fullCorpus, compactCorpus, nkw)) {
                     matchedAny = true
-                    var kwScore = kw.length * 12 + if (kw.any { it.isDigit() }) 36 else 0
+                    var kwScore = nkw.baseScore
                     // Penalize base-title keywords when every occurrence in the corpus is
                     // immediately followed by a sequel digit (2/3), so sequels win cleanly.
-                    if (!kw.last().isDigit() && isFollowedOnlyBySequelDigit(fullCorpus, compactCorpus, kw)) {
+                    if (!nkw.endsWithDigit && isFollowedOnlyBySequelDigit(fullCorpus, compactCorpus, nkw)) {
                         kwScore = maxOf(1, kwScore / 8)
                     }
                     if (kwScore > score) {
@@ -1985,9 +2156,13 @@ object GameCatalog {
         return next >= text.length || !text[next].isDigit()
     }
 
-    private fun isFollowedOnlyBySequelDigit(corpus: String, compactCorpus: String, kw: String): Boolean {
-        val isPureAscii = kw.all { it.code < 128 }
-        if (isPureAscii) {
+    private fun isFollowedOnlyBySequelDigit(
+        corpus: String,
+        compactCorpus: String,
+        nkw: NormalizedKeyword
+    ): Boolean {
+        val kw = nkw.kw
+        if (nkw.isPureAscii) {
             var start = 0
             var foundAny = false
             while (true) {
@@ -2016,7 +2191,7 @@ object GameCatalog {
         }
         if (foundAny) return true
 
-        val compactKw = kw.replace(" ", "")
+        val compactKw = nkw.compactKw
         if (compactKw.length < 2) return false
         start = 0
         while (true) {
@@ -2046,21 +2221,21 @@ object GameCatalog {
     }
 
     /**
-     * Checks whether [corpus] contains [kw]. ALL pure-ASCII keywords require ASCII word boundaries
+     * Checks whether [corpus] contains [nkw]. ALL pure-ASCII keywords require ASCII word boundaries
      * (so e.g. "classmates" never matches "underclassmates" and "elle" never matches "installer").
      * CJK / mixed-script keywords also support whitespace-stripped matching so spaced titles like
      * "あしたの雪之丞 2" or "河原崎家の一族 2" match cleanly.
      */
-    private fun containsKeyword(corpus: String, compactCorpus: String, kw: String): Boolean {
-        val isPureAscii = kw.all { it.code < 128 }
-        if (isPureAscii) {
-            return containsAsciiKeyword(corpus, kw)
+    private fun containsNormalizedKeyword(
+        corpus: String,
+        compactCorpus: String,
+        nkw: NormalizedKeyword
+    ): Boolean {
+        if (nkw.isPureAscii) {
+            return containsAsciiKeyword(corpus, nkw.kw)
         }
-        if (corpus.contains(kw)) return true
-        val compactKw = kw.replace(" ", "")
-        if (compactKw.length >= 2 && compactKw != kw && compactCorpus.contains(compactKw)) {
-            return true
-        }
+        if (corpus.contains(nkw.kw)) return true
+        val compactKw = nkw.compactKw
         // Also match when corpus has extra spaces between CJK and digits (e.g. "あしたの雪之丞 2" vs "あしたの雪之丞2")
         if (compactKw.length >= 2 && compactCorpus.contains(compactKw)) {
             return true
@@ -2074,6 +2249,7 @@ object GameCatalog {
      */
     private fun normalizeForMatch(raw: String): String {
         val sb = StringBuilder(raw.length)
+        var pendingSpace = false
         for (ch in raw) {
             val mapped = when (ch) {
                 in '\uFF01'..'\uFF5E' -> {
@@ -2087,9 +2263,17 @@ object GameCatalog {
                 'Ⅳ', 'ⅳ' -> '4'
                 else -> ch
             }
-            sb.append(mapped.lowercaseChar())
+            if (mapped.isWhitespace()) {
+                if (sb.isNotEmpty()) pendingSpace = true
+            } else {
+                if (pendingSpace) {
+                    sb.append(' ')
+                    pendingSpace = false
+                }
+                sb.append(mapped.lowercaseChar())
+            }
         }
-        return sb.toString().replace(Regex("\\s+"), " ").trim()
+        return sb.toString()
     }
 
     private fun extractIniTitles(files: List<File>): List<String> {

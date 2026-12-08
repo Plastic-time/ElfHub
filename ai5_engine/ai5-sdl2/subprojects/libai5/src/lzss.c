@@ -115,49 +115,77 @@ uint8_t *lzss_compress(uint8_t *input, size_t input_size, size_t *output_size)
 
 /*
  * "Bitwise" LZSS (data is not byte-aligned).
+ * Fast 64-bit MSB-aligned bit reservoir with O(1) remaining-bits check and
+ * hoisted output reservation outside the match-copy loop.
  */
-static inline size_t bitbuffer_bits_remaining(const struct bitbuffer *b)
-{
-	size_t rem_bytes = (b->index < b->buf_size) ? (b->buf_size - b->index) : 0;
-	size_t rem_bits = rem_bytes * 8;
-	for (unsigned m = b->mask; m != 0; m >>= 1)
-		rem_bits++;
-	return rem_bits;
-}
-
 uint8_t *lzss_bw_decompress(uint8_t *input, size_t input_size, size_t *output_size)
 {
 	const size_t max_output = 64u * 1024u * 1024u;
 	uint8_t frame[FRAME_SIZE] = {0};
 	unsigned frame_pos = 1;
 
-	struct bitbuffer b;
-	bitbuffer_init(&b, input, input_size);
-
+	size_t init_cap = (input_size <= max_output / 2u) ? (input_size * 2u) : max_output;
+	if (init_cap < 256u)
+		init_cap = 256u;
 	struct buffer out;
-	buffer_init(&out, NULL, 0);
+	buffer_init(&out, xmalloc(init_cap), init_cap);
 
-	while (bitbuffer_bits_remaining(&b) >= 1 && out.index < max_output) {
-		if (bitbuffer_read_bit(&b)) {
-			if (bitbuffer_bits_remaining(&b) < 8)
+	const uint8_t *in_p = input;
+	const uint8_t *in_end = input ? (input + input_size) : NULL;
+	uint64_t bitbuf = 0; /* valid bits live in top `bitcnt` bits of bitbuf */
+	unsigned bitcnt = 0;
+
+	while (out.index < max_output) {
+		/* Max bits consumed by one token is 1 + 12 + 4 = 17 bits.
+		 * Refilling whenever bitcnt < 17 guarantees either bitcnt >= 57
+		 * or all remaining input bits are already in bitbuf (exact bitcnt). */
+		if (bitcnt < 17u && in_p < in_end) {
+			do {
+				bitbuf |= (uint64_t)(*in_p++) << (56u - bitcnt);
+				bitcnt += 8u;
+			} while (bitcnt <= 56u && in_p < in_end);
+		}
+		if (bitcnt < 1u)
+			break;
+
+		unsigned flag = (unsigned)(bitbuf >> 63);
+		bitbuf <<= 1;
+		bitcnt -= 1u;
+
+		if (flag) {
+			if (bitcnt < 8u)
 				break;
-			uint8_t c = bitbuffer_read_number(&b, 8);
+			uint8_t c = (uint8_t)(bitbuf >> 56);
+			bitbuf <<= 8;
+			bitcnt -= 8u;
 			frame[frame_pos++ & FRAME_MASK] = c;
-			buffer_write_u8(&out, c);
+			buffer_reserve(&out, 1);
+			buffer_write_u8_uc(&out, c);
 		} else {
-			if (bitbuffer_bits_remaining(&b) < 12)
+			if (bitcnt < 12u)
 				break;
-			unsigned off = bitbuffer_read_number(&b, 12);
+			unsigned off = (unsigned)(bitbuf >> 52);
+			bitbuf <<= 12;
+			bitcnt -= 12u;
 			if (!off)
 				break;
-			if (bitbuffer_bits_remaining(&b) < 4)
+			if (bitcnt < 4u)
 				break;
-			unsigned len = bitbuffer_read_number(&b, 4) + 2;
-			for (unsigned i = 0; i < len && out.index < max_output; i++) {
+			unsigned len = (unsigned)(bitbuf >> 60) + 2u;
+			bitbuf <<= 4;
+			bitcnt -= 4u;
+
+			size_t rem_out = max_output - out.index;
+			if (len > rem_out)
+				len = (unsigned)rem_out;
+			buffer_reserve(&out, len);
+			uint8_t *dst = out.buf + out.index;
+			for (unsigned i = 0; i < len; i++) {
 				uint8_t c = frame[off++ & FRAME_MASK];
 				frame[frame_pos++ & FRAME_MASK] = c;
-				buffer_write_u8(&out, c);
+				dst[i] = c;
 			}
+			out.index += len;
 		}
 	}
 	*output_size = out.index;

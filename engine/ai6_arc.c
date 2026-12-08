@@ -31,6 +31,35 @@ static int eq_ci(const char *a, const char *b) {
     return *a == *b;
 }
 
+static uint32_t hash_ci(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (uint32_t)(unsigned char)fold_ascii((unsigned char)*s);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t hash_exact(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (uint32_t)(unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t next_pow2_u32(uint32_t v) {
+    if (v < 16u) return 16u;
+    v--;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    return v + 1u;
+}
+
 static const char *base_name(const char *p) {
     const char *s = p;
     for (const char *c = p; *c; c++) {
@@ -47,6 +76,224 @@ static int is_reg_file(const char *path) {
 static int is_dir_path(const char *path) {
     struct stat st;
     return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+/* ---- Startup / lazy per-directory snapshot cache (eliminates repeated opendir/readdir/stat) ---- */
+#define AI6_DIR_SNAP_MAX 64
+
+typedef struct {
+    uint32_t name_off;
+    uint8_t  is_reg;
+    uint8_t  is_dir;
+} DirSnapEnt;
+
+typedef struct {
+    int         used;
+    int         exists;
+    uint32_t    path_hash;
+    uint64_t    last_use;
+    char        dir[1024];
+    DirSnapEnt *ents;
+    uint32_t    count;
+    char       *name_buf;
+    uint32_t   *ht;       /* open-addressed CI hash table -> ents index (UINT32_MAX = empty) */
+    uint32_t    ht_mask;
+} DirSnap;
+
+static DirSnap  g_dir_snaps[AI6_DIR_SNAP_MAX];
+static uint64_t g_dir_snap_clock = 0;
+static char     g_nocache_dir[512] = "";
+
+static size_t norm_dir_key(const char *src, char *dst, size_t cap) {
+    if (!src || !dst || cap == 0) return 0;
+    size_t len = strlen(src);
+    while (len > 1 && src[len - 1] == '/') len--;
+    if (len >= cap) len = cap - 1;
+    memcpy(dst, src, len);
+    dst[len] = 0;
+    return len;
+}
+
+void ai6_arc_set_nocache_dir(const char *dir) {
+    if (!dir || !dir[0]) {
+        g_nocache_dir[0] = 0;
+        return;
+    }
+    norm_dir_key(dir, g_nocache_dir, sizeof(g_nocache_dir));
+}
+
+static void dir_snap_free(DirSnap *s) {
+    if (!s) return;
+    free(s->ents);
+    free(s->name_buf);
+    free(s->ht);
+    memset(s, 0, sizeof(*s));
+}
+
+void ai6_arc_clear_dir_cache(void) {
+    for (int i = 0; i < AI6_DIR_SNAP_MAX; i++) {
+        if (g_dir_snaps[i].used) dir_snap_free(&g_dir_snaps[i]);
+    }
+    g_dir_snap_clock = 0;
+}
+
+static int is_nocache_path(const char *dir_norm) {
+    if (!g_nocache_dir[0]) return 0;
+    size_t nlen = strlen(g_nocache_dir);
+    if (strncmp(dir_norm, g_nocache_dir, nlen) == 0 &&
+        (dir_norm[nlen] == '\0' || dir_norm[nlen] == '/')) {
+        return 1;
+    }
+    return 0;
+}
+
+static DirSnap *dir_snap_get(const char *dir_raw) {
+    char key[1024];
+    size_t klen = norm_dir_key(dir_raw, key, sizeof(key));
+    if (klen == 0) return NULL;
+    if (is_nocache_path(key)) return NULL;
+
+    uint32_t ph = hash_exact(key);
+    int free_idx = -1;
+    int lru_idx = 0;
+    uint64_t lru_clock = UINT64_MAX;
+    for (int i = 0; i < AI6_DIR_SNAP_MAX; i++) {
+        if (g_dir_snaps[i].used) {
+            if (g_dir_snaps[i].path_hash == ph && strcmp(g_dir_snaps[i].dir, key) == 0) {
+                g_dir_snaps[i].last_use = ++g_dir_snap_clock;
+                return &g_dir_snaps[i];
+            }
+            if (g_dir_snaps[i].last_use < lru_clock) {
+                lru_clock = g_dir_snaps[i].last_use;
+                lru_idx = i;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+
+    int slot = (free_idx >= 0) ? free_idx : lru_idx;
+    if (g_dir_snaps[slot].used) dir_snap_free(&g_dir_snaps[slot]);
+
+    DirSnap *s = &g_dir_snaps[slot];
+    s->used = 1;
+    s->path_hash = ph;
+    s->last_use = ++g_dir_snap_clock;
+    memcpy(s->dir, key, klen + 1);
+
+    DIR *d = opendir(key);
+    if (!d) {
+        s->exists = 0;
+        return s;
+    }
+    s->exists = 1;
+
+    uint32_t cap = 32, cnt = 0;
+    size_t buf_cap = 1024, buf_len = 0;
+    DirSnapEnt *ents = (DirSnapEnt *)malloc(cap * sizeof(DirSnapEnt));
+    char *nbuf = (char *)malloc(buf_cap);
+    if (!ents || !nbuf) {
+        free(ents);
+        free(nbuf);
+        closedir(d);
+        dir_snap_free(s);
+        return NULL;
+    }
+
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *dn = de->d_name;
+        if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
+        size_t dnl = strlen(dn);
+        uint8_t is_reg = 0, is_dir = 0;
+#ifdef _DIRENT_HAVE_D_TYPE
+        if (de->d_type == DT_REG) {
+            is_reg = 1;
+        } else if (de->d_type == DT_DIR) {
+            is_dir = 1;
+        } else
+#endif
+        {
+            char full[1536];
+            if ((size_t)snprintf(full, sizeof(full), "%s/%s", key, dn) < sizeof(full)) {
+                struct stat st;
+                if (stat(full, &st) == 0) {
+                    is_reg = S_ISREG(st.st_mode) ? 1 : 0;
+                    is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+                }
+            }
+        }
+        if (!is_reg && !is_dir) continue;
+
+        if (cnt == cap) {
+            uint32_t ncap = cap * 2u;
+            DirSnapEnt *ne = (DirSnapEnt *)realloc(ents, ncap * sizeof(DirSnapEnt));
+            if (!ne) { free(ents); free(nbuf); closedir(d); dir_snap_free(s); return NULL; }
+            ents = ne;
+            cap = ncap;
+        }
+        if (buf_len + dnl + 1u > buf_cap) {
+            size_t nbcap = buf_cap * 2u;
+            while (nbcap < buf_len + dnl + 1u) nbcap *= 2u;
+            char *nb = (char *)realloc(nbuf, nbcap);
+            if (!nb) { free(ents); free(nbuf); closedir(d); dir_snap_free(s); return NULL; }
+            nbuf = nb;
+            buf_cap = nbcap;
+        }
+        ents[cnt].name_off = (uint32_t)buf_len;
+        ents[cnt].is_reg = is_reg;
+        ents[cnt].is_dir = is_dir;
+        memcpy(nbuf + buf_len, dn, dnl + 1u);
+        buf_len += dnl + 1u;
+        cnt++;
+    }
+    closedir(d);
+
+    if (cnt == 0) {
+        free(ents);
+        free(nbuf);
+        s->count = 0;
+        return s;
+    }
+
+    uint32_t htsz = next_pow2_u32(cnt * 2u);
+    uint32_t *ht = (uint32_t *)malloc(htsz * sizeof(uint32_t));
+    if (!ht) {
+        free(ents);
+        free(nbuf);
+        dir_snap_free(s);
+        return NULL;
+    }
+    memset(ht, 0xFF, htsz * sizeof(uint32_t));
+    uint32_t mask = htsz - 1u;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t h = hash_ci(nbuf + ents[i].name_off) & mask;
+        while (ht[h] != UINT32_MAX) h = (h + 1u) & mask;
+        ht[h] = i;
+    }
+    s->ents = ents;
+    s->count = cnt;
+    s->name_buf = nbuf;
+    s->ht = ht;
+    s->ht_mask = mask;
+    return s;
+}
+
+static const char *dir_snap_find(const DirSnap *s, const char *seg, int want_reg) {
+    if (!s || !s->exists || s->count == 0 || !s->ht) return NULL;
+    uint32_t mask = s->ht_mask;
+    uint32_t h = hash_ci(seg) & mask;
+    const char *ci_hit = NULL;
+    while (s->ht[h] != UINT32_MAX) {
+        const DirSnapEnt *e = &s->ents[s->ht[h]];
+        const char *en = s->name_buf + e->name_off;
+        if ((want_reg ? e->is_reg : e->is_dir)) {
+            if (strcmp(en, seg) == 0) return en;
+            if (!ci_hit && eq_ci(en, seg)) ci_hit = en;
+        }
+        h = (h + 1u) & mask;
+    }
+    return ci_hit;
 }
 
 int ai6_find_file_ci(const char *dir, const char *name, char *out_path, size_t out_cap) {
@@ -72,14 +319,18 @@ int ai6_find_file_ci(const char *dir, const char *name, char *out_path, size_t o
         s = sl + 1;
     }
 
-    /* Try direct regular-file match first */
-    if ((size_t)snprintf(out_path, out_cap, "%s/%s", dir, norm) < out_cap && is_reg_file(out_path)) {
-        return 0;
-    }
-
-    /* Walk each path component case-insensitively */
+    /* Fast path: walk each path component using the per-directory snapshot cache (0 syscalls on hit/miss) */
     char cur[1024];
-    snprintf(cur, sizeof(cur), "%s", dir);
+    norm_dir_key(dir, cur, sizeof(cur));
+    if (!cur[0]) return -1;
+
+    /* For non-cached (e.g. writable save) dirs, keep original direct stat shortcut */
+    int use_cache = !is_nocache_path(cur);
+    if (!use_cache) {
+        if ((size_t)snprintf(out_path, out_cap, "%s/%s", dir, norm) < out_cap && is_reg_file(out_path)) {
+            return 0;
+        }
+    }
 
     char *seg = norm;
     while (*seg) {
@@ -95,25 +346,33 @@ int ai6_find_file_ci(const char *dir, const char *name, char *out_path, size_t o
         if (strcmp(seg, "..") == 0) return -1;
 
         char cand[1024];
-        if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", cur, seg) < sizeof(cand) &&
-            (is_last ? is_reg_file(cand) : is_dir_path(cand))) {
+        DirSnap *snap = use_cache ? dir_snap_get(cur) : NULL;
+        if (snap) {
+            const char *matched_name = dir_snap_find(snap, seg, is_last);
+            if (!matched_name) return -1;
+            if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", cur, matched_name) >= sizeof(cand)) return -1;
             memcpy(cur, cand, sizeof(cur));
         } else {
-            DIR *d = opendir(cur);
-            if (!d) return -1;
-            struct dirent *de;
-            int matched = 0;
-            while ((de = readdir(d)) != NULL) {
-                if (!eq_ci(de->d_name, seg)) continue;
-                if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", cur, de->d_name) >= sizeof(cand)) continue;
-                if (is_last ? is_reg_file(cand) : is_dir_path(cand)) {
-                    memcpy(cur, cand, sizeof(cur));
-                    matched = 1;
-                    break;
+            if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", cur, seg) < sizeof(cand) &&
+                (is_last ? is_reg_file(cand) : is_dir_path(cand))) {
+                memcpy(cur, cand, sizeof(cur));
+            } else {
+                DIR *d = opendir(cur);
+                if (!d) return -1;
+                struct dirent *de;
+                int matched = 0;
+                while ((de = readdir(d)) != NULL) {
+                    if (!eq_ci(de->d_name, seg)) continue;
+                    if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", cur, de->d_name) >= sizeof(cand)) continue;
+                    if (is_last ? is_reg_file(cand) : is_dir_path(cand)) {
+                        memcpy(cur, cand, sizeof(cur));
+                        matched = 1;
+                        break;
+                    }
                 }
+                closedir(d);
+                if (!matched) return -1;
             }
-            closedir(d);
-            if (!matched) return -1;
         }
 
         if (is_last) {
@@ -154,6 +413,10 @@ void ai6_arc_close(Ai6Archive *arc) {
     if (!arc) return;
     if (arc->fp) fclose(arc->fp);
     free(arc->entries);
+    free(arc->rel_ht);
+    free(arc->base_ht);
+    free(arc->norm_buf);
+    free(arc->norm_off);
     memset(arc, 0, sizeof(*arc));
     arc->encode_mode = -1;
 }
@@ -652,6 +915,91 @@ static int try_open_silky_fixed_40(Ai6Archive *arc, uint64_t file_len, int obf_m
     return 0;
 }
 
+static size_t normalize_arc_relpath(const char *src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return 0;
+    dst[0] = 0;
+    if (!src) return 0;
+    const char *p = src;
+    while (*p == '/' || *p == '\\' || (p[0] == '.' && (p[1] == '/' || p[1] == '\\'))) {
+        if (p[0] == '.') p += 2;
+        else p += 1;
+    }
+    size_t n = 0;
+    for (; *p && n + 1 < dst_cap; p++) {
+        char c = (*p == '\\') ? '/' : *p;
+        if (c == '/' && n > 0 && dst[n - 1] == '/') continue;
+        dst[n++] = c;
+    }
+    dst[n] = 0;
+    return n;
+}
+
+static void ai6_arc_build_index(Ai6Archive *arc) {
+    if (!arc || arc->count == 0 || !arc->entries || arc->count > 0x3FFFFFFFu) return;
+    uint32_t count = arc->count;
+    uint32_t htsz = next_pow2_u32(count * 2u);
+    uint32_t mask = htsz - 1u;
+
+    size_t total_norm = 0;
+    char tmp[264];
+    for (uint32_t i = 0; i < count; i++) {
+        total_norm += normalize_arc_relpath(arc->entries[i].name, tmp, sizeof(tmp)) + 1u;
+    }
+
+    uint32_t *rel_ht = (uint32_t *)malloc(htsz * sizeof(uint32_t));
+    uint32_t *base_ht = (uint32_t *)malloc(htsz * sizeof(uint32_t));
+    char *norm_buf = (char *)malloc(total_norm ? total_norm : 1u);
+    uint32_t *norm_off = (uint32_t *)malloc(count * sizeof(uint32_t));
+    if (!rel_ht || !base_ht || !norm_buf || !norm_off) {
+        free(rel_ht);
+        free(base_ht);
+        free(norm_buf);
+        free(norm_off);
+        return;
+    }
+    memset(rel_ht, 0xFF, htsz * sizeof(uint32_t));
+    memset(base_ht, 0xFF, htsz * sizeof(uint32_t));
+
+    size_t off = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        size_t nl = normalize_arc_relpath(arc->entries[i].name, tmp, sizeof(tmp));
+        norm_off[i] = (uint32_t)off;
+        memcpy(norm_buf + off, tmp, nl + 1u);
+        off += nl + 1u;
+
+        /* Pass 1 table: normalized relative path (first-entry-wins) */
+        if (nl > 0) {
+            uint32_t h = hash_ci(tmp) & mask;
+            while (rel_ht[h] != UINT32_MAX) {
+                uint32_t existing = rel_ht[h];
+                if (eq_ci(norm_buf + norm_off[existing], tmp)) goto skip_rel;
+                h = (h + 1u) & mask;
+            }
+            rel_ht[h] = i;
+        }
+    skip_rel:;
+
+        /* Pass 2 table: basename (first-entry-wins) */
+        const char *bn = base_name(arc->entries[i].name);
+        if (bn[0]) {
+            uint32_t h = hash_ci(bn) & mask;
+            while (base_ht[h] != UINT32_MAX) {
+                uint32_t existing = base_ht[h];
+                if (eq_ci(base_name(arc->entries[existing].name), bn)) goto skip_base;
+                h = (h + 1u) & mask;
+            }
+            base_ht[h] = i;
+        }
+    skip_base:;
+    }
+
+    arc->rel_ht = rel_ht;
+    arc->base_ht = base_ht;
+    arc->ht_mask = mask;
+    arc->norm_buf = norm_buf;
+    arc->norm_off = norm_off;
+}
+
 int ai6_arc_open(Ai6Archive *arc, const char *path) {
     memset(arc, 0, sizeof(*arc));
     arc->encode_mode = -1;
@@ -680,64 +1028,77 @@ int ai6_arc_open(Ai6Archive *arc, const char *path) {
      * Pass 1 requires extension dots & valid Windows filename chars to disambiguate
      * AI6WIN (n-k+1) vs Silky (n-k) vs plain vs XOR vs UTF-16LE; Pass 2 relaxes dots. */
     for (int require_dot = 1; require_dot >= 0; require_dot--) {
-        if (try_open_fixed_272(arc, file_len, 1, 0, require_dot) == 0) return 0;
-        if (try_open_fixed_272(arc, file_len, 1, 1, require_dot) == 0) return 0;
-        if (try_open_fixed_272(arc, file_len, 2, 0, require_dot) == 0) return 0;
-        if (try_open_fixed_272(arc, file_len, 2, 1, require_dot) == 0) return 0;
-        if (try_open_fixed_272(arc, file_len, 0, 0, require_dot) == 0) return 0;
-        if (try_open_fixed_272(arc, file_len, 0, 1, require_dot) == 0) return 0;
-        if (try_open_fixed_272(arc, file_len, 3, 0, require_dot) == 0) return 0;
-        if (try_open_fixed_272(arc, file_len, 3, 1, require_dot) == 0) return 0;
-        if (try_open_fixed_272(arc, file_len, 4, 0, require_dot) == 0) return 0;
-        if (try_open_fixed_272(arc, file_len, 4, 1, require_dot) == 0) return 0;
+        if (try_open_fixed_272(arc, file_len, 1, 0, require_dot) == 0) goto opened;
+        if (try_open_fixed_272(arc, file_len, 1, 1, require_dot) == 0) goto opened;
+        if (try_open_fixed_272(arc, file_len, 2, 0, require_dot) == 0) goto opened;
+        if (try_open_fixed_272(arc, file_len, 2, 1, require_dot) == 0) goto opened;
+        if (try_open_fixed_272(arc, file_len, 0, 0, require_dot) == 0) goto opened;
+        if (try_open_fixed_272(arc, file_len, 0, 1, require_dot) == 0) goto opened;
+        if (try_open_fixed_272(arc, file_len, 3, 0, require_dot) == 0) goto opened;
+        if (try_open_fixed_272(arc, file_len, 3, 1, require_dot) == 0) goto opened;
+        if (try_open_fixed_272(arc, file_len, 4, 0, require_dot) == 0) goto opened;
+        if (try_open_fixed_272(arc, file_len, 4, 1, require_dot) == 0) goto opened;
         for (int xm = 0; xm < 4; xm++) {
-            if (try_open_fixed_272_xor(arc, file_len, xm, 0, require_dot) == 0) return 0;
-            if (try_open_fixed_272_xor(arc, file_len, xm, 1, require_dot) == 0) return 0;
+            if (try_open_fixed_272_xor(arc, file_len, xm, 0, require_dot) == 0) goto opened;
+            if (try_open_fixed_272_xor(arc, file_len, xm, 1, require_dot) == 0) goto opened;
         }
         static const int k_sv_modes[5] = { 0, 1, 2, 3, 4 };
         for (int mi = 0; mi < 5; mi++) {
-            if (try_open_silky_varlen(arc, file_len, k_sv_modes[mi], 0, require_dot) == 0) return 0;
-            if (try_open_silky_varlen(arc, file_len, k_sv_modes[mi], 1, require_dot) == 0) return 0;
+            if (try_open_silky_varlen(arc, file_len, k_sv_modes[mi], 0, require_dot) == 0) goto opened;
+            if (try_open_silky_varlen(arc, file_len, k_sv_modes[mi], 1, require_dot) == 0) goto opened;
         }
         for (int um = 0; um < 6; um++) {
-            if (try_open_silky_varlen_utf16(arc, file_len, um, 0, require_dot) == 0) return 0;
-            if (try_open_silky_varlen_utf16(arc, file_len, um, 1, require_dot) == 0) return 0;
+            if (try_open_silky_varlen_utf16(arc, file_len, um, 0, require_dot) == 0) goto opened;
+            if (try_open_silky_varlen_utf16(arc, file_len, um, 1, require_dot) == 0) goto opened;
         }
         for (int fm = 0; fm < 3; fm++) {
-            if (try_open_silky_fixed_40(arc, file_len, fm, require_dot) == 0) return 0;
+            if (try_open_silky_fixed_40(arc, file_len, fm, require_dot) == 0) goto opened;
         }
     }
 
 fail:
     ai6_arc_close(arc);
     return -1;
-}
 
-static void normalize_arc_relpath(const char *src, char *dst, size_t dst_cap) {
-    if (!dst || dst_cap == 0) return;
-    dst[0] = 0;
-    if (!src) return;
-    const char *p = src;
-    while (*p == '/' || *p == '\\' || (p[0] == '.' && (p[1] == '/' || p[1] == '\\'))) {
-        if (p[0] == '.') p += 2;
-        else p += 1;
-    }
-    size_t n = 0;
-    for (; *p && n + 1 < dst_cap; p++) {
-        char c = (*p == '\\') ? '/' : *p;
-        if (c == '/' && n > 0 && dst[n - 1] == '/') continue;
-        dst[n++] = c;
-    }
-    dst[n] = 0;
+opened:
+    ai6_arc_build_index(arc);
+    return 0;
 }
 
 int ai6_arc_find(const Ai6Archive *arc, const char *name) {
-    if (!arc || !name || !name[0]) return -1;
+    if (!arc || !name || !name[0] || arc->count == 0) return -1;
     char norm_q[264];
     normalize_arc_relpath(name, norm_q, sizeof(norm_q));
     if (!norm_q[0]) return -1;
 
-    /* Pass 1: exact normalized relative path match (preserves subdirs like waka/ vs otto/) */
+    if (arc->rel_ht && arc->base_ht && arc->norm_buf && arc->norm_off) {
+        uint32_t mask = arc->ht_mask;
+        /* Pass 1: exact normalized relative path match (preserves subdirs like waka/ vs otto/) */
+        uint32_t h = hash_ci(norm_q) & mask;
+        while (arc->rel_ht[h] != UINT32_MAX) {
+            uint32_t idx = arc->rel_ht[h];
+            if (eq_ci(arc->norm_buf + arc->norm_off[idx], norm_q)) {
+                return (int)idx;
+            }
+            h = (h + 1u) & mask;
+        }
+
+        /* Pass 2: fallback to basename match ONLY when query has no path separator */
+        if (!strchr(name, '/') && !strchr(name, '\\')) {
+            const char *bn = base_name(norm_q);
+            h = hash_ci(bn) & mask;
+            while (arc->base_ht[h] != UINT32_MAX) {
+                uint32_t idx = arc->base_ht[h];
+                if (eq_ci(base_name(arc->entries[idx].name), bn)) {
+                    return (int)idx;
+                }
+                h = (h + 1u) & mask;
+            }
+        }
+        return -1;
+    }
+
+    /* Defensive fallback if index allocation failed */
     for (uint32_t i = 0; i < arc->count; i++) {
         char norm_e[264];
         normalize_arc_relpath(arc->entries[i].name, norm_e, sizeof(norm_e));
@@ -745,8 +1106,6 @@ int ai6_arc_find(const Ai6Archive *arc, const char *name) {
             return (int)i;
         }
     }
-
-    /* Pass 2: fallback to basename match ONLY when query has no path separator */
     if (!strchr(name, '/') && !strchr(name, '\\')) {
         const char *bn = base_name(norm_q);
         for (uint32_t i = 0; i < arc->count; i++) {
@@ -875,7 +1234,75 @@ void ai6_zip_close(Ai6ZipOverlay *zip) {
     if (!zip) return;
     if (zip->fp) fclose(zip->fp);
     free(zip->entries);
+    free(zip->rel_ht);
+    free(zip->base_ht);
+    free(zip->norm_buf);
+    free(zip->norm_off);
     memset(zip, 0, sizeof(*zip));
+}
+
+static void ai6_zip_build_index(Ai6ZipOverlay *zip) {
+    if (!zip || zip->count == 0 || !zip->entries || zip->count > 0x3FFFFFFFu) return;
+    uint32_t count = zip->count;
+    uint32_t htsz = next_pow2_u32(count * 2u);
+    uint32_t mask = htsz - 1u;
+
+    size_t total_norm = 0;
+    char tmp[264];
+    for (uint32_t i = 0; i < count; i++) {
+        total_norm += normalize_arc_relpath(zip->entries[i].name, tmp, sizeof(tmp)) + 1u;
+    }
+
+    uint32_t *rel_ht = (uint32_t *)malloc(htsz * sizeof(uint32_t));
+    uint32_t *base_ht = (uint32_t *)malloc(htsz * sizeof(uint32_t));
+    char *norm_buf = (char *)malloc(total_norm ? total_norm : 1u);
+    uint32_t *norm_off = (uint32_t *)malloc(count * sizeof(uint32_t));
+    if (!rel_ht || !base_ht || !norm_buf || !norm_off) {
+        free(rel_ht);
+        free(base_ht);
+        free(norm_buf);
+        free(norm_off);
+        return;
+    }
+    memset(rel_ht, 0xFF, htsz * sizeof(uint32_t));
+    memset(base_ht, 0xFF, htsz * sizeof(uint32_t));
+
+    size_t off = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        size_t nl = normalize_arc_relpath(zip->entries[i].name, tmp, sizeof(tmp));
+        norm_off[i] = (uint32_t)off;
+        memcpy(norm_buf + off, tmp, nl + 1u);
+        off += nl + 1u;
+
+        if (nl > 0) {
+            uint32_t h = hash_ci(tmp) & mask;
+            while (rel_ht[h] != UINT32_MAX) {
+                uint32_t existing = rel_ht[h];
+                if (eq_ci(norm_buf + norm_off[existing], tmp)) goto zskip_rel;
+                h = (h + 1u) & mask;
+            }
+            rel_ht[h] = i;
+        }
+    zskip_rel:;
+
+        const char *bn = base_name(zip->entries[i].name);
+        if (bn[0]) {
+            uint32_t h = hash_ci(bn) & mask;
+            while (base_ht[h] != UINT32_MAX) {
+                uint32_t existing = base_ht[h];
+                if (eq_ci(base_name(zip->entries[existing].name), bn)) goto zskip_base;
+                h = (h + 1u) & mask;
+            }
+            base_ht[h] = i;
+        }
+    zskip_base:;
+    }
+
+    zip->rel_ht = rel_ht;
+    zip->base_ht = base_ht;
+    zip->ht_mask = mask;
+    zip->norm_buf = norm_buf;
+    zip->norm_off = norm_off;
 }
 
 int ai6_zip_open(Ai6ZipOverlay *zip, const char *path) {
@@ -951,6 +1378,7 @@ int ai6_zip_open(Ai6ZipOverlay *zip, const char *path) {
     }
     zip->count = out_n;
     free(cd);
+    ai6_zip_build_index(zip);
     return 0;
 
 fail:
@@ -961,13 +1389,48 @@ fail:
 int ai6_zip_read_name(Ai6ZipOverlay *zip, const char *name, uint8_t **out_data, size_t *out_size) {
     *out_data = NULL;
     *out_size = 0;
-    if (!zip || !zip->fp || !name) return -1;
-    const char *bn = base_name(name);
+    if (!zip || !zip->fp || !name || !name[0] || zip->count == 0) return -1;
+    char norm_q[264];
+    normalize_arc_relpath(name, norm_q, sizeof(norm_q));
+    if (!norm_q[0]) return -1;
+
     const Ai6ZipEntry *found = NULL;
-    for (uint32_t i = 0; i < zip->count; i++) {
-        if (eq_ci(base_name(zip->entries[i].name), bn)) {
-            found = &zip->entries[i];
-            break;
+    if (zip->rel_ht && zip->base_ht && zip->norm_buf && zip->norm_off) {
+        uint32_t mask = zip->ht_mask;
+        /* Pass 1: normalized relative path match (preserves subdirs like waka/ vs otto/) */
+        uint32_t h = hash_ci(norm_q) & mask;
+        while (zip->rel_ht[h] != UINT32_MAX) {
+            uint32_t idx = zip->rel_ht[h];
+            if (eq_ci(zip->norm_buf + zip->norm_off[idx], norm_q)) {
+                found = &zip->entries[idx];
+                break;
+            }
+            h = (h + 1u) & mask;
+        }
+        /* Pass 2: basename fallback ONLY when query has no path separator */
+        if (!found && !strchr(name, '/') && !strchr(name, '\\')) {
+            const char *bn = base_name(norm_q);
+            h = hash_ci(bn) & mask;
+            while (zip->base_ht[h] != UINT32_MAX) {
+                uint32_t idx = zip->base_ht[h];
+                if (eq_ci(base_name(zip->entries[idx].name), bn)) {
+                    found = &zip->entries[idx];
+                    break;
+                }
+                h = (h + 1u) & mask;
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < zip->count; i++) {
+            char norm_e[264];
+            normalize_arc_relpath(zip->entries[i].name, norm_e, sizeof(norm_e));
+            if (eq_ci(norm_e, norm_q)) { found = &zip->entries[i]; break; }
+        }
+        if (!found && !strchr(name, '/') && !strchr(name, '\\')) {
+            const char *bn = base_name(norm_q);
+            for (uint32_t i = 0; i < zip->count; i++) {
+                if (eq_ci(base_name(zip->entries[i].name), bn)) { found = &zip->entries[i]; break; }
+            }
         }
     }
     if (!found) return -1;

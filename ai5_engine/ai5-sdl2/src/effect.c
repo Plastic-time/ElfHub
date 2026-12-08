@@ -328,6 +328,19 @@ static void fade_row(uint8_t *base, unsigned row, unsigned w, unsigned h, unsign
 	memset(dst, 0, w);
 }
 
+static void transition_present_paced(vm_timer_t *timer, float *accum_ms, float step_ms, bool force)
+{
+	*accum_ms += step_ms * config.transition_speed;
+	if (!force && *accum_ms < 16.0f)
+		return;
+	vm_peek();
+	unsigned wait_ms = (unsigned)(*accum_ms);
+	if (wait_ms > 0) {
+		vm_timer_tick(timer, wait_ms);
+		*accum_ms -= (float)wait_ms;
+	}
+}
+
 /*
  * Fill with color 7, then fill from top and bottom progressively with color 0.
  */
@@ -352,10 +365,13 @@ void gfx_blink_fade(int x, int y, int w, int h, unsigned dst_i)
 		memset(dst, 7, r.w);
 	}
 	unlock_surface_pair(s, NULL);
-	transition_update(&timer, dst_i, 4);
+	gfx_dirty(dst_i, r.x, r.y, r.w, r.h);
+	vm_peek();
+	vm_timer_tick(&timer, (unsigned)(4.0f * config.transition_speed));
 
 	unsigned logical_h = ((unsigned)r.h + 3u) & ~3u;
-	for (int row = 0; row < logical_h / 2; row += 4) {
+	float accum_ms = 0.0f;
+	for (unsigned row = 0; row < logical_h / 2; row += 4) {
 		lock_surface_pair(s, NULL);
 		base = (uint8_t*)s->pixels + r.y * s->pitch + r.x;
 		unsigned row_top = row;
@@ -369,7 +385,16 @@ void gfx_blink_fade(int x, int y, int w, int h, unsigned dst_i)
 				memset(bot + i * s->pitch, 0, r.w);
 		}
 		unlock_surface_pair(s, NULL);
-		transition_update(&timer, dst_i, 4);
+		if (row_top < (unsigned)r.h) {
+			unsigned th = min(4u, (unsigned)r.h - row_top);
+			gfx_dirty(dst_i, r.x, r.y + (int)row_top, r.w, (int)th);
+		}
+		if (row_bot < (unsigned)r.h) {
+			unsigned bh = min(4u, (unsigned)r.h - row_bot);
+			gfx_dirty(dst_i, r.x, r.y + (int)row_bot, r.w, (int)bh);
+		}
+		bool is_last = (row + 4 >= logical_h / 2);
+		transition_present_paced(&timer, &accum_ms, 4.0f, is_last);
 	}
 }
 
@@ -388,22 +413,35 @@ void gfx_fade_progressive(int x, int y, int w, int h, unsigned dst_i)
 
 	vm_timer_t timer = vm_timer_create();
 	unsigned logical_h = ((unsigned)r.h + 3u) & ~3u;
-	for (int row = 0; row <= logical_h; row += 4) {
+	float accum_ms = 0.0f;
+	for (unsigned row = 0; row <= logical_h; row += 4) {
+		unsigned row_top = row;
+		unsigned row_bot = (logical_h - row) + 2;
 		lock_surface_pair(s, NULL);
 		uint8_t *base = (uint8_t*)s->pixels + r.y * s->pitch + r.x;
-		fade_row(base, row, r.w, r.h, s->pitch);
-		fade_row(base, (logical_h - row) + 2, r.w, r.h, s->pitch);
+		fade_row(base, row_top, r.w, r.h, s->pitch);
+		fade_row(base, row_bot, r.w, r.h, s->pitch);
 		unlock_surface_pair(s, NULL);
-		transition_update(&timer, dst_i, 4);
+		if (row_top < (unsigned)r.h)
+			gfx_dirty(dst_i, r.x, r.y + (int)row_top, r.w, 1);
+		if (row_bot < (unsigned)r.h)
+			gfx_dirty(dst_i, r.x, r.y + (int)row_bot, r.w, 1);
+		transition_present_paced(&timer, &accum_ms, 4.0f, row + 4 > logical_h);
 	}
 
-	for (int row = 0; row <= logical_h; row += 4) {
+	for (unsigned row = 0; row <= logical_h; row += 4) {
+		unsigned row_top = row + 1;
+		unsigned row_bot = (logical_h - row) + 3;
 		lock_surface_pair(s, NULL);
 		uint8_t *base = (uint8_t*)s->pixels + r.y * s->pitch + r.x;
-		fade_row(base, row + 1, r.w, r.h, s->pitch);
-		fade_row(base, (logical_h - row) + 3, r.w, r.h, s->pitch);
+		fade_row(base, row_top, r.w, r.h, s->pitch);
+		fade_row(base, row_bot, r.w, r.h, s->pitch);
 		unlock_surface_pair(s, NULL);
-		transition_update(&timer, dst_i, 4);
+		if (row_top < (unsigned)r.h)
+			gfx_dirty(dst_i, r.x, r.y + (int)row_top, r.w, 1);
+		if (row_bot < (unsigned)r.h)
+			gfx_dirty(dst_i, r.x, r.y + (int)row_bot, r.w, 1);
+		transition_present_paced(&timer, &accum_ms, 4.0f, row + 4 > logical_h);
 	}
 }
 
@@ -436,28 +474,37 @@ void gfx_copy_progressive(int src_x, int src_y, int w, int h, unsigned src_i, in
 	vm_timer_t timer = vm_timer_create();
 	unsigned bytes_pp = src->format->BytesPerPixel;
 	unsigned logical_h = ((unsigned)src_r.h + 3u) & ~3u;
-	for (int row = 0; row <= logical_h; row += 4) {
-		lock_surface_pair(src, dst);
-		uint8_t *src_base = (uint8_t*)src->pixels + src_r.y * src->pitch + src_r.x * bytes_pp;
-		uint8_t *dst_base = (uint8_t*)dst->pixels + dst_p.y * dst->pitch + dst_p.x * bytes_pp;
+	float accum_ms = 0.0f;
+	for (unsigned row = 0; row <= logical_h; row += 4) {
 		unsigned row_top = row;
 		unsigned row_bot = (logical_h - row) + 2;
-		copy_row(src_base, dst_base, row_top, src_r.w, src_r.h, src->pitch, dst->pitch, bytes_pp);
-		copy_row(src_base, dst_base, row_bot, src_r.w, src_r.h, src->pitch, dst->pitch, bytes_pp);
-		unlock_surface_pair(src, dst);
-		transition_update(&timer, dst_i, 4);
-	}
-
-	for (int row = 0; row <= logical_h; row += 4) {
 		lock_surface_pair(src, dst);
 		uint8_t *src_base = (uint8_t*)src->pixels + src_r.y * src->pitch + src_r.x * bytes_pp;
 		uint8_t *dst_base = (uint8_t*)dst->pixels + dst_p.y * dst->pitch + dst_p.x * bytes_pp;
-		unsigned row_top = row + 1;
-		unsigned row_bot = (logical_h - row) + 3;
 		copy_row(src_base, dst_base, row_top, src_r.w, src_r.h, src->pitch, dst->pitch, bytes_pp);
 		copy_row(src_base, dst_base, row_bot, src_r.w, src_r.h, src->pitch, dst->pitch, bytes_pp);
 		unlock_surface_pair(src, dst);
-		transition_update(&timer, dst_i, 4);
+		if (row_top < (unsigned)src_r.h)
+			gfx_dirty(dst_i, dst_p.x, dst_p.y + (int)row_top, src_r.w, 1);
+		if (row_bot < (unsigned)src_r.h)
+			gfx_dirty(dst_i, dst_p.x, dst_p.y + (int)row_bot, src_r.w, 1);
+		transition_present_paced(&timer, &accum_ms, 4.0f, row + 4 > logical_h);
+	}
+
+	for (unsigned row = 0; row <= logical_h; row += 4) {
+		unsigned row_top = row + 1;
+		unsigned row_bot = (logical_h - row) + 3;
+		lock_surface_pair(src, dst);
+		uint8_t *src_base = (uint8_t*)src->pixels + src_r.y * src->pitch + src_r.x * bytes_pp;
+		uint8_t *dst_base = (uint8_t*)dst->pixels + dst_p.y * dst->pitch + dst_p.x * bytes_pp;
+		copy_row(src_base, dst_base, row_top, src_r.w, src_r.h, src->pitch, dst->pitch, bytes_pp);
+		copy_row(src_base, dst_base, row_bot, src_r.w, src_r.h, src->pitch, dst->pitch, bytes_pp);
+		unlock_surface_pair(src, dst);
+		if (row_top < (unsigned)src_r.h)
+			gfx_dirty(dst_i, dst_p.x, dst_p.y + (int)row_top, src_r.w, 1);
+		if (row_bot < (unsigned)src_r.h)
+			gfx_dirty(dst_i, dst_p.x, dst_p.y + (int)row_bot, src_r.w, 1);
+		transition_present_paced(&timer, &accum_ms, 4.0f, row + 4 > logical_h);
 	}
 }
 

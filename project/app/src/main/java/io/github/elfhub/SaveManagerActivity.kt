@@ -648,11 +648,11 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                     val os = appCtx.contentResolver.openOutputStream(uri)
                         ?: throw IOException("Cannot open export destination")
                     os.use { rawOut ->
-                        ZipOutputStream(BufferedOutputStream(rawOut, 64 * 1024)).use { zos ->
+                        ZipOutputStream(BufferedOutputStream(rawOut, 256 * 1024)).use { zos ->
                             snapshot.forEach { f ->
                                 val rel = f.canonicalFile.relativeTo(base).path.replace('\\', '/')
                                 zos.putNextEntry(ZipEntry(rel))
-                                FileInputStream(f).use { it.copyTo(zos) }
+                                FileInputStream(f).use { it.copyTo(zos, bufferSize = 256 * 1024) }
                                 zos.closeEntry()
                             }
                         }
@@ -731,7 +731,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                     }
 
                     if (!extractedByLibarchive) {
-                        val buf = ByteArray(64 * 1024)
+                        val buf = ByteArray(256 * 1024)
                         val charsets = listOf(
                             Charsets.UTF_8,
                             runCatching { java.nio.charset.Charset.forName("Shift_JIS") }.getOrNull(),
@@ -749,7 +749,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                                 val ins = appCtx.contentResolver.openInputStream(uri)
                                     ?: throw IOException("Cannot open selected archive")
                                 ins.use { rawIn ->
-                                    ZipInputStream(BufferedInputStream(rawIn, 64 * 1024), cs).use { zis ->
+                                    ZipInputStream(BufferedInputStream(rawIn, 256 * 1024), cs).use { zis ->
                                         while (true) {
                                             val ze = zis.nextEntry ?: break
                                             if (ze.isDirectory) {
@@ -767,7 +767,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                                             val stagedOut = stageResolver.resolveFile(rel, createParentDirs = true)
                                                 ?: throw IOException("Unsafe zip entry: ${ze.name}")
                                             stagedOut.parentFile?.mkdirs()
-                                            FileOutputStream(stagedOut).use { fos ->
+                                            BufferedOutputStream(FileOutputStream(stagedOut), 256 * 1024).use { fos ->
                                                 while (true) {
                                                     val n = zis.read(buf)
                                                     if (n < 0) break
@@ -836,9 +836,9 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                         if (from.renameTo(to)) return
                         val tmp = File(toParent, ".${to.name}.$stamp.tmp")
                         try {
-                            from.copyTo(tmp, overwrite = true)
+                            from.copyTo(tmp, overwrite = true, bufferSize = 256 * 1024)
                             if (!tmp.renameTo(to)) {
-                                tmp.copyTo(to, overwrite = true)
+                                tmp.copyTo(to, overwrite = true, bufferSize = 256 * 1024)
                                 tmp.delete()
                             }
                             from.delete()
@@ -870,7 +870,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                             val restored = runCatching {
                                 origLive.parentFile?.mkdirs()
                                 if (origLive.exists()) origLive.delete()
-                                bak.renameTo(origLive) || run { bak.copyTo(origLive, overwrite = true); bak.delete(); true }
+                                bak.renameTo(origLive) || run { bak.copyTo(origLive, overwrite = true, bufferSize = 256 * 1024); bak.delete(); true }
                             }.getOrDefault(false)
                             if (!restored) rollbackComplete = false
                         }
@@ -912,23 +912,57 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         }
     }
 
+    private class SaveItemViewHolder(
+        val title: TextView,
+        val meta: TextView,
+        val chip1: TextView?,
+        val chip2: TextView?,
+        val chip3: TextView?
+    ) {
+        var boundTone: UiKit.Tone? = null
+    }
+
     private inner class SaveFileAdapter : BaseAdapter() {
         override fun getCount(): Int = files.size
         override fun getItem(position: Int): SaveFileItem = files[position]
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val view = convertView ?: LayoutInflater.from(this@SaveManagerActivity)
-                .inflate(R.layout.list_item_entry, parent, false)
+            val view: View
+            val holder: SaveItemViewHolder
+            if (convertView != null && convertView.tag is SaveItemViewHolder) {
+                view = convertView
+                holder = view.tag as SaveItemViewHolder
+            } else {
+                view = LayoutInflater.from(this@SaveManagerActivity)
+                    .inflate(R.layout.list_item_entry, parent, false)
+                holder = SaveItemViewHolder(
+                    title = view.findViewById(R.id.title),
+                    meta = view.findViewById(R.id.meta),
+                    chip1 = view.findViewById(R.id.chip1),
+                    chip2 = view.findViewById(R.id.chip2),
+                    chip3 = view.findViewById(R.id.chip3)
+                )
+                holder.chip2?.visibility = View.GONE
+                holder.chip3?.visibility = View.GONE
+                view.tag = holder
+            }
             val item = getItem(position)
-            view.findViewById<TextView>(R.id.title).text = item.relativePath
+            holder.title.text = item.relativePath
             val metaBase = "${ElfRuntimeUtils.formatSize(item.sizeBytes)} · ${dateFmt.format(Date(item.lastModifiedMs))}"
-            view.findViewById<TextView>(R.id.meta).text =
+            holder.meta.text =
                 if (!item.scenarioName.isNullOrBlank()) "${item.scenarioName} · $metaBase" else metaBase
-            val chips = listOf(UiKit.Chip(item.tagLabel, item.tagTone))
-            UiKit.bindChips(view, chips)
-            if (item.tagTone == UiKit.Tone.PRIMARY) {
-                view.findViewById<TextView>(R.id.chip1)?.let { UiKit.styleAccentChip(it, entry.accentColor) }
+            holder.chip1?.let { chip ->
+                chip.visibility = View.VISIBLE
+                chip.text = item.tagLabel
+                if (holder.boundTone != item.tagTone) {
+                    if (item.tagTone == UiKit.Tone.PRIMARY) {
+                        UiKit.styleAccentChip(chip, entry.accentColor)
+                    } else {
+                        UiKit.styleChip(chip, item.tagTone)
+                    }
+                    holder.boundTone = item.tagTone
+                }
             }
             return view
         }

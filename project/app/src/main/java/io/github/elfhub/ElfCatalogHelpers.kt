@@ -11,6 +11,11 @@ import android.os.Process
 import android.widget.Toast
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+private val MONOGRAM_CLEAN_REGEX = Regex("[～〜・\\s]")
+private val COVER_SAFE_ID_REGEX = Regex("[^a-z0-9_]")
+private val coverResIdCache = ConcurrentHashMap<String, Int>()
 
 /**
  * Helper extensions and process/import utilities decoupled from GameCatalog.kt
@@ -31,19 +36,23 @@ fun ElfCatalogEntry.effectiveIconFrameColor(): Int =
 fun ElfCatalogEntry.effectiveMonogram(): String {
     val src = titleZh.ifBlank { titleJa.ifBlank { titleEn } }.trim()
     if (src.isEmpty()) return engine.displayName.take(3)
-    val clean = src.replace(Regex("[～〜・\\s]"), "")
+    val clean = src.replace(MONOGRAM_CLEAN_REGEX, "")
     return if (clean.length <= 2) clean else clean.take(2)
 }
 
 fun ElfCatalogEntry.resolveCoverResId(context: Context): Int {
-    if (coverResName.isNotBlank()) {
-        val byRes = context.resources.getIdentifier(coverResName, "drawable", context.packageName)
-        if (byRes != 0) return byRes
+    coverResIdCache[id]?.let { return it }
+    val resolved = run {
+        if (coverResName.isNotBlank()) {
+            val byRes = context.resources.getIdentifier(coverResName, "drawable", context.packageName)
+            if (byRes != 0) return@run byRes
+        }
+        val safeId = id.lowercase(Locale.ROOT).replace(COVER_SAFE_ID_REGEX, "_")
+        val byId = context.resources.getIdentifier("cover_$safeId", "drawable", context.packageName)
+        if (byId != 0) byId else 0
     }
-    val safeId = id.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9_]"), "_")
-    val byId = context.resources.getIdentifier("cover_$safeId", "drawable", context.packageName)
-    if (byId != 0) return byId
-    return 0
+    coverResIdCache[id] = resolved
+    return resolved
 }
 
 object ElfRuntimeUtils {

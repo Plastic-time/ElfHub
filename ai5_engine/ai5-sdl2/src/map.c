@@ -114,15 +114,20 @@ static struct {
 	unsigned pos_history_ptr;
 	// static map tile data
 	struct map_tile tile_data[MAP_MAX_TILES];
-	// on-screen tiles (dynamic)
-	struct tile tiles[480][640];
+#define MAP_GRID_H 480
+#define MAP_GRID_W 640
+#define MAP_BMP_MAP_SIZE (1280 * 960)
+#define MAP_BMP_CHA_SIZE (640 * 96 * 2)
+
+	// on-screen tiles (dynamic, lazily allocated to save ~6.9 MB BSS on non-tilemap games)
+	struct tile (*tiles)[MAP_GRID_W];
 	// frame rate timer
 	vm_timer_t timer;
 	// pathing data
 	struct {
 		bool active;
 		struct map_pos goal;
-		struct path_data tiles[480][640];
+		struct path_data (*tiles)[MAP_GRID_W];
 		vector_t(struct map_pos) frontier;
 		vector_t(struct map_pos) path;
 		unsigned path_ptr;
@@ -134,18 +139,46 @@ static struct {
 		} saved;
 	} path;
 	// Tile graphics (bitmaps). There are separate bitmaps for
-	// map and sprite tiles.
-	uint8_t bmp_map[1280 * 960];
-	uint8_t bmp_cha[640 * 96 * 2];
+	// map and sprite tiles (lazily allocated).
+	uint8_t *bmp_map;
+	uint8_t *bmp_cha;
 	SDL_Color pal_map[256];
 	SDL_Color pal_cha[256];
 } map = {0};
+
+static inline void ensure_map_tiles(void)
+{
+	if (unlikely(!map.tiles))
+		map.tiles = xcalloc(MAP_GRID_H, sizeof(*map.tiles));
+}
+
+static inline void ensure_map_path_tiles(void)
+{
+	if (unlikely(!map.path.tiles))
+		map.path.tiles = xcalloc(MAP_GRID_H, sizeof(*map.path.tiles));
+}
+
+static inline void ensure_bmp_map(void)
+{
+	if (unlikely(!map.bmp_map))
+		map.bmp_map = xcalloc(MAP_BMP_MAP_SIZE, 1);
+}
+
+static inline void ensure_bmp_cha(void)
+{
+	if (unlikely(!map.bmp_cha))
+		map.bmp_cha = xcalloc(MAP_BMP_CHA_SIZE, 1);
+}
 
 void map_reset(void)
 {
 	vector_destroy(map.sprites);
 	vector_destroy(map.path.frontier);
 	vector_destroy(map.path.path);
+	free(map.tiles);
+	free(map.path.tiles);
+	free(map.bmp_map);
+	free(map.bmp_cha);
 	memset(&map, 0, sizeof(map));
 	map_version = MAP_VERSION_OLD;
 }
@@ -165,8 +198,8 @@ static void copy_to_bmp(uint8_t *bmp, unsigned bmp_size, unsigned off, struct ar
 	}
 	memcpy(bmp + off, file->data, size);
 }
-#define copy_to_bmp_map(off, file) copy_to_bmp(map.bmp_map, 0x12c000, off, file)
-#define copy_to_bmp_cha(off, file) copy_to_bmp(map.bmp_cha, 0x1e000, off, file)
+#define copy_to_bmp_map(off, file) do { ensure_bmp_map(); copy_to_bmp(map.bmp_map, 0x12c000, off, file); } while (0)
+#define copy_to_bmp_cha(off, file) do { ensure_bmp_cha(); copy_to_bmp(map.bmp_cha, 0x1e000, off, file); } while (0)
 
 void map_load_bitmap(const char *name, unsigned col, unsigned row, unsigned which)
 {
@@ -320,6 +353,7 @@ void map_load_tilemap(void)
 
 void map_load_tiles(void)
 {
+	ensure_map_tiles();
 	unsigned th = min(map.screen.th, 480u);
 	unsigned tw = min(map.screen.tw, 640u);
 	// load on-screen tiles into tiles array
@@ -356,7 +390,7 @@ static int bmp_offset(unsigned tile_no, int w, int h)
 static void blit_tile(SDL_Surface *dst, int x, int y, uint8_t *bmp, SDL_Color pal[256],
 		unsigned tile_no, unsigned bmp_w, unsigned bmp_h)
 {
-	if (x < 0 || y < 0 || x + 16 > dst->w || y + 16 > dst->h)
+	if (!bmp || x < 0 || y < 0 || x + 16 > dst->w || y + 16 > dst->h)
 		return;
 	int off = bmp_offset(tile_no, bmp_w, bmp_h);
 	if (off < 0)
@@ -379,7 +413,7 @@ static void blit_tile(SDL_Surface *dst, int x, int y, uint8_t *bmp, SDL_Color pa
 static void blit_tile_masked(SDL_Surface *dst, int x, int y, uint8_t *bmp, SDL_Color pal[256],
 		unsigned tile_no, unsigned bmp_w, unsigned bmp_h)
 {
-	if (x < 0 || y < 0 || x + 16 > dst->w || y + 16 > dst->h)
+	if (!bmp || x < 0 || y < 0 || x + 16 > dst->w || y + 16 > dst->h)
 		return;
 	int off = bmp_offset(tile_no, bmp_w, bmp_h);
 	if (off < 0)
@@ -509,6 +543,11 @@ static void draw_tile_kakyuusei(struct tile *tile, int x, int y)
 
 void map_draw_tiles(void)
 {
+	ensure_map_tiles();
+	if (map_version != MAP_VERSION_OLD) {
+		ensure_bmp_map();
+		ensure_bmp_cha();
+	}
 	unsigned th = min(map.screen.th, 480u);
 	unsigned tw = min(map.screen.tw, 640u);
 	for (unsigned row = 0; row < th; row++) {
@@ -737,6 +776,7 @@ static void place_sprite(struct ccd_sprite *sp)
 void map_place_sprites(void)
 {
 	MAP_LOG("map_place_sprites()");
+	ensure_map_tiles();
 	struct ccd_sprite *sp;
 	vector_foreach_p(sp, map.sprites) {
 		if (sp->state & MAP_SP_ENABLED)
@@ -1482,7 +1522,7 @@ static unsigned h_distance(struct map_pos from, struct map_pos to)
 
 static struct path_data *get_path_data(struct map_pos pos)
 {
-	return &map.path.tiles[pos.y][pos.x];
+	return (ensure_map_path_tiles(), &map.path.tiles[pos.y][pos.x]);
 }
 
 static bool frontier_less_than(uint16_t a, uint16_t b)
@@ -1677,7 +1717,8 @@ void map_path_sprite(unsigned sp_no, unsigned tx, unsigned ty)
 	}
 
 	// initialize path data
-	memset(map.path.tiles, 0xff, sizeof(map.path.tiles));
+	ensure_map_path_tiles();
+	memset(map.path.tiles, 0xff, MAP_GRID_H * sizeof(*map.path.tiles));
 	map.path.tiles[sp->y][sp->x].g_score = 0;
 	map.path.tiles[sp->y][sp->x].f_score = h_distance(start, map.path.goal);
 

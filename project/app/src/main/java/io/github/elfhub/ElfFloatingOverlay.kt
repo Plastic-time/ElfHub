@@ -21,6 +21,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import org.libsdl.app.SDLActivity
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * AliceHub-styled draggable in-game floating button (ElfHub crest icon + live speed badge)
@@ -113,6 +114,7 @@ class ElfFloatingOverlay(
     private fun applyFloatingButtonBounds(reapplyInitialPosition: Boolean = false) {
         val container = rootOverlay ?: return
         val target = floatingBtn ?: return
+        if (target.translationX != 0f || target.translationY != 0f) return
         val lp = target.layoutParams as? FrameLayout.LayoutParams ?: return
         val pad = dp(12)
         val minLeft = cutoutLeft
@@ -279,6 +281,23 @@ class ElfFloatingOverlay(
         var startLeft = 0
         var startTop = 0
         var dragging = false
+        val touchSlopPx = dp(6)
+
+        fun commitDragPosition(v: View, params: FrameLayout.LayoutParams) {
+            val parentW = rootOverlay?.width?.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels
+            val parentH = rootOverlay?.height?.takeIf { it > 0 } ?: activity.resources.displayMetrics.heightPixels
+            val maxLeft = (parentW - v.width - cutoutRight).coerceAtLeast(cutoutLeft)
+            val maxTop = (parentH - v.height - cutoutBottom).coerceAtLeast(cutoutTop)
+            val committedLeft = (startLeft + v.translationX).roundToInt().coerceIn(cutoutLeft, maxLeft)
+            val committedTop = (startTop + v.translationY).roundToInt().coerceIn(cutoutTop, maxTop)
+            v.translationX = 0f
+            v.translationY = 0f
+            if (params.leftMargin != committedLeft || params.topMargin != committedTop) {
+                params.leftMargin = committedLeft
+                params.topMargin = committedTop
+                v.layoutParams = params
+            }
+        }
 
         target.setOnTouchListener { v, event ->
             val params = v.layoutParams as FrameLayout.LayoutParams
@@ -293,31 +312,40 @@ class ElfFloatingOverlay(
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - downRawX).toInt()
-                    val dy = (event.rawY - downRawY).toInt()
-                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!dragging && (abs(dx) > touchSlopPx || abs(dy) > touchSlopPx)) {
                         dragging = true
                         userDraggedButton = true
                     }
                     if (dragging) {
-                        val parentW = rootOverlay?.width ?: activity.resources.displayMetrics.widthPixels
-                        val parentH = rootOverlay?.height ?: activity.resources.displayMetrics.heightPixels
+                        val parentW = rootOverlay?.width?.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels
+                        val parentH = rootOverlay?.height?.takeIf { it > 0 } ?: activity.resources.displayMetrics.heightPixels
                         val maxLeft = (parentW - v.width - cutoutRight).coerceAtLeast(cutoutLeft)
                         val maxTop = (parentH - v.height - cutoutBottom).coerceAtLeast(cutoutTop)
-                        params.leftMargin = (startLeft + dx).coerceIn(cutoutLeft, maxLeft)
-                        params.topMargin = (startTop + dy).coerceIn(cutoutTop, maxTop)
-                        v.layoutParams = params
+                        val targetLeft = (startLeft + dx).coerceIn(cutoutLeft.toFloat(), maxLeft.toFloat())
+                        val targetTop = (startTop + dy).coerceIn(cutoutTop.toFloat(), maxTop.toFloat())
+                        v.translationX = targetLeft - startLeft
+                        v.translationY = targetTop - startTop
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     v.alpha = 0.84f
-                    if (!dragging) onClick()
+                    if (dragging) {
+                        commitDragPosition(v, params)
+                        dragging = false
+                    } else {
+                        onClick()
+                    }
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     v.alpha = 0.84f
-                    dragging = false
+                    if (dragging) {
+                        commitDragPosition(v, params)
+                        dragging = false
+                    }
                     true
                 }
                 else -> false

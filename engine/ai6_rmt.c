@@ -28,6 +28,11 @@ static int valid_image_dims(int w, int h) {
     return ((uint64_t)w * (uint64_t)h <= (uint64_t)AI6_IMAGE_MAX_PIXELS);
 }
 
+static inline unsigned div255_u(unsigned x) {
+    x += 128u;
+    return (x + (x >> 8)) >> 8;
+}
+
 static inline void blend_pixel_over(uint8_t *dp, uint8_t sb, uint8_t sg, uint8_t sr, unsigned a) {
     if (a == 0u) return;
     if (a >= 255u) {
@@ -36,16 +41,17 @@ static inline void blend_pixel_over(uint8_t *dp, uint8_t sb, uint8_t sg, uint8_t
     }
     unsigned dst_a = dp[3];
     unsigned inv = 255u - a;
-    unsigned out_a = a + (dst_a * inv + 127u) / 255u;
+    if (dst_a == 255u) {
+        dp[0] = (uint8_t)div255_u(sb * a + dp[0] * inv);
+        dp[1] = (uint8_t)div255_u(sg * a + dp[1] * inv);
+        dp[2] = (uint8_t)div255_u(sr * a + dp[2] * inv);
+        return;
+    }
+    unsigned dst_w = div255_u(dst_a * inv);
+    unsigned out_a = a + dst_w;
     if (out_a == 0u) {
         dp[0] = dp[1] = dp[2] = dp[3] = 0;
-    } else if (dst_a == 255u) {
-        dp[0] = (uint8_t)((sb * a + dp[0] * inv + 127u) / 255u);
-        dp[1] = (uint8_t)((sg * a + dp[1] * inv + 127u) / 255u);
-        dp[2] = (uint8_t)((sr * a + dp[2] * inv + 127u) / 255u);
-        dp[3] = 255;
     } else {
-        unsigned dst_w = (dst_a * inv + 127u) / 255u;
         dp[0] = (uint8_t)((sb * a + dp[0] * dst_w + out_a / 2u) / out_a);
         dp[1] = (uint8_t)((sg * a + dp[1] * dst_w + out_a / 2u) / out_a);
         dp[2] = (uint8_t)((sr * a + dp[2] * dst_w + out_a / 2u) / out_a);
@@ -101,8 +107,9 @@ static int decode_akb(const uint8_t *data, size_t size,
     }
 
     int bpp = (flags & 0x40000000u) ? 3 : 4;
-    /* GARbro ImageAKB.cs: bit 30 selects 24bpp (Bgr24); for 32bpp, bit 31 selects Bgra32 vs opaque Bgr32. */
-    int has_alpha = (bpp == 4 && (flags & 0x80000000u) != 0);
+    /* All 32-bit AKB images carry an 8-bit alpha channel (bit 31 indicates cropped/border-fill, NOT alpha presence).
+     * If an uncropped 32-bit AKB has flags bit 31 == 0 and all decoded pixels have alpha == 0, promote to opaque 255 below. */
+    int has_alpha = (bpp == 4);
     int has_base = 0;
 
     if (is_plus && resolver != NULL && depth < 8) {
@@ -148,6 +155,9 @@ static int decode_akb(const uint8_t *data, size_t size,
     }
 
     if (left == right || top == bottom) {
+        if (!has_base && !is_plus && bpp == 4 && (flags & 0x80000000u) == 0 && fill_a == 0) {
+            ai6_image_fill(out, fill_r, fill_g, fill_b, 255);
+        }
         return 0; /* valid solid-fill or unchanged-base AKB */
     }
 
@@ -173,6 +183,7 @@ static int decode_akb(const uint8_t *data, size_t size,
         const uint8_t *above = cur + istride;
         for (size_t i = 0; i < istride; i++) cur[i] = (uint8_t)(cur[i] + above[i]);
     }
+    int any_nonzero_alpha = 0;
     for (int row = 0; row < ih; row++) {
         const uint8_t *sp = raw + (size_t)(ih - 1 - row) * istride;
         uint8_t *dp = out->bgra + ((size_t)(top + row) * (size_t)w + (size_t)left) * 4u;
@@ -194,6 +205,21 @@ static int decode_akb(const uint8_t *data, size_t size,
                     dp[3] = 0; /* AKB+ delta chroma-key transparent pixel when base is absent */
                 } else {
                     dp[3] = has_alpha ? sp[3] : 255;
+                }
+            }
+            if (bpp == 4 && dp[3] != 0) any_nonzero_alpha = 1;
+        }
+    }
+    if (bpp == 4 && !is_plus && !has_base && (flags & 0x80000000u) == 0 && !any_nonzero_alpha) {
+        size_t total = (size_t)w * (size_t)h;
+        for (size_t i = 0; i < total; i++) out->bgra[i * 4u + 3u] = 255;
+    } else if (is_plus && bpp == 4 && (flags & 0x80000000u) == 0 && !any_nonzero_alpha) {
+        for (int row = 0; row < ih; row++) {
+            const uint8_t *sp = raw + (size_t)(ih - 1 - row) * istride;
+            uint8_t *dp = out->bgra + ((size_t)(top + row) * (size_t)w + (size_t)left) * 4u;
+            for (int col = 0; col < iw; col++, dp += 4, sp += 4) {
+                if (sp[0] != 0x00 || sp[1] != 0xFF || sp[2] != 0x00) {
+                    dp[3] = 255;
                 }
             }
         }
@@ -762,12 +788,29 @@ void ai6_image_blit(Ai6Image *dst, int dx, int dy, const Ai6Image *src,
             for (int col = sw - 1; col >= 0; col--) {
                 uint8_t *d = dp + (size_t)col * 4u;
                 const uint8_t *s = sp + (size_t)col * 4u;
-                unsigned a = use_alpha ? ((unsigned)s[3] * opacity + 127u) / 255u : opacity;
+                unsigned a = use_alpha ? ((opacity == 255) ? (unsigned)s[3] : div255_u((unsigned)s[3] * opacity)) : opacity;
                 blend_pixel_over(d, s[0], s[1], s[2], a);
+            }
+        } else if (use_alpha && opacity == 255) {
+            for (int col = 0; col < sw; col++, dp += 4, sp += 4) {
+                unsigned a = sp[3];
+                if (a == 0u) continue;
+                if (a == 255u) {
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+                } else {
+                    blend_pixel_over(dp, sp[0], sp[1], sp[2], a);
+                }
+            }
+        } else if (!use_alpha) {
+            unsigned a = opacity;
+            for (int col = 0; col < sw; col++, dp += 4, sp += 4) {
+                blend_pixel_over(dp, sp[0], sp[1], sp[2], a);
             }
         } else {
             for (int col = 0; col < sw; col++, dp += 4, sp += 4) {
-                unsigned a = use_alpha ? ((unsigned)sp[3] * opacity + 127u) / 255u : opacity;
+                unsigned sa = sp[3];
+                if (sa == 0u) continue;
+                unsigned a = div255_u(sa * opacity);
                 blend_pixel_over(dp, sp[0], sp[1], sp[2], a);
             }
         }
@@ -849,13 +892,13 @@ void ai6_image_blit_colorkey(Ai6Image *dst, int dx, int dy, const Ai6Image *src,
                 uint8_t *d = dp + (size_t)col * 4u;
                 const uint8_t *s = sp + (size_t)col * 4u;
                 if (s[0] != kb || s[1] != kg || s[2] != kr) {
-                    d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+                    d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
                 }
             }
         } else {
             for (int col = 0; col < sw; col++, dp += 4, sp += 4) {
                 if (sp[0] != kb || sp[1] != kg || sp[2] != kr) {
-                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
                 }
             }
         }

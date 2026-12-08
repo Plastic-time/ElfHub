@@ -64,6 +64,7 @@ typedef enum {
     AI6_MODE_DRESSER,
     AI6_MODE_OPTION,
     AI6_MODE_CREDITS,
+    AI6_MODE_KAWA2_NAWATUNA,
     AI6_MODE_CONFIRM_EXIT,
     AI6_MODE_QUIT
 } Ai6ModalMode;
@@ -177,6 +178,8 @@ typedef struct {
     Ai6AxDesc char_expr_desc;
     int      char_blink_valid;/* 1 when bank1 eye-blink patch is active */
     Ai6AxDesc char_blink_desc;
+    int      char_expr_bank;  /* Last selected CScriptAnime expression bank (-1 if none) */
+    int      char_expr_cell;  /* Last selected CScriptAnime expression cell (-1 if none) */
     uint8_t *trans_mask;  /* 800x600 grayscale wipe mask from data.arc XX.bin */
     int      trans_mode;  /* 0=crossfade, 1=black fade, 2=white fade, 3=mask wipe */
     float    trans_prog;  /* 0..1 */
@@ -212,6 +215,13 @@ typedef struct {
     char cur_text[2048];
     size_t cur_text_len;
     Ai6Encoding cur_text_enc;
+    /* Cached resolved encoding & codepoint count for cur_text (avoids 2x/frame full decode) */
+    size_t      cur_text_cache_len;
+    uint32_t    cur_text_cache_hash;
+    Ai6Encoding cur_text_cache_src_enc;
+    Ai6Encoding cur_text_cache_rt_enc;
+    Ai6Encoding cur_text_cache_enc;
+    size_t      cur_text_total_cps;
     float text_reveal_chars;
     float auto_timer;
     char cur_voice[64];
@@ -234,6 +244,8 @@ typedef struct {
     Ai6ModalMode mode;
     Ai6ModalMode prev_mode; /* for overlays like Save/Load/Backlog/Config */
     float wait_timer_sec;
+    int extra_ret_mode;     /* 0=none, 1=push_int(extra_ret_val), 2=set g0[15]=extra_ret_val */
+    int32_t extra_ret_val;
 
     /* Title */
     int title_page;      /* 0=main, 1=extra */
@@ -248,6 +260,10 @@ typedef struct {
     Ai6Image title_btn_sheet;  /* debris/maro1..3/otto title button sheet */
     Ai6Image kawa2_top_bg;     /* kawarazakike2 top_bg.rmt */
     Ai6Image kawa2_top_parts;  /* kawarazakike2 top.rmt (608x660) */
+    int      kawa2_title_mode; /* 0=normal, 52=52_open sub 62, 54=54_open sub 64 */
+    Ai6Image kawa2_52_bg;      /* 52_top_bg.rmt */
+    Ai6Image kawa2_52_parts;   /* 52_top.rmt */
+    Ai6Image kawa2_54_parts;   /* 54_title_p.rmt */
     Ai6Image gatenkei_title_bg[4]; /* gatenkei title1..4.akb */
     Ai6Image gatenkei_title_icon;  /* gatenkei title_icon.akb */
     char     otto_prefix[16];  /* "", "waka/", or "otto/" */
@@ -293,6 +309,34 @@ typedef struct {
     int      heya_hover;
     Ai6Area  option_area;  /* biniku_gaiden SC 31 sub 38 option.area */
     Ai6Image option_parts; /* biniku_gaiden etc_p.rmt (152x72) */
+    /* Native kawarazakike2 Omake (Music / CG / Scene / Nawatuna) */
+    Ai6Area  k2_music_area;
+    Ai6Image k2_music_bg;
+    Ai6Image k2_music_parts;
+    int      k2_music_hover;
+    Ai6Area  k2_cg_area;
+    Ai6Area  k2_cg_view_area;
+    Ai6Image k2_cg_bg;
+    Ai6Image k2_cg_parts;
+    Ai6Image k2_cg_thumbs;
+    int      k2_cg_tab;
+    int      k2_cg_page;
+    int      k2_cg_loaded_tab;
+    int      k2_cg_loaded_page;
+    int      k2_cg_hover;
+    uint8_t *k2_bmptbl;
+    size_t   k2_bmptbl_sz;
+    uint8_t *k2_cglist;
+    size_t   k2_cglist_sz;
+    Ai6Area  k2_sc_area[3]; /* 0=scmode07, 1=scmode09, 2=scmode11 */
+    Ai6Image k2_sc_bg;
+    Ai6Image k2_sc_thumbs;
+    int      k2_sc_tab;
+    int      k2_sc_loaded_tab;
+    Ai6Area  k2_nawa_area;
+    Ai6Image k2_nawa_bg;
+    Ai6Image k2_nawa_parts;
+    int      k2_nawa_hover;
     int bgm_playing_idx;
     int dresser_char;
     int dresser_outfit;

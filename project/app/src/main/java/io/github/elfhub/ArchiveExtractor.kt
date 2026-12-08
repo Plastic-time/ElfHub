@@ -157,20 +157,26 @@ object ArchiveExtractor {
 
     class CaseInsensitivePathResolver(rootDir: File) {
         private data class IndexedEntry(val file: File, val isDir: Boolean)
+        private class DirBucket(
+            val preferred: MutableMap<String, IndexedEntry> = HashMap(),
+            val allByLower: MutableMap<String, MutableList<IndexedEntry>> = HashMap()
+        )
 
         val canonRoot: File = rootDir.canonicalFile
         private val canonPrefix: String = canonRoot.path + File.separator
-        private val dirIndex = HashMap<String, MutableMap<String, IndexedEntry>>()
+        private val dirIndex = HashMap<String, DirBucket>()
 
-        private fun indexDir(dir: File): MutableMap<String, IndexedEntry> {
+        private fun indexBucket(dir: File): DirBucket {
             val key = dir.canonicalPath
             return dirIndex.getOrPut(key) {
-                val map = HashMap<String, IndexedEntry>()
+                val bucket = DirBucket()
                 if (dir.isDirectory) {
                     dir.listFiles()?.forEach { child ->
                         val low = child.name.lowercase(Locale.ROOT)
                         val childIsDir = child.isDirectory
-                        val prev = map[low]
+                        val entry = IndexedEntry(child, childIsDir)
+                        bucket.allByLower.getOrPut(low) { ArrayList(1) }.add(entry)
+                        val prev = bucket.preferred[low]
                         val preferChild = when {
                             prev == null -> true
                             !prev.isDir && childIsDir -> true
@@ -180,13 +186,15 @@ object ArchiveExtractor {
                             else -> child.name < prev.file.name
                         }
                         if (preferChild) {
-                            map[low] = IndexedEntry(child, childIsDir)
+                            bucket.preferred[low] = entry
                         }
                     }
                 }
-                map
+                bucket
             }
         }
+
+        private fun indexDir(dir: File): MutableMap<String, IndexedEntry> = indexBucket(dir).preferred
 
         private fun resolveDirSegments(segments: List<String>, createDirs: Boolean): File? {
             var cur = canonRoot
@@ -258,13 +266,14 @@ object ArchiveExtractor {
             val parts = sanitized.split('/')
             var currentDirs = listOf(canonRoot)
             for (seg in parts.dropLast(1)) {
+                val segLower = seg.lowercase(Locale.ROOT)
                 val nextDirs = ArrayList<File>()
                 val seenDirPaths = HashSet<String>()
                 for (dir in currentDirs) {
-                    val children = dir.listFiles() ?: continue
-                    for (child in children) {
-                        if (child.isDirectory && child.name.equals(seg, ignoreCase = true)) {
-                            val canon = child.canonicalFile
+                    val entries = indexBucket(dir).allByLower[segLower] ?: continue
+                    for (entry in entries) {
+                        if (entry.isDir && entry.file.isDirectory) {
+                            val canon = entry.file.canonicalFile
                             if (canon.path.startsWith(canonPrefix) && seenDirPaths.add(canon.path)) {
                                 nextDirs.add(canon)
                             }
@@ -275,13 +284,14 @@ object ArchiveExtractor {
                 currentDirs = nextDirs
             }
             val leaf = parts.last()
+            val leafLower = leaf.lowercase(Locale.ROOT)
             val matches = ArrayList<File>()
             val seenFilePaths = HashSet<String>()
             for (dir in currentDirs) {
-                val children = dir.listFiles() ?: continue
-                for (child in children) {
-                    if (child.isFile && child.name.equals(leaf, ignoreCase = true)) {
-                        val canon = child.canonicalFile
+                val entries = indexBucket(dir).allByLower[leafLower] ?: continue
+                for (entry in entries) {
+                    if (!entry.isDir && entry.file.isFile) {
+                        val canon = entry.file.canonicalFile
                         if (canon.path.startsWith(canonPrefix) && seenFilePaths.add(canon.path)) {
                             matches.add(canon)
                         }
@@ -489,7 +499,6 @@ object ArchiveExtractor {
                         rawRelPath = rel,
                         createParentDirs = true
                     ) ?: return null
-                    outFile.parentFile?.mkdirs()
                     count++
                     return outFile.absolutePath
                 }

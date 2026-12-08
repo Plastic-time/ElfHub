@@ -24,6 +24,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -52,7 +53,9 @@ object AppUpdater {
     private var activePermissionDialog: WeakReference<AlertDialog>? = null
 
     private val downloadActive = AtomicBoolean(false)
+    private val resumeVerifyInFlight = AtomicBoolean(false)
     private val lifecycleRegistered = AtomicBoolean(false)
+    private val SAFE_APK_NAME_REGEX = Regex("""[^A-Za-z0-9._\-]""")
     private val trackedDialogs = mutableListOf<Pair<WeakReference<Activity>, WeakReference<Dialog>>>()
 
     fun isDownloadActive(): Boolean = downloadActive.get()
@@ -480,7 +483,7 @@ object AppUpdater {
                         Toast.makeText(appCtx, R.string.install_cancelled_toast, Toast.LENGTH_SHORT).show()
                     }
                     succeeded -> {
-                        installApk(activity, targetApk)
+                        installApk(activity, targetApk, alreadyVerified = true)
                     }
                     else -> {
                         val dlg = AlertDialog.Builder(activity)
@@ -507,20 +510,22 @@ object AppUpdater {
         }, "ElfHub APK updater").apply { isDaemon = true }.start()
     }
 
-    fun installApk(activity: Activity, apkFile: File): Boolean {
+    fun installApk(activity: Activity, apkFile: File, alreadyVerified: Boolean = false): Boolean {
         if (activity.isFinishing || activity.isDestroyed) return false
-        if (!apkFile.isFile) {
-            if (pendingInstallApk == apkFile) clearPendingInstall(deleteApk = false)
-            return false
-        }
-        if (!verifyApkPackage(activity.applicationContext, apkFile)) {
-            if (pendingInstallApk == apkFile) {
-                clearPendingInstall(deleteApk = true)
-            } else {
-                runCatching { apkFile.delete() }
+        if (!alreadyVerified) {
+            if (!apkFile.isFile) {
+                if (pendingInstallApk == apkFile) clearPendingInstall(deleteApk = false)
+                return false
             }
-            Toast.makeText(activity, R.string.update_install_launch_failed, Toast.LENGTH_LONG).show()
-            return false
+            if (!verifyApkPackage(activity.applicationContext, apkFile)) {
+                if (pendingInstallApk == apkFile) {
+                    clearPendingInstall(deleteApk = true)
+                } else {
+                    runCatching { apkFile.delete() }
+                }
+                Toast.makeText(activity, R.string.update_install_launch_failed, Toast.LENGTH_LONG).show()
+                return false
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
             pendingInstallApk = apkFile
@@ -580,26 +585,58 @@ object AppUpdater {
     fun resumePendingInstall(activity: Activity): Boolean {
         val pending = pendingInstallApk ?: return false
         if (activity.isFinishing || activity.isDestroyed) return false
-        if (!pending.isFile) {
-            clearPendingInstall(deleteApk = false)
-            return false
-        }
         if (activePermissionDialog?.get()?.isShowing == true) {
             return false
         }
-        // Re-runs verification and either launches the installer (when permission is granted)
-        // or cleanly re-prompts for unknown-app-sources permission after Activity recreation
-        // or returning from Settings without granting.
-        return installApk(activity, pending)
+        if (!resumeVerifyInFlight.compareAndSet(false, true)) {
+            return false
+        }
+        val appCtx = activity.applicationContext
+        val actRef = WeakReference(activity)
+        // Re-runs verification off the UI thread and either launches the installer (when permission
+        // is granted) or cleanly re-prompts for unknown-app-sources permission after Activity
+        // recreation or returning from Settings without granting.
+        Thread({
+            var fileExists = false
+            val valid = try {
+                fileExists = pending.isFile
+                fileExists && verifyApkPackage(appCtx, pending)
+            } catch (_: Throwable) {
+                false
+            } finally {
+                resumeVerifyInFlight.set(false)
+            }
+            val target = actRef.get()
+            if (target != null && !target.isFinishing && !target.isDestroyed) {
+                target.runOnUiThread {
+                    if (target.isFinishing || target.isDestroyed) return@runOnUiThread
+                    if (pendingInstallApk != pending) return@runOnUiThread
+                    if (activePermissionDialog?.get()?.isShowing == true) return@runOnUiThread
+                    if (!fileExists) {
+                        clearPendingInstall(deleteApk = false)
+                        return@runOnUiThread
+                    }
+                    if (!valid) {
+                        clearPendingInstall(deleteApk = true)
+                        Toast.makeText(target, R.string.update_install_launch_failed, Toast.LENGTH_LONG).show()
+                        return@runOnUiThread
+                    }
+                    installApk(target, pending, alreadyVerified = true)
+                }
+            } else if (!fileExists && pendingInstallApk == pending) {
+                clearPendingInstall(deleteApk = false)
+            }
+        }, "ElfHub APK resume verify").apply { isDaemon = true }.start()
+        return true
     }
 
     fun sanitizeApkFileName(rawName: String, tag: String): String {
         val base = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
-        val safe = base.replace(Regex("""[^A-Za-z0-9._\-]"""), "_")
+        val safe = base.replace(SAFE_APK_NAME_REGEX, "_")
         if (safe.isNotEmpty() && !safe.contains("..") && safe.endsWith(".apk", ignoreCase = true)) {
             return safe
         }
-        val cleanTag = tag.replace(Regex("""[^A-Za-z0-9._\-]"""), "_").ifEmpty { "latest" }
+        val cleanTag = tag.replace(SAFE_APK_NAME_REGEX, "_").ifEmpty { "latest" }
         return "ElfHub-$cleanTag.apk"
     }
 
@@ -687,7 +724,7 @@ object AppUpdater {
 
     fun computeSha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(16 * 1024)
+        val buf = ByteArray(128 * 1024)
         FileInputStream(file).use { input ->
             while (true) {
                 val n = input.read(buf)
@@ -770,11 +807,11 @@ object AppUpdater {
                 }
                 destFile.parentFile?.let { checkFreeSpaceForApk(it, totalBytes) }
                 val digest = MessageDigest.getInstance("SHA-256")
-                val buf = ByteArray(16 * 1024)
+                val buf = ByteArray(64 * 1024)
                 var written = 0L
                 var lastReportMs = 0L
                 conn.inputStream.use { input ->
-                    FileOutputStream(destFile).use { output ->
+                    BufferedOutputStream(FileOutputStream(destFile), 256 * 1024).use { output ->
                         while (true) {
                             if (cancelled.get()) throw IOException("Cancelled")
                             val read = input.read(buf)

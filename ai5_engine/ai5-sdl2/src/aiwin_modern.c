@@ -454,6 +454,8 @@ static unsigned aiwm_run_choice_overlay(const char *const *labels, unsigned coun
 	uint32_t bg_col  = 0;
 
 	int sel = 0;
+	int prev_sel = -1;
+	bool needs_redraw = true;
 	bool prev_up = input_down(INPUT_UP);
 	bool prev_down = input_down(INPUT_DOWN);
 	_input_wait_until_up(INPUT_ACTIVATE);
@@ -473,22 +475,27 @@ static unsigned aiwm_run_choice_overlay(const char *const *labels, unsigned coun
 			}
 		}
 
-		SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
-		aiwm_fill_rgba(ov, box_x, box_y, box_w, total_h, 16, 22, 38, 224);
-		aiwm_stroke_rgba(ov, box_x, box_y, box_w, total_h, 110, 185, 240, 255);
-		for (unsigned i = 0; i < count; i++) {
-			int iy = box_y + 8 + (int)i * item_h;
-			bool hi = (sel == (int)i);
-			aiwm_fill_rgba(ov, box_x + 10, iy, box_w - 20, item_h - 4,
-					hi ? 75 : 32, hi ? 115 : 42, hi ? 175 : 64, 225);
-			aiwm_stroke_rgba(ov, box_x + 10, iy, box_w - 20, item_h - 4,
-					hi ? 255 : 80, hi ? 225 : 130, hi ? 120 : 185, 255);
-			aiwm_draw_encoded_rgba(ov, box_x + 24, iy + 9,
-					labels[i] && labels[i][0] ? labels[i] : "---",
-					hi ? fg_hi : fg_norm, bg_col);
+		if (needs_redraw || sel != prev_sel) {
+			SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+			aiwm_fill_rgba(ov, box_x, box_y, box_w, total_h, 16, 22, 38, 224);
+			aiwm_stroke_rgba(ov, box_x, box_y, box_w, total_h, 110, 185, 240, 255);
+			for (unsigned i = 0; i < count; i++) {
+				int iy = box_y + 8 + (int)i * item_h;
+				bool hi = (sel == (int)i);
+				aiwm_fill_rgba(ov, box_x + 10, iy, box_w - 20, item_h - 4,
+						hi ? 75 : 32, hi ? 115 : 42, hi ? 175 : 64, 225);
+				aiwm_stroke_rgba(ov, box_x + 10, iy, box_w - 20, item_h - 4,
+						hi ? 255 : 80, hi ? 225 : 130, hi ? 120 : 185, 255);
+				aiwm_draw_encoded_rgba(ov, box_x + 24, iy + 9,
+						labels[i] && labels[i][0] ? labels[i] : "---",
+						hi ? fg_hi : fg_norm, bg_col);
+			}
+			gfx_overlay_enable(1);
+			gfx_screen_dirty();
+			vm_peek();
+			prev_sel = sel;
+			needs_redraw = false;
 		}
-		gfx_overlay_enable(1);
-		gfx_screen_dirty();
 
 		bool up = input_down(INPUT_UP);
 		bool down = input_down(INPUT_DOWN);

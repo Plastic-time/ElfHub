@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.Uri
 import android.os.StatFs
 import android.os.SystemClock
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -270,7 +269,7 @@ object Iso9660Extractor {
                 ?: throw IOException("Cannot open disc image URI")
             try {
                 input.use { src ->
-                    tempIso.outputStream().buffered().use { dst ->
+                    tempIso.outputStream().buffered(256 * 1024).use { dst ->
                         val buf = ByteArray(256 * 1024)
                         var copied = 0L
                         var lastSpaceCheck = 0L
@@ -474,6 +473,11 @@ object Iso9660Extractor {
         }
 
         val ioBuf = ByteArray(STREAM_BUF_SECTORS * SECTOR_DATA_SIZE)
+        val rawStrideBuf = if (desc.layout.stride != SECTOR_DATA_SIZE || desc.layout.dataOffset != 0) {
+            ByteArray(STREAM_BUF_SECTORS * desc.layout.stride)
+        } else {
+            null
+        }
         var doneBytes = 0L
         var filesDone = 0
         var lastTick = 0L
@@ -498,7 +502,7 @@ object Iso9660Extractor {
                         var curLba = extLba
                         while (remaining > 0L) {
                             checkCancelled?.invoke()
-                            if (desc.layout.stride == SECTOR_DATA_SIZE && desc.layout.dataOffset == 0) {
+                            if (rawStrideBuf == null) {
                                 val chunk = minOf(remaining, ioBuf.size.toLong()).toInt()
                                 val sectorsUsed = ((chunk + SECTOR_DATA_SIZE - 1) / SECTOR_DATA_SIZE).toLong()
                                 readFullyAt(ch, curLba * SECTOR_DATA_SIZE, ioBuf, chunk)
@@ -511,14 +515,24 @@ object Iso9660Extractor {
                                     ((remaining + SECTOR_DATA_SIZE - 1) / SECTOR_DATA_SIZE),
                                     STREAM_BUF_SECTORS.toLong()
                                 ).toInt()
+                                val batchStartOff = curLba * desc.layout.stride + desc.layout.dataOffset
+                                val lastSectorBytes = minOf(
+                                    remaining - (sectors - 1).toLong() * SECTOR_DATA_SIZE,
+                                    SECTOR_DATA_SIZE.toLong()
+                                ).toInt()
+                                val rawBytesNeeded = (sectors - 1) * desc.layout.stride + lastSectorBytes
+                                readFullyAt(ch, batchStartOff, rawStrideBuf, rawBytesNeeded)
+                                var srcOff = 0
+                                var dstOff = 0
                                 for (s in 0 until sectors) {
-                                    val secOff = (curLba + s) * desc.layout.stride + desc.layout.dataOffset
-                                    val toWrite = minOf(remaining, SECTOR_DATA_SIZE.toLong()).toInt()
-                                    readFullyAt(ch, secOff, ioBuf, toWrite)
-                                    out.write(ioBuf, 0, toWrite)
-                                    remaining -= toWrite
-                                    doneBytes += toWrite
+                                    val toCopy = minOf(remaining, SECTOR_DATA_SIZE.toLong()).toInt()
+                                    System.arraycopy(rawStrideBuf, srcOff, ioBuf, dstOff, toCopy)
+                                    srcOff += desc.layout.stride
+                                    dstOff += toCopy
+                                    remaining -= toCopy
                                 }
+                                out.write(ioBuf, 0, dstOff)
+                                doneBytes += dstOff
                                 curLba += sectors
                             }
                             if (onProgress != null) {
@@ -614,23 +628,34 @@ object Iso9660Extractor {
     private fun readExtentBytes(ch: FileChannel, layout: SectorLayout, lba: Long, len: Long): ByteArray {
         val safeLen = len.coerceAtMost(32L * 1024 * 1024).toInt()
         if (safeLen <= 0) return ByteArray(0)
+        val out = ByteArray(safeLen)
         if (layout.stride == SECTOR_DATA_SIZE && layout.dataOffset == 0) {
-            val buf = ByteArray(safeLen)
-            readFullyAt(ch, lba * SECTOR_DATA_SIZE, buf, safeLen)
-            return buf
+            readFullyAt(ch, lba * SECTOR_DATA_SIZE, out, safeLen)
+            return out
         }
-        val out = ByteArrayOutputStream(safeLen)
-        val tmp = ByteArray(SECTOR_DATA_SIZE)
+        val totalSectors = (safeLen + SECTOR_DATA_SIZE - 1) / SECTOR_DATA_SIZE
+        val batchCap = minOf(totalSectors, STREAM_BUF_SECTORS)
+        val rawBuf = ByteArray(batchCap * layout.stride)
         var remaining = safeLen
         var curLba = lba
+        var dstOff = 0
         while (remaining > 0) {
-            val n = minOf(remaining, SECTOR_DATA_SIZE)
-            readFullyAt(ch, curLba * layout.stride + layout.dataOffset, tmp, n)
-            out.write(tmp, 0, n)
-            curLba++
-            remaining -= n
+            val sectors = minOf((remaining + SECTOR_DATA_SIZE - 1) / SECTOR_DATA_SIZE, batchCap)
+            val batchStartOff = curLba * layout.stride + layout.dataOffset
+            val lastSectorBytes = minOf(remaining - (sectors - 1) * SECTOR_DATA_SIZE, SECTOR_DATA_SIZE)
+            val rawBytesNeeded = (sectors - 1) * layout.stride + lastSectorBytes
+            readFullyAt(ch, batchStartOff, rawBuf, rawBytesNeeded)
+            var srcOff = 0
+            for (s in 0 until sectors) {
+                val n = minOf(remaining, SECTOR_DATA_SIZE)
+                System.arraycopy(rawBuf, srcOff, out, dstOff, n)
+                srcOff += layout.stride
+                dstOff += n
+                remaining -= n
+            }
+            curLba += sectors
         }
-        return out.toByteArray()
+        return out
     }
 
     private fun readLogicalSectors(ch: FileChannel, layout: SectorLayout, lba: Long, len: Int): ByteArray? {

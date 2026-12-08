@@ -253,8 +253,12 @@ class ElfGameActivity : SDLActivity() {
         val im = getSystemService(Context.INPUT_SERVICE) as? InputManager ?: return
         if (inputDeviceListener != null) return
         val listener = object : InputManager.InputDeviceListener {
-            override fun onInputDeviceAdded(deviceId: Int) = Unit
-            override fun onInputDeviceChanged(deviceId: Int) = Unit
+            override fun onInputDeviceAdded(deviceId: Int) {
+                GamepadBridge.invalidateDeviceCaps(deviceId)
+            }
+            override fun onInputDeviceChanged(deviceId: Int) {
+                GamepadBridge.invalidateDeviceCaps(deviceId)
+            }
             override fun onInputDeviceRemoved(deviceId: Int) {
                 GamepadBridge.onAndroidControllerRemoved(deviceId)
             }

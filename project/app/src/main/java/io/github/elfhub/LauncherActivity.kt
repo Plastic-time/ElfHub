@@ -58,6 +58,7 @@ class LauncherActivity : ThemedActivity() {
     private lateinit var chipAi5: TextView
 
     private var activeFilter: Int = FILTER_ALL
+    private var lastStyledFilterKey: String? = null
     private var allGames: List<InstalledGame> = emptyList()
     private var displayItems: List<AdapterItem> = emptyList()
     private var lastRenderedFavoriteIds: Set<String> = emptySet()
@@ -162,10 +163,17 @@ class LauncherActivity : ThemedActivity() {
 
         fabImport.setOnClickListener { showImportDialog() }
 
+        val (initialGames, fromCache) = GameList.loadCachedSnapshot(this)
+        allGames = initialGames
+        hasLoadedGames = fromCache
+        cachedRunningGameId = AppSettings.getRunningGameId(this)
+
         if (savedInstanceState?.getBoolean(STATE_SEARCH_VISIBLE) == true) {
             searchBar.visibility = View.VISIBLE
             searchInput.setText(savedInstanceState.getString(STATE_SEARCH_QUERY).orEmpty())
             registerSearchBackCallback()
+        } else {
+            applyFilter("")
         }
 
         if (!AppSettings.isOnboardingComplete(this) && !onboardingLaunched) {
@@ -216,6 +224,11 @@ class LauncherActivity : ThemedActivity() {
     }
 
     private fun styleFilterChips() {
+        val palette = AppSettings.getColorPalette(this)
+        val customColor = if (palette == AppSettings.PALETTE_CUSTOM) AppSettings.getCustomPaletteColor(this) else 0
+        val key = "$activeFilter:${UiKit.isNight(this)}:$palette:$customColor"
+        if (lastStyledFilterKey == key) return
+        lastStyledFilterKey = key
         UiKit.styleFilterChip(chipAll, activeFilter == FILTER_ALL)
         UiKit.styleFilterChip(chipInstalled, activeFilter == FILTER_INSTALLED)
         UiKit.styleFilterChip(chipAi6, activeFilter == FILTER_AI6WIN)
@@ -415,9 +428,17 @@ class LauncherActivity : ThemedActivity() {
                 }.getOrElse { emptyList() }
                 runOnUiThread {
                     if (isFinishing || isDestroyed || scanGeneration.get() != gen) return@runOnUiThread
+                    val currentFavs = AppSettings.getFavoriteGameIds(this)
+                    val engineFiltered = activeFilter == FILTER_AI6WIN || activeFilter == FILTER_AI5WIN
+                    val changed = !hasLoadedGames || scanned != allGames ||
+                        currentFavs != lastRenderedFavoriteIds || engineFiltered
                     hasLoadedGames = true
                     allGames = scanned
-                    applyFilter(searchInput.text?.toString().orEmpty())
+                    if (changed) {
+                        applyFilter(searchInput.text?.toString().orEmpty())
+                    } else {
+                        adapter.notifyDataSetChanged()
+                    }
                 }
             }
         } catch (_: RejectedExecutionException) {
@@ -641,6 +662,7 @@ class LauncherActivity : ThemedActivity() {
         var boundIconKey: String? = null
         var boundChipTone: UiKit.Tone? = null
         var boundEngineTone: UiKit.Tone? = null
+        var boundTranslation: Boolean? = null
     }
 
     private inner class GameCardAdapter : BaseAdapter() {
@@ -773,12 +795,15 @@ class LauncherActivity : ThemedActivity() {
                         holder.boundEngineTone = engTone
                     }
 
-                    if (game.hasChinesePatch) {
-                        holder.translationBadge.visibility = View.VISIBLE
-                        holder.translationBadge.text = getString(R.string.game_translation_cn)
-                        UiKit.styleChip(holder.translationBadge, UiKit.Tone.WARNING, dot = false)
-                    } else {
-                        holder.translationBadge.visibility = View.GONE
+                    if (holder.boundTranslation != game.hasChinesePatch || holder.boundNight != night) {
+                        if (game.hasChinesePatch) {
+                            holder.translationBadge.visibility = View.VISIBLE
+                            holder.translationBadge.text = getString(R.string.game_translation_cn)
+                            UiKit.styleChip(holder.translationBadge, UiKit.Tone.WARNING, dot = false)
+                        } else {
+                            holder.translationBadge.visibility = View.GONE
+                        }
+                        holder.boundTranslation = game.hasChinesePatch
                     }
 
                     holder.boundNight = night

@@ -609,11 +609,16 @@ int ai6_mb4_vfs_read(Ai6Mb4Vfs *v, const char *name, uint8_t **out_data, size_t 
     }
     uint32_t tcrc = (uint32_t)crc32(0L, utf16, (uInt)(blen * 2u));
     uint8_t tmd5[16];
-    mb4_md5(utf16, blen * 2u, tmd5);
+    int md5_ready = 0;
 
     for (uint32_t i = 0; i < v->entry_count; i++) {
         const Ai6Mb4VfsEntry *e = &v->entries[i];
-        if (e->name_crc32 == tcrc && memcmp(e->name_md5, tmd5, 16) == 0) {
+        if (e->name_crc32 != tcrc) continue;
+        if (!md5_ready) {
+            mb4_md5(utf16, blen * 2u, tmd5);
+            md5_ready = 1;
+        }
+        if (memcmp(e->name_md5, tmd5, 16) == 0) {
             return mb4_read_chunks(v->fp, v->file_len, v->data_base,
                                    v->chunks + e->chunk_start, e->num_chunks,
                                    e->file_size, v->key, k_mb4_newdes_sbox, 1,

@@ -800,9 +800,9 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                         bakParent?.mkdirs()
                         val bakTmp = File(bakParent, ".${bak.name}.bak.tmp")
                         try {
-                            variant.copyTo(bakTmp, overwrite = true)
+                            variant.copyTo(bakTmp, overwrite = true, bufferSize = 256 * 1024)
                             if (!bakTmp.renameTo(bak)) {
-                                bakTmp.copyTo(bak, overwrite = true)
+                                bakTmp.copyTo(bak, overwrite = true, bufferSize = 256 * 1024)
                                 bakTmp.delete()
                             }
                             createdBackups.add(bak to variant)
@@ -833,14 +833,14 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 op.dst.parentFile?.mkdirs()
                 val tmp = File(op.dst.parentFile, ".${op.dst.name}.patch.tmp")
                 try {
-                    op.src.copyTo(tmp, overwrite = true)
+                    op.src.copyTo(tmp, overwrite = true, bufferSize = 256 * 1024)
                     // Record BEFORE overwriting op.dst so a partial write/rename still rolls back this op.
                     touchedOps.add(op)
                     if (op.isNewlyAdded) {
                         writtenNewFiles.add(op.dst)
                     }
                     if (!tmp.renameTo(op.dst)) {
-                        tmp.copyTo(op.dst, overwrite = true)
+                        tmp.copyTo(op.dst, overwrite = true, bufferSize = 256 * 1024)
                         tmp.delete()
                     }
                 } catch (t: Throwable) {
@@ -885,9 +885,9 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                             variant.parentFile?.mkdirs()
                             val rtmp = File(variant.parentFile, ".${variant.name}.rollback.tmp")
                             try {
-                                bak.copyTo(rtmp, overwrite = true)
+                                bak.copyTo(rtmp, overwrite = true, bufferSize = 256 * 1024)
                                 if (!rtmp.renameTo(variant)) {
-                                    rtmp.copyTo(variant, overwrite = true)
+                                    rtmp.copyTo(variant, overwrite = true, bufferSize = 256 * 1024)
                                     rtmp.delete()
                                 }
                                 true
@@ -1022,9 +1022,9 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                     dst.parentFile?.mkdirs()
                     val tmp = File(dst.parentFile, ".${dst.name}.restore.tmp")
                     try {
-                        bak.copyTo(tmp, overwrite = true)
+                        bak.copyTo(tmp, overwrite = true, bufferSize = 256 * 1024)
                         if (!tmp.renameTo(dst)) {
-                            tmp.copyTo(dst, overwrite = true)
+                            tmp.copyTo(dst, overwrite = true, bufferSize = 256 * 1024)
                             tmp.delete()
                         }
                     } catch (t: Throwable) {
@@ -1107,18 +1107,41 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         }
     }
 
+    private class BackupViewHolder(
+        val title: TextView,
+        val meta: TextView
+    )
+
     private inner class BackupAdapter : BaseAdapter() {
         override fun getCount(): Int = backedUpFiles.size
         override fun getItem(position: Int): BackupFileItem = backedUpFiles[position]
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val view = convertView ?: LayoutInflater.from(this@ModManagerActivity)
-                .inflate(R.layout.list_item_entry, parent, false)
+            val view: View
+            val holder: BackupViewHolder
+            if (convertView != null && convertView.tag is BackupViewHolder) {
+                view = convertView
+                holder = view.tag as BackupViewHolder
+            } else {
+                view = LayoutInflater.from(this@ModManagerActivity)
+                    .inflate(R.layout.list_item_entry, parent, false)
+                holder = BackupViewHolder(
+                    title = view.findViewById(R.id.title),
+                    meta = view.findViewById(R.id.meta)
+                )
+                view.findViewById<TextView>(R.id.chip1)?.let { chip1 ->
+                    chip1.visibility = View.VISIBLE
+                    chip1.text = getString(R.string.mod_mgr_tag_backup)
+                    UiKit.styleChip(chip1, UiKit.Tone.NEUTRAL)
+                }
+                view.findViewById<TextView>(R.id.chip2)?.visibility = View.GONE
+                view.findViewById<TextView>(R.id.chip3)?.visibility = View.GONE
+                view.tag = holder
+            }
             val item = getItem(position)
-            view.findViewById<TextView>(R.id.title).text = item.relativePath
-            view.findViewById<TextView>(R.id.meta).text = ElfRuntimeUtils.formatSize(item.sizeBytes)
-            UiKit.bindChips(view, listOf(UiKit.Chip(getString(R.string.mod_mgr_tag_backup), UiKit.Tone.NEUTRAL)))
+            holder.title.text = item.relativePath
+            holder.meta.text = ElfRuntimeUtils.formatSize(item.sizeBytes)
             return view
         }
     }

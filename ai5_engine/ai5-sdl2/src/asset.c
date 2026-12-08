@@ -360,6 +360,8 @@ struct cached_cg {
 	TAILQ_ENTRY(cached_cg) entry;
 	uint64_t key;
 	char *name;
+	uint64_t req_key;
+	char *req_name;
 	struct cg *cg;
 };
 
@@ -378,6 +380,8 @@ static void cg_cache_init(void)
 	for (int i = 0; i < CG_CACHE_SIZE; i++) {
 		cg_cache_entry[i].key = 0;
 		cg_cache_entry[i].name = NULL;
+		cg_cache_entry[i].req_key = 0;
+		cg_cache_entry[i].req_name = NULL;
 		cg_cache_entry[i].cg = NULL;
 		TAILQ_INSERT_TAIL(&cg_free_list, &cg_cache_entry[i], entry);
 	}
@@ -391,11 +395,14 @@ static void cg_cache_fini(void)
 	for (int i = 0; i < CG_CACHE_SIZE; i++) {
 		free(cg_cache_entry[i].name);
 		cg_cache_entry[i].name = NULL;
+		free(cg_cache_entry[i].req_name);
+		cg_cache_entry[i].req_name = NULL;
 		if (cg_cache_entry[i].cg) {
 			cg_free(cg_cache_entry[i].cg);
 			cg_cache_entry[i].cg = NULL;
 		}
 		cg_cache_entry[i].key = 0;
+		cg_cache_entry[i].req_key = 0;
 	}
 	TAILQ_INIT(&cg_cache);
 	TAILQ_INIT(&cg_free_list);
@@ -412,53 +419,70 @@ struct archive_data *asset_load(enum asset_type t, const char *name)
 	return asset_fs_load(name);
 }
 
-static struct archive_data *cg_load_with_ext(const char *name, const char *new_ext)
+static bool cg_build_ext_name(const char *name, const char *new_ext, char *alt, size_t alt_cap)
 {
 	const char *ext = file_extension(name);
-	char alt[256];
 	if (ext && ext > name) {
 		size_t base_len = (size_t)(ext - name);
-		if (base_len >= sizeof(alt) - 16)
-			return NULL;
+		if (base_len >= alt_cap - 16)
+			return false;
 		memcpy(alt, name, base_len);
-		snprintf(alt + base_len, sizeof(alt) - base_len, "%s", new_ext);
+		snprintf(alt + base_len, alt_cap - base_len, "%s", new_ext);
 	} else {
-		snprintf(alt, sizeof(alt), "%s.%s", name, new_ext);
+		snprintf(alt, alt_cap, "%s.%s", name, new_ext);
 	}
-	struct archive_data *file = arc[ASSET_BG] ? archive_get(arc[ASSET_BG], alt) : NULL;
-	if (!file)
-		file = asset_fs_load(alt);
-	return file;
+	return true;
+}
+
+static const char *const *cg_fallback_exts_for(const char *name)
+{
+	if (!name || !name[0])
+		return NULL;
+	const char *ext = file_extension(name);
+	if (ext && strcasecmp(ext, "bmp") != 0)
+		return NULL;
+	static const char *const aiwin16_exts[] = { "gpr", "g16", "gpx", NULL };
+	static const char *const aiwin24_exts[] = { "gcc", "g24", "gpr", NULL };
+	static const char *const cai5_exts[]    = { "mmo", "gcc", "g24", "gpr", NULL };
+	if (ai5_target_game == GAME_KISAKU || ai5_target_game == GAME_HAGESAKU)
+		return aiwin16_exts;
+	if (ai5_target_game == GAME_KAWARAZAKIKE)
+		return aiwin24_exts;
+	if (game && game_is_cai5(game->id))
+		return cai5_exts;
+	if (ext && !strcasecmp(ext, "bmp"))
+		return cai5_exts;
+	return NULL;
 }
 
 struct archive_data *_asset_cg_load(const char *name)
 {
-	struct archive_data *file = arc[ASSET_BG] ? archive_get(arc[ASSET_BG], name) : NULL;
-	if (!file)
-		file = asset_fs_load(name);
-	if (!file && name && name[0]) {
-		const char *ext = file_extension(name);
-		if (!ext || !strcasecmp(ext, "bmp")) {
-			static const char *const aiwin16_exts[] = { "gpr", "g16", "gpx", NULL };
-			static const char *const aiwin24_exts[] = { "gcc", "g24", "gpr", NULL };
-			static const char *const cai5_exts[]    = { "mmo", "gcc", "g24", "gpr", NULL };
-			const char *const *try_exts = NULL;
-			if (ai5_target_game == GAME_KISAKU || ai5_target_game == GAME_HAGESAKU)
-				try_exts = aiwin16_exts;
-			else if (ai5_target_game == GAME_KAWARAZAKIKE)
-				try_exts = aiwin24_exts;
-			else if (game && game_is_cai5(game->id))
-				try_exts = cai5_exts;
-			else if (ext && !strcasecmp(ext, "bmp"))
-				try_exts = cai5_exts;
-			for (int i = 0; try_exts && try_exts[i] && !file; i++)
-				file = cg_load_with_ext(name, try_exts[i]);
+	const char *const *try_exts = cg_fallback_exts_for(name);
+	struct archive_data *file = NULL;
+	char alt[256];
+
+	/* 1. Probe BG archive (O(1) hash lookup) for exact name + candidate extensions BEFORE loose-FS opendir/readdir */
+	if (arc[ASSET_BG]) {
+		file = archive_get(arc[ASSET_BG], name);
+		for (int i = 0; !file && try_exts && try_exts[i]; i++) {
+			if (cg_build_ext_name(name, try_exts[i], alt, sizeof(alt)))
+				file = archive_get(arc[ASSET_BG], alt);
 		}
 	}
+
+	/* 2. Fall back to loose filesystem only if not found in BG archive */
+	if (!file)
+		file = asset_fs_load(name);
+	for (int i = 0; !file && try_exts && try_exts[i]; i++) {
+		if (cg_build_ext_name(name, try_exts[i], alt, sizeof(alt)))
+			file = asset_fs_load(alt);
+	}
+
 	if (!file)
 		return NULL;
+	char *dup = xstrdup(name);
 	free(asset_cg_name);
-	asset_cg_name = xstrdup(name);
+	asset_cg_name = dup;
 	return file;
 }
 
@@ -476,10 +500,16 @@ static uint64_t cg_name_hash(const char *s)
 
 static struct cg *cg_cache_get(const char *name, uint64_t key)
 {
+	if (!name || !name[0])
+		return NULL;
 	for (int i = 0; i < CG_CACHE_SIZE; i++) {
-		if (!cg_cache_entry[i].name)
+		if (!cg_cache_entry[i].cg)
 			continue;
-		if (cg_cache_entry[i].key == key && !strcasecmp(cg_cache_entry[i].name, name)) {
+		bool match = (cg_cache_entry[i].name && cg_cache_entry[i].key == key &&
+				!strcasecmp(cg_cache_entry[i].name, name)) ||
+			(cg_cache_entry[i].req_name && cg_cache_entry[i].req_key == key &&
+				!strcasecmp(cg_cache_entry[i].req_name, name));
+		if (match) {
 			// move to front of cache
 			TAILQ_REMOVE(&cg_cache, &cg_cache_entry[i], entry);
 			TAILQ_INSERT_HEAD(&cg_cache, &cg_cache_entry[i], entry);
@@ -489,7 +519,7 @@ static struct cg *cg_cache_get(const char *name, uint64_t key)
 	return NULL;
 }
 
-struct cg *asset_cg_decode(struct archive_data *file)
+static struct cg *cg_decode_and_cache(struct archive_data *file, const char *req_name)
 {
 	if (!file || !file->name)
 		return NULL;
@@ -498,6 +528,14 @@ struct cg *asset_cg_decode(struct archive_data *file)
 	uint64_t key = cg_name_hash(file->name);
 	struct cg *cg = cg_cache_get(file->name, key);
 	if (cg) {
+		if (req_name && req_name[0] && strcasecmp(req_name, file->name) != 0) {
+			struct cached_cg *head = TAILQ_FIRST(&cg_cache);
+			if (head && head->cg == cg) {
+				free(head->req_name);
+				head->req_name = xstrdup(req_name);
+				head->req_key = cg_name_hash(req_name);
+			}
+		}
 		cg->ref++;
 		return cg;
 	}
@@ -515,6 +553,9 @@ struct cg *asset_cg_decode(struct archive_data *file)
 		cached->key = 0;
 		free(cached->name);
 		cached->name = NULL;
+		cached->req_key = 0;
+		free(cached->req_name);
+		cached->req_name = NULL;
 		cg_free(cached->cg);
 		cached->cg = NULL;
 	} else {
@@ -526,18 +567,44 @@ struct cg *asset_cg_decode(struct archive_data *file)
 	cg->ref++;
 	cached->key = key;
 	cached->name = xstrdup(file->name);
+	if (req_name && req_name[0] && strcasecmp(req_name, file->name) != 0) {
+		cached->req_key = cg_name_hash(req_name);
+		cached->req_name = xstrdup(req_name);
+	} else {
+		cached->req_key = 0;
+		cached->req_name = NULL;
+	}
 	cached->cg = cg;
 	TAILQ_INSERT_HEAD(&cg_cache, cached, entry);
 
 	return cg;
 }
 
+struct cg *asset_cg_decode(struct archive_data *file)
+{
+	return cg_decode_and_cache(file, NULL);
+}
+
 struct cg *asset_cg_load(const char *name)
 {
+	if (!name || !name[0])
+		return NULL;
+
+	/* Check decoded CG LRU cache BEFORE touching archive or disk */
+	uint64_t key = cg_name_hash(name);
+	struct cg *cached = cg_cache_get(name, key);
+	if (cached) {
+		cached->ref++;
+		char *dup = xstrdup(name);
+		free(asset_cg_name);
+		asset_cg_name = dup;
+		return cached;
+	}
+
 	struct archive_data *data = _asset_cg_load(name);
 	if (!data)
 		return NULL;
-	struct cg *cg = asset_cg_decode(data);
+	struct cg *cg = cg_decode_and_cache(data, name);
 	archive_data_release(data);
 	return cg;
 }

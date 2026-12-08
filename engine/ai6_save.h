@@ -45,13 +45,31 @@ typedef struct {
     uint8_t alpha;
 } Ai6SavedSpriteState;
 
-/* Extended scene state persisted in AI6E v3 trailer (3D map, .area files, SC 20 sprites) */
+typedef struct {
+    int32_t visible;
+    char    base_name[128];
+    char    anim_name[128];
+    char    ax_name[128];
+    int32_t expr_bank;
+    int32_t expr_cell;
+} Ai6SavedCharState;
+
+/* Extended scene state persisted in AI6E v3/v4 trailer (3D map, .area files, SC 20 sprites, char portrait, layer0 snapshot) */
 typedef struct {
     Ai6Saved3dState     map3d;
     char                area_names[AI6_SAVE_MAX_AREAS][64];
     uint32_t            sprite_count;
     Ai6SavedSpriteState sprites[AI6_SAVE_MAX_SPRITES];
+    Ai6SavedCharState   ch;
+    uint32_t            snap_w;
+    uint32_t            snap_h;
+    uint32_t            snap_zlen;
+    uint8_t            *snap_zbuf;
 } Ai6SaveExtV3;
+
+void ai6_save_ext_free(Ai6SaveExtV3 *ext);
+int  ai6_save_ext_capture_layer(Ai6SaveExtV3 *ext, const Ai6Image *img);
+int  ai6_save_ext_restore_layer(const Ai6SaveExtV3 *ext, Ai6Image *dst);
 
 /* Byte-exact PC-compatible save/FLAG%03u (or save/QFLAG) + backward-compatible AI6E v1/v2/v3 trailer */
 int ai6_save_write_flag(const char *save_dir, int slot, const Ai6Vm *vm,
@@ -93,7 +111,9 @@ int ai6_save_load_global(const char *save_dir, Ai6Vm *vm);
 int ai6_save_write_global(const char *save_dir, const Ai6Vm *vm);
 int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm);
 int ai6_save_remerge_global_into_vm(const char *save_dir, Ai6Vm *vm);
-int ai6_save_remerge_global_into_vm_ex(const char *save_dir, Ai6Vm *vm, int merge_bytes_from);
+int ai6_save_remerge_global_into_vm_ex(const char *save_dir, Ai6Vm *vm,
+                                       int merge_bytes_from, int merge_bytes_to,
+                                       int biniku_dresser_keys);
 int ai6_save_read_range(const char *save_dir, int slot, Ai6Vm *vm, int kind, int start, int count);
 int ai6_save_write_range(const char *save_dir, int slot, const Ai6Vm *vm, int kind, int start, int count);
 

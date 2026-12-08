@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     char mesh_name[64];
     Ai6XMesh mesh;
+    int mesh_shared; /* 1 when mesh borrows verts/tris/mats from an earlier Ai63dObj in this map */
     float pos[3];
     float rot_y;
     int visible;
@@ -85,6 +86,27 @@ typedef struct {
     float *zbuf;      /* dynamic depth buffer matching dst->w * dst->h */
     int zbuf_w;
     int zbuf_h;
+
+    /* Cached static 3D framebuffer when stationary (!moving) */
+    Ai6Image    fb_cache;
+    int         fb_cache_valid;
+    int         fb_cache_w;
+    int         fb_cache_h;
+    int         fb_cache_has_font;
+    Ai6Encoding fb_cache_enc;
+    int         fb_cache_tile_x;
+    int         fb_cache_tile_z;
+    int         fb_cache_dir;
+    int         fb_cache_show_minimap;
+    int         fb_cache_light_mode;
+    int         fb_cache_alt_tex;
+    float       fb_cache_cam_x;
+    float       fb_cache_cam_y;
+    float       fb_cache_cam_z;
+    float       fb_cache_cam_yaw;
+    float       fb_cache_cam_pitch;
+    uint32_t    state_gen;
+    uint32_t    fb_cache_gen;
 } Ai63dMap;
 
 void ai6_3dmap_init(Ai63dMap *m);

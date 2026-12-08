@@ -14,6 +14,17 @@
 #define AI6_AUDIO_MAX_CHANNELS 8
 #define AI6_AUDIO_MAX_FRAMES   (44100u * 60u * 15u) /* 15 min cap */
 #define AI6_AUDIO_MAX_PCM_BYTES (128u * 1024u * 1024u)
+#define AI6_SE_CACHE_MAX_ENTRIES 24
+#define AI6_SE_CACHE_MAX_CLIP_BYTES (256u * 1024u)
+#define AI6_SE_CACHE_MAX_TOTAL_BYTES (4u * 1024u * 1024u)
+
+typedef struct {
+    char     name[128];
+    int16_t *pcm;
+    size_t   frames;
+    size_t   bytes;
+    uint64_t last_use;
+} SeCacheEntry;
 
 typedef struct {
     int16_t    *pcm;       /* interleaved stereo 44100 Hz */
@@ -46,6 +57,9 @@ struct Ai6Audio {
     int bgm_on;
     int se_on;
     int voice_on;
+    SeCacheEntry se_cache[AI6_SE_CACHE_MAX_ENTRIES];
+    size_t       se_cache_bytes;
+    uint64_t     se_cache_clock;
     float mix_buf[AI6_AUDIO_MIX_CHUNK * 2u];
 };
 
@@ -92,6 +106,30 @@ static int resample_to_stereo_44100(const int16_t *src, size_t src_frames, int c
     *out_pcm = dst;
     *out_frames = dst_frames;
     return 0;
+}
+
+/* Zero-copy ownership transfer when caller already owns a stereo 44100 Hz heap buffer. */
+static int resample_to_stereo_44100_take(int16_t **src_owned, size_t src_frames, size_t src_cap_samples,
+                                         int channels, int rate,
+                                         int16_t **out_pcm, size_t *out_frames) {
+    if (!src_owned || !*src_owned) return -1;
+    if (rate == MIX_RATE && channels == 2 && src_frames > 0 && src_frames <= AI6_AUDIO_MAX_FRAMES) {
+        int16_t *buf = *src_owned;
+        *src_owned = NULL;
+        /* Trim significant overallocation (e.g., OGG streams without ov_pcm_total) in-place if possible */
+        size_t used_samples = src_frames * 2u;
+        if (src_cap_samples > used_samples + 65536u) {
+            int16_t *shrunk = (int16_t *)realloc(buf, used_samples * sizeof(int16_t));
+            if (shrunk) buf = shrunk;
+        }
+        *out_pcm = buf;
+        *out_frames = src_frames;
+        return 0;
+    }
+    int rc = resample_to_stereo_44100(*src_owned, src_frames, channels, rate, out_pcm, out_frames);
+    free(*src_owned);
+    *src_owned = NULL;
+    return rc;
 }
 
 static const int16_t k_ima_step[89] = {
@@ -188,9 +226,7 @@ static int decode_wav_ima_adpcm(const uint8_t *pcm_data, size_t pcm_bytes,
     }
 
     if (frames_out == 0) { free(tmp); return -1; }
-    int rc = resample_to_stereo_44100(tmp, frames_out, ch, rate, out_pcm, out_frames);
-    free(tmp);
-    return rc;
+    return resample_to_stereo_44100_take(&tmp, frames_out, (size_t)cap_frames * (size_t)ch, ch, rate, out_pcm, out_frames);
 }
 
 static const int k_ms_adapt[16] = {
@@ -287,9 +323,7 @@ static int decode_wav_ms_adpcm(const uint8_t *pcm_data, size_t pcm_bytes,
     }
 
     if (frames_out == 0) { free(tmp); return -1; }
-    int rc = resample_to_stereo_44100(tmp, frames_out, ch, rate, out_pcm, out_frames);
-    free(tmp);
-    return rc;
+    return resample_to_stereo_44100_take(&tmp, frames_out, (size_t)cap_frames * (size_t)ch, ch, rate, out_pcm, out_frames);
 }
 
 static int decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, size_t *out_frames) {
@@ -341,9 +375,7 @@ static int decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, size_
             int16_t *aligned = (int16_t *)malloc(copy_bytes);
             if (!aligned) return -1;
             memcpy(aligned, pcm_data, copy_bytes);
-            int rc = resample_to_stereo_44100(aligned, frames, ch, rate, out_pcm, out_frames);
-            free(aligned);
-            return rc;
+            return resample_to_stereo_44100_take(&aligned, frames, frames * (size_t)ch, ch, rate, out_pcm, out_frames);
         }
         return resample_to_stereo_44100((const int16_t *)pcm_data, frames, ch, rate, out_pcm, out_frames);
     } else if (bps == 24) {
@@ -356,9 +388,7 @@ static int decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, size_
             const uint8_t *sp = pcm_data + i * 3u;
             tmp[i] = (int16_t)((uint16_t)sp[1] | ((uint16_t)sp[2] << 8));
         }
-        int rc = resample_to_stereo_44100(tmp, frames, ch, rate, out_pcm, out_frames);
-        free(tmp);
-        return rc;
+        return resample_to_stereo_44100_take(&tmp, frames, samples, ch, rate, out_pcm, out_frames);
     } else if (bps == 8) {
         size_t frames = pcm_bytes / (size_t)ch;
         if (frames == 0 || frames > AI6_AUDIO_MAX_FRAMES) return -1;
@@ -366,9 +396,7 @@ static int decode_wav(const uint8_t *data, size_t size, int16_t **out_pcm, size_
         int16_t *tmp = (int16_t *)malloc(samples * sizeof(int16_t));
         if (!tmp) return -1;
         for (size_t i = 0; i < samples; i++) tmp[i] = (int16_t)(((int)pcm_data[i] - 128) << 8);
-        int rc = resample_to_stereo_44100(tmp, frames, ch, rate, out_pcm, out_frames);
-        free(tmp);
-        return rc;
+        return resample_to_stereo_44100_take(&tmp, frames, samples, ch, rate, out_pcm, out_frames);
     }
     return -1;
 }
@@ -454,9 +482,7 @@ static int decode_ogg(const uint8_t *data, size_t size, int16_t **out_pcm, size_
     }
     ov_clear(&vf);
     if (got_samples < (size_t)ch) { free(pcm); return -1; }
-    int rc = resample_to_stereo_44100(pcm, got_samples / (size_t)ch, ch, rate, out_pcm, out_frames);
-    free(pcm);
-    return rc;
+    return resample_to_stereo_44100_take(&pcm, got_samples / (size_t)ch, cap, ch, rate, out_pcm, out_frames);
 }
 
 static void mix_channel(AudioChannel *ch, float gain, float *accum, size_t frames) {
@@ -635,9 +661,100 @@ Ai6Audio *ai6_audio_create(int headless) {
     return a;
 }
 
+static int eq_ci_audio(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = (unsigned char)*a++;
+        int cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+        if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+        if (ca != cb) return 0;
+    }
+    return *a == *b;
+}
+
+static void se_cache_clear(Ai6Audio *a) {
+    if (!a) return;
+    for (int i = 0; i < AI6_SE_CACHE_MAX_ENTRIES; i++) {
+        free(a->se_cache[i].pcm);
+        memset(&a->se_cache[i], 0, sizeof(a->se_cache[i]));
+    }
+    a->se_cache_bytes = 0;
+    a->se_cache_clock = 0;
+}
+
+static int se_cache_get(Ai6Audio *a, const char *name, int16_t **out_pcm, size_t *out_frames) {
+    for (int i = 0; i < AI6_SE_CACHE_MAX_ENTRIES; i++) {
+        SeCacheEntry *e = &a->se_cache[i];
+        if (!e->pcm) continue;
+        if (eq_ci_audio(e->name, name)) {
+            int16_t *dup = (int16_t *)malloc(e->bytes);
+            if (!dup) return -1;
+            memcpy(dup, e->pcm, e->bytes);
+            e->last_use = ++a->se_cache_clock;
+            *out_pcm = dup;
+            *out_frames = e->frames;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void se_cache_put(Ai6Audio *a, const char *name, const int16_t *pcm, size_t frames) {
+    if (!a || !name || !pcm || frames == 0) return;
+    size_t nlen = strlen(name);
+    if (nlen == 0 || nlen >= sizeof(a->se_cache[0].name)) return;
+    size_t bytes = frames * 2u * sizeof(int16_t);
+    if (bytes > AI6_SE_CACHE_MAX_CLIP_BYTES) return;
+
+    /* Avoid duplicate entries */
+    for (int i = 0; i < AI6_SE_CACHE_MAX_ENTRIES; i++) {
+        if (a->se_cache[i].pcm && eq_ci_audio(a->se_cache[i].name, name)) {
+            a->se_cache[i].last_use = ++a->se_cache_clock;
+            return;
+        }
+    }
+
+    int16_t *dup = (int16_t *)malloc(bytes);
+    if (!dup) return;
+    memcpy(dup, pcm, bytes);
+
+    /* Evict LRU entries until total size fits within budget and a free slot exists */
+    for (;;) {
+        int free_idx = -1;
+        int lru_idx = -1;
+        uint64_t lru_clock = UINT64_MAX;
+        for (int i = 0; i < AI6_SE_CACHE_MAX_ENTRIES; i++) {
+            if (!a->se_cache[i].pcm) {
+                if (free_idx < 0) free_idx = i;
+            } else if (a->se_cache[i].last_use < lru_clock) {
+                lru_clock = a->se_cache[i].last_use;
+                lru_idx = i;
+            }
+        }
+        if (free_idx >= 0 && a->se_cache_bytes + bytes <= AI6_SE_CACHE_MAX_TOTAL_BYTES) {
+            SeCacheEntry *e = &a->se_cache[free_idx];
+            memcpy(e->name, name, nlen + 1u);
+            e->pcm = dup;
+            e->frames = frames;
+            e->bytes = bytes;
+            e->last_use = ++a->se_cache_clock;
+            a->se_cache_bytes += bytes;
+            return;
+        }
+        if (lru_idx < 0) {
+            free(dup);
+            return;
+        }
+        free(a->se_cache[lru_idx].pcm);
+        a->se_cache_bytes -= a->se_cache[lru_idx].bytes;
+        memset(&a->se_cache[lru_idx], 0, sizeof(a->se_cache[lru_idx]));
+    }
+}
+
 void ai6_audio_destroy(Ai6Audio *a) {
     if (!a) return;
     if (a->dev) SDL_CloseAudioDevice(a->dev);
+    se_cache_clear(a);
     free(a->bgm.pcm);
     for (int i = 0; i < AI6_SE_CHANNELS; i++) free(a->se[i].pcm);
     free(a->voice.pcm);
@@ -646,6 +763,7 @@ void ai6_audio_destroy(Ai6Audio *a) {
 
 void ai6_audio_set_archives(Ai6Audio *a, Ai6Archive *music, Ai6Archive *effect, Ai6Archive *voice) {
     if (!a) return;
+    se_cache_clear(a);
     a->music_arc = music;
     a->effect_arc = effect;
     a->voice_arc = voice;
@@ -654,6 +772,7 @@ void ai6_audio_set_archives(Ai6Audio *a, Ai6Archive *music, Ai6Archive *effect, 
 void ai6_audio_set_extra_archives(Ai6Audio *a, Ai6Archive *patch_arcs, int patch_count,
                                   Ai6Archive *extra_arcs, int extra_count) {
     if (!a) return;
+    se_cache_clear(a);
     a->patch_arcs = patch_arcs;
     a->patch_arc_count = patch_count > 0 ? patch_count : 0;
     a->extra_arcs = extra_arcs;
@@ -662,6 +781,7 @@ void ai6_audio_set_extra_archives(Ai6Audio *a, Ai6Archive *patch_arcs, int patch
 
 void ai6_audio_set_zip_overlay(Ai6Audio *a, Ai6ZipOverlay *zip) {
     if (!a) return;
+    se_cache_clear(a);
     a->zip_overlay = zip;
 }
 
@@ -731,11 +851,19 @@ static int read_audio_with_fallback(Ai6Audio *a, Ai6Archive *arc, const char *na
     return -1;
 }
 
-static int play_from_arc(Ai6Audio *a, Ai6Archive *arc, AudioChannel *ch, const char *name, int loop) {
+static int play_from_arc(Ai6Audio *a, Ai6Archive *arc, AudioChannel *ch, const char *name, int loop, int use_se_cache) {
     if (!a || !arc || !name || !name[0]) return -1;
     if (a->dev == 0) {
         chan_set(a, ch, NULL, 0, 0);
         return 0;
+    }
+    if (use_se_cache) {
+        int16_t *cached_pcm = NULL;
+        size_t cached_frames = 0;
+        if (se_cache_get(a, name, &cached_pcm, &cached_frames) == 0) {
+            chan_set(a, ch, cached_pcm, cached_frames, loop);
+            return 0;
+        }
     }
     /* Release old channel PCM before loading/decoding large WAV/OGG to prevent 2-3x RAM spikes */
     chan_stop(a, ch);
@@ -749,12 +877,15 @@ static int play_from_arc(Ai6Audio *a, Ai6Archive *arc, AudioChannel *ch, const c
     else if (sz >= 4 && memcmp(raw, "OggS", 4) == 0) rc = decode_ogg(raw, sz, &pcm, &frames);
     free(raw);
     if (rc != 0) return -1;
+    if (use_se_cache) {
+        se_cache_put(a, name, pcm, frames);
+    }
     chan_set(a, ch, pcm, frames, loop);
     return 0;
 }
 
 int  ai6_audio_bgm_play(Ai6Audio *a, const char *name, int loop) {
-    return a ? play_from_arc(a, a->music_arc, &a->bgm, name, loop) : -1;
+    return a ? play_from_arc(a, a->music_arc, &a->bgm, name, loop, 0) : -1;
 }
 void ai6_audio_bgm_stop(Ai6Audio *a) { if (a) chan_stop(a, &a->bgm); }
 void ai6_audio_bgm_fade(Ai6Audio *a, int frames) { if (a) chan_fade(a, &a->bgm, frames); }
@@ -779,7 +910,7 @@ int  ai6_audio_se_play(Ai6Audio *a, int ch, const char *name, int loop) {
         }
         ch = picked;
     }
-    return play_from_arc(a, a->effect_arc, &a->se[ch], name, loop);
+    return play_from_arc(a, a->effect_arc, &a->se[ch], name, loop, 1);
 }
 void ai6_audio_se_stop(Ai6Audio *a, int ch) {
     if (a && ch >= 0 && ch < AI6_SE_CHANNELS) chan_stop(a, &a->se[ch]);
@@ -796,7 +927,7 @@ int  ai6_audio_se_playing(Ai6Audio *a, int ch) {
 
 int  ai6_audio_voice_play(Ai6Audio *a, const char *name) {
     if (!a || !a->voice_arc || !name || !name[0]) return -1;
-    return play_from_arc(a, a->voice_arc, &a->voice, name, 0);
+    return play_from_arc(a, a->voice_arc, &a->voice, name, 0, 0);
 }
 void ai6_audio_voice_stop(Ai6Audio *a) { if (a) chan_stop(a, &a->voice); }
 void ai6_audio_voice_fade(Ai6Audio *a, int frames) { if (a) chan_fade(a, &a->voice, frames); }
