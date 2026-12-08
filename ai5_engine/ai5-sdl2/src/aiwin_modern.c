@@ -320,6 +320,23 @@ static void aiwm_stmt_ptr_set16(void)
 	vm_read_byte();
 }
 
+/* Save time for the slot picker, stamped by save 0 (kisakudvd.exe 0x4415c7,
+ * HAGESAKU.EXE 0x440943) */
+static void aiwm_stamp_save_time(void)
+{
+	if (game->bpp != 16)
+		return;
+	time_t now = time(NULL);
+	struct tm *t = localtime(&now);
+	if (!t)
+		return;
+	mem_set_var16(AIWM_SLOT_TIME_VAR + 0, t->tm_mon + 1);
+	mem_set_var16(AIWM_SLOT_TIME_VAR + 1, t->tm_mday);
+	mem_set_var16(AIWM_SLOT_TIME_VAR + 2, t->tm_hour);
+	mem_set_var16(AIWM_SLOT_TIME_VAR + 3, t->tm_min);
+	mem_set_var16(AIWM_SLOT_TIME_VAR + 4, t->tm_sec);
+}
+
 static const char *aiwm_save_name(struct param_list *params)
 {
 	static char buf[32];
@@ -375,21 +392,10 @@ static void aiwm_stmt_save(void)
 		return;
 	uint32_t sub = vm_expr_param(&params, 0);
 	const char *save_name = aiwm_save_name(&params);
+	if (sub == 0)
+		aiwm_stamp_save_time();
 	switch (sub) {
 	case 0:
-		/* Save time for the slot picker (kisakudvd.exe 0x4415c7,
-		 * HAGESAKU.EXE 0x440943) */
-		if (game->bpp == 16) {
-			time_t now = time(NULL);
-			struct tm *t = localtime(&now);
-			if (t) {
-				mem_set_var16(AIWM_SLOT_TIME_VAR + 0, t->tm_mon + 1);
-				mem_set_var16(AIWM_SLOT_TIME_VAR + 1, t->tm_mday);
-				mem_set_var16(AIWM_SLOT_TIME_VAR + 2, t->tm_hour);
-				mem_set_var16(AIWM_SLOT_TIME_VAR + 3, t->tm_min);
-				mem_set_var16(AIWM_SLOT_TIME_VAR + 4, t->tm_sec);
-			}
-		}
 		savedata_write(save_name, memory_raw, 0, AIWM_MEM16_SIZE);
 		break;
 	case 3: {
