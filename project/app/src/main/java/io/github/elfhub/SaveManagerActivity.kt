@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.StatFs
+import android.provider.DocumentsContract
 import android.view.LayoutInflater
 import android.view.MenuItem
 import android.view.View
@@ -95,7 +96,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         gameId = intent.getStringExtra(GameHubActivity.EXTRA_GAME_ID)
             ?: GameCatalog.entries.firstOrNull()?.id.orEmpty()
         entry = ElfRuntimeUtils.entryFor(this, gameId)
-        saveDir = AppStorage.gameSaveDir(this, gameId)
+        saveDir = AppStorage.gameSaveDirPath(this, gameId)
         title = "${entry.localizedTitle(this)} · ${getString(R.string.action_save_manager)}"
 
         listView = findViewById(R.id.save_file_list)
@@ -588,6 +589,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun collectFiles(dir: File): List<File> {
+        if (!dir.isDirectory) return emptyList()
         val out = mutableListOf<File>()
         dir.walkTopDown()
             .onEnter { d ->
@@ -645,6 +647,16 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                 try {
                     val base = dir.canonicalFile
                     val snapshot = collectFiles(dir).filterNot { ErrorReportKit.isLogFile(it) }
+                    if (snapshot.isEmpty()) {
+                        runCatching { DocumentsContract.deleteDocument(appCtx.contentResolver, uri) }
+                        runOnUiThread {
+                            safeDismissProgress(dlg)
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this, R.string.save_manager_empty, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        return@execute
+                    }
                     val os = appCtx.contentResolver.openOutputStream(uri)
                         ?: throw IOException("Cannot open export destination")
                     os.use { rawOut ->
@@ -664,6 +676,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                         }
                     }
                 } catch (e: Exception) {
+                    runCatching { DocumentsContract.deleteDocument(appCtx.contentResolver, uri) }
                     runOnUiThread {
                         safeDismissProgress(dlg)
                         if (!isFinishing && !isDestroyed) {
@@ -705,11 +718,15 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         val noSpaceMsg = getString(R.string.import_no_space)
         try {
             saveTxExecutor.execute {
+                dir.parentFile?.let { savesRoot ->
+                    savesRoot.mkdirs()
+                    AppStorage.ensureNoMedia(savesRoot)
+                }
                 dir.mkdirs()
                 val workParent = dir.parentFile?.takeIf { it.isDirectory || it.mkdirs() } ?: AppStorage.cacheDir(appCtx)
                 val stamp = System.currentTimeMillis()
-                val stageDir = File(workParent, ".${dir.name}_import_stage_$stamp")
-                val rollbackDir = File(workParent, ".${dir.name}_import_rollback_$stamp")
+                val stageDir = File(workParent, ".import_stage_${dir.name}_$stamp")
+                val rollbackDir = File(workParent, ".import_rollback_${dir.name}_$stamp")
                 var rollbackAttempted = false
                 var rollbackComplete = true
                 try {

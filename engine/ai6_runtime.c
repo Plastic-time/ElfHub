@@ -2214,9 +2214,6 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
                     log_msg("[ai6] Mounted ZIP-format .arc overlay: %s (%u files)", disc_names[i], rt->zip_overlay.count);
                 } else {
                     ai6_zip_close(&rt->zip_overlay);
-    ai6_mb4_kyuu_close(&rt->mb4_kyuu);
-    ai6_mb4_vfs_close(&rt->mb4_vfs);
-    ai6_mb4_sf_close(&rt->mb4_sf);
                     append_failed_arc_diag(failed_arcs_diag, sizeof(failed_arcs_diag), disc_names[i], fullp);
                 }
             } else {
@@ -2687,23 +2684,80 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     memset(&ext, 0, sizeof(ext));
     ext.ch.expr_bank = -1;
     ext.ch.expr_cell = -1;
-    if (ai6_save_read_flag_v3(rt->save_dir, slot, rt->vm, sname, sizeof(sname),
+    Ai6Vm *tmp = ai6_vm_create();
+    if (!tmp) {
+        return -1;
+    }
+    /* Seed tmp's persistent global arrays from live VM so legacy saves without gbytes/trailer
+     * preserve current global flags identically to loading in-place. */
+    memcpy(tmp->gbytes, rt->vm->gbytes, sizeof(tmp->gbytes));
+    tmp->gbyte_count = rt->vm->gbyte_count;
+    memcpy(tmp->gwords, rt->vm->gwords, sizeof(tmp->gwords));
+    tmp->gword_count = rt->vm->gword_count;
+    memcpy(tmp->gdwords, rt->vm->gdwords, sizeof(tmp->gdwords));
+    tmp->gdword_count = rt->vm->gdword_count;
+
+    if (ai6_save_read_flag_v3(rt->save_dir, slot, tmp, sname, sizeof(sname),
                               tr_bg, sizeof(tr_bg), tr_bgm, sizeof(tr_bgm),
                               saved_stack, AI6_VM_MAX_SCRIPTS, &saved_stack_cnt,
                               &ext, 0) != 0) {
+        ai6_vm_destroy(tmp);
         ai6_save_ext_free(&ext);
         return -1;
     }
     if (!ai6_save_is_valid_script_name(sname)) {
+        ai6_vm_destroy(tmp);
         ai6_save_ext_free(&ext);
         return -1;
     }
 
-    uint32_t ckpt = (uint32_t)rt->vm->globals[0][48].number;
+    uint32_t ckpt = (uint32_t)tmp->globals[0][48].number;
     if (is_boot_script_rt(sname) && ckpt == 0xFFFFFFFFu) {
+        ai6_vm_destroy(tmp);
         ai6_save_ext_free(&ext);
         return -1;
     }
+
+    /* Validate target script availability BEFORE committing tmp into live rt->vm.
+     * Temporarily mirror bytes[4095] for otto_no_mae prefix resolution and restore on failure. */
+    uint8_t saved_otto_b4095 = rt->vm->bytes[4095];
+    Ai6VmStatus saved_vm_status = rt->vm->status;
+    char saved_vm_err[sizeof(rt->vm->error)];
+    memcpy(saved_vm_err, rt->vm->error, sizeof(saved_vm_err));
+    if (rt->profile == AI6_PROFILE_OTTO) {
+        rt->vm->bytes[4095] = tmp->bytes[4095];
+    }
+    int mod = ai6_runtime_load_script(rt, sname);
+    if (mod < 0) {
+        rt->vm->bytes[4095] = saved_otto_b4095;
+        rt->vm->status = saved_vm_status;
+        memcpy(rt->vm->error, saved_vm_err, sizeof(saved_vm_err));
+        ai6_vm_destroy(tmp);
+        ai6_save_ext_free(&ext);
+        return -1;
+    }
+
+    /* All checks passed — atomically commit validated save state from tmp into rt->vm. */
+    for (int g = 0; g < 2; g++) {
+        for (unsigned i = 0; i < AI6_VM_GLOBALS_CAP; i++) {
+            ai6_val_free(&rt->vm->globals[g][i]);
+            rt->vm->globals[g][i] = tmp->globals[g][i];
+            tmp->globals[g][i].str = NULL;
+            tmp->globals[g][i].number = 0;
+        }
+        rt->vm->global_count[g] = tmp->global_count[g];
+    }
+    memcpy(rt->vm->bytes, tmp->bytes, sizeof(rt->vm->bytes));
+    rt->vm->byte_count = tmp->byte_count;
+    memcpy(rt->vm->words, tmp->words, sizeof(rt->vm->words));
+    rt->vm->word_count = tmp->word_count;
+    memcpy(rt->vm->gbytes, tmp->gbytes, sizeof(rt->vm->gbytes));
+    rt->vm->gbyte_count = tmp->gbyte_count;
+    memcpy(rt->vm->gwords, tmp->gwords, sizeof(rt->vm->gwords));
+    rt->vm->gword_count = tmp->gword_count;
+    memcpy(rt->vm->gdwords, tmp->gdwords, sizeof(rt->vm->gdwords));
+    rt->vm->gdword_count = tmp->gdword_count;
+    ai6_vm_destroy(tmp);
 
     /* Re-merge persistent FLAG000 global flags so loading older slots never loses unlocks */
     rt_remerge_global(rt);
@@ -2711,11 +2765,6 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
         otto_sync_prefix(rt);
     }
 
-    int mod = ai6_runtime_load_script(rt, sname);
-    if (mod < 0) {
-        ai6_save_ext_free(&ext);
-        return -1;
-    }
     ai6_vm_start(rt->vm, mod);
 
     /* Restore SC 22 sub 1/2 caller script stack if present in AI6E v2/v3/v4 trailer */
@@ -3009,6 +3058,7 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     rt->key_enter = 0;
     rt->key_cancel = 0;
     rt->sl_from_title = 0;
+    rt->config_from_script = 0;
     rt->vm_err_streak = 0;
     rt->mode = AI6_MODE_RUNNING;
     rt->frame_dirty = 1;
@@ -4302,12 +4352,14 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
             rt->prev_mode = AI6_MODE_RUNNING;
             rt->extra_ret_mode = 0;
             rt->extra_ret_val = 0;
+            rt->config_from_script = 1;
             rt->mode = AI6_MODE_CONFIG;
             rt->frame_dirty = 1;
         } else if (rt->profile == AI6_PROFILE_GATENKEI) {
             rt->prev_mode = AI6_MODE_RUNNING;
             rt->extra_ret_mode = 1;
             rt->extra_ret_val = 0;
+            rt->config_from_script = 1;
             rt->mode = AI6_MODE_CONFIG;
             rt->frame_dirty = 1;
         }
@@ -6314,6 +6366,7 @@ void ai6_runtime_mouse_button(Ai6Runtime *rt, int button, int down, int x, int y
     rt->mouse_y = y;
     if (button == 1) {
         if (down && !rt->mouse_down) rt->mouse_clicked = 1;
+        if (down != rt->mouse_down) rt->frame_dirty = 1;
         rt->mouse_down = down;
     } else if (button == 3 && down) {
         rt->mouse_rclicked = 1;
@@ -6353,29 +6406,39 @@ void ai6_runtime_set_skip(Ai6Runtime *rt, int enable) { if (rt) { rt->skip_mode 
 void ai6_runtime_set_auto(Ai6Runtime *rt, int enable) { if (rt) { rt->auto_mode = enable ? 1 : 0; if (rt->auto_mode) rt->skip_mode = 0; rt->frame_dirty = 1; } }
 void ai6_runtime_set_speed(Ai6Runtime *rt, int mult) { if (rt) rt->speed_mult = (mult < 1 ? 1 : mult > 4 ? 4 : mult); }
 
+static int is_script_modal_overlay(const Ai6Runtime *rt) {
+    if (!rt) return 1;
+    if (rt->mode == AI6_MODE_QUIT) return 1;
+    if (rt->mode == AI6_MODE_CONFIG && rt->config_from_script) return 1;
+    if (rt->mode == AI6_MODE_SAVE_LOAD && rt->sl_from_title != 0) return 1;
+    return 0;
+}
+
 void ai6_runtime_open_backlog(Ai6Runtime *rt) {
-    if (!rt || rt->mode == AI6_MODE_BACKLOG) return;
+    if (!rt || rt->mode == AI6_MODE_BACKLOG || is_script_modal_overlay(rt)) return;
     if (!is_overlay_mode(rt->mode)) rt->prev_mode = rt->mode;
     rt->backlog_scroll = 0;
     rt->mode = AI6_MODE_BACKLOG;
+    rt->frame_dirty = 1;
 }
 
 void ai6_runtime_open_save(Ai6Runtime *rt, int is_save) {
-    if (!rt) return;
+    if (!rt || is_script_modal_overlay(rt)) return;
     if (!is_overlay_mode(rt->mode)) rt->prev_mode = rt->mode;
     rt->sl_is_save = is_save ? 1 : 0;
     rt->sl_from_title = 0;
     rt->sl_hover = 0;
     rt->sl_cache_valid = 0;
     rt->mode = AI6_MODE_SAVE_LOAD;
+    rt->frame_dirty = 1;
 }
 
 void ai6_runtime_open_config(Ai6Runtime *rt) {
-    if (!rt || rt->mode == AI6_MODE_CONFIG) return;
+    if (!rt || rt->mode == AI6_MODE_CONFIG || is_script_modal_overlay(rt)) return;
     if (!is_overlay_mode(rt->mode)) rt->prev_mode = rt->mode;
-    rt->extra_ret_mode = 0;
-    rt->extra_ret_val = 0;
+    rt->config_from_script = 0;
     rt->mode = AI6_MODE_CONFIG;
+    rt->frame_dirty = 1;
 }
 
 void ai6_runtime_quick_save(Ai6Runtime *rt) {
@@ -6432,6 +6495,11 @@ void ai6_runtime_return_title(Ai6Runtime *rt) {
     rt->last_bgm[0] = 0;
     rt->fade_visible = 0;
     rt->fade_alpha = 0.0f;
+    rt->shake_frames = 0;
+    rt->shake_x = 0;
+    rt->shake_y = 0;
+    rt->wait_timer_sec = 0.0f;
+    rt->trans_prog = 0.0f;
     rt->title_is_omake = 0;
     rt->title_subpage = 0;
     rt->kawa2_title_mode = 0;
@@ -6439,14 +6507,22 @@ void ai6_runtime_return_title(Ai6Runtime *rt) {
     rt->choice_pushes_str = 0;
     rt->extra_ret_mode = 0;
     rt->extra_ret_val = 0;
+    rt->sl_from_title = 0;
+    rt->config_from_script = 0;
+    rt->otto_prefix[0] = 0;
+    if (rt->profile == AI6_PROFILE_OTTO) {
+        rt->vm->bytes[4095] = 0;
+    }
     rt->prev_mode = AI6_MODE_RUNNING;
     rt->cur_speaker[0] = 0;
     rt->cur_text[0] = 0;
     rt->cur_text_len = 0;
     rt->inline_value_appended = 0;
     rt->msg_visible = 0;
+    rt->msg_hide_ui = 0;
     rt->skip_mode = 0;
     rt->auto_mode = 0;
+    rt->auto_timer = 0.0f;
     rt->vm_err_streak = 0;
     rt->last_ckpt_valid = 0;
     rt->last_ckpt_id = 0;

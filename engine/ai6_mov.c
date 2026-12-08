@@ -59,6 +59,7 @@ struct Ai6MovieCheckpoint {
     /* plm->video_buffer ring state */
     size_t   vb_bit_index;
     size_t   vb_length;
+    size_t   vb_total_size;
     int      vb_has_ended;
     int      vb_discard_read;
     uint8_t *vb_bytes;
@@ -179,6 +180,7 @@ static void checkpoint_save(Ai6MoviePlayer *mp, plm_frame_t *ret_frame) {
 
     c->vb_bit_index    = vb->bit_index;
     c->vb_length       = vb->length;
+    c->vb_total_size   = vb->total_size;
     c->vb_has_ended    = vb->has_ended;
     c->vb_discard_read = vb->discard_read_bytes;
     if (vb->length > 0 && vb->bytes) {
@@ -234,6 +236,7 @@ static plm_frame_t *checkpoint_restore(Ai6MoviePlayer *mp, int target_frame) {
 
     vb->bit_index          = c->vb_bit_index;
     vb->length             = c->vb_length;
+    vb->total_size         = c->vb_total_size;
     vb->has_ended          = c->vb_has_ended;
     vb->discard_read_bytes = c->vb_discard_read;
     if (c->vb_length > 0 && vb->bytes && c->vb_bytes) {
@@ -441,6 +444,7 @@ int ai6_mov_parse(const uint8_t *data, size_t size, Ai6MovTable *out) {
 void ai6_movie_init(Ai6MoviePlayer *mp) {
     memset(mp, 0, sizeof(*mp));
     mp->cur_entry = -1;
+    mp->cur_seg_idx = -1;
     mp->pending_entry = -1;
     mp->fps = 30000.0 / 1001.0;
 }
@@ -461,6 +465,7 @@ void ai6_movie_stop(Ai6MoviePlayer *mp) {
     mp->loaded_vsd[0] = 0;
     mp->active = 0;
     mp->cur_entry = -1;
+    mp->cur_seg_idx = -1;
     mp->pending_entry = -1;
     mp->frame_index = 0;
     mp->cur_start = 0;
@@ -470,6 +475,7 @@ void ai6_movie_stop(Ai6MoviePlayer *mp) {
     mp->has_next_seg = 0;
     mp->next_start = 0;
     mp->next_end = 0;
+    mp->next_loop = 0;
     mp->next_wav[0] = 0;
     mp->wav_trigger_pending = 0;
     mp->wav_trigger_name[0] = 0;
@@ -601,6 +607,7 @@ static int open_vsd_file(Ai6MoviePlayer *mp, const char *game_dir, const char *v
     mp->loaded_vsd[0] = 0;
     mp->active = 0;
     mp->cur_entry = -1;
+    mp->cur_seg_idx = -1;
     mp->pending_entry = -1;
 
     uint8_t *buf = NULL;
@@ -711,6 +718,7 @@ int ai6_movie_play_entry(Ai6MoviePlayer *mp, const char *game_dir, int entry_idx
 
     if (open_vsd_file(mp, game_dir, vsd) != 0) return -1;
     mp->cur_entry = entry_idx;
+    mp->cur_seg_idx = 0;
     mp->pending_entry = -1;
     mp->active = 1;
     mp->paused = 0;
@@ -721,19 +729,22 @@ int ai6_movie_play_entry(Ai6MoviePlayer *mp, const char *game_dir, int entry_idx
     snprintf(mp->cur_wav, sizeof(mp->cur_wav), "%.127s", wav ? wav : "");
 
     /* Exact AI6WIN.exe 0x44cb20: when an entry has multiple sequential "movie" segments
-     * (e.g. ev104a.mov[0]: 0..8 intro -> 9..68 loop), play segment 0 once and queue the
-     * follow-up segment into next_start/next_end/next_wav for seamless EC_COMPLETE handoff. */
+     * (e.g. ev104a.mov[0]: 0..8 intro -> 9..68 loop), play segment 0 once and queue segment 1
+     * into next_start/next_end/next_loop/next_wav for seamless EC_COMPLETE handoff. */
+    mp->has_next_seg = 0;
+    mp->next_start = 0;
+    mp->next_end = 0;
+    mp->next_loop = 0;
+    mp->next_wav[0] = 0;
     if (e->seg_count >= 2) {
-        const Ai6MovSeg *sn = &e->segs[e->seg_count - 1];
-        mp->has_next_seg = 1;
-        mp->next_start = sn->start_frame;
-        mp->next_end   = sn->end_frame;
-        snprintf(mp->next_wav, sizeof(mp->next_wav), "%.127s", sn->wav_name);
-    } else {
-        mp->has_next_seg = 0;
-        mp->next_start = 0;
-        mp->next_end = 0;
-        mp->next_wav[0] = 0;
+        const Ai6MovSeg *sn = &e->segs[1];
+        if (!sn->vsd_name[0] || strcasecmp(mp->loaded_vsd, sn->vsd_name) == 0) {
+            mp->has_next_seg = 1;
+            mp->next_start = sn->start_frame;
+            mp->next_end   = sn->end_frame;
+            mp->next_loop  = sn->loop ? 1 : 0;
+            snprintf(mp->next_wav, sizeof(mp->next_wav), "%.127s", sn->wav_name);
+        }
     }
 
     mp->wav_trigger_pending = 0;
@@ -751,18 +762,24 @@ int ai6_movie_change_entry(Ai6MoviePlayer *mp, int entry_idx) {
     const Ai6MovEntry *e = &mp->table.entries[entry_idx];
     if (!e->valid) return -1;
     /* Exact AI6WIN.exe 0x44cf20 (Biniku sub 10) & 0x480640 (Debris sub 6):
-     * Queue target loop segment seamlessly at next EC_COMPLETE without reopening VSD. */
-    const Ai6MovSeg *st = (e->seg_count > 0) ? &e->segs[e->seg_count - 1] : NULL;
+     * Queue target entry seamlessly at next EC_COMPLETE without reopening VSD.
+     * If the target entry uses a different VSD, fail cleanly without mutating mp so
+     * callers fall back to ai6_movie_play_entry() to open the new VSD. */
+    const Ai6MovSeg *st = (e->seg_count > 0) ? &e->segs[0] : NULL;
+    const char *vsd = (st && st->vsd_name[0]) ? st->vsd_name : e->vsd_name;
+    if (vsd && vsd[0] && strcasecmp(mp->loaded_vsd, vsd) != 0) return -1;
+
     int sf = st ? st->start_frame : e->start_frame;
     int ef = st ? st->end_frame   : e->end_frame;
     int lf = st ? st->loop        : e->loop;
     const char *wav = st ? st->wav_name : e->wav_name;
 
-    mp->cur_entry = entry_idx;
-    mp->cur_loop = lf ? 1 : 0;
+    mp->cur_entry    = entry_idx;
+    mp->cur_seg_idx  = -1; /* promoted to 0 on cycle complete, advancing sequentially */
     mp->has_next_seg = 1;
-    mp->next_start = sf;
-    mp->next_end   = ef;
+    mp->next_start   = sf;
+    mp->next_end     = ef;
+    mp->next_loop    = lf ? 1 : 0;
     snprintf(mp->next_wav, sizeof(mp->next_wav), "%.127s", wav ? wav : "");
     return 0;
 }
@@ -770,20 +787,23 @@ int ai6_movie_change_entry(Ai6MoviePlayer *mp, int entry_idx) {
 void ai6_movie_set_next_range(Ai6MoviePlayer *mp, const char *wav_name,
                               int start_frame, int end_frame, int loop_flag) {
     if (!mp) return;
+    mp->cur_entry = -1;
+    mp->cur_seg_idx = -1;
     mp->next_start = start_frame;
     mp->next_end   = end_frame;
+    mp->next_loop  = (loop_flag >= 0) ? (loop_flag ? 1 : 0) : mp->cur_loop;
     if (wav_name && wav_name[0]) {
         snprintf(mp->next_wav, sizeof(mp->next_wav), "%.127s", wav_name);
     } else {
         snprintf(mp->next_wav, sizeof(mp->next_wav), "%.127s", mp->cur_wav);
     }
     mp->has_next_seg = 1;
-    if (loop_flag >= 0) mp->cur_loop = loop_flag ? 1 : 0;
 }
 
 void ai6_movie_set_loop(Ai6MoviePlayer *mp, int loop_flag) {
     if (!mp) return;
     mp->cur_loop = loop_flag ? 1 : 0;
+    if (mp->has_next_seg) mp->next_loop = mp->cur_loop;
 }
 
 int ai6_movie_play_vsd_direct(Ai6MoviePlayer *mp, const char *game_dir, const char *vsd_name,
@@ -808,12 +828,29 @@ static int handle_cycle_complete(Ai6MoviePlayer *mp, plm_frame_t **out_frame) {
         /* Promote queued next segment (intro -> loop, or sub 10 / sub 6 seamless switch) */
         mp->cur_start = mp->next_start;
         mp->cur_end   = mp->next_end;
+        mp->cur_loop  = mp->next_loop;
         snprintf(mp->cur_wav, sizeof(mp->cur_wav), "%.127s", mp->next_wav);
         mp->has_next_seg = 0;
+        mp->next_loop = 0;
+        if (mp->cur_entry >= 0 && mp->cur_entry < mp->table.count) {
+            const Ai6MovEntry *e = &mp->table.entries[mp->cur_entry];
+            mp->cur_seg_idx++;
+            if (e->valid && mp->cur_seg_idx >= 0 && mp->cur_seg_idx + 1 < e->seg_count) {
+                const Ai6MovSeg *sn = &e->segs[mp->cur_seg_idx + 1];
+                if (!sn->vsd_name[0] || strcasecmp(mp->loaded_vsd, sn->vsd_name) == 0) {
+                    mp->has_next_seg = 1;
+                    mp->next_start   = sn->start_frame;
+                    mp->next_end     = sn->end_frame;
+                    mp->next_loop    = sn->loop ? 1 : 0;
+                    snprintf(mp->next_wav, sizeof(mp->next_wav), "%.127s", sn->wav_name);
+                }
+            }
+        }
         if (mp->ckpt && mp->ckpt->valid && mp->ckpt->frame_index != mp->cur_start) {
             checkpoint_invalidate(mp);
         }
-        plm_frame_t *nf = seek_to_frame_raw(mp, mp->cur_start, mp->cur_loop ? 1 : 0);
+        int want_ckpt = (mp->cur_loop && !mp->has_next_seg) ? 1 : 0;
+        plm_frame_t *nf = seek_to_frame_raw(mp, mp->cur_start, want_ckpt);
         if (!nf) {
             mp->active = 0;
             return 2;

@@ -229,6 +229,7 @@ class GamepadEditorActivity : Activity() {
         profile = GamepadBridge.loadProfile(this, profileKey)
         savedProfile = profile
         savedPerGameOverride = perGameOverride
+        GamepadBridge.syncProfileToNative(profile)
 
         buildLayout()
         applyTab(activeTab)
@@ -268,6 +269,9 @@ class GamepadEditorActivity : Activity() {
         super.onPause()
         unregisterInputDeviceListener()
         uiHandler.removeCallbacks(livePollRunnable)
+        GamepadBridge.clearLocalVirtualInputState(clearToggleLatches = true)
+        pressedMask = 0
+        prevVisualPressedMask = -1
     }
 
     private fun applyImmersiveDarkWindow() {
@@ -607,7 +611,7 @@ class GamepadEditorActivity : Activity() {
                 ) { m ->
                     profile = profile.copy(physical = profile.physical.copy(leftStickMode = m))
                     refreshPhysicalUi()
-                }
+                }?.let(::trackDialog)
             }
             rightStickChip = makePill("", active = false) {
                 KeyPickerDialog.showStickModePicker(
@@ -618,7 +622,7 @@ class GamepadEditorActivity : Activity() {
                 ) { m ->
                     profile = profile.copy(physical = profile.physical.copy(rightStickMode = m))
                     refreshPhysicalUi()
-                }
+                }?.let(::trackDialog)
             }
             stickModeRow.addView(leftStickChip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 rightMargin = dp(6)
@@ -640,6 +644,7 @@ class GamepadEditorActivity : Activity() {
             physSwapSwitch = Switch(this@GamepadEditorActivity).also { tintSwitch(it) }
             addView(makeSwitchRow("A↔B  X↔Y", physSwapSwitch) { checked ->
                 profile = profile.copy(physical = profile.physical.copy(swapAbXy = checked))
+                GamepadBridge.syncProfileToNative(profile)
                 refreshPhysicalUi()
             })
             addView(makeHorizDivider())
@@ -723,7 +728,7 @@ class GamepadEditorActivity : Activity() {
             ) { m ->
                 profile = profile.copy(physical = profile.physical.copy(dpadMode = m))
                 refreshPhysicalUi()
-            }
+            }?.let(::trackDialog)
         }
         rightCol.addView(makeMappingGroupCard(
             title = tr("十字方向键", "十字キー", "D-Pad"),
@@ -1162,7 +1167,7 @@ class GamepadEditorActivity : Activity() {
                     accentColor = themePrimary
                 ) { chosen ->
                     mutateControl(sel.id) { it.copy(action = chosen) }
-                }
+                }?.let(::trackDialog)
             }
             row1.addView(actChip, wrapParams(rightMargin = dp(6)))
 
@@ -1171,10 +1176,12 @@ class GamepadEditorActivity : Activity() {
             }
             row1.addView(shapeChip, wrapParams(rightMargin = dp(6)))
 
-            val lockChip = makePill(tr("锁定", "固定", "Lock"), active = sel.action.toggleMode) {
-                mutateControl(sel.id) { it.copy(action = it.action.copy(toggleMode = !it.action.toggleMode)) }
+            if (GamepadBridge.isHoldableActionType(sel.action.type)) {
+                val lockChip = makePill(tr("锁定", "固定", "Lock"), active = sel.action.toggleMode) {
+                    mutateControl(sel.id) { it.copy(action = it.action.copy(toggleMode = !it.action.toggleMode)) }
+                }
+                row1.addView(lockChip, wrapParams(rightMargin = dp(6)))
             }
-            row1.addView(lockChip, wrapParams(rightMargin = dp(6)))
         } else {
             val modeChip = makePill("${GamepadBridge.stickModeLabel(this, sel.stickMode)} ▾", active = true) {
                 KeyPickerDialog.showStickModePicker(
@@ -1185,7 +1192,7 @@ class GamepadEditorActivity : Activity() {
                     accentColor = themePrimary
                 ) { m ->
                     mutateControl(sel.id) { it.copy(stickMode = m) }
-                }
+                }?.let(::trackDialog)
             }
             row1.addView(modeChip, wrapParams(rightMargin = dp(6)))
         }
@@ -1593,7 +1600,7 @@ class GamepadEditorActivity : Activity() {
         ) { chosen ->
             val shortLabel = GamepadBridge.formatActionLabel(this, chosen).take(5).ifBlank { newBtn.label }
             mutateControl(newBtn.id) { it.copy(action = chosen, label = shortLabel) }
-        }
+        }?.let(::trackDialog)
     }
 
     private fun openPhysicalSlotPicker(slot: Int) {
@@ -1611,7 +1618,7 @@ class GamepadEditorActivity : Activity() {
             profile = profile.copy(physical = profile.physical.copy(bindings = next))
             GamepadBridge.syncProfileToNative(profile)
             updateSlotTilesUi()
-        }
+        }?.let(::trackDialog)
     }
 
     private fun confirmReset() {
@@ -1669,7 +1676,7 @@ class GamepadEditorActivity : Activity() {
 
     private fun saveAndFinish() {
         traceEditor("save.begin")
-        val saved = GamepadBridge.saveProfile(this, profile, profileKey, perGameOverride)
+        val saved = GamepadBridge.saveProfileSync(this, profile, profileKey, perGameOverride)
         GamepadBridge.syncProfileToNative(saved)
         traceEditor("save.end")
         setResult(RESULT_OK)
@@ -1686,14 +1693,28 @@ class GamepadEditorActivity : Activity() {
                     GamepadBridge.nativeSetAndroidControllerKey(event.deviceId, code, isDown)
                 } catch (_: Throwable) {
                 }
-                GamepadBridge.androidKeyCodeToPadSlot(code)?.let { slot ->
+                GamepadBridge.androidKeyCodeToPadSlot(code)?.let { rawSlot ->
+                    val slot = if (profile.physical.swapAbXy) {
+                        when (rawSlot) {
+                            GamepadBridge.PAD_A -> GamepadBridge.PAD_B
+                            GamepadBridge.PAD_B -> GamepadBridge.PAD_A
+                            GamepadBridge.PAD_X -> GamepadBridge.PAD_Y
+                            GamepadBridge.PAD_Y -> GamepadBridge.PAD_X
+                            else -> rawSlot
+                        }
+                    } else rawSlot
                     pressedMask = if (isDown) pressedMask or (1 shl slot) else pressedMask and (1 shl slot).inv()
+                    prevVisualPressedMask = pressedMask
                     if (activeTab == TAB_PHYSICAL) {
                         updateSlotTilesUi()
                     }
                     if (isDown && activeTab == TAB_PHYSICAL && listenPhysicalKey) {
                         listenPhysicalKey = false
                         stylePill(listenBtn, false)
+                        GamepadBridge.clearLocalVirtualInputState(clearToggleLatches = true)
+                        pressedMask = 0
+                        prevVisualPressedMask = -1
+                        updateSlotTilesUi()
                         openPhysicalSlotPicker(slot)
                         return true
                     }

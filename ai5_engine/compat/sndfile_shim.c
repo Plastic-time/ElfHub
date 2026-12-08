@@ -67,6 +67,9 @@ struct SNDFILE_tag {
 	int ov_open;
 	drmp3 mp3;
 	int mp3_open;
+	drmp3_seek_point *mp3_seek_points;
+	drmp3_uint32 mp3_seek_point_count;
+	int mp3_seek_table_built;
 };
 
 static uint16_t rd16(const uint8_t *p)
@@ -213,12 +216,11 @@ static int open_mp3(SNDFILE *sf)
 		drmp3_uninit(&sf->mp3);
 		return 0;
 	}
-	drmp3_uint64 total = drmp3_get_pcm_frame_count(&sf->mp3);
 	sf->kind = KIND_MP3;
 	sf->mp3_open = 1;
 	sf->info.samplerate = (int)sf->mp3.sampleRate;
 	sf->info.channels = (int)sf->mp3.channels;
-	sf->info.frames = (sf_count_t)total;
+	sf->info.frames = 0;
 	sf->info.seekable = 1;
 	return 1;
 }
@@ -703,9 +705,12 @@ sf_count_t sf_seek(SNDFILE *sndfile, sf_count_t frames, int whence)
 		return -1;
 
 	sf_count_t target = frames;
-	if (whence == SEEK_END)
+	if (whence == SEEK_END) {
+		if (sndfile->kind == KIND_MP3 && sndfile->info.frames == 0) {
+			sndfile->info.frames = (sf_count_t)drmp3_get_pcm_frame_count(&sndfile->mp3);
+		}
 		target = sndfile->info.frames + frames;
-	else if (whence == SEEK_CUR) {
+	} else if (whence == SEEK_CUR) {
 		if (sndfile->kind == KIND_WAV)
 			target = sndfile->wav.cur_frame + frames;
 		else if (sndfile->kind == KIND_OGG)
@@ -727,6 +732,23 @@ sf_count_t sf_seek(SNDFILE *sndfile, sf_count_t frames, int whence)
 		return target;
 	}
 	if (sndfile->kind == KIND_MP3) {
+		if (target > 0 && !sndfile->mp3_seek_table_built) {
+			sndfile->mp3_seek_table_built = 1;
+			drmp3_uint32 count = 64;
+			drmp3_seek_point *pts = (drmp3_seek_point *)malloc(count * sizeof(drmp3_seek_point));
+			if (pts) {
+				/* Reset to start before building table so drmp3_calculate_seek_points
+				 * doesn't waste a brute-force pass seeking back to the old cursor. */
+				drmp3_seek_to_pcm_frame(&sndfile->mp3, 0);
+				if (drmp3_calculate_seek_points(&sndfile->mp3, &count, pts) && count > 0
+						&& drmp3_bind_seek_table(&sndfile->mp3, count, pts)) {
+					sndfile->mp3_seek_points = pts;
+					sndfile->mp3_seek_point_count = count;
+				} else {
+					free(pts);
+				}
+			}
+		}
 		if (!drmp3_seek_to_pcm_frame(&sndfile->mp3, (drmp3_uint64)target))
 			return -1;
 		return target;
@@ -793,8 +815,11 @@ int sf_close(SNDFILE *sndfile)
 		return 0;
 	if (sndfile->ov_open)
 		ov_clear(&sndfile->ov);
-	if (sndfile->mp3_open)
+	if (sndfile->mp3_open) {
+		drmp3_bind_seek_table(&sndfile->mp3, 0, NULL);
 		drmp3_uninit(&sndfile->mp3);
+	}
+	free(sndfile->mp3_seek_points);
 	free(sndfile->wav.block_pcm);
 	free(sndfile->wav.block_raw);
 	free(sndfile);

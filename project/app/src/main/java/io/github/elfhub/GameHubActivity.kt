@@ -44,7 +44,6 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     private var skipNextResumeRefresh = false
     private var lastInstallingHere = false
     private var lastStyledChromeKey: String? = null
-    private var deletingGame = false
 
     private val installListener: (InstallState) -> Unit = { st ->
         renderInstallState(st)
@@ -139,6 +138,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
 
     override fun onResume() {
         super.onResume()
+        if (recreatingForTheme) return
         InstallManager.addListener(installListener)
         AppStorage.addMigrationListener(migrationListener)
         renderMigrationState(AppStorage.migrationState)
@@ -474,6 +474,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
             AppStorage.notifyMigrationInProgress(this)
             return
         }
+        if (GameList.isDeletingGame(gameId)) return
         val g = currentGame ?: return
         if (g.isInstalled) {
             launchGame(g)
@@ -507,6 +508,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
             AppStorage.notifyMigrationInProgress(this)
             return
         }
+        if (GameList.isDeletingGame(gameId)) return
         if (currentGame?.isInstalled == true &&
             blockIfThisGameRunning("重新安装游戏", "ゲームを再インストールする", "reinstalling this game")
         ) {
@@ -592,6 +594,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
             AppStorage.notifyMigrationInProgress(this)
             return
         }
+        if (GameList.isDeletingGame(g.entry.id)) return
         val root = g.gameRoot ?: return
         val runningId = AppSettings.getRunningGameId(this)
         if (ElfRuntimeUtils.isGameProcessRunning(this) && runningId != null && runningId != g.entry.id) {
@@ -602,7 +605,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun buildGameLaunchIntent(g: InstalledGame, root: File): Intent {
-        val saveDir = AppStorage.gameSaveDir(this, g.entry.id)
+        val saveDir = AppStorage.gameSaveDirPath(this, g.entry.id)
         val effEngine = g.effectiveEngine(this)
         val effEncoding = g.effectiveEncoding(this)
         val title = g.entry.localizedTitle(this)
@@ -648,22 +651,31 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
                 .setPositiveButton(
                     GamepadBridge.tr(this, "切换回当前游戏", "実行中のゲームに戻る", "Switch to Running Game")
                 ) { _, _ ->
-                    val runningInstalled = runCatching { GameList.findInstalledById(this, runningGameId) }.getOrNull()
-                    val resumeIntent = if (runningInstalled?.gameRoot != null) {
-                        buildGameLaunchIntent(runningInstalled, runningInstalled.gameRoot)
-                    } else {
-                        Intent(this, ElfGameActivity::class.java).apply {
+                    if (ElfRuntimeUtils.isGameProcessRunning(this)) {
+                        val resumeIntent = Intent(this, ElfGameActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
                             putExtra(ElfGameActivity.EXTRA_GAME_ID, runningGameId)
-                            putExtra(ElfGameActivity.EXTRA_GAME_DIR, "")
-                            putExtra(ElfGameActivity.EXTRA_SAVE_DIR, AppStorage.gameSaveDir(this@GameHubActivity, runningGameId).absolutePath)
-                            putExtra(ElfGameActivity.EXTRA_ENGINE, runningEntry.engine.id)
-                            putExtra(ElfGameActivity.EXTRA_ENCODING, AppSettings.getGameEncodingOverride(this@GameHubActivity, runningGameId))
-                            putExtra(ElfGameActivity.EXTRA_AI5_GAME_ID, runningEntry.ai5GameId.orEmpty())
-                            putExtra(ElfGameActivity.EXTRA_GAME_TITLE, runningTitle)
+                        }
+                        startActivity(resumeIntent)
+                    } else {
+                        val appCtx = applicationContext
+                        try {
+                            ioExecutor.execute {
+                                val lctx = AppSettings.wrapThemeContext(appCtx)
+                                val runningInstalled = runCatching { GameList.findInstalledById(lctx, runningGameId) }.getOrNull()
+                                mainHandler.post {
+                                    if (isFinishing || isDestroyed) return@post
+                                    val root = runningInstalled?.gameRoot
+                                    if (runningInstalled != null && root != null) {
+                                        startGameActivityNow(runningInstalled, root)
+                                    } else {
+                                        refreshState()
+                                    }
+                                }
+                            }
+                        } catch (_: RejectedExecutionException) {
                         }
                     }
-                    resumeIntent.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                    startActivity(resumeIntent)
                 }
                 .setNeutralButton(
                     GamepadBridge.tr(this, "强制关闭并启动", "強制終了して起動", "Force Close & Launch")
@@ -702,6 +714,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     }
 
     private fun renderInstallState(st: InstallState) {
+        if (isFinishing || isDestroyed) return
         when (st) {
             is InstallState.Idle -> dismissProgressDialog()
             is InstallState.Installing -> {
@@ -756,30 +769,39 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     private fun showFolderInfoDialog() {
         val g = currentGame ?: return
         val root = g.gameRoot ?: return
-        val fileCount = root.listFiles()?.size ?: 0
-        val msg = "${root.absolutePath}\n\n" +
-            GamepadBridge.tr(
-                this,
-                "引擎：${g.effectiveEngine(this).displayName} · 目录项数：$fileCount",
-                "エンジン：${g.effectiveEngine(this).displayName} · 項目数：$fileCount",
-                "Engine: ${g.effectiveEngine(this).displayName} · Entries: $fileCount"
-            )
-        trackDialog(
-            AlertDialog.Builder(this)
-                .setTitle(R.string.mod_mgr_game_dir)
-                .setMessage(msg)
-                .setPositiveButton(R.string.ok, null)
-                .setNeutralButton(GamepadBridge.tr(this, "复制路径", "パスをコピー", "Copy Path")) { _, _ ->
-                    val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("Game Directory", root.absolutePath))
-                    Toast.makeText(
-                        this,
-                        GamepadBridge.tr(this, "已复制路径", "パスをコピーしました", "Path copied"),
-                        Toast.LENGTH_SHORT
-                    ).show()
+        val engineName = g.effectiveEngine(this).displayName
+        try {
+            ioExecutor.execute {
+                val fileCount = runCatching { root.list()?.size ?: 0 }.getOrDefault(0)
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    val msg = "${root.absolutePath}\n\n" +
+                        GamepadBridge.tr(
+                            this,
+                            "引擎：$engineName · 目录项数：$fileCount",
+                            "エンジン：$engineName · 項目数：$fileCount",
+                            "Engine: $engineName · Entries: $fileCount"
+                        )
+                    trackDialog(
+                        AlertDialog.Builder(this)
+                            .setTitle(R.string.mod_mgr_game_dir)
+                            .setMessage(msg)
+                            .setPositiveButton(R.string.ok, null)
+                            .setNeutralButton(GamepadBridge.tr(this, "复制路径", "パスをコピー", "Copy Path")) { _, _ ->
+                                val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Game Directory", root.absolutePath))
+                                Toast.makeText(
+                                    this,
+                                    GamepadBridge.tr(this, "已复制路径", "パスをコピーしました", "Path copied"),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            .show()
+                    )
                 }
-                .show()
-        )
+            }
+        } catch (_: RejectedExecutionException) {
+        }
     }
 
     private fun openModManager() {
@@ -787,6 +809,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
             AppStorage.notifyMigrationInProgress(this)
             return
         }
+        if (GameList.isDeletingGame(gameId)) return
         val g = currentGame ?: return
         if (!g.isInstalled) {
             Toast.makeText(this, R.string.install_first, Toast.LENGTH_SHORT).show()
@@ -876,16 +899,15 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
             return
         }
         val g = currentGame ?: return
-        if (!g.isInstalled || deletingGame) return
+        if (!g.isInstalled || GameList.isDeletingGame(g.entry.id)) return
         if (blockIfThisGameRunning("删除游戏", "ゲームを削除する", "deleting this game")) return
         trackDialog(
             AlertDialog.Builder(this)
                 .setTitle(R.string.action_delete_base_game)
                 .setMessage(getString(R.string.delete_base_game_message, g.entry.localizedTitle(this)))
                 .setPositiveButton(R.string.confirm) { _, _ ->
-                    if (deletingGame) return@setPositiveButton
+                    if (GameList.isDeletingGame(g.entry.id)) return@setPositiveButton
                     if (blockIfThisGameRunning("删除游戏", "ゲームを削除する", "deleting this game")) return@setPositiveButton
-                    deletingGame = true
                     val busyDialog = trackDialog(
                         InstallManager.showIndefiniteDialog(
                             this,
@@ -894,23 +916,16 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
                             entry.accentColor
                         )
                     )
-                    val appCtx = applicationContext
-                    try {
-                        ioExecutor.execute {
-                            runCatching { GameList.deleteGame(appCtx, g) }
-                            mainHandler.post {
-                                deletingGame = false
-                                try { if (busyDialog.isShowing) busyDialog.dismiss() } catch (_: Throwable) {}
-                                if (!isFinishing && !isDestroyed) {
-                                    if (gameId == g.entry.id) {
-                                        currentGame = InstalledGame(g.entry, null, null, false)
-                                    }
-                                    refreshState()
-                                }
+                    val started = GameList.startDeleteGame(this, g) { _ ->
+                        try { if (busyDialog.isShowing) busyDialog.dismiss() } catch (_: Throwable) {}
+                        if (!isFinishing && !isDestroyed) {
+                            if (gameId == g.entry.id) {
+                                currentGame = InstalledGame(g.entry, null, null, false)
                             }
+                            refreshState()
                         }
-                    } catch (_: RejectedExecutionException) {
-                        deletingGame = false
+                    }
+                    if (!started) {
                         try { if (busyDialog.isShowing) busyDialog.dismiss() } catch (_: Throwable) {}
                     }
                 }
@@ -924,6 +939,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
             AppStorage.notifyMigrationInProgress(this)
             return
         }
+        if (GameList.isDeletingGame(gameId)) return
         if (currentGame?.isInstalled == true &&
             blockIfThisGameRunning("重新导入游戏", "ゲームを再インポートする", "re-importing this game")
         ) return

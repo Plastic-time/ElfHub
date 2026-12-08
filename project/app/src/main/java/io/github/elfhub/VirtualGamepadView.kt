@@ -141,6 +141,7 @@ class VirtualGamepadView(context: Context) : View(context) {
 
     private val activeTouches = SparseArray<ActiveTouch>()
     private val activeTouchPool = ArrayList<ActiveTouch>(8)
+    private var editorPointerId: Int = MotionEvent.INVALID_POINTER_ID
     private val pressedButtonIds = HashSet<String>()
     private val buttonPointerCounts = HashMap<String, Int>()
     private val toggledLatchedIds = HashSet<String>()
@@ -345,6 +346,7 @@ class VirtualGamepadView(context: Context) : View(context) {
     }
 
     fun releaseAllInputs(notifyNative: Boolean = true, clearToggleLatches: Boolean = true) {
+        editorPointerId = MotionEvent.INVALID_POINTER_ID
         clearActiveTouches()
         cancelPassthrough()
         pressedButtonIds.clear()
@@ -642,6 +644,32 @@ class VirtualGamepadView(context: Context) : View(context) {
         passthroughCount = 0
     }
 
+    private fun finishEditorPointer(pid: Int, isCancel: Boolean) {
+        parent?.requestDisallowInterceptTouchEvent(false)
+        editorPointerId = MotionEvent.INVALID_POINTER_ID
+        if (pid != MotionEvent.INVALID_POINTER_ID) {
+            val active = activeTouches.get(pid)
+            activeTouches.remove(pid)
+            if (active != null) {
+                val wasDragging = active.dragging
+                val cid = active.controlId
+                recycleActiveTouch(active)
+                if (wasDragging) {
+                    listener?.onControlDragChangedInEditor(false)
+                }
+                val current = profile.virtual.controls.firstOrNull { it.id == cid }
+                if (current != null) {
+                    if (wasDragging) {
+                        listener?.onControlMovedInEditor(current)
+                    } else if (!isCancel) {
+                        listener?.onControlTappedInEditor(current)
+                    }
+                }
+            }
+        }
+        invalidate()
+    }
+
     private fun handleEditorTouch(
         event: MotionEvent,
         action: Int,
@@ -651,10 +679,15 @@ class VirtualGamepadView(context: Context) : View(context) {
         val h = height.toFloat().coerceAtLeast(1f)
         when (action) {
             MotionEvent.ACTION_DOWN -> {
-                val x = event.x
-                val y = event.y
+                if (editorPointerId != MotionEvent.INVALID_POINTER_ID) {
+                    finishEditorPointer(editorPointerId, isCancel = true)
+                }
+                val idx = event.actionIndex
+                val x = event.getX(idx)
+                val y = event.getY(idx)
                 val hit = hitTestControl(geoms, x, y)
                 if (hit == null) {
+                    editorPointerId = MotionEvent.INVALID_POINTER_ID
                     if (selectedControlId != null) {
                         selectedControlId = null
                         invalidate()
@@ -664,14 +697,11 @@ class VirtualGamepadView(context: Context) : View(context) {
                 }
                 parent?.requestDisallowInterceptTouchEvent(true)
                 selectedControlId = hit.spec.id
-                val pid = event.getPointerId(0)
+                val pid = event.getPointerId(idx)
+                editorPointerId = pid
                 activeTouches.get(pid)?.let { oldTouch ->
                     activeTouches.remove(pid)
-                    val oldGeom = findGeometryById(geoms, oldTouch.controlId)
                     recycleActiveTouch(oldTouch)
-                    if (oldGeom != null) {
-                        applyControlTouchRelease(oldGeom)
-                    }
                 }
                 activeTouches.put(
                     pid,
@@ -688,10 +718,13 @@ class VirtualGamepadView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                val pid = event.getPointerId(0)
+                val pid = editorPointerId
+                if (pid == MotionEvent.INVALID_POINTER_ID) return true
+                val idx = event.findPointerIndex(pid)
+                if (idx < 0) return true
                 val active = activeTouches.get(pid) ?: return true
-                val dx = event.x - active.startX
-                val dy = event.y - active.startY
+                val dx = event.getX(idx) - active.startX
+                val dy = event.getY(idx) - active.startY
                 if (abs(dx) > dp(6f) || abs(dy) > dp(6f)) {
                     if (!active.dragging) {
                         active.dragging = true
@@ -711,28 +744,15 @@ class VirtualGamepadView(context: Context) : View(context) {
                 }
                 return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                parent?.requestDisallowInterceptTouchEvent(false)
-                val pid = event.getPointerId(0)
-                val active = activeTouches.get(pid)
-                activeTouches.remove(pid)
-                if (active != null) {
-                    val wasDragging = active.dragging
-                    val cid = active.controlId
-                    recycleActiveTouch(active)
-                    if (wasDragging) {
-                        listener?.onControlDragChangedInEditor(false)
-                    }
-                    val current = profile.virtual.controls.firstOrNull { it.id == cid }
-                    if (current != null) {
-                        if (wasDragging) {
-                            listener?.onControlMovedInEditor(current)
-                        } else if (action == MotionEvent.ACTION_UP) {
-                            listener?.onControlTappedInEditor(current)
-                        }
-                    }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val liftedPid = event.getPointerId(event.actionIndex)
+                if (liftedPid == editorPointerId) {
+                    finishEditorPointer(liftedPid, isCancel = false)
                 }
-                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                finishEditorPointer(editorPointerId, isCancel = (action == MotionEvent.ACTION_CANCEL))
                 return true
             }
         }
@@ -762,7 +782,7 @@ class VirtualGamepadView(context: Context) : View(context) {
                 val wasDown = pressedButtonIds.contains(spec.id)
                 if (pressed && prevCount == 0 && !wasDown) {
                     pressedButtonIds.add(spec.id)
-                    if (spec.action.toggleMode) {
+                    if (spec.action.toggleMode && GamepadBridge.isHoldableActionType(spec.action.type)) {
                         if (toggledLatchedIds.contains(spec.id)) {
                             toggledLatchedIds.remove(spec.id)
                         } else {

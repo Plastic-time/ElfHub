@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -50,7 +51,11 @@ object KeyPickerDialog {
         allowNone: Boolean = true,
         accentColor: Int = BG_CHIP_ACTIVE,
         onSelected: (GamepadActionSpec) -> Unit
-    ) {
+    ): Dialog? {
+        val hostActivity = GamepadBridge.resolveActivity(context)
+        if (hostActivity != null && (hostActivity.isFinishing || hostActivity.isDestroyed)) {
+            return null
+        }
         val rawCatalog = GamepadBridge.buildKeyActionCatalog()
         val categories = rawCatalog.map { (catName, entries) ->
             val filtered = entries.filterNot { entry ->
@@ -246,7 +251,15 @@ object KeyPickerDialog {
         val dm = context.resources.displayMetrics
         val targetW = minOf(UiKit.dpInt(context, if (isLandscape) 600 else 360), (dm.widthPixels * 0.90f).toInt())
         dialog.window?.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
-        dialog.show()
+        if (hostActivity != null && (hostActivity.isFinishing || hostActivity.isDestroyed)) {
+            return null
+        }
+        return try {
+            dialog.show()
+            dialog
+        } catch (_: WindowManager.BadTokenException) {
+            null
+        }
     }
 
     fun showStickModePicker(
@@ -256,7 +269,11 @@ object KeyPickerDialog {
         allowWheel: Boolean = true,
         accentColor: Int = BG_CHIP_ACTIVE,
         onSelected: (Int) -> Unit
-    ) {
+    ): Dialog? {
+        val hostActivity = GamepadBridge.resolveActivity(context)
+        if (hostActivity != null && (hostActivity.isFinishing || hostActivity.isDestroyed)) {
+            return null
+        }
         val modes = if (allowWheel) {
             listOf(
                 GamepadBridge.STICK_MOUSE,
@@ -352,7 +369,15 @@ object KeyPickerDialog {
         val dm = context.resources.displayMetrics
         val targetW = minOf(UiKit.dpInt(context, 420), (dm.widthPixels * 0.88f).toInt())
         dialog.window?.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
-        dialog.show()
+        if (hostActivity != null && (hostActivity.isFinishing || hostActivity.isDestroyed)) {
+            return null
+        }
+        return try {
+            dialog.show()
+            dialog
+        } catch (_: WindowManager.BadTokenException) {
+            null
+        }
     }
 
     private fun makePill(

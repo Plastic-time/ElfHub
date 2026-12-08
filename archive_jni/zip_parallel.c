@@ -722,6 +722,7 @@ static int extract_one_entry(
 			return -1;
 		}
 		int stream_done = 0;
+		zs->next_in = (Bytef *)in_buf;
 		zs->avail_in = 0;
 		while (!stream_done) {
 			if (atomic_load_explicit(&ctx->abort_flag, memory_order_relaxed)) {
@@ -730,14 +731,7 @@ static int extract_one_entry(
 				if (temp_dfd >= 0) close(temp_dfd);
 				return -1;
 			}
-			if (zs->avail_in == 0) {
-				if (rem_in == 0) {
-					close(out_fd);
-					unlink_entry_output(ctx, e, temp_dfd);
-					if (temp_dfd >= 0) close(temp_dfd);
-					record_worker_error(ctx, EIO, "Corrupt ZIP: unexpected EOF in deflate stream");
-					return -1;
-				}
+			if (zs->avail_in == 0 && rem_in > 0) {
 				size_t chunk = (rem_in > ZIP_IN_BUF_SIZE) ? ZIP_IN_BUF_SIZE : (size_t)rem_in;
 				if (pread_full(ctx->zip_fd, in_buf, chunk, cur_in_off, &io_err) != 0) {
 					close(out_fd);
@@ -756,6 +750,13 @@ static int extract_one_entry(
 			zs->next_out = (Bytef *)out_buf;
 			zs->avail_out = ZIP_OUT_BUF_SIZE;
 			int zr = inflate(zs, Z_NO_FLUSH);
+			if (zr == Z_BUF_ERROR && rem_in == 0 && zs->avail_in == 0) {
+				close(out_fd);
+				unlink_entry_output(ctx, e, temp_dfd);
+				if (temp_dfd >= 0) close(temp_dfd);
+				record_worker_error(ctx, EIO, "Corrupt ZIP: unexpected EOF in deflate stream");
+				return -1;
+			}
 			if (zr != Z_OK && zr != Z_STREAM_END) {
 				close(out_fd);
 				unlink_entry_output(ctx, e, temp_dfd);
@@ -788,6 +789,13 @@ static int extract_one_entry(
 				}
 				total_out += produced;
 				atomic_fetch_add_explicit(&ctx->done_bytes, (int64_t)produced, memory_order_relaxed);
+			} else if (zr == Z_OK && rem_in == 0 && zs->avail_in == 0) {
+				/* Guard against stalled stream with zero output and zero remaining input */
+				close(out_fd);
+				unlink_entry_output(ctx, e, temp_dfd);
+				if (temp_dfd >= 0) close(temp_dfd);
+				record_worker_error(ctx, EIO, "Corrupt ZIP: unexpected EOF in deflate stream");
+				return -1;
 			}
 			if (zr == Z_STREAM_END) {
 				stream_done = 1;
@@ -1239,7 +1247,7 @@ int zip_extract_parallel_fd(
 		uint32_t loc_disk = rd_le32(loc + 4);
 		uint64_t z64_off = rd_le64(loc + 8);
 		uint32_t total_disks = rd_le32(loc + 16);
-		if (loc_disk != 0 || total_disks > 1 || z64_off + 56ULL > file_size) {
+		if (loc_disk != 0 || total_disks > 1 || z64_off > file_size || 56ULL > file_size - z64_off) {
 			free(tail);
 			if (out_res) *out_res = local_res;
 			return ZIP_PAR_FALLBACK;
@@ -1269,9 +1277,13 @@ int zip_extract_parallel_fd(
 	}
 	free(tail);
 
+	if (entries_disk != entries_total) {
+		if (out_res) *out_res = local_res;
+		return ZIP_PAR_FALLBACK;
+	}
 	if (entries_total == 0) {
 		if (out_res) *out_res = local_res;
-		return 0;
+		return (cd_size == 0) ? 0 : ZIP_PAR_FALLBACK;
 	}
 	if (entries_total > ZIP_MAX_ENTRIES || cd_size == 0 || cd_size > ZIP_MAX_CD_SIZE ||
 		cd_offset > file_size || cd_size > file_size - cd_offset) {
@@ -1385,10 +1397,10 @@ int zip_extract_parallel_fd(
 			}
 		}
 
-		/* Unix symlink or special file -> fallback to libarchive */
+		/* Unix / macOS symlink or special file -> fallback to libarchive */
 		uint8_t host_os = (uint8_t)(ver_made >> 8);
 		uint32_t unix_mode = (eattr >> 16) & 0xF000U;
-		if (host_os == 3 && unix_mode != 0 && unix_mode != 0x8000U && unix_mode != 0x4000U) {
+		if ((host_os == 3 || host_os == 19) && unix_mode != 0 && unix_mode != 0x8000U && unix_mode != 0x4000U) {
 			rc = ZIP_PAR_FALLBACK;
 			goto cleanup;
 		}
@@ -1396,7 +1408,7 @@ int zip_extract_parallel_fd(
 		int is_dir_entry = 0;
 		if (nlen == 0) {
 			is_dir_entry = 1;
-		} else if (host_os == 3 && unix_mode == 0x4000U) {
+		} else if ((host_os == 3 || host_os == 19) && unix_mode == 0x4000U) {
 			is_dir_entry = 1;
 		} else if ((eattr & 0x10U) && usize == 0 && csize == 0) {
 			is_dir_entry = 1;
@@ -1490,7 +1502,7 @@ int zip_extract_parallel_fd(
 		pos += rec_len;
 	}
 
-	if (parsed_count != (size_t)entries_total) {
+	if (parsed_count != (size_t)entries_total || pos != (size_t)cd_size) {
 		rc = ZIP_PAR_FALLBACK;
 		goto cleanup;
 	}
@@ -1812,4 +1824,252 @@ cleanup:
 	}
 	if (out_res) *out_res = local_res;
 	return rc;
+}
+
+/* ---- Fast Multi-Threaded Recursive Directory Deleter ---- */
+
+typedef struct {
+	int dir_fd;            /* >= 0 if cached, else -1 */
+	char *path;            /* full path (owned) */
+	int parent_idx;
+	char *name_in_parent;  /* leaf name in parent (owned) */
+} del_dir_t;
+
+typedef struct {
+	int32_t dir_idx;
+	char *leaf_name;
+} del_file_t;
+
+typedef struct {
+	del_dir_t *dirs;
+	del_file_t *files;
+	size_t file_count;
+	_Atomic size_t next_pos;
+	_Atomic int had_error;
+} del_ctx_t;
+
+static void *del_worker_main(void *arg)
+{
+	del_ctx_t *ctx = (del_ctx_t *)arg;
+	for (;;) {
+		size_t pos = atomic_fetch_add_explicit(&ctx->next_pos, 1, memory_order_relaxed);
+		if (pos >= ctx->file_count) break;
+		const del_file_t *f = &ctx->files[pos];
+		const del_dir_t *d = &ctx->dirs[f->dir_idx];
+		int rc;
+		if (d->dir_fd >= 0) {
+			rc = unlinkat(d->dir_fd, f->leaf_name, 0);
+		} else {
+			size_t plen = strlen(d->path);
+			size_t llen = strlen(f->leaf_name);
+			char *full = (char *)malloc(plen + 1 + llen + 1);
+			if (!full) {
+				atomic_store_explicit(&ctx->had_error, 1, memory_order_relaxed);
+				continue;
+			}
+			memcpy(full, d->path, plen);
+			full[plen] = '/';
+			memcpy(full + plen + 1, f->leaf_name, llen + 1);
+			rc = unlink(full);
+			free(full);
+		}
+		if (rc != 0 && errno != ENOENT) {
+			atomic_store_explicit(&ctx->had_error, 1, memory_order_relaxed);
+		}
+	}
+	return NULL;
+}
+
+int delete_dir_parallel(const char *root_path, int thread_count)
+{
+	if (!root_path || !*root_path) return -1;
+
+	struct stat root_st;
+	if (lstat(root_path, &root_st) != 0) {
+		return (errno == ENOENT) ? 0 : -1;
+	}
+	if (!S_ISDIR(root_st.st_mode)) {
+		return (unlink(root_path) == 0 || errno == ENOENT) ? 0 : -1;
+	}
+
+	del_dir_t *dirs = NULL;
+	size_t dir_count = 0, dir_cap = 0;
+	del_file_t *files = NULL;
+	size_t file_count = 0, file_cap = 0;
+	int cached_fds = 0;
+	int failed = 0;
+
+	/* Seed root directory */
+	dir_cap = 32;
+	dirs = (del_dir_t *)calloc(dir_cap, sizeof(del_dir_t));
+	if (!dirs) return -1;
+	dirs[0].path = strdup(root_path);
+	dirs[0].dir_fd = open(root_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	dirs[0].parent_idx = -1;
+	dirs[0].name_in_parent = NULL;
+	if (!dirs[0].path || dirs[0].dir_fd < 0) {
+		if (dirs[0].dir_fd >= 0) close(dirs[0].dir_fd);
+		free(dirs[0].path);
+		free(dirs);
+		return -1;
+	}
+	cached_fds = 1;
+	dir_count = 1;
+
+	/* BFS scan to collect all subdirectories and regular/symlink files without following symlinks */
+	for (size_t di = 0; di < dir_count; di++) {
+		int scan_fd = (dirs[di].dir_fd >= 0)
+			? dup(dirs[di].dir_fd)
+			: open(dirs[di].path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+		if (scan_fd < 0) {
+			if (errno != ENOENT) failed = 1;
+			continue;
+		}
+		DIR *d = fdopendir(scan_fd);
+		if (!d) {
+			close(scan_fd);
+			failed = 1;
+			continue;
+		}
+		int dfd = dirfd(d);
+		struct dirent *ent;
+		while ((ent = readdir(d)) != NULL) {
+			const char *nm = ent->d_name;
+			if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+			int is_dir = 0;
+#ifdef DT_DIR
+			if (ent->d_type == DT_DIR) {
+				is_dir = 1;
+			} else if (ent->d_type == DT_UNKNOWN)
+#endif
+			{
+				struct stat cst;
+				if (fstatat(dfd, nm, &cst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(cst.st_mode)) {
+					is_dir = 1;
+				}
+			}
+			if (is_dir) {
+				if (dir_count == dir_cap) {
+					size_t ncap = dir_cap * 2;
+					del_dir_t *nd = (del_dir_t *)realloc(dirs, ncap * sizeof(del_dir_t));
+					if (!nd) { failed = 1; break; }
+					dirs = nd;
+					dir_cap = ncap;
+				}
+				size_t plen = strlen(dirs[di].path);
+				size_t nlen = strlen(nm);
+				char *cpath = (char *)malloc(plen + 1 + nlen + 1);
+				char *cname = strdup(nm);
+				if (!cpath || !cname) {
+					free(cpath);
+					free(cname);
+					failed = 1;
+					break;
+				}
+				memcpy(cpath, dirs[di].path, plen);
+				cpath[plen] = '/';
+				memcpy(cpath + plen + 1, nm, nlen + 1);
+
+				int cfd = -1;
+				if (cached_fds < ZIP_MAX_CACHED_DIR_FDS) {
+					cfd = openat(dfd, nm, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+					if (cfd >= 0) cached_fds++;
+				}
+				dirs[dir_count].dir_fd = cfd;
+				dirs[dir_count].path = cpath;
+				dirs[dir_count].parent_idx = (int)di;
+				dirs[dir_count].name_in_parent = cname;
+				dir_count++;
+			} else {
+				if (file_count == file_cap) {
+					size_t ncap = (file_cap == 0) ? 256 : file_cap * 2;
+					del_file_t *nf = (del_file_t *)realloc(files, ncap * sizeof(del_file_t));
+					if (!nf) { failed = 1; break; }
+					files = nf;
+					file_cap = ncap;
+				}
+				char *lname = strdup(nm);
+				if (!lname) { failed = 1; break; }
+				files[file_count].dir_idx = (int32_t)di;
+				files[file_count].leaf_name = lname;
+				file_count++;
+			}
+		}
+		closedir(d);
+		if (failed) break;
+	}
+
+	/* Unlink all files in parallel across worker threads */
+	if (file_count > 0) {
+		int n_workers = thread_count;
+		if (n_workers <= 0) {
+			long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+			if (ncpu < 2) ncpu = 2;
+			if (ncpu > 6) ncpu = 6;
+			n_workers = (int)ncpu;
+		}
+		if (n_workers > 8) n_workers = 8;
+		if ((size_t)n_workers > file_count) n_workers = (int)file_count;
+		if (file_count < 32) n_workers = 1;
+
+		del_ctx_t dctx;
+		dctx.dirs = dirs;
+		dctx.files = files;
+		dctx.file_count = file_count;
+		atomic_init(&dctx.next_pos, 0);
+		atomic_init(&dctx.had_error, 0);
+
+		if (n_workers == 1) {
+			del_worker_main(&dctx);
+		} else {
+			pthread_t threads[8];
+			int spawned = 0;
+			for (int t = 0; t < n_workers; t++) {
+				if (pthread_create(&threads[t], NULL, del_worker_main, &dctx) == 0) {
+					spawned++;
+				} else {
+					break;
+				}
+			}
+			if (spawned == 0) {
+				del_worker_main(&dctx);
+			} else {
+				for (int t = 0; t < spawned; t++) {
+					pthread_join(threads[t], NULL);
+				}
+			}
+		}
+		if (atomic_load(&dctx.had_error)) failed = 1;
+	}
+
+	/* Close cached directory fds and rmdir bottom-up (BFS reverse order guarantees children before parents) */
+	for (size_t i = dir_count; i > 0; i--) {
+		size_t idx = i - 1;
+		if (dirs[idx].dir_fd >= 0) {
+			close(dirs[idx].dir_fd);
+			dirs[idx].dir_fd = -1;
+		}
+		if (idx > 0) {
+			int p = dirs[idx].parent_idx;
+			int rrc;
+			if (p >= 0 && dirs[p].dir_fd >= 0) {
+				rrc = unlinkat(dirs[p].dir_fd, dirs[idx].name_in_parent, AT_REMOVEDIR);
+			} else {
+				rrc = rmdir(dirs[idx].path);
+			}
+			if (rrc != 0 && errno != ENOENT) failed = 1;
+		} else {
+			if (rmdir(dirs[0].path) != 0 && errno != ENOENT) failed = 1;
+		}
+	}
+
+	for (size_t i = 0; i < file_count; i++) free(files[i].leaf_name);
+	free(files);
+	for (size_t i = 0; i < dir_count; i++) {
+		if (dirs[i].dir_fd >= 0) close(dirs[i].dir_fd);
+		free(dirs[i].path);
+		free(dirs[i].name_in_parent);
+	}
+	free(dirs);
+	return failed ? -1 : 0;
 }

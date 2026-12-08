@@ -1502,9 +1502,19 @@ internal object ErrorReportKit {
     }
 
     private fun writeSeenCrashMtime(context: Context, mtime: Long) {
+        val target = File(context.filesDir, SEEN_MTIME_FILE)
+        val dir = target.parentFile ?: return
+        val tmp = File(dir, ".${SEEN_MTIME_FILE}.${Process.myPid()}.${System.nanoTime()}.tmp")
         try {
-            File(context.filesDir, SEEN_MTIME_FILE).writeText(mtime.toString(), Charsets.UTF_8)
+            dir.mkdirs()
+            val payload = mtime.toString()
+            tmp.writeText(payload, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(payload, Charsets.UTF_8)
+            }
         } catch (_: Throwable) {
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
     }
 
@@ -1746,9 +1756,9 @@ internal object ErrorReportKit {
         }
         val lower = logText.lowercase(Locale.ROOT)
         for (desc in GameCatalog.entries) {
-            if (lower.contains(desc.titleZh.lowercase(Locale.ROOT)) ||
-                lower.contains(desc.titleJa.lowercase(Locale.ROOT)) ||
-                lower.contains(desc.titleEn.lowercase(Locale.ROOT)) ||
+            if ((desc.titleZh.isNotBlank() && lower.contains(desc.titleZh.lowercase(Locale.ROOT))) ||
+                (desc.titleJa.isNotBlank() && lower.contains(desc.titleJa.lowercase(Locale.ROOT))) ||
+                (desc.titleEn.isNotBlank() && lower.contains(desc.titleEn.lowercase(Locale.ROOT))) ||
                 lower.contains("/${desc.id}/") ||
                 lower.contains("/${desc.id}\n")
             ) {

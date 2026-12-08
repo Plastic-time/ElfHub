@@ -61,13 +61,28 @@ class ElfGameActivity : SDLActivity() {
         const val EXTRA_GAME_TITLE = "EXTRA_GAME_TITLE"
     }
 
-    private var gameId: String = ""
-    private var gameDir: String = ""
-    private var saveDir: String = ""
-    private var engineMode: ElfEngine = ElfEngine.AI6WIN
-    private var encoding: String = AppSettings.ENCODING_AUTO
-    private var ai5GameId: String = ""
-    private var gameTitle: String = ""
+    private data class LaunchConfig(
+        val gameId: String,
+        val gameDir: String,
+        val saveDir: String,
+        val engineMode: ElfEngine,
+        val encoding: String,
+        val ai5GameId: String,
+        val hasExplicitAi5GameId: Boolean,
+        val gameTitle: String
+    )
+
+    private val launchConfigLock = Any()
+    @Volatile
+    private var launchConfig: LaunchConfig? = null
+
+    private val gameId: String get() = launchConfig?.gameId.orEmpty()
+    private val gameDir: String get() = launchConfig?.gameDir.orEmpty()
+    private val saveDir: String get() = launchConfig?.saveDir.orEmpty()
+    private val engineMode: ElfEngine get() = launchConfig?.engineMode ?: ElfEngine.AI6WIN
+    private val encoding: String get() = launchConfig?.encoding ?: AppSettings.ENCODING_AUTO
+    private val ai5GameId: String get() = launchConfig?.ai5GameId.orEmpty()
+    private val gameTitle: String get() = launchConfig?.gameTitle.orEmpty()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var gamepadView: VirtualGamepadView? = null
@@ -115,63 +130,70 @@ class ElfGameActivity : SDLActivity() {
         super.attachBaseContext(AppSettings.wrapThemeContext(newBase))
     }
 
-    private fun resolveEngineFromIntent(src: Intent? = intent): ElfEngine {
-        val raw = src?.getStringExtra(EXTRA_ENGINE)
-        ElfEngine.fromId(raw)?.let { return it }
-        val rawGameId = src?.getStringExtra(EXTRA_GAME_ID)?.trim().orEmpty()
-        if (rawGameId.isNotEmpty()) {
-            runCatching { GameList.findInstalledById(this, rawGameId) }.getOrNull()
-                ?.let { return it.effectiveEngine(this) }
-            GameCatalog.findById(rawGameId)?.let { return it.engine }
-        }
-        return engineMode
-    }
-
-    private fun readLaunchExtras(src: Intent?) {
-        val rawGameDir = src?.getStringExtra(EXTRA_GAME_DIR)?.trim().orEmpty()
-        val rawGameId = src?.getStringExtra(EXTRA_GAME_ID)?.trim().orEmpty()
-        val fallbackGame = if (rawGameDir.isEmpty() && rawGameId.isNotEmpty()) {
-            runCatching { GameList.findInstalledById(this, rawGameId) }.getOrNull()
-        } else {
-            null
-        }
-
-        gameDir = rawGameDir.ifEmpty { fallbackGame?.gameRoot?.absolutePath.orEmpty() }
-        gameId = rawGameId.ifEmpty { File(gameDir).name.ifBlank { "elf_game" } }
-        engineMode = ElfEngine.fromId(src?.getStringExtra(EXTRA_ENGINE))
-            ?: fallbackGame?.effectiveEngine(this)
-            ?: GameCatalog.findById(gameId)?.engine
-            ?: engineMode
-        saveDir = src?.getStringExtra(EXTRA_SAVE_DIR)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: AppStorage.gameSaveDir(this, gameId).absolutePath
-        val rawEncoding = src?.getStringExtra(EXTRA_ENCODING)?.trim()
-        encoding = if (!rawEncoding.isNullOrEmpty()) {
-            AppSettings.normalizeEncoding(rawEncoding)
-        } else {
-            fallbackGame?.effectiveEncoding(this) ?: AppSettings.getGameEncodingOverride(this, gameId)
-        }
-        val rawAi5Id = src?.getStringExtra(EXTRA_AI5_GAME_ID)?.trim()
-        ai5GameId = if (engineMode == ElfEngine.AI5WIN) {
-            if (!rawAi5Id.isNullOrEmpty()) {
-                rawAi5Id
+    private fun ensureLaunchConfig(src: Intent? = intent): LaunchConfig {
+        launchConfig?.let { return it }
+        synchronized(launchConfigLock) {
+            launchConfig?.let { return it }
+            val rawGameDir = src?.getStringExtra(EXTRA_GAME_DIR)?.trim().orEmpty()
+            val rawGameId = src?.getStringExtra(EXTRA_GAME_ID)?.trim().orEmpty()
+            val rawEngine = ElfEngine.fromId(src?.getStringExtra(EXTRA_ENGINE))
+            val fallbackGame = if (rawGameDir.isEmpty() && rawGameId.isNotEmpty()) {
+                runCatching { GameList.findInstalledById(this, rawGameId) }.getOrNull()
             } else {
-                val rootDir = gameDir.takeIf { it.isNotEmpty() }?.let { File(it) } ?: fallbackGame?.gameRoot
-                rootDir?.let { GameCatalog.detectAi5GameId(it) }
-                    ?: fallbackGame?.entry?.ai5GameId
-                    ?: GameCatalog.findById(gameId)?.ai5GameId
-                    ?: GameCatalog.findById(gameId)?.id
-                    ?: ""
+                null
             }
-        } else {
-            ""
+
+            val resolvedGameDir = rawGameDir.ifEmpty { fallbackGame?.gameRoot?.absolutePath.orEmpty() }
+            val resolvedGameId = rawGameId.ifEmpty { File(resolvedGameDir).name.ifBlank { "elf_game" } }
+            val catalogEntry = GameCatalog.findById(resolvedGameId)
+            val resolvedEngine = rawEngine
+                ?: fallbackGame?.effectiveEngine(this)
+                ?: catalogEntry?.engine
+                ?: ElfEngine.AI6WIN
+            val resolvedSaveDir = src?.getStringExtra(EXTRA_SAVE_DIR)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: AppStorage.gameSaveDirPath(this, resolvedGameId).absolutePath
+            val rawEncoding = src?.getStringExtra(EXTRA_ENCODING)?.trim()
+            val resolvedEncoding = if (!rawEncoding.isNullOrEmpty()) {
+                AppSettings.normalizeEncoding(rawEncoding)
+            } else {
+                fallbackGame?.effectiveEncoding(this) ?: AppSettings.getGameEncodingOverride(this, resolvedGameId)
+            }
+            val rawAi5Id = src?.getStringExtra(EXTRA_AI5_GAME_ID)?.trim()
+            val hasExplicitAi5 = !rawAi5Id.isNullOrEmpty()
+            val resolvedAi5Id = if (resolvedEngine == ElfEngine.AI5WIN) {
+                if (hasExplicitAi5) {
+                    rawAi5Id!!
+                } else {
+                    fallbackGame?.ai5GameId
+                        ?: fallbackGame?.entry?.ai5GameId
+                        ?: catalogEntry?.ai5GameId
+                        ?: catalogEntry?.id
+                        ?: ""
+                }
+            } else {
+                ""
+            }
+            val resolvedTitle = src?.getStringExtra(EXTRA_GAME_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: fallbackGame?.entry?.localizedTitle(this)
+                ?: ElfRuntimeUtils.entryFor(this, resolvedGameId).localizedTitle(this)
+
+            val cfg = LaunchConfig(
+                gameId = resolvedGameId,
+                gameDir = resolvedGameDir,
+                saveDir = resolvedSaveDir,
+                engineMode = resolvedEngine,
+                encoding = resolvedEncoding,
+                ai5GameId = resolvedAi5Id,
+                hasExplicitAi5GameId = hasExplicitAi5,
+                gameTitle = resolvedTitle
+            )
+            launchConfig = cfg
+            return cfg
         }
-        gameTitle = src?.getStringExtra(EXTRA_GAME_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: fallbackGame?.entry?.localizedTitle(this)
-            ?: ElfRuntimeUtils.entryFor(this, gameId).localizedTitle(this)
     }
 
     override fun getLibraries(): Array<String> {
-        val eng = resolveEngineFromIntent(intent)
+        val eng = ensureLaunchConfig(intent).engineMode
         return when (eng) {
             ElfEngine.AI6WIN -> arrayOf("SDL2", "ai6_engine")
             ElfEngine.AI5WIN -> arrayOf("SDL2", "ai5_engine")
@@ -179,7 +201,7 @@ class ElfGameActivity : SDLActivity() {
     }
 
     override fun getMainSharedObject(): String {
-        val eng = resolveEngineFromIntent(intent)
+        val eng = ensureLaunchConfig(intent).engineMode
         val libName = when (eng) {
             ElfEngine.AI6WIN -> "libai6_engine.so"
             ElfEngine.AI5WIN -> "libai5_engine.so"
@@ -188,22 +210,29 @@ class ElfGameActivity : SDLActivity() {
     }
 
     override fun getArguments(): Array<String> {
-        readLaunchExtras(intent)
+        val cfg = launchConfig ?: ensureLaunchConfig(intent)
+        if (cfg.saveDir.isNotEmpty()) {
+            runCatching {
+                val sd = File(cfg.saveDir)
+                sd.mkdirs()
+                sd.parentFile?.let { AppStorage.ensureNoMedia(it) }
+            }
+        }
         val fontPath = ElfRuntimeUtils.resolveFontPath(this)
         val crashLogPath = File(getExternalFilesDir(null) ?: filesDir, "crash.log").absolutePath
         runCatching { SDLActivity.nativeSetenv("ELFHUB_CRASH_LOG_PATH", crashLogPath) }
         val args = mutableListOf(
-            "--game-dir", gameDir,
-            "--save-dir", saveDir,
+            "--game-dir", cfg.gameDir,
+            "--save-dir", cfg.saveDir,
             "--font", fontPath,
-            "--encoding", encoding
+            "--encoding", cfg.encoding
         )
-        if (engineMode == ElfEngine.AI6WIN) {
-            val catalogEntry = GameCatalog.findById(gameId)
-            val savedMult = AppSettings.getGameSpeedMult(this, gameId)
-            if (gameId.isNotEmpty()) {
+        if (cfg.engineMode == ElfEngine.AI6WIN) {
+            val catalogEntry = GameCatalog.findById(cfg.gameId)
+            val savedMult = AppSettings.getGameSpeedMult(this, cfg.gameId)
+            if (cfg.gameId.isNotEmpty()) {
                 args += "--game-id"
-                args += gameId
+                args += cfg.gameId
             }
             if (catalogEntry != null) {
                 args += "--width"
@@ -213,10 +242,16 @@ class ElfGameActivity : SDLActivity() {
             }
             args += "--speed"
             args += savedMult.toString()
-        } else if (engineMode == ElfEngine.AI5WIN) {
-            if (ai5GameId.isNotEmpty()) {
+        } else if (cfg.engineMode == ElfEngine.AI5WIN) {
+            val effectiveAi5Id = if (cfg.hasExplicitAi5GameId || cfg.gameDir.isEmpty()) {
+                cfg.ai5GameId
+            } else {
+                GameCatalog.detectAi5GameId(File(cfg.gameDir), GameCatalog.findById(cfg.gameId))
+                    ?: cfg.ai5GameId
+            }
+            if (effectiveAi5Id.isNotEmpty()) {
                 args += "--game-id"
-                args += ai5GameId
+                args += effectiveAi5Id
             }
             args += "--controller-disable"
         }
@@ -226,10 +261,10 @@ class ElfGameActivity : SDLActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         ErrorReportKit.installUncaughtExceptionHandler(this)
         ErrorReportKit.ensureSeenBaselineInitialized(this, offsetMs = -1000L)
-        readLaunchExtras(intent)
-        ElfEngineBridge.setActiveEngine(engineMode)
-        ElfEngineBridge.setActiveGameId(gameId)
-        ElfEngineBridge.setActiveGameDir(gameDir)
+        val cfg = ensureLaunchConfig(intent)
+        ElfEngineBridge.setActiveEngine(cfg.engineMode)
+        ElfEngineBridge.setActiveGameId(cfg.gameId)
+        ElfEngineBridge.setActiveGameDir(cfg.gameDir)
         super.onCreate(savedInstanceState)
 
         ElfEngineBridge.markEngineReady(!mBrokenLibraries)
@@ -426,10 +461,12 @@ class ElfGameActivity : SDLActivity() {
         gamepadConfigDialog = null
         floatingOverlay?.detach()
         AppSettings.clearRunningGameIdSync(this)
+        GamepadBridge.flushPendingSaves()
         exitRequested = true
         ElfEngineBridge.requestQuitSafe()
         ElfEngineBridge.markEngineReady(false)
         ElfEngineBridge.setActiveGameDir(null)
+        GamepadBridge.resetIniResolutionCache()
         if (!mBrokenLibraries) {
             runCatching { SDLActivity.nativeSendQuit() }
         }
@@ -439,12 +476,14 @@ class ElfGameActivity : SDLActivity() {
         }
         if (sdlThread != null && sdlThread.isAlive) {
             Log.w(TAG, "SDL thread still alive after 1200ms; terminating :game process directly")
+            GamepadBridge.flushPendingSaves()
             Process.killProcess(Process.myPid())
             return
         }
         try {
             super.onDestroy()
         } finally {
+            GamepadBridge.flushPendingSaves()
             Process.killProcess(Process.myPid())
         }
     }
@@ -926,7 +965,7 @@ class ElfGameActivity : SDLActivity() {
     }
 
     private fun reloadGamepadProfile() {
-        val loaded = GamepadBridge.loadAndSyncToNative(this, gameId)
+        val loaded = GamepadBridge.loadAndSyncToNative(this, gameId, forceReload = true)
         currentGamepadProfile = loaded
         gamepadView?.setProfile(loaded)
         floatingOverlay?.setVirtualPadVisible(loaded.virtual.enabled)
@@ -1010,7 +1049,18 @@ class ElfGameActivity : SDLActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_BACK && !GamepadBridge.isGamepadKeyEvent(event)) {
+        if (currentGamepadProfile.physical.enabled && GamepadBridge.isGamepadKeyEvent(event)) {
+            if (GamepadBridge.androidKeyCodeToPadSlot(event.keyCode) != null) {
+                val pressed = event.action == KeyEvent.ACTION_DOWN
+                if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
+                    if (event.repeatCount == 0 || !pressed) {
+                        GamepadBridge.nativeSetAndroidControllerKey(event.deviceId, event.keyCode, pressed)
+                    }
+                    return true
+                }
+            }
+        }
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (event.repeatCount == 0) {
                     backHandledInCurrentGesture = true
@@ -1023,15 +1073,6 @@ class ElfGameActivity : SDLActivity() {
                 backHandledInCurrentGesture = false
                 if (!handled && !event.isCanceled) {
                     handleGameBackPressed()
-                }
-                return true
-            }
-        }
-        if (currentGamepadProfile.physical.enabled && GamepadBridge.isGamepadKeyEvent(event)) {
-            val pressed = event.action == KeyEvent.ACTION_DOWN
-            if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
-                if (event.repeatCount == 0 || !pressed) {
-                    GamepadBridge.nativeSetAndroidControllerKey(event.deviceId, event.keyCode, pressed)
                 }
                 return true
             }

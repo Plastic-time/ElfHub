@@ -28,6 +28,7 @@
 
 #include "ai5.h"
 #include "asset.h"
+#include "audio.h"
 #include "game.h"
 
 static struct archive *arc[NR_ASSET_TYPES] = {0};
@@ -208,8 +209,26 @@ static bool set_archive(const char *name, unsigned flags, enum asset_type t,
 		NOTICE("failed to open %s", name);
 		return false;
 	}
-	if (arc[t])
+	if (arc[t]) {
+		if (t >= ASSET_VOICE && t <= ASSET_VOICE8) {
+			audio_voice_stop(0);
+			audio_voice_stop(1);
+		} else if (t == ASSET_VOICESUB) {
+			audio_voicesub_stop();
+		} else if (t == ASSET_EFFECT || t == ASSET_SYSSE) {
+			audio_se_stop(0);
+			audio_se_stop(1);
+			audio_se_stop(2);
+		} else if (t == ASSET_BGM) {
+			audio_stop(AUDIO_CH_BGM);
+			if (asset_effect_is_bgm) {
+				audio_se_stop(0);
+				audio_se_stop(1);
+				audio_se_stop(2);
+			}
+		}
 		archive_close(arc[t]);
+	}
 	arc[t] = ar;
 	cfg->arc = true;
 	if (cfg->name)

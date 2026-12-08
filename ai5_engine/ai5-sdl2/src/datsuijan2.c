@@ -35,6 +35,7 @@
 #include "gfx_private.h"
 #include "input.h"
 #include "memory.h"
+#include "menu.h"
 #include "savedata.h"
 #include "sys.h"
 #include "texthook.h"
@@ -1122,8 +1123,7 @@ static void d2_stmt_menuexec(void)
 
 	mem_set_sysvar16(mes_sysvar16_flags,
 			mem_get_sysvar16(mes_sysvar16_flags) & ~0x0008);
-	memset(memory.menu_entry_addresses, 0, sizeof(memory.menu_entry_addresses));
-	memset(memory.menu_entry_numbers, 0, sizeof(memory.menu_entry_numbers));
+	menu_reset();
 }
 
 /* ======================== Game Descriptor ======================== */
@@ -1275,10 +1275,15 @@ static void hyakki_mem_init(void)
 
 static void hyakki_init(void)
 {
-	gfx_text_init("msgothic.ttc", 0);
+	free(d2_anim_buf);
+	d2_anim_buf = NULL;
+	d2_anim_size = 0;
+	d2_anim_nr_draw_calls = 0;
+	memset(d2_anims, 0, sizeof(d2_anims));
+	d2_anim_last_tick = SDL_GetTicks();
+	memset(hyakki_proc_backup, 0, sizeof(hyakki_proc_backup));
 	gfx_text_set_colors(0, 0x7fff);
 	gfx_text_set_size(16, 1);
-	memset(hyakki_proc_backup, 0, sizeof(hyakki_proc_backup));
 }
 
 static void hyakki_sys_savedata(struct param_list *params)
@@ -1596,8 +1601,7 @@ static void hyakki_stmt_menuexec(void)
 
 	mem_set_sysvar16(mes_sysvar16_flags,
 			mem_get_sysvar16(mes_sysvar16_flags) & ~0x0004);
-	memset(memory.menu_entry_addresses, 0, sizeof(memory.menu_entry_addresses));
-	memset(memory.menu_entry_numbers, 0, sizeof(memory.menu_entry_numbers));
+	menu_reset();
 }
 
 static void hyakki_stmt_util(void)
@@ -1657,6 +1661,8 @@ struct game game_hyakki = {
 	.mem_init = hyakki_mem_init,
 	.mem_restore = hyakki_mem_restore,
 	.init = hyakki_init,
+	.fini = d2_fini,
+	.update = d2_update,
 	.vm = VM_AI5,
 	.expr_op = {
 		[0x80] = vm_expr_var16,

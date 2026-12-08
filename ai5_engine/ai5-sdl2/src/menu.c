@@ -42,6 +42,8 @@ void menu_reset(void)
 	menu_initialized = false;
 	menu_index = 0;
 	memset(menu_no_to_index_table, 0, sizeof(menu_no_to_index_table));
+	memset(memory.menu_entry_addresses, 0, sizeof(memory.menu_entry_addresses));
+	memset(memory.menu_entry_numbers, 0, sizeof(memory.menu_entry_numbers));
 	saved_menu_valid = false;
 	saved_menu_index = 0;
 	memset(saved_menu_no_to_index_table, 0, sizeof(saved_menu_no_to_index_table));

@@ -17,6 +17,7 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -315,6 +316,9 @@ object GamepadBridge {
     const val ACTION_COMBO = 6
     const val ACTION_EMU_CMD = 7
 
+    fun isHoldableActionType(type: Int): Boolean =
+        type == ACTION_VK || type == ACTION_MOUSE_BTN || type == ACTION_COMBO
+
     const val STICK_NONE = 0
     const val STICK_MOUSE = 1
     const val STICK_ARROWS = 2
@@ -459,9 +463,10 @@ object GamepadBridge {
     private var lastStickTickMs = 0L
     @Volatile private var cachedCanvasW = 0
     @Volatile private var cachedCanvasH = 0
+    private val iniProbeLock = Any()
     @Volatile private var cachedIniGameDir: String = ""
     @Volatile private var cachedIniGameSize: Pair<Int, Int>? = null
-    @Volatile private var cachedIniGameProbed: Boolean = false
+    @Volatile private var iniProbeStartedDir: String = ""
 
     private fun isPhysicalStickSource(sourceId: Int): Boolean =
         sourceId == 2 || sourceId == 3 || sourceId == 5
@@ -513,12 +518,17 @@ object GamepadBridge {
         }
     }
 
+    fun resetIniResolutionCache() {
+        synchronized(iniProbeLock) {
+            cachedIniGameDir = ""
+            cachedIniGameSize = null
+            iniProbeStartedDir = ""
+        }
+    }
+
     fun invalidateCanvasSizeCache() {
         cachedCanvasW = 0
         cachedCanvasH = 0
-        cachedIniGameProbed = false
-        cachedIniGameDir = ""
-        cachedIniGameSize = null
         val surf = surfaceProvider?.invoke()
         if (surf == null || surf.width <= 0 || surf.height <= 0) {
             cursorInitialized = false
@@ -542,16 +552,17 @@ object GamepadBridge {
 
     private fun probeIniResolution(gameDirPath: String): Pair<Int, Int>? {
         val dir = File(gameDirPath)
-        if (!dir.isDirectory) return null
-        val iniFiles = dir.listFiles()
-            ?.filter {
-                it.isFile &&
-                    it.length() in 1L..(128L * 1024L) &&
-                    it.name.endsWith(".ini", ignoreCase = true) &&
-                    !it.name.equals("desktop.ini", ignoreCase = true)
+        val names = dir.list() ?: return null
+        val iniFiles = names.asSequence()
+            .filter {
+                it.endsWith(".ini", ignoreCase = true) &&
+                    !it.equals("desktop.ini", ignoreCase = true)
             }
-            ?.sortedBy { if (it.name.startsWith("ai6", ignoreCase = true)) 0 else 1 }
-            ?: return null
+            .map { File(dir, it) }
+            .filter { it.isFile && it.length() in 1L..(128L * 1024L) }
+            .sortedBy { if (it.name.startsWith("ai6", ignoreCase = true)) 0 else 1 }
+            .toList()
+        if (iniFiles.isEmpty()) return null
         for (ini in iniFiles) {
             val raw = runCatching { ini.readBytes() }.getOrNull() ?: continue
             val text = when {
@@ -582,6 +593,34 @@ object GamepadBridge {
         return null
     }
 
+    private fun scheduleIniResolutionProbe(activeDir: String) {
+        val shouldStart = synchronized(iniProbeLock) {
+            if (iniProbeStartedDir == activeDir) {
+                false
+            } else {
+                iniProbeStartedDir = activeDir
+                cachedIniGameDir = ""
+                cachedIniGameSize = null
+                true
+            }
+        }
+        if (!shouldStart) return
+        profileIoExecutor.execute {
+            val probed = runCatching { probeIniResolution(activeDir) }.getOrNull()
+            var updated = false
+            synchronized(iniProbeLock) {
+                if (iniProbeStartedDir == activeDir) {
+                    cachedIniGameDir = activeDir
+                    cachedIniGameSize = probed
+                    updated = probed != null
+                }
+            }
+            if (updated) {
+                mainHandler.post { invalidateCanvasSizeCache() }
+            }
+        }
+    }
+
     private fun queryKnownLogicalGameSize(): Pair<Int, Int>? {
         val entry = ElfEngineBridge.getActiveGameId()
             .takeIf { it.isNotBlank() }
@@ -591,12 +630,10 @@ object GamepadBridge {
         }
         val activeDir = ElfEngineBridge.getActiveGameDir()
         if (activeDir.isNotBlank()) {
-            if (!cachedIniGameProbed || cachedIniGameDir != activeDir) {
-                cachedIniGameDir = activeDir
-                cachedIniGameSize = runCatching { probeIniResolution(activeDir) }.getOrNull()
-                cachedIniGameProbed = true
+            if (cachedIniGameDir == activeDir) {
+                return cachedIniGameSize
             }
-            cachedIniGameSize?.let { return it }
+            scheduleIniResolutionProbe(activeDir)
         }
         return null
     }
@@ -1772,7 +1809,7 @@ object GamepadBridge {
         Thread(r, "GamepadProfileIO")
     }
 
-    private fun readProfileFile(file: File): GamepadProfile? {
+    private fun readProfileFile(file: File, forceReload: Boolean = false): GamepadProfile? {
         val path = file.absolutePath
         synchronized(profileCacheLock) {
             val cached = profileCache[path]
@@ -1780,15 +1817,17 @@ object GamepadBridge {
                 return cached.profile
             }
         }
-        val exists = file.isFile
-        val mtime = if (exists) file.lastModified() else 0L
-        val len = if (exists) file.length() else 0L
-        synchronized(profileCacheLock) {
-            val cached = profileCache[path]
-            if (cached != null) {
-                if (cached.pendingAsyncWrites > 0) return cached.profile
-                if (cached.diskMtime == mtime && cached.diskLength == len) {
-                    return cached.profile
+        if (!forceReload) {
+            val exists = file.isFile
+            val mtime = if (exists) file.lastModified() else 0L
+            val len = if (exists) file.length() else 0L
+            synchronized(profileCacheLock) {
+                val cached = profileCache[path]
+                if (cached != null) {
+                    if (cached.pendingAsyncWrites > 0) return cached.profile
+                    if (cached.diskMtime == mtime && cached.diskLength == len) {
+                        return cached.profile
+                    }
                 }
             }
         }
@@ -1856,11 +1895,28 @@ object GamepadBridge {
         }
     }
 
-    private fun readGameProfileWithLegacyFallback(context: Context, key: String): GamepadProfile? {
-        val direct = readProfileFile(gameProfileFile(context, key))
+    private fun invalidateCachePending(file: File) {
+        val path = file.absolutePath
+        synchronized(profileCacheLock) {
+            val cur = profileCache[path] ?: return
+            val remaining = (cur.pendingAsyncWrites - 1).coerceAtLeast(0)
+            if (remaining == 0) {
+                profileCache.remove(path)
+            } else {
+                profileCache[path] = cur.copy(pendingAsyncWrites = remaining)
+            }
+        }
+    }
+
+    private fun readGameProfileWithLegacyFallback(
+        context: Context,
+        key: String,
+        forceReload: Boolean = false
+    ): GamepadProfile? {
+        val direct = readProfileFile(gameProfileFile(context, key), forceReload)
         if (direct != null) return direct
         val legacy = legacyGameProfileKey(key) ?: return null
-        return readProfileFile(gameProfileFile(context, legacy))
+        return readProfileFile(gameProfileFile(context, legacy), forceReload)
     }
 
     fun hasPerGameOverride(context: Context, profileKey: String?): Boolean {
@@ -1869,13 +1925,17 @@ object GamepadBridge {
         return p != null && p.perGameOverride
     }
 
-    fun loadProfile(context: Context, profileKey: String? = null): GamepadProfile {
+    fun loadProfile(
+        context: Context,
+        profileKey: String? = null,
+        forceReload: Boolean = false
+    ): GamepadProfile {
         val key = normalizeGameProfileKey(profileKey)
         if (key != null) {
-            val gameProfile = readGameProfileWithLegacyFallback(context, key)
+            val gameProfile = readGameProfileWithLegacyFallback(context, key, forceReload)
             if (gameProfile != null && gameProfile.perGameOverride) return gameProfile
         }
-        return readProfileFile(defaultProfileFile(context)) ?: GamepadProfile()
+        return readProfileFile(defaultProfileFile(context), forceReload) ?: GamepadProfile()
     }
 
     fun loadGlobalProfile(context: Context): GamepadProfile =
@@ -1887,16 +1947,37 @@ object GamepadBridge {
         markCachePending(primaryFile, null)
         legacyFile?.let { markCachePending(it, null) }
         profileIoExecutor.execute {
+            var primaryOk = false
+            var legacyOk = false
             try {
                 synchronized(profileIoLock) {
-                    runCatching { primaryFile.delete() }
-                    legacyFile?.let { runCatching { it.delete() } }
+                    primaryOk = runCatching { !primaryFile.exists() || primaryFile.delete() }.getOrDefault(false)
+                    legacyOk = legacyFile?.let { runCatching { !it.exists() || it.delete() }.getOrDefault(false) } ?: true
                 }
             } finally {
-                completeCachePending(primaryFile)
-                legacyFile?.let { completeCachePending(it) }
+                if (primaryOk) completeCachePending(primaryFile) else invalidateCachePending(primaryFile)
+                legacyFile?.let {
+                    if (legacyOk) completeCachePending(it) else invalidateCachePending(it)
+                }
             }
         }
+    }
+
+    fun flushPendingSaves(timeoutMs: Long = 2000L) {
+        runCatching {
+            profileIoExecutor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    fun saveProfileSync(
+        context: Context,
+        profile: GamepadProfile,
+        profileKey: String? = null,
+        saveAsPerGame: Boolean = false
+    ): GamepadProfile {
+        val saved = saveProfile(context, profile, profileKey, saveAsPerGame)
+        flushPendingSaves()
+        return saved
     }
 
     fun saveProfile(
@@ -1917,16 +1998,22 @@ object GamepadBridge {
             markCachePending(targetFile, stamped)
             legacyFile?.let { markCachePending(it, null) }
             profileIoExecutor.execute {
+                var writeOk = false
+                var legacyOk = false
                 try {
-                    runCatching { writeProfileFileSync(targetFile, stamped) }
+                    writeProfileFileSync(targetFile, stamped)
+                    writeOk = true
                     if (legacyFile != null) {
                         synchronized(profileIoLock) {
-                            runCatching { legacyFile.delete() }
+                            legacyOk = runCatching { !legacyFile.exists() || legacyFile.delete() }.getOrDefault(false)
                         }
                     }
+                } catch (_: Throwable) {
                 } finally {
-                    completeCachePending(targetFile)
-                    legacyFile?.let { completeCachePending(it) }
+                    if (writeOk) completeCachePending(targetFile) else invalidateCachePending(targetFile)
+                    legacyFile?.let {
+                        if (legacyOk) completeCachePending(it) else invalidateCachePending(it)
+                    }
                 }
             }
         } else {
@@ -1938,18 +2025,31 @@ object GamepadBridge {
             legacyPerGame?.let { markCachePending(it, null) }
             markCachePending(defaultFile, globalStamped)
             profileIoExecutor.execute {
+                var primaryOk = false
+                var legacyOk = false
+                var writeOk = false
                 try {
                     if (primaryPerGame != null || legacyPerGame != null) {
                         synchronized(profileIoLock) {
-                            primaryPerGame?.let { runCatching { it.delete() } }
-                            legacyPerGame?.let { runCatching { it.delete() } }
+                            primaryOk = primaryPerGame?.let {
+                                runCatching { !it.exists() || it.delete() }.getOrDefault(false)
+                            } ?: true
+                            legacyOk = legacyPerGame?.let {
+                                runCatching { !it.exists() || it.delete() }.getOrDefault(false)
+                            } ?: true
                         }
                     }
-                    runCatching { writeProfileFileSync(defaultFile, globalStamped) }
+                    writeProfileFileSync(defaultFile, globalStamped)
+                    writeOk = true
+                } catch (_: Throwable) {
                 } finally {
-                    primaryPerGame?.let { completeCachePending(it) }
-                    legacyPerGame?.let { completeCachePending(it) }
-                    completeCachePending(defaultFile)
+                    primaryPerGame?.let {
+                        if (primaryOk) completeCachePending(it) else invalidateCachePending(it)
+                    }
+                    legacyPerGame?.let {
+                        if (legacyOk) completeCachePending(it) else invalidateCachePending(it)
+                    }
+                    if (writeOk) completeCachePending(defaultFile) else invalidateCachePending(defaultFile)
                 }
             }
         }
@@ -2003,8 +2103,12 @@ object GamepadBridge {
         applyActiveProfile(profile)
     }
 
-    fun loadAndSyncToNative(context: Context, profileKey: String? = null): GamepadProfile {
-        val p = loadProfile(context, profileKey)
+    fun loadAndSyncToNative(
+        context: Context,
+        profileKey: String? = null,
+        forceReload: Boolean = false
+    ): GamepadProfile {
+        val p = loadProfile(context, profileKey, forceReload)
         syncProfileToNative(p)
         return p
     }

@@ -422,19 +422,14 @@ object Iso9660Extractor {
                 }
                 val rel = if (prefix.isEmpty()) e.name else "$prefix/${e.name}"
                 if (shouldSkip(rel)) continue
-                resolveSafeExtractTarget(outCanonical, rel, e.isDir)
                 if (e.isDir) {
-                    val resolvedDir = pathResolver.resolveDir(rel, createDirs = true)
+                    val dest = pathResolver.resolveDir(rel, createDirs = true)
                         ?: throw IOException("File/directory path collision in disc image: $rel")
-                    val dest = resolvedDir.canonicalFile
                     val destKey = dest.path.lowercase(Locale.ROOT)
-                    if (dest.isFile || destKey in seenFiles) {
+                    if (destKey in seenFiles || dest.isFile) {
                         throw IOException("File/directory path collision in disc image: $rel")
                     }
                     seenDirs.add(destKey)
-                    if (!dest.isDirectory && !dest.mkdirs() && !dest.isDirectory) {
-                        throw IOException("Cannot create directory: $rel")
-                    }
                     if (e.extents.isNotEmpty()) {
                         if (depth >= MAX_DIR_DEPTH) {
                             throw IOException("ISO directory nesting exceeds maximum depth ($MAX_DIR_DEPTH)")
@@ -443,11 +438,10 @@ object Iso9660Extractor {
                         dirQueue.add(DirWalkTask(rel, clba, csize, depth + 1))
                     }
                 } else {
-                    val resolvedFile = pathResolver.resolveFile(rel, createParentDirs = true)
+                    val dest = pathResolver.resolveFile(rel, createParentDirs = true)
                         ?: throw IOException("File/directory path collision in disc image: $rel")
-                    val dest = resolvedFile.canonicalFile
                     val destKey = dest.path.lowercase(Locale.ROOT)
-                    if (dest.isDirectory || destKey in seenDirs) {
+                    if (destKey in seenDirs) {
                         throw IOException("File/directory path collision in disc image: $rel")
                     }
                     seenFiles.add(destKey)

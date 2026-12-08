@@ -932,7 +932,7 @@ static void _sprite_move_down(struct ccd_sprite *sp)
 	if (sp->y + sp->h < map.rows) {
 		sp->y++;
 		if (sp->state & MAP_SP_CAMERA) {
-			int max_ty = map.rows - map.screen.th;
+			unsigned max_ty = (map.rows > map.screen.th) ? (map.rows - map.screen.th) : 0;
 			if (sp->y > map.cam_off_ty + map.screen.ty && map.screen.ty < max_ty)
 				map.screen.ty++;
 		}
@@ -1001,7 +1001,7 @@ static void _sprite_move_right(struct ccd_sprite *sp)
 	if (sp->x + sp->w < map.cols) {
 		sp->x++;
 		if (sp->state & MAP_SP_CAMERA) {
-			int max_tx = map.cols - map.screen.tw;
+			unsigned max_tx = (map.cols > map.screen.tw) ? (map.cols - map.screen.tw) : 0;
 			if (sp->x > map.cam_off_tx + map.screen.tx && map.screen.tx < max_tx)
 				map.screen.tx++;
 		}
@@ -1694,6 +1694,7 @@ void map_path_sprite(unsigned sp_no, unsigned tx, unsigned ty)
 	}
 
 	if (map.cols < 3 || map.rows < 2 || sp->x >= 640 || sp->y >= 480
+			|| sp->x >= map.cols || sp->y >= map.rows
 			|| tx >= 640 || ty >= 480
 			|| tx + 2 >= map.cols || ty < 1 || ty + 1 >= map.rows
 			|| map_tile_collides(tx, ty)) {
@@ -1716,9 +1717,12 @@ void map_path_sprite(unsigned sp_no, unsigned tx, unsigned ty)
 		return;
 	}
 
-	// initialize path data
+	// initialize path data (reset only active map.rows * map.cols region)
 	ensure_map_path_tiles();
-	memset(map.path.tiles, 0xff, MAP_GRID_H * sizeof(*map.path.tiles));
+	unsigned max_r = min(map.rows, (unsigned)MAP_GRID_H);
+	unsigned max_c = min(map.cols, (unsigned)MAP_GRID_W);
+	for (unsigned r = 0; r < max_r; r++)
+		memset(map.path.tiles[r], 0xff, max_c * sizeof(struct path_data));
 	map.path.tiles[sp->y][sp->x].g_score = 0;
 	map.path.tiles[sp->y][sp->x].f_score = h_distance(start, map.path.goal);
 

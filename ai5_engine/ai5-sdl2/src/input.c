@@ -410,6 +410,8 @@ void handle_events(void)
 		sys_exit(0);
 
 	bool notified_bg = false;
+	bool bg_needs_resize = false;
+	bool bg_needs_recreate = false;
 	while (gfx_is_backgrounded()) {
 		input_clear_state();
 		if (!notified_bg && game && game->handle_event) {
@@ -428,8 +430,12 @@ void handle_events(void)
 			}
 			if (bg_ev.type == SDL_APP_DIDENTERFOREGROUND) {
 				mixer_pause(false);
+				if (gfx.renderer)
+					SDL_RenderSetLogicalSize(gfx.renderer, gfx_view.w, gfx_view.h);
 				gfx_recreate_texture();
 				gfx_screen_dirty();
+				bg_needs_resize = false;
+				bg_needs_recreate = false;
 				break;
 			}
 			if (bg_ev.type == SDL_APP_WILLENTERBACKGROUND
@@ -441,8 +447,36 @@ void handle_events(void)
 			} else if (bg_ev.type == SDL_FINGERUP && bg_ev.tfinger.pressure < 0.0f) {
 				if (game && game->handle_event)
 					game->handle_event(&bg_ev);
+			} else if (bg_ev.type == SDL_CONTROLLERDEVICEADDED) {
+				if (!controller)
+					controller = SDL_GameControllerOpen(bg_ev.cdevice.which);
+			} else if (bg_ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+				if (active_controller(bg_ev.cdevice.which)) {
+					SDL_GameControllerClose(controller);
+					controller = find_controller();
+				}
+			} else if (bg_ev.type == SDL_WINDOWEVENT) {
+				if (bg_ev.window.windowID == gfx.window_id) {
+					if (bg_ev.window.event == SDL_WINDOWEVENT_RESIZED
+							|| bg_ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+						bg_needs_resize = true;
+					} else if (bg_ev.window.event == SDL_WINDOWEVENT_CLOSE) {
+						if (gfx_confirm_quit())
+							sys_exit(0);
+					}
+				}
+			} else if (bg_ev.type == SDL_RENDER_DEVICE_RESET
+					|| bg_ev.type == SDL_RENDER_TARGETS_RESET) {
+				bg_needs_recreate = true;
 			}
 		}
+	}
+	if (bg_needs_resize || bg_needs_recreate) {
+		if (gfx.renderer && !gfx_is_backgrounded())
+			SDL_RenderSetLogicalSize(gfx.renderer, gfx_view.w, gfx_view.h);
+		if (bg_needs_recreate)
+			gfx_recreate_texture();
+		gfx_screen_dirty();
 	}
 
 	SDL_Event e;

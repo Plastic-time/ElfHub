@@ -35,6 +35,7 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 object AppUpdater {
     private const val TAG = "AppUpdater"
@@ -322,6 +323,7 @@ object AppUpdater {
         val targetApk = File(dir, safeName)
 
         val cancelled = AtomicBoolean(false)
+        val activeConnRef = AtomicReference<HttpURLConnection?>(null)
         val density = activity.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density + 0.5f).toInt()
 
@@ -364,6 +366,9 @@ object AppUpdater {
             .setCancelable(false)
             .setNegativeButton(R.string.cancel) { _, _ ->
                 cancelled.set(true)
+                activeConnRef.getAndSet(null)?.let { conn ->
+                    Thread({ runCatching { conn.disconnect() } }, "ElfHubUpdateCancel").apply { isDaemon = true }.start()
+                }
             }
             .show()
         styleDialog(activity, progressDlg)
@@ -397,7 +402,8 @@ object AppUpdater {
                                 urlStr = url,
                                 destFile = partFile,
                                 expectedSize = release.apkSize,
-                                cancelled = cancelled
+                                cancelled = cancelled,
+                                activeConnRef = activeConnRef
                             ) { downloaded, total ->
                                 activity.runOnUiThread {
                                     if (!progressDlg.isShowing || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
@@ -764,6 +770,7 @@ object AppUpdater {
         destFile: File,
         expectedSize: Long,
         cancelled: AtomicBoolean,
+        activeConnRef: AtomicReference<HttpURLConnection?>? = null,
         onProgress: (downloaded: Long, total: Long) -> Unit
     ): DownloadResult {
         var currentUrl = URL(urlStr)
@@ -781,7 +788,9 @@ object AppUpdater {
             conn.connectTimeout = CONNECT_TIMEOUT_MS
             conn.readTimeout = READ_TIMEOUT_MS
             conn.setRequestProperty("User-Agent", "ElfHub/${BuildConfig.VERSION_NAME}")
+            activeConnRef?.set(conn)
             try {
+                if (cancelled.get()) throw IOException("Cancelled")
                 val code = conn.responseCode
                 if (code == HttpURLConnection.HTTP_MOVED_PERM ||
                     code == HttpURLConnection.HTTP_MOVED_TEMP ||
@@ -833,7 +842,8 @@ object AppUpdater {
                 val sha = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
                 return DownloadResult(written, sha)
             } finally {
-                conn.disconnect()
+                activeConnRef?.compareAndSet(conn, null)
+                runCatching { conn.disconnect() }
             }
         }
         throw IOException("Too many redirects")

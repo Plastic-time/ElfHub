@@ -166,15 +166,15 @@ static void audio_callback(void *data, Uint8 *stream, int len)
  */
 static bool cb_seek(struct mixer_stream *ch, uint_least32_t pos)
 {
-	if (pos > ch->info.frames) {
-		pos = ch->info.frames;
+	if (ch->info.frames > 0 && pos > (uint_least32_t)ch->info.frames) {
+		pos = (uint_least32_t)ch->info.frames;
 	}
 	sf_count_t r = sf_seek(ch->file, pos, SEEK_SET);
 	if (r < 0) {
 		WARNING("sf_seek failed");
 		return false;
 	}
-	ch->frame = r;
+	ch->frame = (uint_least32_t)r;
 	ch->eof = false;
 	return true;
 }
@@ -185,7 +185,7 @@ static bool cb_seek(struct mixer_stream *ch, uint_least32_t pos)
  */
 static bool cb_loop(struct mixer_stream *ch)
 {
-	if (!cb_seek(ch, ch->loop_start) || ch->loop_count == 1) {
+	if (ch->loop_count == 1 || !cb_seek(ch, ch->loop_start)) {
 		return false;
 	}
 	if (ch->loop_count > 1) {
@@ -207,32 +207,34 @@ static int cb_read_frames(struct mixer_stream *ch, float *out, sf_count_t frame_
 
 	// handle case where chunk is at/past or crosses loop point (seamless)
 	// NOTE: it's assumed that the length of the loop is greater than the chunk length
-	if (ch->frame >= ch->loop_end) {
-		// seek to loop_start
-		if (!cb_loop(ch))
-			return STS_STREAM_COMPLETE;
-	} else if (ch->frame + frame_count >= ch->loop_end) {
-		// read frames up to loop_end
-		sf_count_t to_read = ch->loop_end - ch->frame;
-		if (to_read > frame_count)
-			to_read = frame_count;
-		sf_count_t r1 = sf_readf_float(ch->file, out, to_read);
-		if (r1 < 0)
-			return STS_STREAM_COMPLETE;
-		*num_read = (uint_least32_t)r1;
-		// adjust parameters for later
-		ch->frame += (uint_least32_t)r1;
-		out += r1 * ch->info.channels;
-		frame_count -= r1;
-		// seek to loop_start
-		if (!cb_loop(ch)) {
-			if (frame_count > 0)
-				memset(out, 0, sizeof(float) * (size_t)frame_count * ch->info.channels);
-			if (*num_read > 0) {
-				ch->eof = true;
-				return STS_STREAM_CONTINUE;
+	if (ch->loop_end > 0) {
+		if (ch->frame >= ch->loop_end) {
+			// seek to loop_start
+			if (!cb_loop(ch))
+				return STS_STREAM_COMPLETE;
+		} else if (ch->frame + frame_count >= ch->loop_end) {
+			// read frames up to loop_end
+			sf_count_t to_read = ch->loop_end - ch->frame;
+			if (to_read > frame_count)
+				to_read = frame_count;
+			sf_count_t r1 = sf_readf_float(ch->file, out, to_read);
+			if (r1 < 0)
+				return STS_STREAM_COMPLETE;
+			*num_read = (uint_least32_t)r1;
+			// adjust parameters for later
+			ch->frame += (uint_least32_t)r1;
+			out += r1 * ch->info.channels;
+			frame_count -= r1;
+			// seek to loop_start
+			if (!cb_loop(ch)) {
+				if (frame_count > 0)
+					memset(out, 0, sizeof(float) * (size_t)frame_count * ch->info.channels);
+				if (*num_read > 0) {
+					ch->eof = true;
+					return STS_STREAM_CONTINUE;
+				}
+				return STS_STREAM_COMPLETE;
 			}
-			return STS_STREAM_COMPLETE;
 		}
 	}
 	if (frame_count <= 0)
@@ -253,10 +255,7 @@ static int cb_read_frames(struct mixer_stream *ch, float *out, sf_count_t frame_
 	out += n * ch->info.channels;
 	frame_count -= n;
 
-	// XXX: This *shouldn't* be necessary, but sometimes libsndfile seems to stop reading
-	//      just before the end of file (i.e. ch->frame + frame_count is < ch->info.frames,
-	//      yet sf_readf_float returns less that the requested amount of frames).
-	//      Not sure if this is a bug in ai5-sdl2 or libsndfile
+	// Handle EOF before filling chunk (including streams with unknown total frames / loop_end == 0)
 	if (frame_count > 0) {
 		if (!cb_loop(ch)) {
 			memset(out, 0, sizeof(float) * (size_t)frame_count * ch->info.channels);
@@ -270,6 +269,8 @@ static int cb_read_frames(struct mixer_stream *ch, float *out, sf_count_t frame_
 		if (r2 > 0) {
 			*num_read += (uint_least32_t)r2;
 			ch->frame += (uint_least32_t)r2;
+		} else if (*num_read == 0) {
+			return STS_STREAM_COMPLETE;
 		}
 	}
 
@@ -397,21 +398,29 @@ int mixer_stream_play(struct mixer_stream *ch)
 	return 1;
 }
 
-int mixer_stream_stop(struct mixer_stream *ch)
+static void mixer_stream_detach_locked(struct mixer_stream *ch)
 {
 	if (!ch || !mixers || ch->mixer_no < 0 || ch->mixer_no >= nr_mixers)
-		return 0;
-	lock_audio();
+		return;
 	int voice = ch->voice;
 	if (voice >= 0 && voice < STS_MIXER_VOICES) {
 		sts_mixer_voice_t *v = &mixers[ch->mixer_no].mixer.voices[voice];
 		if (v->state == STS_MIXER_VOICE_STREAMING && v->stream == &ch->stream)
 			sts_mixer_stop_voice(&mixers[ch->mixer_no].mixer, voice);
 	}
-	cb_seek(ch, 0);
+	sts_mixer_stop_stream(&mixers[ch->mixer_no].mixer, &ch->stream);
 	ch->voice = -1;
 	ch->fade.fading = false;
 	ch->eof = false;
+}
+
+int mixer_stream_stop(struct mixer_stream *ch)
+{
+	if (!ch || !mixers || ch->mixer_no < 0 || ch->mixer_no >= nr_mixers)
+		return 0;
+	lock_audio();
+	mixer_stream_detach_locked(ch);
+	cb_seek(ch, 0);
 	unlock_audio();
 	return 1;
 }
@@ -731,10 +740,17 @@ void mixer_stream_close(struct mixer_stream *ch)
 {
 	if (!ch)
 		return;
-	mixer_stream_stop(ch);
-	if (ch->file)
+	lock_audio();
+	mixer_stream_detach_locked(ch);
+	unlock_audio();
+	if (ch->file) {
 		sf_close(ch->file);
-	archive_data_release(ch->dfile);
+		ch->file = NULL;
+	}
+	if (ch->dfile) {
+		archive_data_release(ch->dfile);
+		ch->dfile = NULL;
+	}
 	free(ch);
 }
 

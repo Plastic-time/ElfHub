@@ -42,6 +42,7 @@ typedef struct {
     Ai6MovTable table;
     int active;
     int cur_entry;
+    int cur_seg_idx;
     int pending_entry;
     int frame_index;
     int paused;
@@ -53,6 +54,7 @@ typedef struct {
     int  has_next_seg;
     int  next_start;
     int  next_end;
+    int  next_loop;
     char next_wav[128];
     /* Pending audio re-trigger emitted on segment transition / loop wrap */
     int  wav_trigger_pending;

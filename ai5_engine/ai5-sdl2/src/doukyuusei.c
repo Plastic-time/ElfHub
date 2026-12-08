@@ -24,6 +24,7 @@
 #include "ai5/arc.h"
 #include "ai5/cg.h"
 
+#include "ai5.h"
 #include "anim.h"
 #include "ai5_encoding.h"
 #include "asset.h"
@@ -315,16 +316,24 @@ static void doukyuusei_audio(struct param_list *params)
 static void doukyuusei_voice_play(struct param_list *params)
 {
 	const char *name = vm_string_param(params, 1);
+	unsigned ch = vm_expr_param(params, 2);
 	char c = toupper((unsigned char)*name);
+	const char *arc_name;
 
 	if (c < 'L') {
-		asset_set_voice_archive("BSIDE.ARC");
+		arc_name = "BSIDE.ARC";
 	} else if (c < 'S') {
-		asset_set_voice_archive("LSIDE.ARC");
+		arc_name = "LSIDE.ARC";
 	} else {
-		asset_set_voice_archive("SSIDE.ARC");
+		arc_name = "SSIDE.ARC";
 	}
-	audio_voice_play(name, vm_expr_param(params, 2));
+	if (!config.file.voice.arc || !config.file.voice.name
+			|| strcasecmp(config.file.voice.name, arc_name) != 0) {
+		audio_voice_stop(0);
+		audio_voice_stop(1);
+	}
+	asset_set_voice_archive(arc_name);
+	audio_voice_play(name, ch);
 }
 
 static void doukyuusei_voice(struct param_list *params)
@@ -1097,6 +1106,8 @@ static void util_movie_load(struct param_list *params)
 		goto error;
 	}
 	if (params->nr_params > 8) {
+		audio_voice_stop(0);
+		audio_voice_stop(1);
 		asset_set_voice_archive("SSIDE.ARC");
 		if (!(movie.audio = asset_voice_load(vm_string_param(params, 8)))) {
 			WARNING("Failed to open audio file: %s", vm_string_param(params, 8));

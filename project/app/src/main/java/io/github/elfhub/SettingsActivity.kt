@@ -44,13 +44,21 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 class SettingsActivity : ThemedActivity() {
 
     private companion object {
         const val RECENT_SHARED_REPORT_PROTECT_MS = 3_600_000L
+        val clearingCache = AtomicBoolean(false)
+        val cacheClearExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "SettingsCacheClear").apply { isDaemon = true }
+        }
+        @Volatile
+        var activeInstance: WeakReference<SettingsActivity>? = null
     }
 
     private data class CacheScanResult(
@@ -73,7 +81,6 @@ class SettingsActivity : ThemedActivity() {
         Thread(r, "SettingsIO").apply { isDaemon = true }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var clearingCache: Boolean = false
     private var skipNextResumeRefresh: Boolean = false
     private var lastBuiltPaletteKey: String? = null
     private val trackedDialogs = mutableListOf<Dialog>()
@@ -195,6 +202,8 @@ class SettingsActivity : ThemedActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (recreatingForTheme) return
+        activeInstance = WeakReference(this)
         AppStorage.addMigrationListener(migrationListener)
         renderMigrationState(AppStorage.migrationState)
         if (skipNextResumeRefresh) {
@@ -207,6 +216,7 @@ class SettingsActivity : ThemedActivity() {
     }
 
     override fun onPause() {
+        if (activeInstance?.get() === this) activeInstance = null
         AppStorage.removeMigrationListener(migrationListener)
         dismissMigrationDialog()
         super.onPause()
@@ -456,7 +466,7 @@ class SettingsActivity : ThemedActivity() {
     }
 
     private fun onClearCacheClicked() {
-        if (clearingCache) return
+        if (clearingCache.get()) return
         if (AppStorage.isMigrationInProgress()) {
             AppStorage.notifyMigrationInProgress(this)
             return
@@ -483,7 +493,7 @@ class SettingsActivity : ThemedActivity() {
                                 .setTitle(R.string.settings_clear_cache)
                                 .setMessage(getString(R.string.settings_clear_cache_confirm_msg, sizeLabel))
                                 .setPositiveButton(R.string.ok) { _, _ ->
-                                    performClearCache(includeResumable = false, expectedBytes = scan.routineBytes)
+                                    performClearCache(includeResumable = false)
                                 }
                                 .setNegativeButton(R.string.cancel, null)
                                 .show()
@@ -503,16 +513,16 @@ class SettingsActivity : ThemedActivity() {
                                 .setTitle(R.string.settings_clear_cache)
                                 .setMessage(msg)
                                 .setPositiveButton(R.string.ok) { _, _ ->
-                                    performClearCache(includeResumable = false, expectedBytes = scan.routineBytes)
+                                    performClearCache(includeResumable = false)
                                 }
                                 .setNeutralButton(clearAllLabel) { _, _ ->
-                                    confirmDiscardResumableDownloads(true, scan.resumableBytes, scan.totalBytes)
+                                    confirmDiscardResumableDownloads(true, scan.resumableBytes)
                                 }
                                 .setNegativeButton(R.string.cancel, null)
                                 .show()
                         )
                     } else {
-                        confirmDiscardResumableDownloads(false, scan.resumableBytes, scan.resumableBytes)
+                        confirmDiscardResumableDownloads(false, scan.resumableBytes)
                     }
                 }
             }
@@ -520,7 +530,7 @@ class SettingsActivity : ThemedActivity() {
         }
     }
 
-    private fun confirmDiscardResumableDownloads(includeRoutine: Boolean, resumableBytes: Long, expectedTotalBytes: Long) {
+    private fun confirmDiscardResumableDownloads(includeRoutine: Boolean, resumableBytes: Long) {
         val resumableLabel = formatCacheSize(resumableBytes)
         val warnMsg = GamepadBridge.tr(
             this,
@@ -533,19 +543,20 @@ class SettingsActivity : ThemedActivity() {
                 .setTitle(R.string.settings_clear_cache)
                 .setMessage(warnMsg)
                 .setPositiveButton(R.string.ok) { _, _ ->
-                    performClearCache(includeResumable = true, expectedBytes = expectedTotalBytes, includeRoutine = includeRoutine)
+                    performClearCache(includeResumable = true, includeRoutine = includeRoutine)
                 }
                 .setNegativeButton(R.string.cancel, null)
                 .show()
         )
     }
 
-    private fun performClearCache(includeResumable: Boolean, expectedBytes: Long, includeRoutine: Boolean = true) {
-        if (clearingCache || AppStorage.isMigrationInProgress() || InstallManager.isInstalling() || AppUpdater.isDownloadActive()) return
-        clearingCache = true
+    private fun performClearCache(includeResumable: Boolean, includeRoutine: Boolean = true) {
+        if (AppStorage.isMigrationInProgress() || InstallManager.isInstalling() || AppUpdater.isDownloadActive()) return
+        if (!clearingCache.compareAndSet(false, true)) return
         val appCtx = applicationContext
+        val fallbackRef = WeakReference(this)
         try {
-            ioExecutor.execute {
+            cacheClearExecutor.execute {
                 val (beforeTotal, afterTotal) = try {
                     val before = scanCacheTargets(appCtx)
                     val toDelete = ArrayList<File>()
@@ -557,24 +568,36 @@ class SettingsActivity : ThemedActivity() {
                             if (st == OnlineInstaller.StagingDirState.ACTIVE) continue
                             if (!includeResumable && st == OnlineInstaller.StagingDirState.RESUMABLE) continue
                         }
-                        runCatching { if (target.isDirectory) target.deleteRecursively() else target.delete() }
+                        runCatching {
+                            if (target.isDirectory) {
+                                ArchiveExtractor.deleteDirectoryFast(target)
+                            } else {
+                                target.delete()
+                            }
+                        }
                     }
                     val after = scanCacheTargets(appCtx)
                     before.totalBytes to after.totalBytes
                 } finally {
-                    clearingCache = false
+                    clearingCache.set(false)
                 }
                 mainHandler.post {
-                    if (!isFinishing && !isDestroyed) {
-                        findViewById<TextView>(R.id.value_settings_clear_cache)?.text = formatCacheSize(afterTotal)
+                    val targetActivity = activeInstance?.get() ?: fallbackRef.get()
+                    if (targetActivity != null && !targetActivity.isFinishing && !targetActivity.isDestroyed) {
+                        targetActivity.findViewById<TextView>(R.id.value_settings_clear_cache)?.text =
+                            targetActivity.formatCacheSize(afterTotal)
                         val freed = (beforeTotal - afterTotal).coerceAtLeast(0L)
-                        val freedLabel = formatCacheSize(if (freed > 0L) freed else expectedBytes)
-                        Toast.makeText(this, getString(R.string.settings_clear_cache_done_toast, freedLabel), Toast.LENGTH_SHORT).show()
+                        val freedLabel = targetActivity.formatCacheSize(freed)
+                        Toast.makeText(
+                            targetActivity,
+                            targetActivity.getString(R.string.settings_clear_cache_done_toast, freedLabel),
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             }
         } catch (_: RejectedExecutionException) {
-            clearingCache = false
+            clearingCache.set(false)
         }
     }
 
@@ -653,7 +676,21 @@ class SettingsActivity : ThemedActivity() {
                             addRoutine(f)
                         }
                     }
-                } else if (n.startsWith(".import_") || n.endsWith(".tmp")) {
+                } else if (n.startsWith(".import_") || n.startsWith(".trash_") || n.endsWith(".tmp")) {
+                    addRoutine(f)
+                }
+            }
+        }
+
+        val seenSaveRoots = HashSet<String>()
+        for (root in AppStorage.saveRoots(context)) {
+            val rootKey = runCatching { root.canonicalPath }.getOrDefault(root.absolutePath)
+            if (!seenSaveRoots.add(rootKey)) continue
+            root.listFiles()?.forEach { f ->
+                val n = f.name
+                if (n.startsWith(".import_stage_") || n.startsWith(".import_rollback_") ||
+                    n.startsWith(".trash_") || n.endsWith(".tmp")
+                ) {
                     addRoutine(f)
                 }
             }

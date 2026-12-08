@@ -1209,3 +1209,25 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractZipParallel(
 	}
 	return (jint)rc;
 }
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_elfhub_ArchiveExtractor_nativeDeleteDirParallel(
+	JNIEnv *env, jclass clazz, jstring jPath, jint threadCount)
+{
+	(void)clazz;
+	if (!jPath) return JNI_FALSE;
+	const char *mutf8 = (*env)->GetStringUTFChars(env, jPath, NULL);
+	if (!mutf8 || (*env)->ExceptionCheck(env)) {
+		return JNI_FALSE;
+	}
+	int has_nul = (strstr(mutf8, "\xc0\x80") != NULL);
+	char *utf8_path = has_nul ? NULL : mutf8_to_utf8_alloc(mutf8);
+	(*env)->ReleaseStringUTFChars(env, jPath, mutf8);
+	if (!utf8_path || !utf8_path[0]) {
+		free(utf8_path);
+		return JNI_FALSE;
+	}
+	int rc = delete_dir_parallel(utf8_path, (int)threadCount);
+	free(utf8_path);
+	return (rc == 0) ? JNI_TRUE : JNI_FALSE;
+}

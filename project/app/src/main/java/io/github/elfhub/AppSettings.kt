@@ -16,14 +16,20 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
 import android.widget.Toast
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class GameSortMode(val key: String) {
     CATALOG("catalog"),
@@ -152,7 +158,7 @@ object AppSettings {
     @Volatile
     private var cachedIsGameProcess: Boolean? = null
 
-    private fun isGameProcess(): Boolean {
+    internal fun isGameProcess(): Boolean {
         cachedIsGameProcess?.let { return it }
         val procName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching { Application.getProcessName() }.getOrNull()
@@ -904,6 +910,7 @@ object AppSettings {
 }
 
 open class ThemedActivity : Activity() {
+    protected var recreatingForTheme: Boolean = false
     private var appliedThemeMode: Int = AppSettings.THEME_AUTO
     private var appliedNightBits: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
     private var appliedColorPalette: String = AppSettings.PALETTE_INDIGO
@@ -971,6 +978,7 @@ open class ThemedActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        recreatingForTheme = false
         val currentMode = AppSettings.getThemeMode(this)
         val expectedBits = AppSettings.effectiveNightBits(currentMode)
         val actualBits = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
@@ -987,6 +995,7 @@ open class ThemedActivity : Activity() {
             currentLangMode != appliedLanguageMode ||
             currentEffectiveLang != appliedEffectiveLang
         ) {
+            recreatingForTheme = true
             ThemeTransition.recreateAnimated(this, anchorView = null, circularReveal = false)
         }
     }
@@ -1012,10 +1021,18 @@ sealed class StorageMigrationState {
 
 object AppStorage {
     private val MIGRATE_SUBDIRS = listOf("games", "saves", "fonts", "screenshots")
+    private const val MIGRATE_COPY_BUF_BYTES = 256 * 1024
+    private const val MIGRATE_SPACE_MARGIN_BYTES = 32L * 1024L * 1024L
+    private const val MIGRATE_PARALLEL_FILE_MAX_BYTES = 4L * 1024L * 1024L
+    private const val MIGRATE_PARALLEL_THREADS = 4
     private val migrationLock = AtomicBoolean(false)
     private val migrationExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ElfHubStorageMigration").apply { isDaemon = true }
     }
+    private val trashExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ElfHubTrash").apply { isDaemon = true }
+    }
+    private val sweptTrashRoots = java.util.Collections.synchronizedSet(HashSet<String>())
     private val migrationMainHandler = Handler(Looper.getMainLooper())
     private val migrationListeners = CopyOnWriteArraySet<(StorageMigrationState) -> Unit>()
 
@@ -1107,6 +1124,7 @@ object AppStorage {
         try {
             migrationExecutor.execute {
                 var startedMigration = false
+                var publishedTerminal = false
                 try {
                     val shouldMigrate = try {
                         if (InstallManager.isInstalling() ||
@@ -1134,18 +1152,15 @@ object AppStorage {
                     val moved = migratePrivateToPublic(appCtx)
                     ErrorReportKit.markExistingCrashesSeen(appCtx)
                     val targetPath = sharedStorageDirectory().absolutePath
-                    migrationLock.set(false)
                     publishMigrationState(StorageMigrationState.Completed(moved, targetPath))
+                    publishedTerminal = true
                 } catch (_: Throwable) {
-                    if (startedMigration) {
-                        migrationLock.set(false)
-                        publishMigrationState(StorageMigrationState.Idle)
-                    }
+                    // Terminal Idle fallback handled in finally while still holding migrationLock.
                 } finally {
-                    migrationLock.set(false)
-                    if (migrationState is StorageMigrationState.Migrating) {
+                    if (startedMigration && !publishedTerminal) {
                         publishMigrationState(StorageMigrationState.Idle)
                     }
+                    migrationLock.set(false)
                 }
             }
             return true
@@ -1199,6 +1214,18 @@ object AppStorage {
 
     private val ensuredNoMediaPaths = java.util.Collections.synchronizedSet(HashSet<String>())
 
+    private fun isEphemeralNoMediaPath(dir: File): Boolean {
+        var cur: File? = dir
+        while (cur != null) {
+            val n = cur.name
+            if (n.startsWith(".staging_") || n.startsWith(".import_") || n.startsWith(".trash_")) {
+                return true
+            }
+            cur = cur.parentFile
+        }
+        return false
+    }
+
     /**
      * Places an empty `.nomedia` marker inside game/save/font directories on shared storage so
      * Android's MediaProvider skips MediaScanner/audio indexing (critical for games like YU-NO
@@ -1206,14 +1233,53 @@ object AppStorage {
      */
     fun ensureNoMedia(dir: File) {
         val path = dir.absolutePath
-        if (!ensuredNoMediaPaths.add(path)) return
-        runCatching {
+        val ephemeral = isEphemeralNoMediaPath(dir)
+        if (!ephemeral && path in ensuredNoMediaPaths) return
+        val ok = runCatching {
             if (dir.isDirectory || dir.mkdirs()) {
                 val marker = File(dir, ".nomedia")
-                if (!marker.exists()) {
-                    marker.createNewFile()
+                marker.isFile || marker.createNewFile() || marker.isFile
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (ok && !ephemeral) {
+            ensuredNoMediaPaths.add(path)
+        }
+    }
+
+    fun trashDirectoryAsync(dir: File): Boolean {
+        if (!dir.exists()) return true
+        val parent = dir.parentFile
+        if (parent != null) {
+            val trashed = File(parent, ".trash_${System.nanoTime()}_${dir.name}")
+            if (dir.renameTo(trashed)) {
+                try {
+                    trashExecutor.execute {
+                        runCatching { ArchiveExtractor.deleteDirectoryFast(trashed) }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    return ArchiveExtractor.deleteDirectoryFast(trashed)
+                }
+                return true
+            }
+        }
+        return ArchiveExtractor.deleteDirectoryFast(dir)
+    }
+
+    fun sweepOrphanTrash(dir: File) {
+        try {
+            trashExecutor.execute {
+                runCatching {
+                    if (!dir.isDirectory) return@runCatching
+                    dir.listFiles()?.forEach { child ->
+                        if (child.name.startsWith(".trash_")) {
+                            ArchiveExtractor.deleteDirectoryFast(child)
+                        }
+                    }
                 }
             }
+        } catch (_: RejectedExecutionException) {
         }
     }
 
@@ -1253,11 +1319,15 @@ object AppStorage {
     fun gamesDir(context: Context): File = File(rootDir(context), "games").apply {
         mkdirs()
         ensureNoMedia(this)
+        if (!AppSettings.isGameProcess() && sweptTrashRoots.add(absolutePath)) {
+            sweepOrphanTrash(this)
+        }
     }
     fun savesRootDir(context: Context): File = File(rootDir(context), "saves").apply {
         mkdirs()
         ensureNoMedia(this)
     }
+    fun gameSaveDirPath(context: Context, gameId: String): File = File(File(rootDir(context), "saves"), gameId)
     fun gameSaveDir(context: Context, gameId: String): File = File(savesRootDir(context), gameId).apply { mkdirs() }
     fun screenshotsDir(context: Context): File = File(rootDir(context), "screenshots").apply { mkdirs() }
     fun cacheDir(context: Context): File = File(context.cacheDir, "elfhub_tmp").apply { mkdirs() }
@@ -1266,7 +1336,9 @@ object AppStorage {
 
     private fun isMigratableEntry(f: File): Boolean {
         val n = f.name
-        if (n == ".nomedia" || n.startsWith(".staging_") || n.startsWith(".import_") || n.startsWith(".migrating_") || n.endsWith(".tmp")) {
+        if (n == ".nomedia" || n.startsWith(".staging_") || n.startsWith(".import_") ||
+            n.startsWith(".migrating_") || n.startsWith(".trash_") || n.endsWith(".tmp")
+        ) {
             return false
         }
         return if (f.isDirectory) f.listFiles()?.any { it.name != ".nomedia" } == true else f.isFile
@@ -1346,29 +1418,59 @@ object AppStorage {
         }
     }
 
-    private fun copyFileAtomically(src: File, dst: File): Boolean {
+    private fun hasSpaceForCopy(targetDir: File, requiredFileBytes: Long): Boolean {
+        val checkDir = if (targetDir.exists()) targetDir else (targetDir.parentFile ?: targetDir)
+        val needed = ArchiveExtractor.saturatingAddBytes(
+            requiredFileBytes.coerceAtLeast(0L),
+            MIGRATE_SPACE_MARGIN_BYTES
+        )
+        val avail = try {
+            StatFs(checkDir.absolutePath).availableBytes
+        } catch (_: Throwable) {
+            Long.MAX_VALUE
+        }
+        return avail >= needed
+    }
+
+    private fun copyFileAtomically(
+        src: File,
+        dst: File,
+        buf: ByteArray = ByteArray(MIGRATE_COPY_BUF_BYTES)
+    ): Boolean {
         val parent = dst.parentFile ?: return false
         parent.mkdirs()
-        val tmp = File(parent, ".migrating_${dst.name}_${System.nanoTime()}.tmp")
+        val tmp = File(parent, ".migrating_${dst.name}_${Thread.currentThread().id}_${System.nanoTime()}.tmp")
+        val srcLen = src.length()
         val srcMtime = src.lastModified()
+        var renamed = false
         return try {
-            src.copyTo(tmp, overwrite = true, bufferSize = 256 * 1024)
-            if (tmp.length() != src.length()) {
+            var copied = 0L
+            FileInputStream(src).use { input ->
+                FileOutputStream(tmp).use { output ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n > 0) {
+                            output.write(buf, 0, n)
+                            copied += n
+                        }
+                    }
+                }
+            }
+            if (copied != srcLen || tmp.length() != srcLen) {
                 tmp.delete()
                 return false
             }
             if (srcMtime > 0L) {
                 runCatching { tmp.setLastModified(srcMtime) }
             }
-            val placed = tmp.renameTo(dst) || run {
-                tmp.copyTo(dst, overwrite = true, bufferSize = 256 * 1024)
-                if (srcMtime > 0L) runCatching { dst.setLastModified(srcMtime) }
-                tmp.length() == dst.length()
+            renamed = tmp.renameTo(dst)
+            if (!renamed) {
+                tmp.delete()
             }
-            tmp.delete()
-            placed
+            renamed
         } catch (_: Throwable) {
-            runCatching { tmp.delete() }
+            if (!renamed) runCatching { tmp.delete() }
             false
         }
     }
@@ -1386,24 +1488,14 @@ object AppStorage {
         return File(parent, "${dst.name}.bak.${System.nanoTime()}")
     }
 
-    internal fun moveDirectorySafely(src: File, dst: File): Boolean = moveEntrySafely(src, dst)
-
-    private fun moveEntrySafely(src: File, dst: File): Boolean {
-        if (!src.exists()) return false
-        if (src.isDirectory) {
-            if (!dst.exists() && src.renameTo(dst)) return true
-            dst.mkdirs()
-            var allOk = true
-            src.listFiles()?.forEach { child ->
-                if (!moveEntrySafely(child, File(dst, child.name))) {
-                    allOk = false
-                }
-            }
-            if (allOk && src.listFiles().isNullOrEmpty()) {
-                src.delete()
-            }
-            return allOk
-        }
+    private fun moveSingleFileSafely(
+        src: File,
+        dst: File,
+        srcLen: Long,
+        buf: ByteArray,
+        tryRenameFirst: Boolean,
+        spacePrechecked: Boolean
+    ): Boolean {
         if (dst.exists()) {
             if (!dst.isFile) return false
             if (runCatching { src.canonicalFile == dst.canonicalFile }.getOrDefault(false)) {
@@ -1414,13 +1506,18 @@ object AppStorage {
                 src.delete()
                 return true
             }
+            val dstParent = dst.parentFile ?: dst
             // Content differs: never silently destroy newer progress or conflicting user files.
             if (src.lastModified() > dst.lastModified()) {
-                val bak = uniqueConflictTarget(dst, dst.lastModified())
-                if (!copyFileAtomically(dst, bak)) {
+                val dstLen = dst.length().coerceAtLeast(0L)
+                if (!hasSpaceForCopy(dstParent, ArchiveExtractor.saturatingAddBytes(dstLen, srcLen))) {
                     return false
                 }
-                return if (copyFileAtomically(src, dst)) {
+                val bak = uniqueConflictTarget(dst, dst.lastModified())
+                if (!copyFileAtomically(dst, bak, buf)) {
+                    return false
+                }
+                return if (copyFileAtomically(src, dst, buf)) {
                     src.delete()
                     true
                 } else {
@@ -1428,8 +1525,11 @@ object AppStorage {
                 }
             } else {
                 val conflictTarget = uniqueConflictTarget(dst, src.lastModified())
-                if (src.renameTo(conflictTarget)) return true
-                return if (copyFileAtomically(src, conflictTarget)) {
+                if (tryRenameFirst && src.renameTo(conflictTarget)) return true
+                if (!spacePrechecked && !hasSpaceForCopy(dstParent, srcLen)) {
+                    return false
+                }
+                return if (copyFileAtomically(src, conflictTarget, buf)) {
                     src.delete()
                     true
                 } else {
@@ -1437,13 +1537,178 @@ object AppStorage {
                 }
             }
         }
-        dst.parentFile?.mkdirs()
-        if (src.renameTo(dst)) return true
-        return if (copyFileAtomically(src, dst)) {
+        val dstParent = dst.parentFile
+        dstParent?.mkdirs()
+        if (tryRenameFirst && src.renameTo(dst)) return true
+        if (!spacePrechecked && !hasSpaceForCopy(dstParent ?: dst, srcLen)) {
+            return false
+        }
+        return if (copyFileAtomically(src, dst, buf)) {
             src.delete()
             true
         } else {
             false
         }
+    }
+
+    internal fun moveDirectorySafely(src: File, dst: File): Boolean = moveEntrySafely(src, dst)
+
+    private fun moveEntrySafely(src: File, dst: File): Boolean {
+        if (!src.exists()) return false
+        if (src.isDirectory) {
+            val dstExistedBefore = dst.exists()
+            if (!dstExistedBefore && src.renameTo(dst)) return true
+            if (!dst.isDirectory && !dst.mkdirs() && !dst.isDirectory) return false
+
+            var crossMount = !dstExistedBefore
+            val filesToMove = ArrayList<Triple<File, File, Long>>()
+            val dirsPostOrder = ArrayList<File>()
+            var allWalkOk = true
+            var largestFileBytes = 0L
+
+            fun collectDir(curSrc: File, curDst: File) {
+                val children = curSrc.listFiles()
+                if (children == null) {
+                    allWalkOk = false
+                    return
+                }
+                for (child in children) {
+                    val dstChild = File(curDst, child.name)
+                    if (child.isDirectory) {
+                        if (dstChild.exists() && !dstChild.isDirectory) {
+                            allWalkOk = false
+                            continue
+                        }
+                        if (!crossMount && !dstChild.exists()) {
+                            if (child.renameTo(dstChild)) continue
+                            crossMount = true
+                        }
+                        if (!dstChild.isDirectory && !dstChild.mkdirs() && !dstChild.isDirectory) {
+                            allWalkOk = false
+                            continue
+                        }
+                        collectDir(child, dstChild)
+                        dirsPostOrder.add(child)
+                    } else if (child.isFile) {
+                        val sz = child.length().coerceAtLeast(0L)
+                        if (sz > largestFileBytes) largestFileBytes = sz
+                        filesToMove.add(Triple(child, dstChild, sz))
+                    } else {
+                        allWalkOk = false
+                    }
+                }
+            }
+            collectDir(src, dst)
+
+            // If dst existed before and there were no subdirectories, probe one missing-target file to detect EXDEV.
+            var probedIdx = -1
+            if (!crossMount && filesToMove.isNotEmpty()) {
+                for (i in filesToMove.indices) {
+                    val (s, d, _) = filesToMove[i]
+                    if (!d.exists()) {
+                        d.parentFile?.mkdirs()
+                        if (s.renameTo(d)) {
+                            probedIdx = i
+                        } else {
+                            crossMount = true
+                        }
+                        break
+                    }
+                }
+            }
+
+            if (crossMount && filesToMove.isNotEmpty() && !hasSpaceForCopy(dst, largestFileBytes)) {
+                return false
+            }
+
+            val allOk = AtomicBoolean(allWalkOk)
+            val parallelBatch = ArrayList<Triple<File, File, Long>>()
+            val sequentialBatch = ArrayList<Triple<File, File, Long>>()
+            if (crossMount && filesToMove.size >= 8) {
+                val lowerCounts = HashMap<String, Int>(filesToMove.size)
+                for (i in filesToMove.indices) {
+                    if (i == probedIdx) continue
+                    val low = filesToMove[i].second.path.lowercase(Locale.ROOT)
+                    lowerCounts[low] = (lowerCounts[low] ?: 0) + 1
+                }
+                for (i in filesToMove.indices) {
+                    if (i == probedIdx) continue
+                    val item = filesToMove[i]
+                    val low = item.second.path.lowercase(Locale.ROOT)
+                    if (item.third <= MIGRATE_PARALLEL_FILE_MAX_BYTES && (lowerCounts[low] ?: 0) == 1) {
+                        parallelBatch.add(item)
+                    } else {
+                        sequentialBatch.add(item)
+                    }
+                }
+            } else {
+                for (i in filesToMove.indices) {
+                    if (i != probedIdx) sequentialBatch.add(filesToMove[i])
+                }
+            }
+
+            if (parallelBatch.size >= 8) {
+                val workerCount = minOf(MIGRATE_PARALLEL_THREADS, parallelBatch.size)
+                val nextIdx = AtomicInteger(0)
+                val pool = Executors.newFixedThreadPool(workerCount) { r ->
+                    Thread(r, "ElfHubMigrateWorker").apply { isDaemon = true }
+                }
+                try {
+                    val futures = ArrayList<Future<*>>(workerCount)
+                    for (w in 0 until workerCount) {
+                        futures.add(pool.submit {
+                            val buf = ByteArray(MIGRATE_COPY_BUF_BYTES)
+                            while (true) {
+                                val idx = nextIdx.getAndIncrement()
+                                if (idx >= parallelBatch.size) break
+                                val (s, d, sz) = parallelBatch[idx]
+                                if (!moveSingleFileSafely(s, d, sz, buf, tryRenameFirst = false, spacePrechecked = true)) {
+                                    allOk.set(false)
+                                }
+                            }
+                        })
+                    }
+                    for (f in futures) {
+                        try {
+                            f.get()
+                        } catch (_: Throwable) {
+                            allOk.set(false)
+                        }
+                    }
+                } finally {
+                    pool.shutdown()
+                    runCatching { pool.awaitTermination(30L, TimeUnit.SECONDS) }
+                }
+            } else if (parallelBatch.isNotEmpty()) {
+                sequentialBatch.addAll(0, parallelBatch)
+            }
+
+            if (sequentialBatch.isNotEmpty()) {
+                val buf = ByteArray(MIGRATE_COPY_BUF_BYTES)
+                for ((s, d, sz) in sequentialBatch) {
+                    if (!moveSingleFileSafely(s, d, sz, buf, tryRenameFirst = !crossMount, spacePrechecked = crossMount)) {
+                        allOk.set(false)
+                    }
+                }
+            }
+
+            val ok = allOk.get()
+            if (ok) {
+                for (d in dirsPostOrder) {
+                    d.delete()
+                }
+                src.delete()
+            }
+            return ok
+        }
+        val buf = ByteArray(MIGRATE_COPY_BUF_BYTES)
+        return moveSingleFileSafely(
+            src = src,
+            dst = dst,
+            srcLen = src.length().coerceAtLeast(0L),
+            buf = buf,
+            tryRenameFirst = true,
+            spacePrechecked = false
+        )
     }
 }

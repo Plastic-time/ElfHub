@@ -42,10 +42,14 @@ class InstallForegroundService : Service() {
         private const val KEY_ASKED_ONCE = "asked_once"
 
         private val stateLock = Any()
+        private val mainHandler = Handler(Looper.getMainLooper())
 
         @Volatile private var activeSession: Boolean = false
         @Volatile private var pendingStop: Boolean = false
         private var pendingForegroundStarts: Int = 0
+        private var sessionGen: Long = 0L
+        private var lastChannelsLocaleTag: String? = null
+        private var cachedLocalizedContext: Context? = null
         @Volatile private var taskTitle: String = ""
         @Volatile private var progressText: String = ""
         @Volatile private var permille: Int? = null
@@ -88,7 +92,10 @@ class InstallForegroundService : Service() {
             val svcIntent = Intent(appCtx, InstallForegroundService::class.java).apply {
                 action = ACTION_START_FOREGROUND
             }
+            val gen: Long
             synchronized(stateLock) {
+                sessionGen++
+                gen = sessionGen
                 taskTitle = title
                 progressText = initialText ?: ""
                 permille = initialPermille
@@ -108,7 +115,7 @@ class InstallForegroundService : Service() {
                     if (pendingForegroundStarts > 0) pendingForegroundStarts--
                 }
                 Log.w(TAG, "startForegroundService failed, falling back to notification", t)
-                postProgressNotification(appCtx)
+                postProgressNotification(appCtx, gen)
             }
         }
 
@@ -120,23 +127,33 @@ class InstallForegroundService : Service() {
             isResumable: Boolean = false,
             forceImmediate: Boolean = false
         ) {
-            if (!activeSession) return
-            if (text != null) progressText = text
-            permille = newPermille
-            cancellable = isCancellable
-            resumable = isResumable
+            val genToPost: Long? = synchronized(stateLock) {
+                if (!activeSession) return
+                if (text != null) progressText = text
+                permille = newPermille
+                cancellable = isCancellable
+                resumable = isResumable
 
-            val now = SystemClock.elapsedRealtime()
-            if (forceImmediate || now - lastNotifyElapsedMs >= NOTIFY_INTERVAL_MS) {
-                lastNotifyElapsedMs = now
-                postProgressNotification(context.applicationContext)
+                val now = SystemClock.elapsedRealtime()
+                if (forceImmediate || now - lastNotifyElapsedMs >= NOTIFY_INTERVAL_MS) {
+                    lastNotifyElapsedMs = now
+                    sessionGen
+                } else {
+                    null
+                }
+            }
+            if (genToPost != null) {
+                postProgressNotification(context.applicationContext, genToPost)
             }
         }
 
         fun flushLatestNotification(context: Context) {
-            if (!activeSession) return
-            lastNotifyElapsedMs = SystemClock.elapsedRealtime()
-            postProgressNotification(context.applicationContext)
+            val genToPost: Long = synchronized(stateLock) {
+                if (!activeSession) return
+                lastNotifyElapsedMs = SystemClock.elapsedRealtime()
+                sessionGen
+            }
+            postProgressNotification(context.applicationContext, genToPost)
         }
 
         fun finishSessionSucceeded(context: Context, postResultNotification: Boolean) {
@@ -183,46 +200,75 @@ class InstallForegroundService : Service() {
         }
 
         private fun stopSessionInternal(appCtx: Context) {
+            val gen: Long
             val instanceToStop: InstallForegroundService?
+            val shouldCancelDirectly: Boolean
             synchronized(stateLock) {
+                sessionGen++
+                gen = sessionGen
                 activeSession = false
                 pendingStop = true
                 instanceToStop = if (pendingForegroundStarts == 0) runningInstance else null
+                shouldCancelDirectly = instanceToStop == null && runningInstance == null && pendingForegroundStarts == 0
             }
             if (instanceToStop != null) {
-                instanceToStop.stopFromSession()
-            } else if (runningInstance == null && synchronized(stateLock) { pendingForegroundStarts == 0 }) {
-                cancelProgressNotification(appCtx)
+                mainHandler.post {
+                    instanceToStop.stopFromSessionOnMain(gen)
+                }
+            } else if (shouldCancelDirectly) {
+                cancelProgressNotification(appCtx, gen)
             }
         }
 
-        private fun cancelProgressNotification(context: Context) {
-            try {
-                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                nm?.cancel(NOTIF_ID_PROGRESS)
-            } catch (_: Throwable) {
+        private fun cancelProgressNotification(context: Context, expectedGen: Long? = null) {
+            synchronized(stateLock) {
+                if (activeSession) return
+                if (expectedGen != null && sessionGen != expectedGen) return
+                try {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(NOTIF_ID_PROGRESS)
+                } catch (_: Throwable) {
+                }
             }
+        }
+
+        private fun localizedContextAndEnsureChannels(context: Context): Context {
+            val appCtx = context.applicationContext ?: context
+            val localeTag = AppSettings.resolveLocale(appCtx).toLanguageTag()
+            synchronized(stateLock) {
+                if (lastChannelsLocaleTag == localeTag) {
+                    cachedLocalizedContext?.let { return it }
+                }
+            }
+            val lctx = AppSettings.wrapThemeContext(appCtx)
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (nm != null) {
+                val progressChannel = NotificationChannel(
+                    CHANNEL_PROGRESS,
+                    lctx.getString(R.string.notif_channel_progress_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    setSound(null, null)
+                    enableVibration(false)
+                    setShowBadge(false)
+                }
+                val resultChannel = NotificationChannel(
+                    CHANNEL_RESULT,
+                    lctx.getString(R.string.notif_channel_result_name),
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+                nm.createNotificationChannel(progressChannel)
+                nm.createNotificationChannel(resultChannel)
+                synchronized(stateLock) {
+                    lastChannelsLocaleTag = localeTag
+                    cachedLocalizedContext = lctx
+                }
+            }
+            return lctx
         }
 
         private fun ensureChannels(context: Context) {
-            val lctx = AppSettings.wrapThemeContext(context)
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            val progressChannel = NotificationChannel(
-                CHANNEL_PROGRESS,
-                lctx.getString(R.string.notif_channel_progress_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                setSound(null, null)
-                enableVibration(false)
-                setShowBadge(false)
-            }
-            val resultChannel = NotificationChannel(
-                CHANNEL_RESULT,
-                lctx.getString(R.string.notif_channel_result_name),
-                NotificationManager.IMPORTANCE_DEFAULT
-            )
-            nm.createNotificationChannel(progressChannel)
-            nm.createNotificationChannel(resultChannel)
+            localizedContextAndEnsureChannels(context)
         }
 
         private fun buildOpenAppPendingIntent(
@@ -252,17 +298,29 @@ class InstallForegroundService : Service() {
         }
 
         private fun buildProgressNotification(context: Context): Notification {
-            ensureChannels(context)
-            val lctx = AppSettings.wrapThemeContext(context)
-            val curPermille = permille
-            val baseTitle = taskTitle.ifBlank { lctx.getString(R.string.install_dialog_title) }
+            val lctx = localizedContextAndEnsureChannels(context)
+            val snapTitle: String
+            val snapText: String
+            val curPermille: Int?
+            val isCancellable: Boolean
+            val isResumable: Boolean
+            val targetGameId: String?
+            synchronized(stateLock) {
+                snapTitle = taskTitle
+                snapText = progressText
+                curPermille = permille
+                isCancellable = cancellable
+                isResumable = resumable
+                targetGameId = hubTargetGameId
+            }
+            val baseTitle = snapTitle.ifBlank { lctx.getString(R.string.install_dialog_title) }
             val fullTitle = if (curPermille != null) {
                 "$baseTitle · ${(curPermille.coerceIn(0, 1000)) / 10}%"
             } else {
                 baseTitle
             }
-            val rawBody = progressText.ifBlank {
-                lctx.getString(if (resumable) R.string.online_fetching_manifest else R.string.import_extracting)
+            val rawBody = snapText.ifBlank {
+                lctx.getString(if (isResumable) R.string.online_fetching_manifest else R.string.import_extracting)
             }
             val singleLineBody = rawBody.lineSequence().firstOrNull()?.trim().orEmpty().ifEmpty { rawBody }
 
@@ -274,7 +332,7 @@ class InstallForegroundService : Service() {
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_PROGRESS)
-                .setContentIntent(buildOpenAppPendingIntent(context, hubTargetGameId, restoreDialog = true))
+                .setContentIntent(buildOpenAppPendingIntent(context, targetGameId, restoreDialog = true))
 
             if (curPermille != null) {
                 builder.setProgress(1000, curPermille.coerceIn(0, 1000), false)
@@ -286,8 +344,8 @@ class InstallForegroundService : Service() {
                 builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             }
 
-            if (cancellable) {
-                if (resumable) {
+            if (isCancellable) {
+                if (isResumable) {
                     val pauseIntent = Intent(context, InstallForegroundService::class.java).apply {
                         action = ACTION_PAUSE_INSTALL
                     }
@@ -319,13 +377,24 @@ class InstallForegroundService : Service() {
             return builder.build()
         }
 
-        private fun postProgressNotification(context: Context) {
-            if (!activeSession) return
-            try {
-                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                nm?.notify(NOTIF_ID_PROGRESS, buildProgressNotification(context))
+        private fun postProgressNotification(context: Context, gen: Long) {
+            synchronized(stateLock) {
+                if (!activeSession || gen != sessionGen) return
+            }
+            val notif = try {
+                buildProgressNotification(context)
             } catch (t: Throwable) {
-                Log.w(TAG, "Failed to update progress notification", t)
+                Log.w(TAG, "Failed to build progress notification", t)
+                return
+            }
+            synchronized(stateLock) {
+                if (!activeSession || gen != sessionGen) return
+                try {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.notify(NOTIF_ID_PROGRESS, notif)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed to update progress notification", t)
+                }
             }
         }
 
@@ -356,62 +425,81 @@ class InstallForegroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var lastStartId: Int = 0
     @Volatile private var promotedInForeground: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
         promotedInForeground = false
+        lastStartId = 0
         runningInstance = this
         ensureChannels(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         runningInstance = this
+        lastStartId = startId
         val action = intent?.action
 
         when (action) {
             ACTION_PAUSE_INSTALL -> {
                 (pauseCallback ?: cancelCallback)?.let { cb ->
-                    Handler(Looper.getMainLooper()).post { cb() }
+                    mainHandler.post { cb() }
                 }
-                val needsPromote = synchronized(stateLock) { pendingForegroundStarts > 0 }
+                val (needsPromote, shouldStop) = synchronized(stateLock) {
+                    (pendingForegroundStarts > 0) to (!activeSession || pendingStop)
+                }
                 if (!needsPromote && !promotedInForeground) {
-                    if (!activeSession || pendingStop) stopSelf(startId)
+                    if (shouldStop) {
+                        cancelProgressNotification(applicationContext)
+                        stopSelf(startId)
+                    }
                     return START_NOT_STICKY
                 }
             }
             ACTION_CANCEL_INSTALL -> {
                 cancelCallback?.let { cb ->
-                    Handler(Looper.getMainLooper()).post { cb() }
+                    mainHandler.post { cb() }
                 }
-                val needsPromote = synchronized(stateLock) { pendingForegroundStarts > 0 }
+                val (needsPromote, shouldStop) = synchronized(stateLock) {
+                    (pendingForegroundStarts > 0) to (!activeSession || pendingStop)
+                }
                 if (!needsPromote && !promotedInForeground) {
-                    if (!activeSession || pendingStop) stopSelf(startId)
+                    if (shouldStop) {
+                        cancelProgressNotification(applicationContext)
+                        stopSelf(startId)
+                    }
                     return START_NOT_STICKY
                 }
             }
         }
 
-        val promoted = promoteToForeground(buildProgressNotification(this))
+        val promoted = promoteToForegroundOnMain(buildProgressNotification(this), startId)
         val shouldStopNow: Boolean
+        val curGen: Long
         synchronized(stateLock) {
             if (action == ACTION_START_FOREGROUND && pendingForegroundStarts > 0) {
                 pendingForegroundStarts--
             }
             if (action == ACTION_STOP) {
+                sessionGen++
                 activeSession = false
                 pendingStop = true
             }
+            curGen = sessionGen
             shouldStopNow = (!activeSession || pendingStop) && pendingForegroundStarts == 0
         }
 
         if (!promoted) {
             releaseLocks()
+            if (shouldStopNow) {
+                cancelProgressNotification(applicationContext, curGen)
+            }
             return START_NOT_STICKY
         }
 
         if (shouldStopNow) {
-            stopNow()
+            stopNowOnMain(curGen)
         } else if (activeSession) {
             acquireLocks()
         }
@@ -420,15 +508,19 @@ class InstallForegroundService : Service() {
 
     override fun onTimeout(startId: Int) {
         (pauseCallback ?: cancelCallback)?.let { cb ->
-            Handler(Looper.getMainLooper()).post { cb() }
+            mainHandler.post { cb() }
         }
+        val gen: Long
         synchronized(stateLock) {
+            sessionGen++
+            gen = sessionGen
             activeSession = false
             pendingStop = true
         }
         releaseLocks()
         try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
-        cancelProgressNotification(applicationContext)
+        promotedInForeground = false
+        cancelProgressNotification(applicationContext, gen)
         stopSelf(startId)
     }
 
@@ -447,7 +539,7 @@ class InstallForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun promoteToForeground(notif: Notification): Boolean {
+    private fun promoteToForegroundOnMain(notif: Notification, startId: Int): Boolean {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIF_ID_PROGRESS, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -458,30 +550,44 @@ class InstallForegroundService : Service() {
             true
         } catch (t: Throwable) {
             Log.e(TAG, "startForeground failed", t)
-            try { stopSelf() } catch (_: Throwable) {}
+            try {
+                if (startId > 0) stopSelf(startId) else stopSelf()
+            } catch (_: Throwable) {}
             false
         }
     }
 
-    private fun stopFromSession() {
+    private fun stopFromSessionOnMain(expectedGen: Long) {
         val canStopImmediately = synchronized(stateLock) {
+            if (activeSession || sessionGen != expectedGen) return
             pendingStop = true
             pendingForegroundStarts == 0
         }
         if (!canStopImmediately) return
-        if (!promotedInForeground && !promoteToForeground(buildProgressNotification(this))) {
-            releaseLocks()
-            return
+        if (!promotedInForeground && lastStartId > 0) {
+            if (!promoteToForegroundOnMain(buildProgressNotification(this), lastStartId)) {
+                releaseLocks()
+                cancelProgressNotification(applicationContext, expectedGen)
+                return
+            }
         }
-        stopNow()
+        stopNowOnMain(expectedGen)
     }
 
-    private fun stopNow() {
+    private fun stopNowOnMain(expectedGen: Long) {
+        synchronized(stateLock) {
+            if (activeSession || sessionGen != expectedGen) return
+        }
         releaseLocks()
-        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
-        promotedInForeground = false
-        cancelProgressNotification(applicationContext)
-        stopSelf()
+        if (promotedInForeground) {
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
+            promotedInForeground = false
+        }
+        cancelProgressNotification(applicationContext, expectedGen)
+        val sid = lastStartId
+        if (sid > 0) {
+            stopSelf(sid)
+        }
     }
 
     private fun acquireLocks() {

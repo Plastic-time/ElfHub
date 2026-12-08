@@ -5,11 +5,15 @@ import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.text.Editable
 import android.text.InputFilter
@@ -19,6 +23,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -50,13 +55,15 @@ object CustomPaletteDialog {
         onApply: (Int) -> Unit,
     ): AlertDialog {
         val hsv = FloatArray(3)
+        val hsvScratch = FloatArray(3)
         Color.colorToHSV(CustomPalette.sanitizeSeed(initialColor), hsv)
         var currentHue = hsv[0]
         var currentSat = hsv[1].coerceIn(0f, 1f)
         var currentVal = hsv[2].coerceIn(0f, 1f)
         var selectedColor = CustomPalette.sanitizeSeed(initialColor)
         var updatingHex = false
-        var dialogRef: AlertDialog? = null
+        var positiveBtn: Button? = null
+        var negativeBtn: Button? = null
 
         val dp = { v: Int -> UiKit.dpInt(activity, v) }
         val night = UiKit.isNight(activity)
@@ -70,13 +77,20 @@ object CustomPaletteDialog {
         }
 
         // 1. Live tri-tone preview header card
+        val previewCardBg = GradientDrawable().apply {
+            cornerRadius = UiKit.dp(activity, 14f)
+            setStroke(dp(1).coerceAtLeast(1), outlineColor)
+        }
         val previewCard = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = previewCardBg
         }
+        val previewSwatchDrawable = MutablePaletteSwatchDrawable(activity)
         val previewSwatch = ImageView(activity).apply {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setImageDrawable(previewSwatchDrawable)
         }
         previewCard.addView(previewSwatch, LinearLayout.LayoutParams(dp(54), dp(54)))
 
@@ -96,15 +110,24 @@ object CustomPaletteDialog {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        fun makePreviewPill(labelRes: Int): TextView = TextView(activity).apply {
+        fun makePreviewPill(labelRes: Int, bg: GradientDrawable): TextView = TextView(activity).apply {
             text = activity.getString(labelRes)
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = bg
         }
-        val pillPrimary = makePreviewPill(R.string.custom_palette_preview_primary)
-        val pillTonal = makePreviewPill(R.string.custom_palette_preview_container)
-        val pillCanvas = makePreviewPill(R.string.custom_palette_preview_surface)
+        val pillPrimaryBg = GradientDrawable().apply { cornerRadius = UiKit.dp(activity, 100f) }
+        val pillTonalBg = GradientDrawable().apply { cornerRadius = UiKit.dp(activity, 100f) }
+        val pillCanvasBg = GradientDrawable().apply {
+            cornerRadius = UiKit.dp(activity, 100f)
+            setStroke(dp(1).coerceAtLeast(1), outlineColor)
+        }
+        val pillPrimary = makePreviewPill(R.string.custom_palette_preview_primary, pillPrimaryBg)
+        val pillTonal = makePreviewPill(R.string.custom_palette_preview_container, pillTonalBg)
+        val pillCanvas = makePreviewPill(R.string.custom_palette_preview_surface, pillCanvasBg).apply {
+            setTextColor(textSecondary)
+        }
         pillRow.addView(pillPrimary, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             marginEnd = dp(6)
         })
@@ -142,51 +165,38 @@ object CustomPaletteDialog {
 
         fun refreshPreview(syncHexInput: Boolean) {
             val tokens = CustomPalette.derive(selectedColor, night)
-            previewCard.background = GradientDrawable().apply {
-                cornerRadius = UiKit.dp(activity, 14f)
-                setColor(tokens.bg)
-                setStroke(dp(1).coerceAtLeast(1), outlineColor)
-            }
-            previewSwatch.setImageDrawable(
-                UiKit.paletteSwatchDrawable(
-                    context = activity,
-                    primary = tokens.primary,
-                    onPrimary = tokens.onPrimary,
-                    tonalBg = tokens.tonePrimaryBg,
-                    canvasBg = tokens.bg,
-                    selected = true,
-                )
+            previewCardBg.setColor(tokens.bg)
+            previewSwatchDrawable.updateColors(
+                primary = tokens.primary,
+                onPrimary = tokens.onPrimary,
+                tonalBg = tokens.tonePrimaryBg,
+                canvasBg = tokens.bg,
             )
             val hex = CustomPalette.formatHex(selectedColor)
-            previewHexText.text = hex
+            if (previewHexText.text != hex) {
+                previewHexText.text = hex
+            }
 
             pillPrimary.setTextColor(tokens.onPrimary)
-            pillPrimary.background = GradientDrawable().apply {
-                cornerRadius = UiKit.dp(activity, 100f)
-                setColor(tokens.primary)
-            }
+            pillPrimaryBg.setColor(tokens.primary)
             pillTonal.setTextColor(tokens.tonePrimaryFg)
-            pillTonal.background = GradientDrawable().apply {
-                cornerRadius = UiKit.dp(activity, 100f)
-                setColor(tokens.tonePrimaryBg)
-            }
-            pillCanvas.setTextColor(textSecondary)
-            pillCanvas.background = GradientDrawable().apply {
-                cornerRadius = UiKit.dp(activity, 100f)
-                setColor(tokens.surface)
-                setStroke(dp(1).coerceAtLeast(1), outlineColor)
-            }
+            pillTonalBg.setColor(tokens.tonePrimaryBg)
+            pillCanvasBg.setColor(tokens.surface)
 
             for (dot in quickDots) {
                 dot.setRingSelected(dot.seedColor == selectedColor, tokens.primary)
             }
-            if (syncHexInput) {
+            if (syncHexInput && hexInput.text?.toString() != hex) {
                 updatingHex = true
                 hexInput.setText(hex)
                 hexInput.setSelection(hex.length)
                 updatingHex = false
             }
-            dialogRef?.let { UiKit.tintAlertDialog(it, tokens.primary) }
+            if (positiveBtn != null || negativeBtn != null) {
+                val btnAccent = UiKit.accentOnSurface(activity, tokens.primary)
+                positiveBtn?.setTextColor(btnAccent)
+                negativeBtn?.setTextColor(btnAccent)
+            }
         }
 
         satValPanel = SatValPanelView(activity).apply {
@@ -194,7 +204,10 @@ object CustomPaletteDialog {
             onSatValChanged = { s, v ->
                 currentSat = s
                 currentVal = v
-                selectedColor = Color.HSVToColor(floatArrayOf(currentHue, currentSat, currentVal))
+                hsvScratch[0] = currentHue
+                hsvScratch[1] = currentSat
+                hsvScratch[2] = currentVal
+                selectedColor = Color.HSVToColor(hsvScratch)
                 refreshPreview(syncHexInput = true)
             }
         }
@@ -211,7 +224,10 @@ object CustomPaletteDialog {
             onHueChanged = { h ->
                 currentHue = h
                 satValPanel.setHsv(currentHue, currentSat, currentVal)
-                selectedColor = Color.HSVToColor(floatArrayOf(currentHue, currentSat, currentVal))
+                hsvScratch[0] = currentHue
+                hsvScratch[1] = currentSat
+                hsvScratch[2] = currentVal
+                selectedColor = Color.HSVToColor(hsvScratch)
                 refreshPreview(syncHexInput = true)
             }
         }
@@ -319,11 +335,100 @@ object CustomPaletteDialog {
             .setNegativeButton(R.string.cancel, null)
             .show()
 
-        dialogRef = dlg
         CustomPalette.applyToDialog(dlg)
         val initialTokens = CustomPalette.derive(selectedColor, night)
         UiKit.tintAlertDialog(dlg, initialTokens.primary)
+        positiveBtn = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+        negativeBtn = dlg.getButton(AlertDialog.BUTTON_NEGATIVE)
         return dlg
+    }
+
+    private class MutablePaletteSwatchDrawable(context: Context) : Drawable() {
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = UiKit.dp(context, 1.9f)
+        }
+        private val outlineColor = context.getColor(R.color.ui_outline)
+        private val ringWidth = UiKit.dp(context, 2.2f)
+        private val ringGap = UiKit.dp(context, 2.5f)
+        private val outlineWidth = UiKit.dp(context, 1f).coerceAtLeast(1f)
+        private val arcRect = RectF()
+        private val checkPath = Path()
+
+        private var primaryColor: Int = Color.TRANSPARENT
+        private var onPrimaryColor: Int = Color.WHITE
+        private var tonalBgColor: Int = Color.TRANSPARENT
+        private var canvasBgColor: Int = Color.TRANSPARENT
+
+        fun updateColors(primary: Int, onPrimary: Int, tonalBg: Int, canvasBg: Int) {
+            if (primaryColor == primary && onPrimaryColor == onPrimary &&
+                tonalBgColor == tonalBg && canvasBgColor == canvasBg
+            ) {
+                return
+            }
+            primaryColor = primary
+            onPrimaryColor = onPrimary
+            tonalBgColor = tonalBg
+            canvasBgColor = canvasBg
+            invalidateSelf()
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val outerR = min(b.width(), b.height()) / 2f
+            val innerR = (outerR - ringWidth - ringGap).coerceAtLeast(1f)
+
+            strokePaint.color = primaryColor
+            strokePaint.strokeWidth = ringWidth
+            canvas.drawCircle(cx, cy, outerR - ringWidth / 2f, strokePaint)
+
+            arcRect.set(cx - innerR, cy - innerR, cx + innerR, cy + innerR)
+
+            fillPaint.color = primaryColor
+            canvas.drawArc(arcRect, 180f, 180f, true, fillPaint)
+
+            fillPaint.color = tonalBgColor
+            canvas.drawArc(arcRect, 90f, 90f, true, fillPaint)
+
+            fillPaint.color = canvasBgColor
+            canvas.drawArc(arcRect, 0f, 90f, true, fillPaint)
+
+            strokePaint.color = outlineColor
+            strokePaint.strokeWidth = outlineWidth
+            canvas.drawCircle(cx, cy, innerR - outlineWidth / 2f, strokePaint)
+
+            val badgeR = innerR * 0.44f
+            fillPaint.color = primaryColor
+            canvas.drawCircle(cx, cy, badgeR, fillPaint)
+
+            checkPaint.color = onPrimaryColor
+            checkPath.reset()
+            checkPath.moveTo(cx - badgeR * 0.46f, cy + badgeR * 0.04f)
+            checkPath.lineTo(cx - badgeR * 0.12f, cy + badgeR * 0.36f)
+            checkPath.lineTo(cx + badgeR * 0.48f, cy - badgeR * 0.32f)
+            canvas.drawPath(checkPath, checkPaint)
+        }
+
+        override fun setAlpha(alpha: Int) {
+            fillPaint.alpha = alpha
+            strokePaint.alpha = alpha
+            checkPaint.alpha = alpha
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            fillPaint.colorFilter = colorFilter
+            strokePaint.colorFilter = colorFilter
+            checkPaint.colorFilter = colorFilter
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     private class SatValPanelView(context: Context) : View(context) {
@@ -350,6 +455,7 @@ object CustomPaletteDialog {
             style = Paint.Style.FILL
         }
         private val rect = RectF()
+        private val tmpHsv = FloatArray(3)
 
         private var hue = 0f
         private var sat = 1f
@@ -372,7 +478,10 @@ object CustomPaletteDialog {
 
         private fun rebuildShaders() {
             if (rect.width() <= 0f || rect.height() <= 0f) return
-            val pureHue = Color.HSVToColor(floatArrayOf(hue, 1f, 1f))
+            tmpHsv[0] = hue
+            tmpHsv[1] = 1f
+            tmpHsv[2] = 1f
+            val pureHue = Color.HSVToColor(tmpHsv)
             satPaint.shader = LinearGradient(
                 0f, 0f, rect.width(), 0f,
                 Color.WHITE, pureHue, Shader.TileMode.CLAMP
@@ -392,7 +501,10 @@ object CustomPaletteDialog {
             val thumbMargin = thumbRadius + UiKit.dp(context, 2.5f)
             val tx = (sat * rect.width()).coerceIn(thumbMargin, (rect.width() - thumbMargin).coerceAtLeast(thumbMargin))
             val ty = ((1f - value) * rect.height()).coerceIn(thumbMargin, (rect.height() - thumbMargin).coerceAtLeast(thumbMargin))
-            thumbFillPaint.color = Color.HSVToColor(floatArrayOf(hue, sat, value))
+            tmpHsv[0] = hue
+            tmpHsv[1] = sat
+            tmpHsv[2] = value
+            thumbFillPaint.color = Color.HSVToColor(tmpHsv)
             canvas.drawCircle(tx, ty, thumbRadius - UiKit.dp(context, 1.5f), thumbFillPaint)
             canvas.drawCircle(tx, ty, thumbRadius, thumbOuterPaint)
             canvas.drawCircle(tx, ty, thumbRadius + UiKit.dp(context, 1.4f), thumbInnerPaint)
@@ -441,6 +553,7 @@ object CustomPaletteDialog {
             color = 0x80000000.toInt()
         }
         private val rect = RectF()
+        private val tmpHsv = FloatArray(3)
         private var hue = 0f
         var onHueChanged: ((Float) -> Unit)? = null
 
@@ -469,7 +582,10 @@ object CustomPaletteDialog {
             val cx = rect.left + fraction * rect.width()
             val cy = height * 0.5f
             val r = (height * 0.42f).coerceAtLeast(UiKit.dp(context, 8f))
-            thumbFillPaint.color = Color.HSVToColor(floatArrayOf(hue, 1f, 1f))
+            tmpHsv[0] = hue
+            tmpHsv[1] = 1f
+            tmpHsv[2] = 1f
+            thumbFillPaint.color = Color.HSVToColor(tmpHsv)
             canvas.drawCircle(cx, cy, r, thumbFillPaint)
             canvas.drawCircle(cx, cy, r, thumbStrokePaint)
             canvas.drawCircle(cx, cy, r + UiKit.dp(context, 1.3f), thumbShadowPaint)

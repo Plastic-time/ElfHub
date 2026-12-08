@@ -42,6 +42,172 @@ data class ElfCatalogEntry(
     val dirHints: List<String> get() = matchKeywords
 }
 
+/**
+ * Lightweight single-`readdir()` directory snapshot (`dir.list()`) that avoids
+ * calling `stat()` (`isFile()` / `isDirectory()`) on bulk media files such as
+ * 30,000+ loose `.ogg` voice files in YU-NO.
+ */
+class DirSnapshot private constructor(
+    val dir: File,
+    val allNames: Array<String>,
+    val lowerToActual: Map<String, String>,
+    private val potentialSubdirNames: List<String>
+) {
+    val namesLower: Set<String> get() = lowerToActual.keys
+    val isEmpty: Boolean get() = allNames.isEmpty()
+
+    private var fileCache: HashMap<String, Boolean>? = null
+    private var dirCache: HashMap<String, Boolean>? = null
+
+    fun isRegularFile(actualName: String): Boolean {
+        val cache = fileCache ?: HashMap<String, Boolean>().also { fileCache = it }
+        return cache.getOrPut(actualName) { File(dir, actualName).isFile }
+    }
+
+    fun isSubdirectory(actualName: String): Boolean {
+        val cache = dirCache ?: HashMap<String, Boolean>().also { dirCache = it }
+        return cache.getOrPut(actualName) { File(dir, actualName).isDirectory }
+    }
+
+    fun existingFile(lowerName: String): File? {
+        val actual = lowerToActual[lowerName] ?: return null
+        return if (isRegularFile(actual)) File(dir, actual) else null
+    }
+
+    fun hasFile(lowerName: String): Boolean {
+        val actual = lowerToActual[lowerName] ?: return false
+        return isRegularFile(actual)
+    }
+
+    fun filesMatching(predicate: (lowerName: String) -> Boolean): List<File> {
+        var out: ArrayList<File>? = null
+        for ((lower, actual) in lowerToActual) {
+            if (predicate(lower) && isRegularFile(actual)) {
+                if (out == null) out = ArrayList()
+                out.add(File(dir, actual))
+            }
+        }
+        return out ?: emptyList()
+    }
+
+    fun anyFileMatching(predicate: (lowerName: String) -> Boolean): Boolean {
+        for ((lower, actual) in lowerToActual) {
+            if (predicate(lower) && isRegularFile(actual)) return true
+        }
+        return false
+    }
+
+    fun subdirsMatching(namePredicate: (lowerName: String) -> Boolean): List<File> {
+        if (potentialSubdirNames.isEmpty()) return emptyList()
+        var out: ArrayList<File>? = null
+        for (name in potentialSubdirNames) {
+            val lower = name.lowercase(Locale.ROOT)
+            if (namePredicate(lower) && isSubdirectory(name)) {
+                if (out == null) out = ArrayList()
+                out.add(File(dir, name))
+            }
+        }
+        return out ?: emptyList()
+    }
+
+    val iniFiles: List<File> by lazy(LazyThreadSafetyMode.NONE) {
+        filesMatching { it.endsWith(".ini") }
+    }
+
+    val arcFiles: List<File> by lazy(LazyThreadSafetyMode.NONE) {
+        filesMatching { it.endsWith(".arc") }
+    }
+
+    val exeFiles: List<File> by lazy(LazyThreadSafetyMode.NONE) {
+        filesMatching { it.endsWith(".exe") }
+    }
+
+    val candidateSubdirs: List<File> by lazy(LazyThreadSafetyMode.NONE) {
+        if (potentialSubdirNames.isEmpty()) return@lazy emptyList()
+        val out = ArrayList<File>(potentialSubdirNames.size)
+        for (name in potentialSubdirNames) {
+            if (isSubdirectory(name)) {
+                out.add(File(dir, name))
+            }
+        }
+        out
+    }
+
+    companion object {
+        private const val MAX_SCAN_ITERATIONS = 131_072
+
+        private val IGNORED_MEDIA_EXTENSIONS = setOf(
+            "ogg", "wav", "mp3", "bmp", "png", "jpg", "jpeg", "gif", "webp",
+            "flac", "mid", "midi", "m4a", "aac", "wma", "opus",
+            "avi", "mpg", "mpeg", "wmv", "mp4", "mkv", "mov", "ogv", "ogm",
+            "tga", "dds", "psd", "tif", "tiff", "ico", "cur"
+        )
+
+        private val KNOWN_FILE_EXTENSIONS = setOf(
+            "ini", "cini", "exe", "arc", "mes", "bin", "dat", "dll",
+            "ttf", "ttc", "otf", "tbl", "json", "cfg",
+            "gpx", "gp8", "gcc", "awd", "awf", "vsd", "g24", "akb", "rmt",
+            "cpk", "pak", "lib", "bat", "cmd", "txt", "md", "url", "log",
+            "sav", "tmp", "bak", "html", "htm", "pdf", "rtf", "chm", "hlp",
+            "inf", "reg", "lnk", "msi", "cab", "ocx", "sys"
+        )
+
+        private fun extensionLower(name: String, dot: Int): String {
+            val start = dot + 1
+            val len = name.length - start
+            if (len <= 0 || len > 16) return ""
+            var needsLower = false
+            for (i in start until name.length) {
+                val c = name[i]
+                if (c in 'A'..'Z' || c.code >= 128) {
+                    needsLower = true
+                    break
+                }
+            }
+            val raw = name.substring(start)
+            return if (needsLower) raw.lowercase(Locale.ROOT) else raw
+        }
+
+        fun capture(dir: File, maxNonMediaEntries: Int = Int.MAX_VALUE): DirSnapshot? {
+            val names = dir.list() ?: return null
+            if (names.isEmpty()) {
+                return DirSnapshot(dir, names, emptyMap(), emptyList())
+            }
+            val lowerMap = HashMap<String, String>()
+            val potentialSubdirs = ArrayList<String>()
+            var nonMediaCount = 0
+            val iterLimit = minOf(names.size, MAX_SCAN_ITERATIONS)
+            for (i in 0 until iterLimit) {
+                val name = names[i]
+                if (name.isEmpty()) continue
+                val dot = name.lastIndexOf('.')
+                if (dot > 0 && dot < name.length - 1) {
+                    val ext = extensionLower(name, dot)
+                    if (ext in IGNORED_MEDIA_EXTENSIONS) {
+                        continue
+                    }
+                    if (nonMediaCount >= maxNonMediaEntries) break
+                    nonMediaCount++
+                    val lower = name.lowercase(Locale.ROOT)
+                    lowerMap.putIfAbsent(lower, name)
+                    if (ext !in KNOWN_FILE_EXTENSIONS && !name.startsWith(".")) {
+                        potentialSubdirs.add(name)
+                    }
+                } else {
+                    if (nonMediaCount >= maxNonMediaEntries) break
+                    nonMediaCount++
+                    val lower = name.lowercase(Locale.ROOT)
+                    lowerMap.putIfAbsent(lower, name)
+                    if (!name.startsWith(".")) {
+                        potentialSubdirs.add(name)
+                    }
+                }
+            }
+            return DirSnapshot(dir, names, lowerMap, potentialSubdirs)
+        }
+    }
+}
+
 object GameCatalog {
     const val GITHUB_URL = "https://github.com/TomorrowX6/ElfHub"
 
@@ -1325,11 +1491,16 @@ object GameCatalog {
     private val CHINESE_CHS_STEM_EXTENSIONS = setOf("ini", "exe", "arc", "bin", "tbl", "dll")
 
     private val CHINESE_PATCH_SKIP_SUBDIRS = setOf(
-        "voice", "bgm", "se", "movie",
+        "voice", "voices", "voice_a", "voice_b", "voice_c",
+        "sfx", "se", "bgm", "wav", "ogg",
+        "movie", "movies", "cg", "bg",
         "save", "savedata", "save52", "save53", "save54",
         "ie501", "delenv", "directx", "redist",
         ".elfhub_backup", ".git"
     )
+
+    private const val CHINESE_PATCH_MAX_SUBDIRS = 24
+    private const val CHINESE_PATCH_MAX_SUBDIR_ENTRIES = 512
 
     private class NormalizedKeyword(
         val kw: String,
@@ -1436,32 +1607,48 @@ object GameCatalog {
     }
 
     fun hasExplicitEngineFiles(gameDir: File, engine: ElfEngine?): Boolean {
-        if (engine == null || !gameDir.isDirectory) return false
-        val files = gameDir.listFiles()?.filter { it.isFile }.orEmpty()
-        val namesLower = files.map { it.name.lowercase(Locale.ROOT) }.toSet()
-        val hasAi6OnlyArcNames = "layer.arc" in namesLower ||
-            ("music.arc" in namesLower && "effect.arc" in namesLower)
+        if (engine == null) return false
+        val snapshot = DirSnapshot.capture(gameDir) ?: return false
+        return hasExplicitEngineFiles(snapshot, engine)
+    }
+
+    fun hasExplicitEngineFiles(snapshot: DirSnapshot, engine: ElfEngine?): Boolean {
+        if (engine == null || snapshot.isEmpty) return false
         return when (engine) {
-            ElfEngine.AI6WIN -> namesLower.any { it in AI6_EXACT_FILENAMES || it.startsWith("ai6win") } ||
-                files.any {
-                    val l = it.name.lowercase(Locale.ROOT)
-                    l.endsWith(".ini") && l != "id.ini" && l != "desktop.ini" && looksLikeAi6Ini(it)
-                } ||
-                files.any {
+            ElfEngine.AI6WIN -> {
+                if (snapshot.anyFileMatching { it in AI6_EXACT_FILENAMES || it.startsWith("ai6win") }) {
+                    return true
+                }
+                if (snapshot.iniFiles.any {
+                        val l = it.name.lowercase(Locale.ROOT)
+                        l != "id.ini" && l != "desktop.ini" && looksLikeAi6Ini(it)
+                    }
+                ) {
+                    return true
+                }
+                val hasAi6OnlyArcNames = snapshot.hasFile("layer.arc") ||
+                    (snapshot.hasFile("music.arc") && snapshot.hasFile("effect.arc"))
+                snapshot.arcFiles.any {
                     val l = it.name.lowercase(Locale.ROOT)
                     (l == "mes.arc" || l == "mes_cn.arc" || l == "mes_chs.arc" || l == "mes_sc.arc" ||
                         l == "data.arc" || l in AI5_GENERIC_ARC_NAMES) &&
                         looksLikeAi6Archive(it) == true &&
                         (hasAi6OnlyArcNames || !looksLikeKisakuAnimArchive(it))
                 }
-            ElfEngine.AI5WIN -> namesLower.any {
-                it in AI5_EXACT_FILENAMES || it.startsWith("ai5win") || it.startsWith("ai5eng")
-            } ||
-                files.any {
+            }
+            ElfEngine.AI5WIN -> {
+                if (snapshot.anyFileMatching {
+                        it in AI5_EXACT_FILENAMES || it.startsWith("ai5win") || it.startsWith("ai5eng")
+                    }
+                ) {
+                    return true
+                }
+                snapshot.arcFiles.any {
                     val l = it.name.lowercase(Locale.ROOT)
                     (l == "mes.arc" || l == "data.arc" || l in AI5_GENERIC_ARC_NAMES) &&
                         looksLikeAi5Archive(it)
                 }
+            }
         }
     }
 
@@ -1473,52 +1660,62 @@ object GameCatalog {
      * callers such as `GameList.findElfGameRoot` to recurse cleanly into subfolders).
      */
     fun detectEngine(gameDir: File): ElfEngine? {
-        if (!gameDir.isDirectory) return null
-        val files = gameDir.listFiles()?.filter { it.isFile }.orEmpty()
-        if (files.isEmpty()) return null
-        val namesLower = files.map { it.name.lowercase(Locale.ROOT) }.toSet()
+        val snapshot = DirSnapshot.capture(gameDir) ?: return null
+        return detectEngine(snapshot)
+    }
 
-        if (namesLower.any { it in AI6_EXACT_FILENAMES } ||
-            namesLower.any { it.startsWith("ai6win") }
-        ) {
+    fun detectEngine(snapshot: DirSnapshot): ElfEngine? {
+        if (snapshot.isEmpty) return null
+
+        if (snapshot.anyFileMatching { it in AI6_EXACT_FILENAMES || it.startsWith("ai6win") }) {
             return ElfEngine.AI6WIN
         }
 
-        if (namesLower.any { it in AI5_EXACT_FILENAMES } ||
-            namesLower.any { it.startsWith("ai5win") || it.startsWith("ai5eng") }
-        ) {
+        if (snapshot.anyFileMatching { it in AI5_EXACT_FILENAMES || it.startsWith("ai5win") || it.startsWith("ai5eng") }) {
             return ElfEngine.AI5WIN
         }
 
         // Check custom-named INI files for AI6WIN `[Script]` + `StartUp=` / `Encode=` markers
         // BEFORE checking generic archive names (bgm.arc/bg.arc/pic.arc/seq.arc/sysse.arc).
-        for (ini in files) {
+        for (ini in snapshot.iniFiles) {
             val lower = ini.name.lowercase(Locale.ROOT)
-            if (lower.endsWith(".ini") && lower != "id.ini" && lower != "desktop.ini") {
+            if (lower != "id.ini" && lower != "desktop.ini") {
                 if (looksLikeAi6Ini(ini)) return ElfEngine.AI6WIN
             }
         }
 
         // Distinguish AI6WIN vs AI5WIN archive table structure directly from mes*.arc / data.arc / generic .arc headers.
-        val mesArc = files.firstOrNull {
-            val l = it.name.lowercase(Locale.ROOT)
-            l == "mes.arc" || l == "mes_cn.arc" || l == "mes_chs.arc" || l == "mes_sc.arc"
-        }
-        val dataArc = files.firstOrNull { it.name.equals("data.arc", ignoreCase = true) }
+        val mesArc = snapshot.existingFile("mes.arc")
+            ?: snapshot.existingFile("mes_cn.arc")
+            ?: snapshot.existingFile("mes_chs.arc")
+            ?: snapshot.existingFile("mes_sc.arc")
+        val dataArc = snapshot.existingFile("data.arc")
+        val hasAi6OnlyArcNames = snapshot.hasFile("layer.arc") ||
+            (snapshot.hasFile("music.arc") && snapshot.hasFile("effect.arc"))
         val probeArcs = buildList {
             if (mesArc != null) add(mesArc)
             if (dataArc != null) add(dataArc)
-            files.filter { it.name.lowercase(Locale.ROOT) in AI5_GENERIC_ARC_NAMES }.forEach { add(it) }
+            for (name in AI5_GENERIC_ARC_NAMES) {
+                snapshot.existingFile(name)?.let { add(it) }
+            }
         }
+        var mesLooksAi6: Boolean? = null
+        var mesLooksKisakuAnim = false
         for (arc in probeArcs) {
-            if (looksLikeAi6Archive(arc) == true) {
-                return ElfEngine.AI6WIN
+            val isAi6 = looksLikeAi6Archive(arc)
+            if (arc === mesArc) mesLooksAi6 = isAi6
+            if (isAi6 == true) {
+                val isKisakuAnim = !hasAi6OnlyArcNames && looksLikeKisakuAnimArchive(arc)
+                if (arc === mesArc) mesLooksKisakuAnim = isKisakuAnim
+                if (!isKisakuAnim) {
+                    return ElfEngine.AI6WIN
+                }
             }
         }
 
         if (mesArc != null) {
-            // mes*.arc is Elf-specific; if it is not AI6WIN, treat as AI5WIN.
-            if (looksLikeAi6Archive(mesArc) == false) {
+            // mes*.arc is Elf-specific; if it is not AI6WIN (or matches kisaku-anim), treat as AI5WIN.
+            if (mesLooksAi6 == false || mesLooksKisakuAnim) {
                 return ElfEngine.AI5WIN
             }
         }
@@ -1527,29 +1724,25 @@ object GameCatalog {
             return ElfEngine.AI5WIN
         }
 
-        if ("music.arc" in namesLower && "effect.arc" in namesLower &&
-            "rapidfire.arc" !in namesLower &&
-            namesLower.none { it.startsWith("ai5win") } &&
-            ("layer.arc" in namesLower ||
-                files.any { it.name.lowercase(Locale.ROOT).endsWith(".arc") && looksLikeAi6Archive(it) == true })
+        if (snapshot.hasFile("music.arc") && snapshot.hasFile("effect.arc") &&
+            !snapshot.hasFile("rapidfire.arc") &&
+            !snapshot.anyFileMatching { it.startsWith("ai5win") } &&
+            (snapshot.hasFile("layer.arc") ||
+                snapshot.arcFiles.any { looksLikeAi6Archive(it) == true })
         ) {
             return ElfEngine.AI6WIN
         }
 
-        val looseMes = files.firstOrNull {
-            val l = it.name.lowercase(Locale.ROOT)
-            l == "start.mes" || l == "main.mes"
-        }
+        val looseMes = snapshot.existingFile("start.mes") ?: snapshot.existingFile("main.mes")
         if (looseMes != null && looksLikeAi6Script(looseMes)) {
             return ElfEngine.AI6WIN
         }
 
-        if (namesLower.any { it in AI5_GENERIC_ARC_NAMES }) {
+        if (snapshot.anyFileMatching { it in AI5_GENERIC_ARC_NAMES }) {
             return ElfEngine.AI5WIN
         }
 
-        if (files.any {
-                val lower = it.name.lowercase(Locale.ROOT)
+        if (snapshot.anyFileMatching { lower ->
                 lower == "start.mes" || lower == "main.mes" ||
                     lower.endsWith(".gpx") || lower.endsWith(".gp8") ||
                     lower.endsWith(".gcc") || lower.endsWith(".g24") || lower.endsWith(".akb")
@@ -1567,9 +1760,22 @@ object GameCatalog {
      * archive/folder hints, and normalized keyword scoring.
      */
     fun matchDirectory(gameDir: File, hints: List<String> = emptyList()): ElfCatalogEntry? {
-        val scanDir = resolveEffectiveGameDir(gameDir)
-        val detectedEngine = detectEngine(scanDir)
-        return matchDirectoryInternal(gameDir, detectedEngine, hints)
+        val snapshot = DirSnapshot.capture(gameDir)
+        if (snapshot != null) {
+            return matchDirectory(snapshot, hints, detectedEngine = null, alreadyResolved = false)
+        }
+        return matchDirectoryInternal(gameDir, scanSnap = null, detectedEngine = null, hints = hints)
+    }
+
+    fun matchDirectory(
+        snapshot: DirSnapshot,
+        hints: List<String> = emptyList(),
+        detectedEngine: ElfEngine? = null,
+        alreadyResolved: Boolean = false
+    ): ElfCatalogEntry? {
+        val scanSnap = if (alreadyResolved) snapshot else resolveEffectiveGameDirSnapshot(snapshot)
+        val engine = detectedEngine ?: detectEngine(scanSnap)
+        return matchDirectoryInternal(snapshot.dir, scanSnap, engine, hints)
     }
 
     /**
@@ -1600,10 +1806,23 @@ object GameCatalog {
         if (knownEntry != null && knownEntry.id !in VARIANT_AI5_GAME_IDS) {
             return knownEntry.ai5GameId ?: knownEntry.id
         }
+        val snapshot = DirSnapshot.capture(gameDir)
+            ?: return knownEntry?.let { it.ai5GameId ?: it.id }
+        return detectAi5GameId(snapshot, knownEntry, alreadyResolved = false)
+    }
 
-        val scanDir = resolveEffectiveGameDir(gameDir)
-        val files = scanDir.listFiles()?.filter { it.isFile }.orEmpty()
-        val namesLower = files.map { it.name.lowercase(Locale.ROOT) }.toSet()
+    fun detectAi5GameId(
+        snapshot: DirSnapshot,
+        knownEntry: ElfCatalogEntry? = null,
+        alreadyResolved: Boolean = false
+    ): String? {
+        if (knownEntry != null && knownEntry.id !in VARIANT_AI5_GAME_IDS) {
+            return knownEntry.ai5GameId ?: knownEntry.id
+        }
+
+        val gameDir = snapshot.dir
+        val scanSnap = if (alreadyResolved) snapshot else resolveEffectiveGameDirSnapshot(snapshot)
+        val scanDir = scanSnap.dir
 
         if (knownEntry != null) {
             val dirNamesNorm = buildList {
@@ -1612,9 +1831,9 @@ object GameCatalog {
             }.joinToString(" | ")
 
             return when (knownEntry.id) {
-                "yuno" -> if ("ai5eng.exe" in namesLower || "ai5eng.ini" in namesLower ||
+                "yuno" -> if (scanSnap.hasFile("ai5eng.exe") || scanSnap.hasFile("ai5eng.ini") ||
                     dirNamesNorm.contains("yuno eng") || dirNamesNorm.contains("ai5eng") ||
-                    extractIniTitles(files).any { raw ->
+                    extractIniTitles(scanSnap.iniFiles).any { raw ->
                         val t = raw.trim()
                         val n = normalizeForMatch(t)
                         t.equals("YU-NO - The Girl that Chants Love at the Edge of the World", ignoreCase = true) ||
@@ -1627,8 +1846,8 @@ object GameCatalog {
                 }
                 "shangrlia" -> if (dirNamesNorm.contains("shangrlia2") || dirNamesNorm.contains("shangrlia 2") ||
                     dirNamesNorm.contains("ｼｬﾝｸﾞﾘﾗ2") || dirNamesNorm.contains("シャングリラ2") ||
-                    namesLower.any { it.contains("shangrlia2") } ||
-                    extractIniTitles(files).any { raw ->
+                    scanSnap.anyFileMatching { it.contains("shangrlia2") } ||
+                    extractIniTitles(scanSnap.iniFiles).any { raw ->
                         val t = raw.trim()
                         val n = normalizeForMatch(t)
                         t.contains("ｼｬﾝｸﾞﾘﾗ2") || t.contains("ｼｬﾝｸﾞﾘﾗ２") ||
@@ -1641,8 +1860,8 @@ object GameCatalog {
                     knownEntry.ai5GameId
                 }
                 "doukyuusei2" -> if (containsAsciiKeyword(dirNamesNorm, "dl") || containsAsciiKeyword(dirNamesNorm, "dmm") ||
-                    dirNamesNorm.contains("復刻") || hasDoukyuusei2DlArchive(files) ||
-                    extractIniTitles(files).any { raw ->
+                    dirNamesNorm.contains("復刻") || hasDoukyuusei2DlArchive(scanSnap.arcFiles) ||
+                    extractIniTitles(scanSnap.iniFiles).any { raw ->
                         val t = raw.trim()
                         val n = normalizeForMatch(t)
                         (t.contains("同級生2") || t.contains("同級生２") ||
@@ -1659,16 +1878,14 @@ object GameCatalog {
                     knownEntry.ai5GameId
                 }
                 "kisaku" -> {
-                    val hasAiwinDat = "mes.dat" in namesLower || "pic.dat" in namesLower || "seq.dat" in namesLower
-                    val hasKisakuAnimArc = files.any {
-                        it.name.lowercase(Locale.ROOT).endsWith(".arc") && looksLikeKisakuAnimArchive(it)
-                    }
-                    val has24BitExt = namesLower.any {
+                    val hasAiwinDat = scanSnap.hasFile("mes.dat") || scanSnap.hasFile("pic.dat") || scanSnap.hasFile("seq.dat")
+                    val hasKisakuAnimArc = scanSnap.arcFiles.any { looksLikeKisakuAnimArchive(it) }
+                    val has24BitExt = scanSnap.anyFileMatching {
                         it.endsWith(".g24") || it.endsWith(".akb") || it.endsWith(".gcc")
                     }
                     if (dirNamesNorm.contains("anim") || dirNamesNorm.contains("アニメーション") ||
                         dirNamesNorm.contains("完全版") || hasKisakuAnimArc || (!hasAiwinDat && has24BitExt) ||
-                        extractIniTitles(files).any { raw ->
+                        extractIniTitles(scanSnap.iniFiles).any { raw ->
                             val t = raw.trim()
                             val n = normalizeForMatch(t)
                             (t.contains("鬼作") && (t.contains("アニメ") || t.contains("完全版"))) ||
@@ -1684,20 +1901,20 @@ object GameCatalog {
             }
         }
 
-        if ("ai5eng.ini" in namesLower || "ai5eng.exe" in namesLower) return "yuno-eng"
-        if ("syuusaku.ini" in namesLower || "shuusaku.ini" in namesLower ||
-            "syuusaku.exe" in namesLower || "shuusaku.exe" in namesLower
+        if (scanSnap.hasFile("ai5eng.ini") || scanSnap.hasFile("ai5eng.exe")) return "yuno-eng"
+        if (scanSnap.hasFile("syuusaku.ini") || scanSnap.hasFile("shuusaku.ini") ||
+            scanSnap.hasFile("syuusaku.exe") || scanSnap.hasFile("shuusaku.exe")
         ) {
             return "shuusaku"
         }
-        if ("event.arc" in namesLower && "every.arc" in namesLower) return "kakyuusei"
-        if ("voicemen.arc" in namesLower || "voicegirls.arc" in namesLower ||
-            ("voice1.arc" in namesLower && "voice2.arc" in namesLower && "voice3.arc" in namesLower)
+        if (scanSnap.hasFile("event.arc") && scanSnap.hasFile("every.arc")) return "kakyuusei"
+        if (scanSnap.hasFile("voicemen.arc") || scanSnap.hasFile("voicegirls.arc") ||
+            (scanSnap.hasFile("voice1.arc") && scanSnap.hasFile("voice2.arc") && scanSnap.hasFile("voice3.arc"))
         ) {
             return "refrain_blue"
         }
 
-        val iniTitles = extractIniTitles(files)
+        val iniTitles = extractIniTitles(scanSnap.iniFiles)
         for (rawTitle in iniTitles) {
             val trimmed = rawTitle.trim()
             val norm = normalizeForMatch(trimmed)
@@ -1734,11 +1951,11 @@ object GameCatalog {
             if (scanDir != gameDir && !scanDir.name.startsWith(".import_")) add(normalizeForMatch(scanDir.name))
         }.joinToString(" | ")
 
-        val matched = matchDirectory(gameDir)
+        val matched = matchDirectoryInternal(gameDir, scanSnap, detectEngine(scanSnap), emptyList())
         if (matched == null) {
-            if (hasDoukyuusei2DlArchive(files)) return "doukyuusei2-dl"
+            if (hasDoukyuusei2DlArchive(scanSnap.arcFiles)) return "doukyuusei2-dl"
             if (dirNamesNorm.contains("shangrlia2") || dirNamesNorm.contains("shangrlia 2") ||
-                namesLower.any { it.contains("shangrlia2") }
+                scanSnap.anyFileMatching { it.contains("shangrlia2") }
             ) {
                 return "shangrlia2"
             }
@@ -1746,7 +1963,7 @@ object GameCatalog {
         }
 
         return when (matched.id) {
-            "yuno" -> if ("ai5eng.exe" in namesLower || "ai5eng.ini" in namesLower ||
+            "yuno" -> if (scanSnap.hasFile("ai5eng.exe") || scanSnap.hasFile("ai5eng.ini") ||
                 dirNamesNorm.contains("yuno eng") || dirNamesNorm.contains("ai5eng")
             ) {
                 "yuno-eng"
@@ -1755,25 +1972,23 @@ object GameCatalog {
             }
             "shangrlia" -> if (dirNamesNorm.contains("shangrlia2") || dirNamesNorm.contains("shangrlia 2") ||
                 dirNamesNorm.contains("ｼｬﾝｸﾞﾘﾗ2") || dirNamesNorm.contains("シャングリラ2") ||
-                namesLower.any { it.contains("shangrlia2") }
+                scanSnap.anyFileMatching { it.contains("shangrlia2") }
             ) {
                 "shangrlia2"
             } else {
                 matched.ai5GameId
             }
             "doukyuusei2" -> if (containsAsciiKeyword(dirNamesNorm, "dl") || containsAsciiKeyword(dirNamesNorm, "dmm") ||
-                dirNamesNorm.contains("復刻") || hasDoukyuusei2DlArchive(files)
+                dirNamesNorm.contains("復刻") || hasDoukyuusei2DlArchive(scanSnap.arcFiles)
             ) {
                 "doukyuusei2-dl"
             } else {
                 matched.ai5GameId
             }
             "kisaku" -> {
-                val hasAiwinDat = "mes.dat" in namesLower || "pic.dat" in namesLower || "seq.dat" in namesLower
-                val hasKisakuAnimArc = files.any {
-                    it.name.lowercase(Locale.ROOT).endsWith(".arc") && looksLikeKisakuAnimArchive(it)
-                }
-                val has24BitExt = namesLower.any {
+                val hasAiwinDat = scanSnap.hasFile("mes.dat") || scanSnap.hasFile("pic.dat") || scanSnap.hasFile("seq.dat")
+                val hasKisakuAnimArc = scanSnap.arcFiles.any { looksLikeKisakuAnimArchive(it) }
+                val has24BitExt = scanSnap.anyFileMatching {
                     it.endsWith(".g24") || it.endsWith(".akb") || it.endsWith(".gcc")
                 }
                 if (dirNamesNorm.contains("anim") || dirNamesNorm.contains("アニメーション") ||
@@ -1794,59 +2009,56 @@ object GameCatalog {
      * game assets, bundled Chinese fonts, and GBK/CP936 INI declarations.
      */
     fun hasChinesePatch(gameDir: File): Boolean {
-        val scanDir = resolveEffectiveGameDir(gameDir)
-        if (!scanDir.isDirectory && !gameDir.isDirectory) return false
+        val snapshot = DirSnapshot.capture(gameDir) ?: return false
+        return hasChinesePatch(snapshot, alreadyResolved = false)
+    }
 
-        val candidateDirs = LinkedHashSet<File>()
-        if (gameDir.isDirectory) candidateDirs += gameDir
-        if (scanDir.isDirectory) candidateDirs += scanDir
+    fun hasChinesePatch(snapshot: DirSnapshot, alreadyResolved: Boolean = false): Boolean {
+        val scanSnap = if (alreadyResolved) snapshot else resolveEffectiveGameDirSnapshot(snapshot)
+        val candidateSnaps = if (scanSnap.dir == snapshot.dir) {
+            listOf(snapshot)
+        } else {
+            listOf(snapshot, scanSnap)
+        }
 
-        for (baseDir in candidateDirs) {
-            val children = baseDir.listFiles().orEmpty()
-            val topFiles = children.filter { it.isFile }
-            if (hasChinesePatchFiles(topFiles)) return true
+        for (baseSnap in candidateSnaps) {
+            if (hasChinesePatchFiles(baseSnap)) return true
 
-            val iniFilesToCheck = ArrayList<File>(topFiles)
-            val hasRmtArc = topFiles.any { it.name.equals("rmt.arc", ignoreCase = true) }
+            val iniFilesToCheck = ArrayList<File>(baseSnap.iniFiles)
+            val hasRmtArc = baseSnap.hasFile("rmt.arc")
 
             // Check known CN patch and nested asset subdirectories one level deep.
-            for (sub in children) {
-                if (!sub.isDirectory) continue
+            val subdirs = baseSnap.subdirsMatching { it !in CHINESE_PATCH_SKIP_SUBDIRS }
+            var checkedSubdirs = 0
+            for (sub in subdirs) {
+                if (checkedSubdirs >= CHINESE_PATCH_MAX_SUBDIRS) break
+                checkedSubdirs++
                 val subLower = sub.name.lowercase(Locale.ROOT)
-                if (subLower in CHINESE_PATCH_SKIP_SUBDIRS) continue
-                val subChildren = sub.listFiles().orEmpty()
-                val subFiles = subChildren.filter { it.isFile }
-                if (subFiles.isNotEmpty()) {
-                    if (hasChinesePatchFiles(subFiles)) return true
-                    if ((subLower == "cn" || subLower == "chs" || subLower == "cht" || subLower == "zh" ||
-                            subLower.contains("汉化") || subLower.contains("漢化")) &&
-                        subFiles.any { file ->
-                            val ext = file.name.lowercase(Locale.ROOT).substringAfterLast('.', "")
-                            ext in CHINESE_ASSET_EXTENSIONS
-                        }
-                    ) {
-                        return true
+                val subSnap = DirSnapshot.capture(sub, maxNonMediaEntries = CHINESE_PATCH_MAX_SUBDIR_ENTRIES) ?: continue
+                if (hasChinesePatchFiles(subSnap)) return true
+                if ((subLower == "cn" || subLower == "chs" || subLower == "cht" || subLower == "zh" ||
+                        subLower.contains("汉化") || subLower.contains("漢化")) &&
+                    subSnap.anyFileMatching { lower ->
+                        lower.substringAfterLast('.', "") in CHINESE_ASSET_EXTENSIONS
                     }
-                    // Kawarazakike 2 Chinese patch places loose translated UI .rmt files alongside rmt.arc.
-                    if (hasRmtArc && subLower == "rmt" &&
-                        subFiles.any { it.name.lowercase(Locale.ROOT).endsWith(".rmt") }
-                    ) {
-                        return true
-                    }
-                    if (subLower == "elfimage" || subLower == "data") {
-                        iniFilesToCheck.addAll(subFiles)
-                    }
-                }
-                if (subLower == "elfimage" &&
-                    subFiles.any { it.name.equals("rmt.arc", ignoreCase = true) }
                 ) {
-                    val rmtDir = subChildren.firstOrNull {
-                        it.isDirectory && it.name.equals("rmt", ignoreCase = true)
+                    return true
+                }
+                // Kawarazakike 2 Chinese patch places loose translated UI .rmt files alongside rmt.arc.
+                if (hasRmtArc && subLower == "rmt" &&
+                    subSnap.anyFileMatching { it.endsWith(".rmt") }
+                ) {
+                    return true
+                }
+                if (subLower == "elfimage" || subLower == "data") {
+                    iniFilesToCheck.addAll(subSnap.iniFiles)
+                }
+                if (subLower == "elfimage" && subSnap.hasFile("rmt.arc")) {
+                    val rmtDir = subSnap.subdirsMatching { it == "rmt" }.firstOrNull()
+                    val rmtSnap = rmtDir?.let {
+                        DirSnapshot.capture(it, maxNonMediaEntries = CHINESE_PATCH_MAX_SUBDIR_ENTRIES)
                     }
-                    if (rmtDir?.listFiles()?.any {
-                            it.isFile && it.name.lowercase(Locale.ROOT).endsWith(".rmt")
-                        } == true
-                    ) {
+                    if (rmtSnap?.anyFileMatching { it.endsWith(".rmt") } == true) {
                         return true
                     }
                 }
@@ -1854,8 +2066,7 @@ object GameCatalog {
 
             // Check INI files for explicit Chinese codepage / GBK / SimHei font declarations.
             for (ini in iniFilesToCheck) {
-                val lower = ini.name.lowercase(Locale.ROOT)
-                if (!lower.endsWith(".ini") || ini.length() > 128L * 1024L) continue
+                if (ini.length() > 128L * 1024L) continue
                 val text = readTextCandidates(ini).joinToString("\n").lowercase(Locale.ROOT)
                 if (text.contains("codepage=936") ||
                     text.contains("cp=936") ||
@@ -1876,43 +2087,43 @@ object GameCatalog {
         return false
     }
 
-    private fun hasChinesePatchFiles(files: List<File>): Boolean {
-        return files.any { file ->
-            val lower = file.name.lowercase(Locale.ROOT)
-            if (lower in CHINESE_EXACT_FILENAMES) return@any true
+    private fun isChinesePatchFileName(lower: String): Boolean {
+        if (lower in CHINESE_EXACT_FILENAMES) return true
 
-            val ext = lower.substringAfterLast('.', "")
-            if (ext !in CHINESE_ASSET_EXTENSIONS) return@any false
+        val ext = lower.substringAfterLast('.', "")
+        if (ext !in CHINESE_ASSET_EXTENSIONS) return false
 
-            val stem = lower.substringBeforeLast('.', lower)
-            stem.endsWith("_cn") ||
-                stem.endsWith("_chs") ||
-                stem.endsWith("_cht") ||
-                stem == "mes_sc" ||
-                stem == "data_sc" ||
-                stem == "layer_sc" ||
-                stem.endsWith("_tc") ||
-                stem.endsWith("_zh") ||
-                stem.endsWith("-cn") ||
-                stem.endsWith("-chs") ||
-                stem.endsWith("chs") && ext in CHINESE_CHS_STEM_EXTENSIONS ||
-                lower.contains("_cn_") ||
-                lower.contains("_chs_") ||
-                lower.contains("_cht_") ||
-                lower.startsWith("sourcehansanscn") ||
-                lower.startsWith("notosanssc") ||
-                lower.startsWith("notoserifsc") ||
-                lower.startsWith("wqy") ||
-                lower.contains("汉化") ||
-                lower.contains("漢化") ||
-                lower.contains("中文") ||
-                lower.contains("简中") ||
-                lower.contains("繁中") ||
-                lower.contains("简体") ||
-                lower.contains("繁體") ||
-                lower.contains("繁体")
-        }
+        val stem = lower.substringBeforeLast('.', lower)
+        return stem.endsWith("_cn") ||
+            stem.endsWith("_chs") ||
+            stem.endsWith("_cht") ||
+            stem == "mes_sc" ||
+            stem == "data_sc" ||
+            stem == "layer_sc" ||
+            stem.endsWith("_tc") ||
+            stem.endsWith("_zh") ||
+            stem.endsWith("-cn") ||
+            stem.endsWith("-chs") ||
+            stem.endsWith("chs") && ext in CHINESE_CHS_STEM_EXTENSIONS ||
+            lower.contains("_cn_") ||
+            lower.contains("_chs_") ||
+            lower.contains("_cht_") ||
+            lower.startsWith("sourcehansanscn") ||
+            lower.startsWith("notosanssc") ||
+            lower.startsWith("notoserifsc") ||
+            lower.startsWith("wqy") ||
+            lower.contains("汉化") ||
+            lower.contains("漢化") ||
+            lower.contains("中文") ||
+            lower.contains("简中") ||
+            lower.contains("繁中") ||
+            lower.contains("简体") ||
+            lower.contains("繁體") ||
+            lower.contains("繁体")
     }
+
+    private fun hasChinesePatchFiles(snapshot: DirSnapshot): Boolean =
+        snapshot.anyFileMatching(::isChinesePatchFileName)
 
     private fun stripArchiveExtension(raw: String): String {
         var cur = raw.trim()
@@ -1966,14 +2177,15 @@ object GameCatalog {
 
     private fun matchDirectoryInternal(
         gameDir: File,
+        scanSnap: DirSnapshot?,
         detectedEngine: ElfEngine?,
         hints: List<String>
     ): ElfCatalogEntry? {
-        val scanDir = resolveEffectiveGameDir(gameDir)
-        val topFiles = scanDir.listFiles()?.filter { it.isFile }.orEmpty()
+        val scanDir = scanSnap?.dir ?: gameDir
+        val iniFiles = scanSnap?.iniFiles.orEmpty()
 
         // 1. Exact INI TITLE=/NAME= check (case-insensitive, respecting detectedEngine).
-        val iniTitles = extractIniTitles(topFiles)
+        val iniTitles = extractIniTitles(iniFiles)
         for (rawTitle in iniTitles) {
             val key = rawTitle.trim().lowercase(Locale.ROOT)
             AI5_INI_TITLE_TO_ENTRY_ID[key]?.let { id ->
@@ -1998,31 +2210,32 @@ object GameCatalog {
         val gaidenIndicated = hasBinikuGaidenIndicator(preCheckText, preCheckText)
 
         // Exact structural fingerprints (unique per-game configs / unique base VSDs).
-        val fileNamesLower = topFiles.map { it.name.lowercase(Locale.ROOT) }.toSet()
-        if ("syuusaku.ini" in fileNamesLower || "shuusaku.ini" in fileNamesLower ||
-            "syuusaku.exe" in fileNamesLower || "shuusaku.exe" in fileNamesLower
-        ) {
-            return byId["shuusaku"]
-        }
-        if ("ai5eng.ini" in fileNamesLower || "ai5eng.exe" in fileNamesLower) return byId["yuno"]
-        if ("event.arc" in fileNamesLower && "every.arc" in fileNamesLower) {
-            return byId["kakyuusei"]
-        }
-        if ("voicemen.arc" in fileNamesLower || "voicegirls.arc" in fileNamesLower ||
-            ("voice1.arc" in fileNamesLower && "voice2.arc" in fileNamesLower && "voice3.arc" in fileNamesLower)
-        ) {
-            return byId["refrain_blue"]
-        }
-        if (!gaidenIndicated && (
-                ("ev98a_l.vsd" in fileNamesLower && "ev98a_r.vsd" in fileNamesLower) ||
-                    ("ev132a.vsd" in fileNamesLower && "ai6win.exe" in fileNamesLower)
-                )
-        ) {
-            return byId["biniku"]
+        if (scanSnap != null) {
+            if (scanSnap.hasFile("syuusaku.ini") || scanSnap.hasFile("shuusaku.ini") ||
+                scanSnap.hasFile("syuusaku.exe") || scanSnap.hasFile("shuusaku.exe")
+            ) {
+                return byId["shuusaku"]
+            }
+            if (scanSnap.hasFile("ai5eng.ini") || scanSnap.hasFile("ai5eng.exe")) return byId["yuno"]
+            if (scanSnap.hasFile("event.arc") && scanSnap.hasFile("every.arc")) {
+                return byId["kakyuusei"]
+            }
+            if (scanSnap.hasFile("voicemen.arc") || scanSnap.hasFile("voicegirls.arc") ||
+                (scanSnap.hasFile("voice1.arc") && scanSnap.hasFile("voice2.arc") && scanSnap.hasFile("voice3.arc"))
+            ) {
+                return byId["refrain_blue"]
+            }
+            if (!gaidenIndicated && (
+                    (scanSnap.hasFile("ev98a_l.vsd") && scanSnap.hasFile("ev98a_r.vsd")) ||
+                        (scanSnap.hasFile("ev132a.vsd") && scanSnap.hasFile("ai6win.exe"))
+                    )
+            ) {
+                return byId["biniku"]
+            }
         }
 
         // Extract embedded UTF-16LE title strings from AI6WIN/AI5WIN/Menu executables.
-        val exeTitles = extractExeTitles(topFiles)
+        val exeTitles = extractExeTitles(scanSnap?.exeFiles.orEmpty())
         val authoritativeTitles = LinkedHashSet<String>().apply {
             addAll(iniTitles)
             addAll(exeTitles)
@@ -2045,19 +2258,19 @@ object GameCatalog {
         }
         corpusParts.addAll(normalizedHints)
         val titleAndDirCorpus = corpusParts.filter { it.isNotEmpty() }.joinToString(" | ")
-        topFiles.forEach { file ->
-            val lower = file.name.lowercase(Locale.ROOT)
-            if (lower.endsWith(".exe") || lower.endsWith(".ini") ||
+        val corpusFiles = scanSnap?.filesMatching { lower ->
+            lower.endsWith(".exe") || lower.endsWith(".ini") ||
                 lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".url")
+        }.orEmpty()
+        corpusFiles.forEach { file ->
+            val lower = file.name.lowercase(Locale.ROOT)
+            val stem = lower.substringBeforeLast('.')
+            if (!stem.startsWith("ai5") && !stem.startsWith("ai6") &&
+                stem != "setup" && stem != "uninst" && stem != "copying" &&
+                stem != "readme" && stem != "ogglicensej" && stem != "menu" &&
+                stem != "3dconfig" && stem != "id"
             ) {
-                val stem = lower.substringBeforeLast('.')
-                if (!stem.startsWith("ai5") && !stem.startsWith("ai6") &&
-                    stem != "setup" && stem != "uninst" && stem != "copying" &&
-                    stem != "readme" && stem != "ogglicensej" && stem != "menu" &&
-                    stem != "3dconfig" && stem != "id"
-                ) {
-                    corpusParts += normalizeForMatch(stem)
-                }
+                corpusParts += normalizeForMatch(stem)
             }
         }
 
@@ -2431,17 +2644,22 @@ object GameCatalog {
         return out.toList()
     }
 
-    private fun resolveEffectiveGameDir(gameDir: File): File {
-        if (!gameDir.isDirectory) return gameDir
-        if (hasAnyGameFiles(gameDir)) return gameDir
-        val subdirs = gameDir.listFiles()?.filter { it.isDirectory }.orEmpty()
-        return subdirs.firstOrNull { hasAnyGameFiles(it) } ?: gameDir
+    private fun resolveEffectiveGameDirSnapshot(snapshot: DirSnapshot): DirSnapshot {
+        if (hasAnyGameFiles(snapshot)) return snapshot
+        for (sub in snapshot.candidateSubdirs) {
+            val subSnap = DirSnapshot.capture(sub) ?: continue
+            if (hasAnyGameFiles(subSnap)) return subSnap
+        }
+        return snapshot
     }
 
-    private fun hasAnyGameFiles(dir: File): Boolean {
-        val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
-        return files.any { file ->
-            val lower = file.name.lowercase(Locale.ROOT)
+    fun hasAnyGameFiles(dir: File): Boolean {
+        val snapshot = DirSnapshot.capture(dir) ?: return false
+        return hasAnyGameFiles(snapshot)
+    }
+
+    fun hasAnyGameFiles(snapshot: DirSnapshot): Boolean {
+        return snapshot.anyFileMatching { lower ->
             lower in AI6_EXACT_FILENAMES ||
                 lower in AI5_EXACT_FILENAMES ||
                 lower in AI5_GENERIC_ARC_NAMES ||

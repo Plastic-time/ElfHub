@@ -1,12 +1,16 @@
 package io.github.elfhub
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 data class InstalledGame(
     val entry: ElfCatalogEntry,
@@ -21,10 +25,8 @@ data class InstalledGame(
     fun effectiveEngine(context: Context): ElfEngine {
         val override = AppSettings.getGameEngineOverride(context, entry.id)
         ElfEngine.fromId(override)?.let { return it }
-        val root = gameRoot
-        if (root != null && GameCatalog.findById(entry.id) != null && detectedEngine != entry.engine) {
-            val explicit = hasExplicitDetectedEngine ?: GameCatalog.hasExplicitEngineFiles(root, detectedEngine)
-            if (!explicit) {
+        if (gameRoot != null && GameCatalog.findById(entry.id) != null && detectedEngine != entry.engine) {
+            if (hasExplicitDetectedEngine != true) {
                 return entry.engine
             }
         }
@@ -57,7 +59,8 @@ object GameList {
         val hasGameAssets: Boolean,
         val assetBytes: Long,
         val assetCount: Int,
-        val hasExplicit: Boolean
+        val hasExplicit: Boolean,
+        val snapshot: DirSnapshot
     )
 
     private val CUSTOM_SLUG_REGEX = Regex("[^a-z0-9]+")
@@ -71,11 +74,11 @@ object GameList {
         map
     }
 
-    private fun parentIniReferencesSubdir(parentFiles: List<File>, subdirLower: String): Boolean {
+    private fun parentIniReferencesSubdir(parentIniFiles: List<File>, subdirLower: String): Boolean {
         val slash1 = "$subdirLower\\"
         val slash2 = "$subdirLower/"
-        for (f in parentFiles) {
-            if (!f.name.lowercase(Locale.ROOT).endsWith(".ini") || f.length() !in 1L..65_536L) continue
+        for (f in parentIniFiles) {
+            if (f.length() !in 1L..65_536L) continue
             val text = runCatching { f.readBytes().toString(Charsets.ISO_8859_1).lowercase(Locale.ROOT) }
                 .getOrDefault("")
             if (text.contains(slash1) || text.contains(slash2)) {
@@ -86,100 +89,86 @@ object GameList {
     }
 
     private fun nestedAssetSubdirFiles(
-        parentFiles: List<File>,
+        parentSnapshot: DirSnapshot,
         hasExplicitParent: Boolean,
         child: File
     ): List<File>? {
-        if (!hasExplicitParent || !child.isDirectory) return null
+        if (!hasExplicitParent) return null
         val childLower = child.name.lowercase(Locale.ROOT)
         if (childLower != "elfimage" && childLower != "data") return null
-        val childFiles = child.listFiles()?.filter { it.isFile }.orEmpty()
-        val hasAssets = childFiles.any { f ->
-            f.name.lowercase(Locale.ROOT).substringAfterLast('.', "") in GAME_ASSET_EXTENSIONS
-        }
-        if (!hasAssets) return null
+        val childSnap = DirSnapshot.capture(child) ?: return null
+        val assetFiles = childSnap.filesMatching { it.substringAfterLast('.', "") in GAME_ASSET_EXTENSIONS }
+        if (assetFiles.isEmpty()) return null
+        val parentIniFiles = parentSnapshot.iniFiles
         if (childLower == "elfimage") {
-            val parentHasIni = parentFiles.any { f ->
+            val parentHasIni = parentIniFiles.any { f ->
                 val l = f.name.lowercase(Locale.ROOT)
-                l.endsWith(".ini") && (l.startsWith("ai6win") || l.startsWith("ai5win") || l.startsWith("ai5eng"))
+                l.startsWith("ai6win") || l.startsWith("ai5win") || l.startsWith("ai5eng")
             }
-            if (parentHasIni || parentIniReferencesSubdir(parentFiles, childLower)) {
-                return childFiles
+            if (parentHasIni || parentIniReferencesSubdir(parentIniFiles, childLower)) {
+                return assetFiles
             }
             return null
         }
-        return if (parentIniReferencesSubdir(parentFiles, childLower)) childFiles else null
+        return if (parentIniReferencesSubdir(parentIniFiles, childLower)) assetFiles else null
     }
 
     private fun scoreRootCandidate(
-        root: File,
+        snapshot: DirSnapshot,
         engine: ElfEngine,
-        children: Array<out File>,
         nestedSkipOut: MutableSet<File>? = null
     ): RootCandidate {
-        val hasExplicit = GameCatalog.hasExplicitEngineFiles(root, engine)
-        val files = children.filter { it.isFile }
+        val hasExplicit = GameCatalog.hasExplicitEngineFiles(snapshot, engine)
+        val assetFiles = snapshot.filesMatching { it.substringAfterLast('.', "") in GAME_ASSET_EXTENSIONS }
         var assetBytes = 0L
         var assetCount = 0
-        for (f in files) {
-            val ext = f.name.lowercase(Locale.ROOT).substringAfterLast('.', "")
-            if (ext in GAME_ASSET_EXTENSIONS) {
-                assetCount++
-                assetBytes += f.length().coerceAtLeast(0L)
-            }
+        for (f in assetFiles) {
+            assetCount++
+            assetBytes += f.length().coerceAtLeast(0L)
         }
-        for (sub in children) {
-            val subFiles = nestedAssetSubdirFiles(files, hasExplicit, sub) ?: continue
-            nestedSkipOut?.add(sub)
-            for (f in subFiles) {
-                val ext = f.name.lowercase(Locale.ROOT).substringAfterLast('.', "")
-                if (ext in GAME_ASSET_EXTENSIONS) {
+        if (hasExplicit) {
+            val nestedCandidates = snapshot.subdirsMatching { it == "elfimage" || it == "data" }
+            for (sub in nestedCandidates) {
+                val subAssetFiles = nestedAssetSubdirFiles(snapshot, hasExplicit, sub) ?: continue
+                nestedSkipOut?.add(sub)
+                for (f in subAssetFiles) {
                     assetCount++
                     assetBytes += f.length().coerceAtLeast(0L)
                 }
             }
         }
         return RootCandidate(
-            root = root,
+            root = snapshot.dir,
             engine = engine,
             hasGameAssets = assetCount > 0,
             assetBytes = assetBytes,
             assetCount = assetCount,
-            hasExplicit = hasExplicit
+            hasExplicit = hasExplicit,
+            snapshot = snapshot
         )
     }
 
     private fun collectElfGameRoots(dir: File, maxDepth: Int, out: MutableList<RootCandidate>) {
-        if (!dir.isDirectory) return
-        val detected = GameCatalog.detectEngine(dir)
-        val rawChildren: Array<out File>?
+        val snapshot = DirSnapshot.capture(dir) ?: return
+        val detected = GameCatalog.detectEngine(snapshot)
         val nestedAssetDirs: Set<File>?
         if (detected != null) {
-            val children = dir.listFiles().orEmpty()
             val nested = HashSet<File>()
-            val cand = scoreRootCandidate(dir, detected, children, nested)
+            val cand = scoreRootCandidate(snapshot, detected, nested)
             out += cand
             // Once an explicit game root with real assets is confirmed at this level
             // (including ELFIMAGE/ or data/ asset subdirs), do not recursively walk
             // unrelated subdirectories such as ie501/, backup folders, or save trees.
             if (cand.hasExplicit && cand.hasGameAssets) return
-            rawChildren = children
             nestedAssetDirs = nested
         } else {
             if (maxDepth <= 0) return
-            rawChildren = dir.listFiles()
             nestedAssetDirs = null
         }
         if (maxDepth <= 0) return
-        val children = rawChildren
-            ?.filter { child ->
-                child.isDirectory &&
-                    !child.name.startsWith(".") &&
-                    child.name.lowercase(Locale.ROOT) !in NON_ROOT_SUBDIRS &&
-                    (nestedAssetDirs == null || child !in nestedAssetDirs)
-            }
-            ?.sortedBy { it.name }
-            ?: return
+        val children = snapshot.subdirsMatching { lower -> lower !in NON_ROOT_SUBDIRS }
+            .filter { child -> nestedAssetDirs == null || child !in nestedAssetDirs }
+            .sortedBy { it.name }
         for (child in children) {
             collectElfGameRoots(child, maxDepth - 1, out)
         }
@@ -591,12 +580,18 @@ object GameList {
         root: File?,
         detectedEngine: ElfEngine?,
         entryEngine: ElfEngine,
-        knownEntry: ElfCatalogEntry? = null
+        knownEntry: ElfCatalogEntry? = null,
+        snapshot: DirSnapshot? = null
     ): String? {
         if (root == null) return null
         val override = ElfEngine.fromId(AppSettings.getGameEngineOverride(context, gameId))
         val effective = override ?: detectedEngine ?: entryEngine
-        return if (effective == ElfEngine.AI5WIN) GameCatalog.detectAi5GameId(root, knownEntry) else null
+        if (effective != ElfEngine.AI5WIN) return null
+        return if (snapshot != null) {
+            GameCatalog.detectAi5GameId(snapshot, knownEntry, alreadyResolved = true)
+        } else {
+            GameCatalog.detectAi5GameId(root, knownEntry)
+        }
     }
 
     private data class ScannedCustomCandidate(
@@ -604,6 +599,7 @@ object GameList {
         val root: File,
         val detectedEngine: ElfEngine,
         val hasExplicit: Boolean,
+        val snapshot: DirSnapshot,
         val newId: String,
         val legacyId: String
     )
@@ -628,8 +624,8 @@ object GameList {
                 val catalogMatch = GameCatalog.findById(folder.name)
                     ?: run {
                         val ancestorHints = collectAncestorFolderHints(folder, root)
-                        GameCatalog.matchDirectory(root, ancestorHints)
-                            ?: GameCatalog.matchDirectory(folder)
+                        GameCatalog.matchDirectory(found.snapshot, ancestorHints, detectedEngine = detectedEngine, alreadyResolved = true)
+                            ?: if (folder != root) GameCatalog.matchDirectory(folder) else null
                     }
                 if (catalogMatch != null) {
                     detectedById.putIfAbsent(catalogMatch.id, found)
@@ -641,6 +637,7 @@ object GameList {
                             root = root,
                             detectedEngine = detectedEngine,
                             hasExplicit = found.hasExplicit,
+                            snapshot = found.snapshot,
                             newId = newId,
                             legacyId = buildLegacyCustomGameId(folder.name)
                         )
@@ -684,8 +681,8 @@ object GameList {
                     engine = cand.detectedEngine,
                     accentColor = if (cand.detectedEngine == ElfEngine.AI6WIN) 0xFFD84374.toInt() else 0xFF00897B.toInt()
                 )
-                val hasCn = GameCatalog.hasChinesePatch(cand.root)
-                val ai5Id = resolveAi5IdIfNeeded(context, effectiveId, cand.root, cand.detectedEngine, cand.detectedEngine, null)
+                val hasCn = GameCatalog.hasChinesePatch(cand.snapshot, alreadyResolved = true)
+                val ai5Id = resolveAi5IdIfNeeded(context, effectiveId, cand.root, cand.detectedEngine, cand.detectedEngine, null, cand.snapshot)
                 customEntries += InstalledGame(customEntry, cand.root, cand.detectedEngine, hasCn, ai5Id, cand.hasExplicit)
             }
         }
@@ -694,8 +691,8 @@ object GameList {
             val found = detectedById[entry.id]
             val root = found?.root
             val eng = found?.engine
-            val hasCn = root?.let { GameCatalog.hasChinesePatch(it) } ?: false
-            val ai5Id = resolveAi5IdIfNeeded(context, entry.id, root, eng, entry.engine, entry)
+            val hasCn = found?.snapshot?.let { GameCatalog.hasChinesePatch(it, alreadyResolved = true) } ?: false
+            val ai5Id = resolveAi5IdIfNeeded(context, entry.id, root, eng, entry.engine, entry, found?.snapshot)
             InstalledGame(
                 entry = entry,
                 gameRoot = root,
@@ -750,8 +747,9 @@ object GameList {
                     if (found != null) {
                         val root = found.root
                         val eng = found.engine
-                        val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine, builtInEntry)
-                        return InstalledGame(builtInEntry, root, eng, GameCatalog.hasChinesePatch(root), ai5Id, found.hasExplicit)
+                        val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine, builtInEntry, found.snapshot)
+                        val hasCn = GameCatalog.hasChinesePatch(found.snapshot, alreadyResolved = true)
+                        return InstalledGame(builtInEntry, root, eng, hasCn, ai5Id, found.hasExplicit)
                     }
                 }
                 val others = gamesDir.listFiles()
@@ -768,10 +766,12 @@ object GameList {
                     val root = found.root
                     val eng = found.engine
                     val ancestorHints = collectAncestorFolderHints(folder, root)
-                    val matched = GameCatalog.matchDirectory(root, ancestorHints) ?: GameCatalog.matchDirectory(folder)
+                    val matched = GameCatalog.matchDirectory(found.snapshot, ancestorHints, detectedEngine = eng, alreadyResolved = true)
+                        ?: if (folder != root) GameCatalog.matchDirectory(folder) else null
                     if (matched?.id == id) {
-                        val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine, builtInEntry)
-                        return InstalledGame(builtInEntry, root, eng, GameCatalog.hasChinesePatch(root), ai5Id, found.hasExplicit)
+                        val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine, builtInEntry, found.snapshot)
+                        val hasCn = GameCatalog.hasChinesePatch(found.snapshot, alreadyResolved = true)
+                        return InstalledGame(builtInEntry, root, eng, hasCn, ai5Id, found.hasExplicit)
                     }
                 }
             }
@@ -788,36 +788,81 @@ object GameList {
         return null
     }
 
+    private val deletingGameIds: ConcurrentHashMap.KeySetView<String, Boolean> = ConcurrentHashMap.newKeySet()
+    private val deleteExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ElfHubGameDelete").apply { isDaemon = true }
+    }
+    private val deleteMainHandler = Handler(Looper.getMainLooper())
+
+    fun isDeletingGame(gameId: String): Boolean =
+        gameId.isNotBlank() && deletingGameIds.contains(gameId)
+
+    fun startDeleteGame(
+        context: Context,
+        game: InstalledGame,
+        onComplete: (Boolean) -> Unit
+    ): Boolean {
+        val id = game.entry.id
+        if (id.isBlank() || !deletingGameIds.add(id)) return false
+        val appCtx = context.applicationContext
+        try {
+            deleteExecutor.execute {
+                val ok = try {
+                    deleteGame(appCtx, game)
+                } catch (_: Throwable) {
+                    false
+                } finally {
+                    deletingGameIds.remove(id)
+                }
+                deleteMainHandler.post { onComplete(ok) }
+            }
+            return true
+        } catch (_: Throwable) {
+            deletingGameIds.remove(id)
+            return false
+        }
+    }
+
+    private fun removeGameFromScanCache(context: Context, gameId: String) {
+        val current = memoryCachedGames ?: run {
+            val raw = runCatching {
+                context.applicationContext
+                    .getSharedPreferences(SCAN_CACHE_PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_SCAN_SNAPSHOT, null)
+            }.getOrNull()
+            if (!raw.isNullOrBlank()) parseSnapshotJson(raw) else null
+        } ?: return
+        val updated = current.mapNotNull { item ->
+            if (item.entry.id != gameId) {
+                item
+            } else if (GameCatalog.findById(item.entry.id) != null) {
+                InstalledGame(item.entry, null, null, false)
+            } else {
+                null
+            }
+        }
+        saveCachedSnapshot(context, updated)
+    }
+
     fun deleteGame(context: Context, game: InstalledGame): Boolean {
         val root = game.gameRoot ?: return false
         var deleted = false
         for (gamesDir in AppStorage.gameRoots(context)) {
-            val canonGames = gamesDir.canonicalFile
-            var target = root.canonicalFile
+            val canonGames = runCatching { gamesDir.canonicalFile }.getOrNull() ?: continue
+            var target = runCatching { root.canonicalFile }.getOrNull() ?: root
             while (target.parentFile != null && target.parentFile != canonGames) {
                 target = target.parentFile!!
             }
             if (target.parentFile == canonGames) {
-                deleted = target.deleteRecursively()
+                deleted = AppStorage.trashDirectoryAsync(target)
                 break
             }
         }
         if (!deleted && root.exists()) {
-            deleted = root.deleteRecursively()
+            deleted = AppStorage.trashDirectoryAsync(root)
         }
         if (deleted) {
-            memoryCachedGames?.let { current ->
-                val updated = current.mapNotNull { item ->
-                    if (item.entry.id != game.entry.id) {
-                        item
-                    } else if (GameCatalog.findById(item.entry.id) != null) {
-                        InstalledGame(item.entry, null, null, false)
-                    } else {
-                        null
-                    }
-                }
-                saveCachedSnapshot(context, updated)
-            }
+            removeGameFromScanCache(context, game.entry.id)
         }
         return deleted
     }

@@ -17,6 +17,7 @@
 #ifndef AI5_MENU_H
 #define AI5_MENU_H
 
+void menu_reset(void);
 void menu_define(unsigned menu_no, bool empty);
 void menu_exec(void);
 void menu_get_no(unsigned index);

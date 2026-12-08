@@ -159,6 +159,8 @@ void sts_mixer_mix_audio(sts_mixer_t* mixer, void* output, unsigned int samples)
 ////
 #ifdef STS_MIXER_IMPLEMENTATION
 
+#include <string.h>
+
 enum {
   STS_MIXER_VOICE_STOPPED,
   STS_MIXER_VOICE_PLAYING,
@@ -309,18 +311,38 @@ void sts_mixer_stop_stream(sts_mixer_t* mixer, sts_mixer_stream_t* stream) {
 
 void sts_mixer_mix_audio(sts_mixer_t* mixer, void* output, unsigned int samples) {
   sts_mixer_voice_t*  voice;
-  unsigned int        i, position;
+  unsigned int        i, j, position;
+  unsigned int        active_voices[STS_MIXER_VOICES];
+  unsigned int        active_count = 0;
   float               left, right, advance, sample;
   char*               out_8 = (char*)output;
   short*              out_16 = (short*)output;
   int*                out_32 = (int*)output;
   float*              out_float = (float*)output;
 
-  // mix all voices
+  for (i = 0; i < STS_MIXER_VOICES; ++i) {
+    if (mixer->voices[i].state != STS_MIXER_VOICE_STOPPED)
+      active_voices[active_count++] = i;
+  }
+  if (active_count == 0) {
+    size_t sample_bytes = 0;
+    switch (mixer->audio_format) {
+      case STS_MIXER_SAMPLE_FORMAT_8:     sample_bytes = sizeof(char);  break;
+      case STS_MIXER_SAMPLE_FORMAT_16:    sample_bytes = sizeof(short); break;
+      case STS_MIXER_SAMPLE_FORMAT_32:    sample_bytes = sizeof(int);   break;
+      case STS_MIXER_SAMPLE_FORMAT_FLOAT: sample_bytes = sizeof(float); break;
+    }
+    if (sample_bytes > 0)
+      memset(output, 0, (size_t)samples * 2 * sample_bytes);
+    return;
+  }
+
+  // mix all active voices
   advance = 1.0f / (float)mixer->frequency;
   for (; samples > 0; --samples) {
     left = right = 0.0f;
-    for (i = 0; i < STS_MIXER_VOICES; ++i) {
+    for (j = 0; j < active_count; ++j) {
+      i = active_voices[j];
       voice = &mixer->voices[i];
       if (voice->state == STS_MIXER_VOICE_PLAYING) {
         position = (int)voice->position;

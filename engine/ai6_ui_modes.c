@@ -546,6 +546,7 @@ static void title_open_load_modal(Ai6Runtime *rt) {
     rt->sl_cache_valid = 0;
     rt->prev_mode = AI6_MODE_TITLE;
     rt->mode = AI6_MODE_SAVE_LOAD;
+    rt->frame_dirty = 1;
 }
 
 /* ---- Native kawarazakike2 CTitle (top_bg.rmt + top.rmt 608x660, 52_open, 54_open, 640x480) ---- */
@@ -1925,7 +1926,7 @@ static void update_draw_area_select(Ai6Runtime *rt) {
 /* ---- Interactive 3D Mansion Mode ---- */
 
 static void update_draw_3dmap(Ai6Runtime *rt, float dt_sec) {
-    ai6_3dmap_step_anim(&rt->map3d, dt_sec);
+    (void)dt_sec;
     int W = rt->screen.w, H = rt->screen.h;
 
     /* Subtle on-screen touch zone hints centered in the bottom-back zone (200..600, 450..599)
@@ -2153,6 +2154,7 @@ static void update_draw_save_load(Ai6Runtime *rt) {
                 if (ai6_runtime_save_slot(rt, slot) == 0) {
                     snprintf(rt->status_msg, sizeof(rt->status_msg), "已保存到 No.%03d", slot);
                     rt->status_timer = 2.6f;
+                    rt->sl_from_title = 0;
                     rt->mode = safe_restore_mode(rt);
                 }
                 return;
@@ -2374,8 +2376,14 @@ static void update_draw_config(Ai6Runtime *rt) {
         rt->mouse_rclicked = 0;
         rt->key_cancel = 0;
         ai6_runtime_save_config(rt);
-        if (rt->extra_ret_mode != 0) finish_extra_mode(rt);
-        else rt->mode = safe_restore_mode(rt);
+        int from_script = rt->config_from_script;
+        rt->config_from_script = 0;
+        if (from_script) {
+            if (rt->extra_ret_mode != 0) finish_extra_mode(rt);
+            else rt->mode = AI6_MODE_RUNNING;
+        } else {
+            rt->mode = safe_restore_mode(rt);
+        }
     }
 }
 
@@ -4015,6 +4023,20 @@ static void update_draw_movie_view_debris(Ai6Runtime *rt, float dt_sec) {
         active_hov = -1;
     }
 
+    /* Check selection / exit BEFORE opening or decoding any new hover preview .vsd */
+    if (rt->mouse_clicked && hover_id >= 0) {
+        debris_mov_close(rt, hover_id + 1);
+        return;
+    }
+    if (rt->key_enter && active_hov >= 0) {
+        debris_mov_close(rt, active_hov + 1);
+        return;
+    }
+    if ((rt->mouse_clicked && hov_ret) || rt->mouse_rclicked || rt->key_cancel) {
+        debris_mov_close(rt, -1);
+        return;
+    }
+
     /* Draw all unlocked books on the 2x21 bookshelf (moviemode_p.akb 609x1392, 32-bit RGBA) */
     for (int idx = 0; idx < AI6_DEBRIS_MOVIE_COUNT; idx++) {
         if (!(all_unlocked || debris_flag_set(rt, 3400 + idx))) continue;
@@ -4055,7 +4077,9 @@ static void update_draw_movie_view_debris(Ai6Runtime *rt, float dt_sec) {
             size_t sz = 0;
             if (ai6_runtime_read_data(rt, k_debris_movies[active_hov], &raw, &sz) == 0 && raw) {
                 if (ai6_movie_load_mov(&rt->movie, raw, sz) == 0 && rt->movie.table.count > 0) {
-                    rt->movie.table.entries[0].loop = 1;
+                    Ai6MovEntry *e0 = &rt->movie.table.entries[0];
+                    e0->loop = 1;
+                    if (e0->seg_count > 0) e0->segs[e0->seg_count - 1].loop = 1;
                     (void)ai6_movie_play_entry(&rt->movie, rt->game_dir, 0);
                 }
                 free(raw);
@@ -4075,14 +4099,6 @@ static void update_draw_movie_view_debris(Ai6Runtime *rt, float dt_sec) {
                      hov_ret ? 190 : 34, hov_ret ? 52 : 24, hov_ret ? 95 : 42, 225);
     ai6_ui_draw_border(&rt->screen, ox + 644, oy + 560, 140, 32, 225, 175, 195, 210);
     draw_str_utf8(rt, ox + 676, oy + 566, 96, 16, "返回标题", 255, 248, 252);
-
-    if (rt->mouse_clicked && hover_id >= 0) {
-        debris_mov_close(rt, hover_id + 1);
-    } else if (rt->key_enter && active_hov >= 0) {
-        debris_mov_close(rt, active_hov + 1);
-    } else if ((rt->mouse_clicked && hov_ret) || rt->mouse_rclicked || rt->key_cancel) {
-        debris_mov_close(rt, -1);
-    }
 }
 
 /* ---- Functional Generic Galleries for Sibling Late-AI6WIN Games ---- */
@@ -6937,6 +6953,86 @@ static void update_draw_option(Ai6Runtime *rt) {
     }
 }
 
+static int is_static_idle_mode(Ai6ModalMode m) {
+    switch (m) {
+    case AI6_MODE_TITLE:
+    case AI6_MODE_CHOICE:
+    case AI6_MODE_AREA_SELECT:
+    case AI6_MODE_3DMAP:
+    case AI6_MODE_SAVE_LOAD:
+    case AI6_MODE_BACKLOG:
+    case AI6_MODE_CONFIG:
+    case AI6_MODE_CG_GALLERY:
+    case AI6_MODE_NG_GALLERY:
+    case AI6_MODE_BGM_MODE:
+    case AI6_MODE_MOVIE_VIEW:
+    case AI6_MODE_SCENE_MODE:
+    case AI6_MODE_DRESSER_CHAR:
+    case AI6_MODE_DRESSER:
+    case AI6_MODE_OPTION:
+    case AI6_MODE_KAWA2_NAWATUNA:
+    case AI6_MODE_CONFIRM_EXIT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int ui_has_any_input(const Ai6Runtime *rt) {
+    return rt->mouse_moved || rt->mouse_clicked || rt->mouse_rclicked ||
+           rt->wheel_delta != 0 || rt->mouse_down != rt->ui_last_mouse_down ||
+           rt->key_enter || rt->key_cancel || rt->key_ctrl ||
+           rt->key_up || rt->key_down || rt->key_left || rt->key_right;
+}
+
+static int can_idle_skip_static_mode(Ai6Runtime *rt, int map3d_was_moving, int had_input) {
+    if (!is_static_idle_mode(rt->mode)) return 0;
+    if (had_input || rt->frame_dirty || rt->ui_last_mode != (int)rt->mode) return 0;
+    if (rt->char_dirty && rt->char_visible && rt->char_base.bgra) return 0;
+    if (rt->status_timer > 0.0f || rt->shake_frames > 0 || rt->movie.active) return 0;
+
+    switch (rt->mode) {
+    case AI6_MODE_3DMAP:
+        if (map3d_was_moving || rt->map3d.moving) return 0;
+        break;
+    case AI6_MODE_CHOICE: {
+        size_t total_cps = 0;
+        resolve_cur_text_info(rt, NULL, &total_cps);
+        int blink_on = 0;
+        if (rt->msg_visible && !rt->msg_hide_ui && rt->cur_text[0]) {
+            if ((size_t)rt->text_reveal_chars < total_cps) return 0;
+            blink_on = (int)((rt->tick_ms / 380u) & 1u);
+        }
+        int auto_skip = (rt->auto_mode ? 1 : 0) | (rt->skip_mode ? 2 : 0);
+        if (blink_on != rt->ui_last_blink_on ||
+            rt->msg_hide_ui != rt->ui_last_msg_hide ||
+            auto_skip != rt->ui_last_auto_skip) {
+            return 0;
+        }
+        break;
+    }
+    case AI6_MODE_SAVE_LOAD:
+        if (!rt->sl_cache_valid) return 0;
+        break;
+    case AI6_MODE_CG_GALLERY:
+        if (rt->debris_cg_end_playing) return 0;
+        if (rt->gallery_img.bgra && rt->gallery_img.h > rt->screen.h &&
+            rt->gallery_scroll_y < (float)(rt->gallery_img.h - rt->screen.h)) {
+            return 0;
+        }
+        break;
+    case AI6_MODE_SCENE_MODE:
+        if (rt->debris_sc_anim_idx >= 0) return 0;
+        break;
+    case AI6_MODE_DRESSER:
+        if (rt->dr_wheel_anim != 0) return 0;
+        break;
+    default:
+        break;
+    }
+    return 1;
+}
+
 void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
     if (!rt || !rt->screen.bgra) return;
 
@@ -7010,6 +7106,7 @@ void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
                              rt->ui_last_blink_on != blink_on ||
                              rt->ui_last_msg_hide != rt->msg_hide_ui ||
                              rt->ui_last_auto_skip != auto_skip ||
+                             rt->mouse_down != rt->ui_last_mouse_down ||
                              rt->status_timer > 0.0f ||
                              rt->mouse_moved || rt->shake_frames > 0);
             if (!need_draw) {
@@ -7017,18 +7114,21 @@ void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
             }
             composite_base_scene(rt);
             draw_message_box_rendered(rt, text_enc, total_cps);
-            if (rt->status_timer > 0.0f && rt->status_msg[0]) {
-                int W = rt->screen.w;
+            if (rt->status_timer > 0.0f) {
                 rt->status_timer -= dt_sec;
-                if (rt->status_timer < 0.0f) rt->status_timer = 0.0f;
-                int tw = 340;
-                if (tw > W - 32) tw = W - 32;
-                int th = 34;
-                int tx = (W - tw) / 2;
-                int ty = 56;
-                ai6_ui_draw_rect(&rt->screen, tx, ty, tw, th, 18, 16, 28, 220);
-                ai6_ui_draw_border(&rt->screen, tx, ty, tw, th, 235, 110, 165, 220);
-                draw_str_utf8(rt, tx + 14, ty + 7, tw - 28, 16, rt->status_msg, 255, 248, 252);
+                if (rt->status_timer <= 0.0f) {
+                    rt->status_timer = 0.0f;
+                } else if (rt->status_msg[0]) {
+                    int W = rt->screen.w;
+                    int tw = 340;
+                    if (tw > W - 32) tw = W - 32;
+                    int th = 34;
+                    int tx = (W - tw) / 2;
+                    int ty = 56;
+                    ai6_ui_draw_rect(&rt->screen, tx, ty, tw, th, 18, 16, 28, 220);
+                    ai6_ui_draw_border(&rt->screen, tx, ty, tw, th, 235, 110, 165, 220);
+                    draw_str_utf8(rt, tx + 14, ty + 7, tw - 28, 16, rt->status_msg, 255, 248, 252);
+                }
             }
             rt->frame_dirty = 0;
             rt->screen_dirty = 1;
@@ -7037,8 +7137,18 @@ void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
             rt->ui_last_blink_on = blink_on;
             rt->ui_last_msg_hide = rt->msg_hide_ui;
             rt->ui_last_auto_skip = auto_skip;
+            rt->ui_last_mouse_down = rt->mouse_down;
             return;
         }
+    }
+
+    /* Advance 3D mansion camera interpolation BEFORE compositing so the rendered pose is
+     * current-frame (not 1 frame behind), and record map3d_was_moving so the final settled
+     * frame is never skipped. */
+    int map3d_was_moving = 0;
+    if (rt->mode == AI6_MODE_3DMAP && rt->map3d.loaded && rt->map3d.moving) {
+        map3d_was_moving = 1;
+        ai6_3dmap_step_anim(&rt->map3d, dt_sec);
     }
 
     /* Idle skip for AI6_MODE_MOVIE_WAIT on vblanks without a new decoded movie frame */
@@ -7049,8 +7159,15 @@ void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
         return;
     }
 
+    /* Conservative idle-redraw skip for static UI modes when nothing changed */
+    int had_input = ui_has_any_input(rt);
+    if (can_idle_skip_static_mode(rt, map3d_was_moving, had_input)) {
+        return;
+    }
+
     composite_base_scene(rt);
 
+    Ai6ModalMode drawn_mode = rt->mode;
     int W = rt->screen.w, H = rt->screen.h;
     switch (rt->mode) {
     case AI6_MODE_MOVIE_WAIT:   break;
@@ -7127,19 +7244,43 @@ void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
         break;
     }
 
-    if (rt->status_timer > 0.0f && rt->status_msg[0]) {
+    if (rt->status_timer > 0.0f) {
         rt->status_timer -= dt_sec;
-        if (rt->status_timer < 0.0f) rt->status_timer = 0.0f;
-        int tw = 340;
-        if (tw > W - 32) tw = W - 32;
-        int th = 34;
-        int tx = (W - tw) / 2;
-        int ty = (rt->mode == AI6_MODE_SAVE_LOAD) ? 92 : 56;
-        ai6_ui_draw_rect(&rt->screen, tx, ty, tw, th, 18, 16, 28, 220);
-        ai6_ui_draw_border(&rt->screen, tx, ty, tw, th, 235, 110, 165, 220);
-        draw_str_utf8(rt, tx + 14, ty + 7, tw - 28, 16, rt->status_msg, 255, 248, 252);
+        if (rt->status_timer <= 0.0f) {
+            rt->status_timer = 0.0f;
+        } else if (rt->status_msg[0]) {
+            int tw = 340;
+            if (tw > W - 32) tw = W - 32;
+            int th = 34;
+            int tx = (W - tw) / 2;
+            int ty = (rt->mode == AI6_MODE_SAVE_LOAD) ? 92 : 56;
+            ai6_ui_draw_rect(&rt->screen, tx, ty, tw, th, 18, 16, 28, 220);
+            ai6_ui_draw_border(&rt->screen, tx, ty, tw, th, 235, 110, 165, 220);
+            draw_str_utf8(rt, tx + 14, ty + 7, tw - 28, 16, rt->status_msg, 255, 248, 252);
+        }
     }
-    rt->frame_dirty = 0;
+    if (drawn_mode == AI6_MODE_CHOICE && rt->mode == AI6_MODE_CHOICE) {
+        size_t total_cps = 0;
+        resolve_cur_text_info(rt, NULL, &total_cps);
+        int blink_on = ((size_t)rt->text_reveal_chars >= total_cps &&
+                        rt->msg_visible && !rt->msg_hide_ui && rt->cur_text[0])
+            ? (int)((rt->tick_ms / 380u) & 1u) : 0;
+        rt->ui_last_blink_on  = blink_on;
+        rt->ui_last_msg_hide  = rt->msg_hide_ui;
+        rt->ui_last_auto_skip = (rt->auto_mode ? 1 : 0) | (rt->skip_mode ? 2 : 0);
+    }
     rt->screen_dirty = 1;
-    rt->ui_last_mode = (int)rt->mode;
+    if (rt->mode != drawn_mode) {
+        /* Mode transitioned during update_draw_*; force immediate redraw of the new mode */
+        rt->frame_dirty = 1;
+        rt->ui_last_mode = -1;
+    } else if (had_input) {
+        /* Allow 1 settle frame so post-draw input mutations (page switch, sliders, hover) appear */
+        rt->frame_dirty = 1;
+        rt->ui_last_mode = (int)drawn_mode;
+    } else {
+        rt->frame_dirty = 0;
+        rt->ui_last_mode = (int)drawn_mode;
+    }
+    rt->ui_last_mouse_down = rt->mouse_down;
 }

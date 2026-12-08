@@ -96,6 +96,7 @@ struct rb_font_slot {
 	/* DATA.ARC file_data offsets recorded from sys[7] */
 	uint32_t data_tbl_off;
 	uint32_t data_fnt_off;
+	uint16_t *data_lookup; /* 65536 entries: glyph index or 0xFFFF */
 	bool data_tbl_valid;
 	bool data_fnt_valid;
 
@@ -114,6 +115,9 @@ struct rb_font_slot {
 };
 
 static struct rb_font_slot rb_fonts[3];
+static uint32_t rb_ruby_tbl_off = 0;
+static uint16_t *rb_ruby_lookup = NULL;
+static bool rb_ruby_tbl_valid = false;
 
 /* refrain-blue-tool v0.2.2 PE .chs section */
 static uint16_t *rb_chs_lookup = NULL; /* 65536 entries, 0xFFFF = unmapped */
@@ -133,6 +137,7 @@ static uint32_t rb_backlog_has_voice[RB_BACKLOG_MAX_ENTRIES];
 static uint32_t rb_backlog_has_subvoice[RB_BACKLOG_MAX_ENTRIES];
 static char rb_backlog_voices[RB_BACKLOG_MAX_SUBVOICES][RB_BACKLOG_MAX_ENTRIES][RB_BACKLOG_VOICE_LEN];
 static bool rb_backlog_replaying = false;
+static bool rb_replaying_backlog = false;
 
 struct rb_hitbox {
 	uint16_t id;
@@ -166,12 +171,18 @@ static void rb_free_font_buffers(void)
 	rb_chs_valid = false;
 
 	for (int i = 0; i < 3; i++) {
+		free(rb_fonts[i].data_lookup);
 		free(rb_fonts[i].pe_lookup);
 		free(rb_fonts[i].pe_fnt);
 		free(rb_fonts[i].fb_lookup);
 		free(rb_fonts[i].fb_fnt);
 	}
 	memset(rb_fonts, 0, sizeof(rb_fonts));
+
+	free(rb_ruby_lookup);
+	rb_ruby_lookup = NULL;
+	rb_ruby_tbl_off = 0;
+	rb_ruby_tbl_valid = false;
 }
 
 static void rb_reset_state(void)
@@ -183,6 +194,7 @@ static void rb_reset_state(void)
 	memset(rb_backlog_has_subvoice, 0, sizeof(rb_backlog_has_subvoice));
 	memset(rb_backlog_voices, 0, sizeof(rb_backlog_voices));
 	rb_backlog_replaying = false;
+	rb_replaying_backlog = false;
 
 	for (int i = 0; i < RB_HITBOX_MAX; i++) {
 		rb_hitboxes[i] = (struct rb_hitbox) { 0xffff, 641, 481, 640, 480 };
@@ -620,11 +632,16 @@ static bool rb_draw_main_glyph(unsigned surface, int x, int y, uint16_t code)
 
 	/* 3. DATA.ARC loaded into file_data via sys[7] */
 	if (glyph_idx < 0 && rb_fonts[slot].data_tbl_valid && rb_fonts[slot].data_fnt_valid) {
-		uint32_t toff = rb_fonts[slot].data_tbl_off;
 		uint32_t foff = rb_fonts[slot].data_fnt_off;
-		if (toff < MEMORY_FILE_DATA_SIZE && foff < MEMORY_FILE_DATA_SIZE) {
-			glyph_idx = rb_linear_tbl_lookup(memory.file_data + toff,
-					MEMORY_FILE_DATA_SIZE - toff, code);
+		if (foff < MEMORY_FILE_DATA_SIZE) {
+			if (rb_fonts[slot].data_lookup) {
+				uint16_t idx = rb_fonts[slot].data_lookup[code];
+				if (idx != 0xffff)
+					glyph_idx = idx;
+			} else if (rb_fonts[slot].data_tbl_off < MEMORY_FILE_DATA_SIZE) {
+				glyph_idx = rb_linear_tbl_lookup(memory.file_data + rb_fonts[slot].data_tbl_off,
+						MEMORY_FILE_DATA_SIZE - rb_fonts[slot].data_tbl_off, code);
+			}
 			if (glyph_idx >= 0) {
 				fnt_base = memory.file_data + foff;
 				fnt_avail = MEMORY_FILE_DATA_SIZE - foff;
@@ -697,8 +714,15 @@ static void rb_draw_ruby_str(const char *str, int x, int y)
 	const uint8_t *p = (const uint8_t*)str;
 	while (p[0] && p[1]) {
 		uint16_t code = ((uint16_t)p[0] << 8) | p[1];
-		int idx = rb_linear_tbl_lookup(memory.file_data + tbl_off,
-				MEMORY_FILE_DATA_SIZE - tbl_off, code);
+		int idx = -1;
+		if (rb_ruby_tbl_valid && rb_ruby_lookup && tbl_off == rb_ruby_tbl_off) {
+			uint16_t v = rb_ruby_lookup[code];
+			if (v != 0xffff)
+				idx = v;
+		} else {
+			idx = rb_linear_tbl_lookup(memory.file_data + tbl_off,
+					MEMORY_FILE_DATA_SIZE - tbl_off, code);
+		}
 		if (idx >= 0) {
 			size_t avail = MEMORY_FILE_DATA_SIZE - fnt_off;
 			if ((size_t)idx <= avail / stride) {
@@ -737,8 +761,7 @@ static void rb_exec_zenkaku(bool prefixed)
 	if (do_log) {
 		backlog_prepare();
 		vm_flag_on(FLAG_LOG);
-		if (prefixed)
-			backlog_push_byte(0x01);
+		backlog_push_byte(0x01);
 	}
 
 	unsigned dst_surf = mem_get_sysvar16(mes_sysvar16_dst_surface);
@@ -987,8 +1010,27 @@ static void rb_stmt_line(void)
 	mem_set_var4(1802, 0);
 }
 
+static inline bool rb_in_backlog_replay(void)
+{
+	return rb_replaying_backlog
+		|| (vm.ip.code >= memory.backlog
+			&& vm.ip.code < memory.backlog + sizeof(memory.backlog));
+}
+
+static inline bool rb_guard_backlog_op(void)
+{
+	if (rb_in_backlog_replay())
+		return true;
+	if (vm.ip.ptr > 0)
+		vm.ip.ptr--;
+	rb_stmt_zenkaku_unprefixed();
+	return false;
+}
+
 static void rb_stmt_backlog_cd(void)
 {
+	if (!rb_guard_backlog_op())
+		return;
 	bool do_log = vm_flag_is_on(FLAG_LOG_ENABLE) && vm_flag_is_on(FLAG_LOG_TEXT);
 	if (do_log) {
 		vm_flag_on(FLAG_LOG);
@@ -1006,6 +1048,8 @@ static void rb_stmt_backlog_cd(void)
 
 static void rb_stmt_backlog_ce(void)
 {
+	if (!rb_guard_backlog_op())
+		return;
 	rb_backlog_line_count++;
 	rb_backlog_subvoice_idx++;
 	mem_set_var4(1802, 0);
@@ -1013,12 +1057,16 @@ static void rb_stmt_backlog_ce(void)
 
 static void rb_stmt_backlog_cf(void)
 {
+	if (!rb_guard_backlog_op())
+		return;
 	rb_backlog_subvoice_idx++;
 	mem_set_var4(1802, 0);
 }
 
 static void rb_stmt_backlog_dd(void)
 {
+	if (!rb_guard_backlog_op())
+		return;
 	uint8_t font_slot = vm_read_byte();
 	uint8_t pal_idx = vm_read_byte();
 	mem_set_var4(2011, font_slot);
@@ -1027,6 +1075,8 @@ static void rb_stmt_backlog_dd(void)
 
 static void rb_stmt_backlog_df(void)
 {
+	if (!rb_guard_backlog_op())
+		return;
 	unsigned entry = mem_get_var16(20);
 	unsigned sub = rb_backlog_subvoice_idx;
 	char buf[RB_BACKLOG_VOICE_LEN];
@@ -1050,12 +1100,16 @@ static void rb_stmt_backlog_df(void)
 
 static void rb_stmt_backlog_ee(void)
 {
+	if (!rb_guard_backlog_op())
+		return;
 	uint8_t pal_idx = vm_read_byte();
 	mem_set_sysvar16(RB_SV16_PAL_INDEX, pal_idx);
 }
 
 static void rb_stmt_backlog_ef(void)
 {
+	if (!rb_guard_backlog_op())
+		return;
 	if (mem_get_var4(1802) == 1) {
 		rb_backlog_line_count++;
 		mem_set_var4(1802, 0);
@@ -1481,23 +1535,56 @@ static void rb_sys_file(struct param_list *params)
 {
 	const char *name = vm_string_param(params, 0);
 	uint32_t offset = vm_expr_param(params, 1);
+
+	int tbl_slot = -1;
+	bool is_ruby_tbl = false;
+	if (!strcasecmp(name, "FONT.TBL")) {
+		tbl_slot = 0;
+	} else if (!strcasecmp(name, "KYOU.TBL")) {
+		tbl_slot = 1;
+	} else if (!strcasecmp(name, "MARU.TBL")) {
+		tbl_slot = 2;
+	} else {
+		const char *ext = file_extension(name);
+		if (ext && !strcasecmp(ext, "tbl"))
+			is_ruby_tbl = true;
+	}
+
+	if (tbl_slot >= 0 || is_ruby_tbl) {
+		struct archive_data *data = asset_data_load(name);
+		if (!data) {
+			WARNING("Failed to read data file \"%s\"", name);
+			return;
+		}
+		if (offset > MEMORY_FILE_DATA_SIZE || data->size > MEMORY_FILE_DATA_SIZE - offset) {
+			WARNING("Tried to read file beyond end of buffer");
+			archive_data_release(data);
+			return;
+		}
+		vm_load_file(data, offset);
+		if (tbl_slot >= 0) {
+			rb_fonts[tbl_slot].data_tbl_off = offset;
+			rb_fonts[tbl_slot].data_tbl_valid = true;
+			free(rb_fonts[tbl_slot].data_lookup);
+			rb_fonts[tbl_slot].data_lookup = build_tbl_lookup(data->data, data->size, NULL);
+		} else {
+			rb_ruby_tbl_off = offset;
+			rb_ruby_tbl_valid = true;
+			free(rb_ruby_lookup);
+			rb_ruby_lookup = build_tbl_lookup(data->data, data->size, NULL);
+		}
+		archive_data_release(data);
+		return;
+	}
+
 	vm_load_data_file(name, offset);
 
-	if (!strcasecmp(name, "FONT.TBL")) {
-		rb_fonts[0].data_tbl_off = offset;
-		rb_fonts[0].data_tbl_valid = true;
-	} else if (!strcasecmp(name, "FONT.FNT")) {
+	if (!strcasecmp(name, "FONT.FNT")) {
 		rb_fonts[0].data_fnt_off = offset;
 		rb_fonts[0].data_fnt_valid = true;
-	} else if (!strcasecmp(name, "KYOU.TBL")) {
-		rb_fonts[1].data_tbl_off = offset;
-		rb_fonts[1].data_tbl_valid = true;
 	} else if (!strcasecmp(name, "KYOU.FNT")) {
 		rb_fonts[1].data_fnt_off = offset;
 		rb_fonts[1].data_fnt_valid = true;
-	} else if (!strcasecmp(name, "MARU.TBL")) {
-		rb_fonts[2].data_tbl_off = offset;
-		rb_fonts[2].data_tbl_valid = true;
 	} else if (!strcasecmp(name, "MARU.FNT")) {
 		rb_fonts[2].data_fnt_off = offset;
 		rb_fonts[2].data_fnt_valid = true;
@@ -2142,6 +2229,18 @@ static void rb_sys_wait(struct param_list *params)
 	}
 }
 
+static void rb_sys_farcall(struct param_list *params)
+{
+	uint32_t addr = vm_expr_param(params, 0);
+	bool is_backlog = (addr >= offsetof(struct memory, backlog)
+			&& addr < offsetof(struct memory, backlog) + sizeof(memory.backlog));
+	bool prev = rb_replaying_backlog;
+	if (is_backlog)
+		rb_replaying_backlog = true;
+	sys_farcall(params);
+	rb_replaying_backlog = prev;
+}
+
 static void rb_sys_get_time(struct param_list *params)
 {
 	time_t t = time(NULL);
@@ -2590,6 +2689,7 @@ static void rb_util_23(struct param_list *params)
 	}
 done:
 	rb_backlog_replaying = false;
+	rb_replaying_backlog = false;
 }
 
 /* Util[24]: clear backlog page voice state & wait ACTIVATE keyup */
@@ -2813,7 +2913,7 @@ struct game game_refrain_blue = {
 		[10] = rb_sys_graphics,
 		[11] = rb_sys_wait,
 		[12] = sys_set_text_colors_direct,
-		[13] = sys_farcall,
+		[13] = rb_sys_farcall,
 		[14] = sys_get_cursor_segment,
 		[15] = sys_menu_get_no,
 		[16] = rb_sys_get_time,

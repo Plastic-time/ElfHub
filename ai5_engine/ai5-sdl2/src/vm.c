@@ -29,6 +29,7 @@
 #include "ai5/mes.h"
 
 #include "ai5.h"
+#include "ai5_android.h"
 #include "ai5_encoding.h"
 #include "anim.h"
 #include "asset.h"
@@ -56,6 +57,8 @@ static uint16_t nonomura_args[4096];
 static struct vm_pointer nonomura_subs[VM_MAX_PROCEDURES];
 static char next_mes[33] = {0};
 static bool load_next_mes = false;
+static uint32_t vm_last_peek_ticks = 0;
+static bool vm_peek_initialized = false;
 
 static void vm_check_ip(uint32_t n)
 {
@@ -182,6 +185,8 @@ void vm_reset_for_restart(void)
 	vm_mes_size = 0;
 	vm_mes_loaded = false;
 	vm_restart_pending = false;
+	vm_last_peek_ticks = 0;
+	vm_peek_initialized = false;
 	vm.stack_ptr = 0;
 	vm.ip.code = memory.file_data;
 	vm.ip.ptr = 0;
@@ -201,6 +206,8 @@ void vm_reset(void)
 	vm_mes_size = 0;
 	vm_mes_loaded = false;
 	vm_restart_pending = false;
+	vm_last_peek_ticks = 0;
+	vm_peek_initialized = false;
 	han_line_breaks = false;
 	vm.ip.code = memory.file_data;
 }
@@ -1705,6 +1712,17 @@ void vm_peek(void)
 	}
 
 	gfx_update();
+	vm_last_peek_ticks = vm_get_ticks();
+	vm_peek_initialized = true;
+}
+
+static inline void vm_exec_peek(void)
+{
+	if (unlikely(atomic_load_explicit(&g_ai5_quit_requested, memory_order_relaxed)))
+		sys_exit(0);
+	uint32_t now = vm_get_ticks();
+	if (unlikely(!vm_peek_initialized) || (uint32_t)(now - vm_last_peek_ticks) >= 8u)
+		vm_peek();
 }
 
 static void vm_perform_restart(void)
@@ -1747,7 +1765,7 @@ void vm_exec(void)
 		}
 		if (!vm_exec_statement())
 			break;
-		vm_peek();
+		vm_exec_peek();
 	}
 	vm.scope_counter--;
 }
@@ -1835,7 +1853,7 @@ void vm_exec_aiw(void)
 			load_next_mes = false;
 			next_mes[0] = '\0';
 		}
-		vm_peek();
+		vm_exec_peek();
 	}
 	vm.scope_counter--;
 }

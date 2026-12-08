@@ -19,21 +19,25 @@
 #define AI6_SE_CACHE_MAX_TOTAL_BYTES (8u * 1024u * 1024u)
 
 typedef struct {
-    char     name[128];
-    int16_t *pcm;
-    size_t   frames;
-    size_t   bytes;
-    uint64_t last_use;
+    _Atomic int refcnt;
+    int16_t    *pcm;       /* interleaved stereo 44100 Hz (owned) */
+    size_t      frames;    /* stereo frame count */
+    size_t      bytes;     /* frames * 2 * sizeof(int16_t) */
+} AudioPcmBuf;
+
+typedef struct {
+    char         name[128];
+    AudioPcmBuf *buf;
+    uint64_t     last_use;
 } SeCacheEntry;
 
 typedef struct {
-    int16_t    *pcm;       /* interleaved stereo 44100 Hz */
-    size_t      frames;    /* stereo frame count */
-    size_t      pos;
-    int         loop;
-    _Atomic int playing;
-    float       fade_vol;
-    float       fade_step; /* per mixed frame */
+    AudioPcmBuf *buf;      /* refcounted read-only stereo 44100 Hz PCM */
+    size_t       pos;
+    int          loop;
+    _Atomic int  playing;
+    float        fade_vol;
+    float        fade_step; /* per mixed frame */
 } AudioChannel;
 
 struct Ai6Audio {
@@ -485,8 +489,42 @@ static int decode_ogg(const uint8_t *data, size_t size, int16_t **out_pcm, size_
     return resample_to_stereo_44100_take(&pcm, got_samples / (size_t)ch, cap, ch, rate, out_pcm, out_frames);
 }
 
+static AudioPcmBuf *pcm_buf_create_take(int16_t *pcm, size_t frames) {
+    if (!pcm || frames == 0) {
+        free(pcm);
+        return NULL;
+    }
+    AudioPcmBuf *b = (AudioPcmBuf *)malloc(sizeof(AudioPcmBuf));
+    if (!b) {
+        free(pcm);
+        return NULL;
+    }
+    atomic_init(&b->refcnt, 1);
+    b->pcm = pcm;
+    b->frames = frames;
+    b->bytes = frames * 2u * sizeof(int16_t);
+    return b;
+}
+
+static AudioPcmBuf *pcm_buf_retain(AudioPcmBuf *b) {
+    if (b) {
+        atomic_fetch_add_explicit(&b->refcnt, 1, memory_order_relaxed);
+    }
+    return b;
+}
+
+static void pcm_buf_release(AudioPcmBuf *b) {
+    if (!b) return;
+    if (atomic_fetch_sub_explicit(&b->refcnt, 1, memory_order_acq_rel) == 1) {
+        free(b->pcm);
+        free(b);
+    }
+}
+
 static void mix_channel(AudioChannel *ch, float gain, float *accum, size_t frames) {
-    if (!atomic_load(&ch->playing) || !ch->pcm || ch->frames == 0) return;
+    if (!atomic_load(&ch->playing) || !ch->buf || !ch->buf->pcm || ch->buf->frames == 0) return;
+    const int16_t *pcm = ch->buf->pcm;
+    size_t total_frames = ch->buf->frames;
     for (size_t i = 0; i < frames; i++) {
         if (ch->fade_step != 0.0f) {
             ch->fade_vol += ch->fade_step;
@@ -500,14 +538,14 @@ static void mix_channel(AudioChannel *ch, float gain, float *accum, size_t frame
                 ch->fade_step = 0.0f;
             }
         }
-        if (ch->pos >= ch->frames) {
+        if (ch->pos >= total_frames) {
             if (ch->loop) ch->pos = 0;
             else { atomic_store(&ch->playing, 0); break; }
         }
         float g = gain * ch->fade_vol;
         if (g > 0.0f) {
-            accum[i * 2u]      += (float)ch->pcm[ch->pos * 2u]      * g;
-            accum[i * 2u + 1u] += (float)ch->pcm[ch->pos * 2u + 1u] * g;
+            accum[i * 2u]      += (float)pcm[ch->pos * 2u]      * g;
+            accum[i * 2u + 1u] += (float)pcm[ch->pos * 2u + 1u] * g;
         }
         ch->pos++;
     }
@@ -546,72 +584,68 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
 static void lock_audio(Ai6Audio *a) { if (a->dev) SDL_LockAudioDevice(a->dev); }
 static void unlock_audio(Ai6Audio *a) { if (a->dev) SDL_UnlockAudioDevice(a->dev); }
 
-static void chan_set(Ai6Audio *a, AudioChannel *ch, int16_t *pcm, size_t frames, int loop) {
+/* Takes ownership of caller's reference to buf. Releases any previous buffer outside audio lock. */
+static void chan_set(Ai6Audio *a, AudioChannel *ch, AudioPcmBuf *buf, int loop) {
     if (a->dev == 0) {
-        free(pcm);
-        free(ch->pcm);
-        ch->pcm = NULL;
-        ch->frames = 0;
+        AudioPcmBuf *old = ch->buf;
+        ch->buf = NULL;
         ch->pos = 0;
         ch->loop = 0;
         atomic_store(&ch->playing, 0);
+        pcm_buf_release(buf);
+        pcm_buf_release(old);
         return;
     }
     lock_audio(a);
-    int16_t *old = ch->pcm;
-    ch->pcm = pcm;
-    ch->frames = frames;
+    AudioPcmBuf *old = ch->buf;
+    ch->buf = buf;
     ch->pos = 0;
     ch->loop = loop;
-    atomic_store(&ch->playing, (pcm && frames > 0) ? 1 : 0);
+    atomic_store(&ch->playing, (buf && buf->pcm && buf->frames > 0) ? 1 : 0);
     ch->fade_vol = 1.0f;
     ch->fade_step = 0.0f;
     unlock_audio(a);
-    /* Free outside audio mutex so real-time callback thread is never blocked on munmap/free */
-    free(old);
+    /* Release outside audio mutex so real-time callback thread is never blocked on munmap/free */
+    pcm_buf_release(old);
 }
 
 static void chan_stop(Ai6Audio *a, AudioChannel *ch) {
-    int16_t *old = NULL;
+    AudioPcmBuf *old = NULL;
     lock_audio(a);
     atomic_store(&ch->playing, 0);
     ch->fade_step = 0.0f;
-    old = ch->pcm;
-    ch->pcm = NULL;
-    ch->frames = 0;
+    old = ch->buf;
+    ch->buf = NULL;
     ch->pos = 0;
     ch->loop = 0;
     unlock_audio(a);
-    free(old);
+    pcm_buf_release(old);
 }
 
 void ai6_audio_reap_stopped(Ai6Audio *a) {
     if (!a) return;
-    int16_t *to_free[AI6_SE_CHANNELS + 2];
+    AudioPcmBuf *to_release[AI6_SE_CHANNELS + 2];
     int n = 0;
     lock_audio(a);
-    if (!atomic_load(&a->bgm.playing) && a->bgm.pcm) {
-        to_free[n++] = a->bgm.pcm;
-        a->bgm.pcm = NULL;
-        a->bgm.frames = 0;
+    if (!atomic_load(&a->bgm.playing) && a->bgm.buf) {
+        to_release[n++] = a->bgm.buf;
+        a->bgm.buf = NULL;
         a->bgm.pos = 0;
     }
     for (int i = 0; i < AI6_SE_CHANNELS; i++) {
-        if (!atomic_load(&a->se[i].playing) && a->se[i].pcm) {
-            to_free[n++] = a->se[i].pcm;
-            a->se[i].pcm = NULL;
-            a->se[i].frames = 0;
+        if (!atomic_load(&a->se[i].playing) && a->se[i].buf) {
+            to_release[n++] = a->se[i].buf;
+            a->se[i].buf = NULL;
             a->se[i].pos = 0;
         }
     }
-    if (!atomic_load(&a->voice.playing) && a->voice.pcm) {
-        to_free[n++] = a->voice.pcm;
-        a->voice.pcm = NULL;
-        a->voice.frames = 0;
+    if (!atomic_load(&a->voice.playing) && a->voice.buf) {
+        to_release[n++] = a->voice.buf;
+        a->voice.buf = NULL;
         a->voice.pos = 0;
     }
     unlock_audio(a);
-    for (int i = 0; i < n; i++) free(to_free[i]);
+    for (int i = 0; i < n; i++) pcm_buf_release(to_release[i]);
 }
 
 static void chan_fade(Ai6Audio *a, AudioChannel *ch, int frames_60hz) {
@@ -675,48 +709,39 @@ static int eq_ci_audio(const char *a, const char *b) {
 static void se_cache_clear(Ai6Audio *a) {
     if (!a) return;
     for (int i = 0; i < AI6_SE_CACHE_MAX_ENTRIES; i++) {
-        free(a->se_cache[i].pcm);
+        pcm_buf_release(a->se_cache[i].buf);
         memset(&a->se_cache[i], 0, sizeof(a->se_cache[i]));
     }
     a->se_cache_bytes = 0;
     a->se_cache_clock = 0;
 }
 
-static int se_cache_get(Ai6Audio *a, const char *name, int16_t **out_pcm, size_t *out_frames) {
+static AudioPcmBuf *se_cache_get(Ai6Audio *a, const char *name) {
     for (int i = 0; i < AI6_SE_CACHE_MAX_ENTRIES; i++) {
         SeCacheEntry *e = &a->se_cache[i];
-        if (!e->pcm) continue;
+        if (!e->buf) continue;
         if (eq_ci_audio(e->name, name)) {
-            int16_t *dup = (int16_t *)malloc(e->bytes);
-            if (!dup) return -1;
-            memcpy(dup, e->pcm, e->bytes);
             e->last_use = ++a->se_cache_clock;
-            *out_pcm = dup;
-            *out_frames = e->frames;
-            return 0;
+            return pcm_buf_retain(e->buf);
         }
     }
-    return -1;
+    return NULL;
 }
 
-static void se_cache_put(Ai6Audio *a, const char *name, const int16_t *pcm, size_t frames) {
-    if (!a || !name || !pcm || frames == 0) return;
+static void se_cache_put(Ai6Audio *a, const char *name, AudioPcmBuf *buf) {
+    if (!a || !name || !buf || !buf->pcm || buf->frames == 0) return;
     size_t nlen = strlen(name);
     if (nlen == 0 || nlen >= sizeof(a->se_cache[0].name)) return;
-    size_t bytes = frames * 2u * sizeof(int16_t);
+    size_t bytes = buf->bytes;
     if (bytes > AI6_SE_CACHE_MAX_CLIP_BYTES) return;
 
     /* Avoid duplicate entries */
     for (int i = 0; i < AI6_SE_CACHE_MAX_ENTRIES; i++) {
-        if (a->se_cache[i].pcm && eq_ci_audio(a->se_cache[i].name, name)) {
+        if (a->se_cache[i].buf && eq_ci_audio(a->se_cache[i].name, name)) {
             a->se_cache[i].last_use = ++a->se_cache_clock;
             return;
         }
     }
-
-    int16_t *dup = (int16_t *)malloc(bytes);
-    if (!dup) return;
-    memcpy(dup, pcm, bytes);
 
     /* Evict LRU entries until total size fits within budget and a free slot exists */
     for (;;) {
@@ -724,7 +749,7 @@ static void se_cache_put(Ai6Audio *a, const char *name, const int16_t *pcm, size
         int lru_idx = -1;
         uint64_t lru_clock = UINT64_MAX;
         for (int i = 0; i < AI6_SE_CACHE_MAX_ENTRIES; i++) {
-            if (!a->se_cache[i].pcm) {
+            if (!a->se_cache[i].buf) {
                 if (free_idx < 0) free_idx = i;
             } else if (a->se_cache[i].last_use < lru_clock) {
                 lru_clock = a->se_cache[i].last_use;
@@ -734,19 +759,16 @@ static void se_cache_put(Ai6Audio *a, const char *name, const int16_t *pcm, size
         if (free_idx >= 0 && a->se_cache_bytes + bytes <= AI6_SE_CACHE_MAX_TOTAL_BYTES) {
             SeCacheEntry *e = &a->se_cache[free_idx];
             memcpy(e->name, name, nlen + 1u);
-            e->pcm = dup;
-            e->frames = frames;
-            e->bytes = bytes;
+            e->buf = pcm_buf_retain(buf);
             e->last_use = ++a->se_cache_clock;
             a->se_cache_bytes += bytes;
             return;
         }
         if (lru_idx < 0) {
-            free(dup);
             return;
         }
-        free(a->se_cache[lru_idx].pcm);
-        a->se_cache_bytes -= a->se_cache[lru_idx].bytes;
+        a->se_cache_bytes -= a->se_cache[lru_idx].buf->bytes;
+        pcm_buf_release(a->se_cache[lru_idx].buf);
         memset(&a->se_cache[lru_idx], 0, sizeof(a->se_cache[lru_idx]));
     }
 }
@@ -755,9 +777,9 @@ void ai6_audio_destroy(Ai6Audio *a) {
     if (!a) return;
     if (a->dev) SDL_CloseAudioDevice(a->dev);
     se_cache_clear(a);
-    free(a->bgm.pcm);
-    for (int i = 0; i < AI6_SE_CHANNELS; i++) free(a->se[i].pcm);
-    free(a->voice.pcm);
+    pcm_buf_release(a->bgm.buf);
+    for (int i = 0; i < AI6_SE_CHANNELS; i++) pcm_buf_release(a->se[i].buf);
+    pcm_buf_release(a->voice.buf);
     free(a);
 }
 
@@ -854,14 +876,13 @@ static int read_audio_with_fallback(Ai6Audio *a, Ai6Archive *arc, const char *na
 static int play_from_arc(Ai6Audio *a, Ai6Archive *arc, AudioChannel *ch, const char *name, int loop, int use_se_cache) {
     if (!a || !arc || !name || !name[0]) return -1;
     if (a->dev == 0) {
-        chan_set(a, ch, NULL, 0, 0);
+        chan_set(a, ch, NULL, 0);
         return 0;
     }
     if (use_se_cache) {
-        int16_t *cached_pcm = NULL;
-        size_t cached_frames = 0;
-        if (se_cache_get(a, name, &cached_pcm, &cached_frames) == 0) {
-            chan_set(a, ch, cached_pcm, cached_frames, loop);
+        AudioPcmBuf *cached = se_cache_get(a, name);
+        if (cached) {
+            chan_set(a, ch, cached, loop);
             return 0;
         }
     }
@@ -877,10 +898,12 @@ static int play_from_arc(Ai6Audio *a, Ai6Archive *arc, AudioChannel *ch, const c
     else if (sz >= 4 && memcmp(raw, "OggS", 4) == 0) rc = decode_ogg(raw, sz, &pcm, &frames);
     free(raw);
     if (rc != 0) return -1;
+    AudioPcmBuf *buf = pcm_buf_create_take(pcm, frames);
+    if (!buf) return -1;
     if (use_se_cache) {
-        se_cache_put(a, name, pcm, frames);
+        se_cache_put(a, name, buf);
     }
-    chan_set(a, ch, pcm, frames, loop);
+    chan_set(a, ch, buf, loop);
     return 0;
 }
 

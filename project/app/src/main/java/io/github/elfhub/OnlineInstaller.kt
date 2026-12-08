@@ -91,6 +91,28 @@ object OnlineInstaller {
     private val SAFE_GAME_ID_REGEX = Regex("^[a-z0-9_-]+$")
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val activeStagingPaths = ConcurrentHashMap<String, CountDownLatch>()
+    private val activeInstallConnsRef = AtomicReference<MutableSet<HttpURLConnection>?>(null)
+
+    private class HttpStatusException(val statusCode: Int, message: String) : IOException(message) {
+        fun isPermanentClientError(): Boolean =
+            statusCode == 401 || statusCode == 403 || statusCode == 404 || statusCode == 410
+    }
+
+    private class FatalDownloadException(message: String) : IOException(message)
+
+    internal fun disconnectConnectionsAsync(conns: MutableSet<HttpURLConnection>) {
+        val snapshot = synchronized(conns) { conns.toList() }
+        if (snapshot.isEmpty()) return
+        Thread({
+            for (c in snapshot) {
+                runCatching { c.disconnect() }
+            }
+        }, "ElfHubNetDisconnect").apply { isDaemon = true }.start()
+    }
+
+    internal fun disconnectActiveInstallConnections() {
+        activeInstallConnsRef.get()?.let { disconnectConnectionsAsync(it) }
+    }
 
     private fun toHexLower(bytes: ByteArray): String {
         val chars = CharArray(bytes.size * 2)
@@ -121,7 +143,7 @@ object OnlineInstaller {
         fun releaseHolder() {
             if (activeHolders.decrementAndGet() == 0) {
                 if (deleteOnLastExit.get()) {
-                    runCatching { staging.deleteRecursively() }
+                    runCatching { AppStorage.trashDirectoryAsync(staging) }
                 }
                 activeStagingPaths.remove(canonPath, latch)
                 latch.countDown()
@@ -399,10 +421,15 @@ object OnlineInstaller {
         entry: OnlineManifestEntry,
         destZip: File,
         cancelled: AtomicBoolean,
+        activeConnections: MutableSet<HttpURLConnection>? = null,
         onProgress: (doneBytes: Long, totalBytes: Long, phase: String) -> Unit
     ) {
+        val conns = activeConnections ?: Collections.synchronizedSet(HashSet())
         fun checkAbort() {
-            if (cancelled.get()) throw InstallCancelledException()
+            if (cancelled.get()) {
+                disconnectConnectionsAsync(conns)
+                throw InstallCancelledException()
+            }
         }
         destZip.parentFile?.mkdirs()
         val partFile = File(destZip.parentFile, "${destZip.name}.part")
@@ -410,26 +437,32 @@ object OnlineInstaller {
             URLEncoder.encode(it, "UTF-8").replace("+", "%20")
         }
         val fileUrl = "${cdnBase.trimEnd('/')}/files/$encodedKey"
-        val inlineSha = downloadWithResume(
-            url = fileUrl,
-            partFile = partFile,
-            expectedSize = entry.size,
-            checkAbort = ::checkAbort,
-            activeConnections = null
-        ) { done, _ ->
-            onProgress(done.coerceAtMost(entry.size), entry.size, "download")
-        }
-        checkAbort()
-        onProgress(entry.size, entry.size, "verify")
-        val actualSha = inlineSha ?: sha256Hex(partFile, ::checkAbort)
-        if (actualSha != entry.sha256) {
-            partFile.delete()
-            throw IOException("SHA-256 mismatch for ${entry.path}")
-        }
-        if (destZip.exists()) destZip.delete()
-        if (!partFile.renameTo(destZip)) {
-            partFile.copyTo(destZip, overwrite = true, bufferSize = 256 * 1024)
-            partFile.delete()
+        try {
+            val inlineSha = downloadWithResume(
+                url = fileUrl,
+                partFile = partFile,
+                expectedSize = entry.size,
+                checkAbort = ::checkAbort,
+                activeConnections = conns
+            ) { done, _ ->
+                onProgress(done.coerceAtMost(entry.size), entry.size, "download")
+            }
+            checkAbort()
+            onProgress(entry.size, entry.size, "verify")
+            val actualSha = inlineSha ?: sha256Hex(partFile, ::checkAbort)
+            if (actualSha != entry.sha256) {
+                partFile.delete()
+                throw IOException("SHA-256 mismatch for ${entry.path}")
+            }
+            if (destZip.exists()) destZip.delete()
+            if (!partFile.renameTo(destZip)) {
+                partFile.copyTo(destZip, overwrite = true, bufferSize = 256 * 1024)
+                partFile.delete()
+            }
+        } finally {
+            if (cancelled.get()) {
+                disconnectConnectionsAsync(conns)
+            }
         }
     }
 
@@ -466,24 +499,67 @@ object OnlineInstaller {
         }
     }
 
-    fun fetchManifest(cdnBaseUrl: String): OnlineManifest {
+    fun fetchManifest(
+        cdnBaseUrl: String,
+        checkAbort: (() -> Unit)? = null,
+        activeConnections: MutableSet<HttpURLConnection>? = null
+    ): OnlineManifest {
         val url = "${cdnBaseUrl.trimEnd('/')}/manifest.json"
         var lastErr: Exception? = null
         for (attempt in 0 until 3) {
+            checkAbort?.invoke()
             var conn: HttpURLConnection? = null
             try {
-                conn = openConnection(url, readTimeoutMs = 20_000)
+                conn = openConnection(
+                    url = url,
+                    readTimeoutMs = 20_000,
+                    activeConnections = activeConnections,
+                    checkAbort = checkAbort
+                )
+                checkAbort?.invoke()
                 val code = conn.responseCode
                 if (code != HttpURLConnection.HTTP_OK) {
-                    throw IOException("Manifest HTTP $code")
+                    throw HttpStatusException(code, "Manifest HTTP $code")
                 }
                 val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                checkAbort?.invoke()
                 return parseManifest(raw)
-            } catch (e: Exception) {
+            } catch (e: InstallPausedException) {
+                throw e
+            } catch (e: InstallCancelledException) {
+                throw e
+            } catch (e: HttpStatusException) {
+                checkAbort?.invoke()
+                if (e.isPermanentClientError()) {
+                    throw IOException("Failed to fetch online manifest: ${e.message}", e)
+                }
                 lastErr = e
-                if (attempt < 2) Thread.sleep(1000L * (attempt + 1))
+                if (attempt < 2) {
+                    try {
+                        Thread.sleep(1000L * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        checkAbort?.invoke()
+                        throw InstallCancelledException()
+                    }
+                }
+            } catch (e: Exception) {
+                checkAbort?.invoke()
+                lastErr = e
+                if (attempt < 2) {
+                    try {
+                        Thread.sleep(1000L * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        checkAbort?.invoke()
+                        throw InstallCancelledException()
+                    }
+                }
             } finally {
-                conn?.disconnect()
+                conn?.let { c ->
+                    activeConnections?.remove(c)
+                    runCatching { c.disconnect() }
+                }
             }
         }
         throw IOException("Failed to fetch online manifest: ${lastErr?.message}", lastErr)
@@ -538,34 +614,45 @@ object OnlineInstaller {
             if (paused.get()) throw InstallPausedException()
         }
 
-        checkAbort()
-        val manifest = fetchManifest(cdnBase)
-        checkAbort()
-        val baseFiles = baseInstallEntries(manifest)
-        val baseTotalBytes = baseInstallTotalBytes(manifest)
-        AppSettings.setCachedBaseGameSize(context, cdnBase, baseTotalBytes)
-
-        val gamesDir = AppStorage.gamesDir(context)
-        gamesDir.mkdirs()
-        val gamesCanonPrefix = gamesDir.canonicalPath + File.separator
-
-        val lease = acquireSessionStagingDir(gamesDir, gamesCanonPrefix, cleanGameId, ::checkAbort)
+        val activeConnections = Collections.synchronizedSet(HashSet<HttpURLConnection>())
+        activeInstallConnsRef.set(activeConnections)
         try {
-            return installGameInStaging(
-                context = context,
-                cleanGameId = cleanGameId,
-                cdnBase = cdnBase,
-                gamesDir = gamesDir,
-                gamesCanonPrefix = gamesCanonPrefix,
-                lease = lease,
-                baseFiles = baseFiles,
-                baseTotalBytes = baseTotalBytes,
-                paused = paused,
-                cancelled = cancelled,
-                onProgress = onProgress
+            checkAbort()
+            val manifest = fetchManifest(
+                cdnBaseUrl = cdnBase,
+                checkAbort = ::checkAbort,
+                activeConnections = activeConnections
             )
+            checkAbort()
+            val baseFiles = baseInstallEntries(manifest)
+            val baseTotalBytes = baseInstallTotalBytes(manifest)
+            AppSettings.setCachedBaseGameSize(context, cdnBase, baseTotalBytes)
+
+            val gamesDir = AppStorage.gamesDir(context)
+            gamesDir.mkdirs()
+            val gamesCanonPrefix = gamesDir.canonicalPath + File.separator
+
+            val lease = acquireSessionStagingDir(gamesDir, gamesCanonPrefix, cleanGameId, ::checkAbort)
+            try {
+                return installGameInStaging(
+                    context = context,
+                    cleanGameId = cleanGameId,
+                    cdnBase = cdnBase,
+                    gamesDir = gamesDir,
+                    gamesCanonPrefix = gamesCanonPrefix,
+                    lease = lease,
+                    baseFiles = baseFiles,
+                    baseTotalBytes = baseTotalBytes,
+                    paused = paused,
+                    cancelled = cancelled,
+                    activeConnections = activeConnections,
+                    onProgress = onProgress
+                )
+            } finally {
+                lease.releaseHolder()
+            }
         } finally {
-            lease.releaseHolder()
+            activeInstallConnsRef.compareAndSet(activeConnections, null)
         }
     }
 
@@ -658,6 +745,7 @@ object OnlineInstaller {
         baseTotalBytes: Long,
         paused: AtomicBoolean,
         cancelled: AtomicBoolean,
+        activeConnections: MutableSet<HttpURLConnection>,
         onProgress: (OnlineInstallProgress) -> Unit
     ): File {
         val staging = lease.staging
@@ -680,14 +768,99 @@ object OnlineInstaller {
             lease.requestDeleteOnExit()
         }
 
-        val existingStagedBytes = if (staging.isDirectory) {
-            staging.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-        } else 0L
+        // Inspect only top-level staging entries (+ nested manifest files) instead of walkTopDown()
+        // so resuming games with 30,000+ loose extracted files avoids 60,000+ FUSE syscalls.
+        var existingStagedBytes = 0L
+        var hasPendingZip = false
+        var hasNonDotSubdir = false
+        if (staging.isDirectory) {
+            val manifestTopLevelNames = HashSet<String>(baseFiles.size)
+            val manifestTopLevelDirs = HashSet<String>()
+            for (entry in baseFiles) {
+                if (!entry.extract) {
+                    val slash = entry.path.indexOf('/')
+                    if (slash < 0) {
+                        manifestTopLevelNames.add(entry.path)
+                    } else {
+                        manifestTopLevelDirs.add(entry.path.substring(0, slash))
+                    }
+                }
+            }
+            staging.listFiles()?.forEach { f ->
+                checkAbort()
+                val name = f.name
+                if (name == STAGING_MARKER ||
+                    name == STAGING_RESUMABLE_MARKER ||
+                    name == STAGING_CANCELLED_MARKER ||
+                    name == ".nomedia"
+                ) {
+                    return@forEach
+                }
+                if (name.startsWith(".pending_") && name.endsWith(".zip")) {
+                    if (f.isFile) {
+                        hasPendingZip = true
+                        existingStagedBytes = ArchiveExtractor.saturatingAddBytes(
+                            existingStagedBytes,
+                            f.length().coerceAtLeast(0L)
+                        )
+                    }
+                } else if (name.endsWith(".part") || name in manifestTopLevelNames) {
+                    if (f.isFile) {
+                        existingStagedBytes = ArchiveExtractor.saturatingAddBytes(
+                            existingStagedBytes,
+                            f.length().coerceAtLeast(0L)
+                        )
+                    }
+                } else if (!hasNonDotSubdir && !name.startsWith(".") && name !in manifestTopLevelDirs && f.isDirectory) {
+                    hasNonDotSubdir = true
+                }
+            }
+            for (entry in baseFiles) {
+                if (!entry.extract && '/' in entry.path) {
+                    checkAbort()
+                    val target = File(staging, entry.path)
+                    if (target.isFile) {
+                        existingStagedBytes = ArchiveExtractor.saturatingAddBytes(
+                            existingStagedBytes,
+                            target.length().coerceAtLeast(0L)
+                        )
+                    } else {
+                        val part = File(target.parentFile, "${target.name}.part")
+                        if (part.isFile) {
+                            existingStagedBytes = ArchiveExtractor.saturatingAddBytes(
+                                existingStagedBytes,
+                                part.length().coerceAtLeast(0L)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val resumingPartialPhase2Extract = hasPendingZip && hasNonDotSubdir
 
         val stat = StatFs(gamesDir.absolutePath)
-        // Account for 2 * zipBytes for extract=true entries (downloaded archive + extracted payload).
-        val extractZipBytes = baseFiles.filter { it.extract }.sumOf { it.size.coerceAtLeast(0L) }
-        val requiredTotal = ArchiveExtractor.saturatingAddBytes(baseTotalBytes, extractZipBytes)
+        // Account for 2 * zipBytes for extract=true entries (downloaded archive + extracted payload),
+        // skipping already-extracted archives and partially-extracted Phase 2 resume payloads.
+        var remainingBaseBytes = 0L
+        var remainingExtractZipBytes = 0L
+        for ((entryIdx, entry) in baseFiles.withIndex()) {
+            val sz = entry.size.coerceAtLeast(0L)
+            if (entry.extract && staging.isDirectory) {
+                val extractMarker = File(staging, ".extracted_${entryIdx}_${entry.sha256.take(16)}.ok")
+                if (extractMarker.isFile) continue
+                remainingBaseBytes = ArchiveExtractor.saturatingAddBytes(remainingBaseBytes, sz)
+                val pendingZip = File(staging, ".pending_${entryIdx}_${entry.sha256.take(16)}.zip")
+                if (!(resumingPartialPhase2Extract && pendingZip.isFile)) {
+                    remainingExtractZipBytes = ArchiveExtractor.saturatingAddBytes(remainingExtractZipBytes, sz)
+                }
+            } else {
+                remainingBaseBytes = ArchiveExtractor.saturatingAddBytes(remainingBaseBytes, sz)
+                if (entry.extract) {
+                    remainingExtractZipBytes = ArchiveExtractor.saturatingAddBytes(remainingExtractZipBytes, sz)
+                }
+            }
+        }
+        val requiredTotal = ArchiveExtractor.saturatingAddBytes(remainingBaseBytes, remainingExtractZipBytes)
         val needed = ArchiveExtractor.saturatingAddBytes(
             (requiredTotal - existingStagedBytes).coerceAtLeast(0L),
             128L * 1024L * 1024L
@@ -756,7 +929,6 @@ object OnlineInstaller {
         val pool = Executors.newFixedThreadPool(concurrency)
         val failure = AtomicReference<Throwable?>(null)
         val stopWorkers = AtomicBoolean(false)
-        val activeConnections = Collections.synchronizedSet(HashSet<HttpURLConnection>())
         val abortDispatched = AtomicBoolean(false)
         val taskStartedFlags = ArrayList<AtomicBoolean>(baseFiles.size)
 
@@ -846,9 +1018,16 @@ object OnlineInstaller {
             if (paused.get() || cancelled.get() || stopWorkers.get()) {
                 triggerImmediateAbort()
             }
+            val drainDeadline = SystemClock.elapsedRealtime() + 2000L
             for (f in futures) {
+                if (f.isDone) continue
+                val remainingMs = drainDeadline - SystemClock.elapsedRealtime()
+                if (remainingMs <= 0L) {
+                    f.cancel(true)
+                    continue
+                }
                 try {
-                    f.get(2000L, TimeUnit.MILLISECONDS)
+                    f.get(remainingMs, TimeUnit.MILLISECONDS)
                 } catch (_: Throwable) {
                 }
             }
@@ -953,6 +1132,7 @@ object OnlineInstaller {
                     zipFile = pendingZip,
                     destDir = staging,
                     checkAbort = ::checkAbort,
+                    skipPreflightFullSize = resumingPartialPhase2Extract,
                     onProgress = { extDoneBytes, extTotalBytes, extDoneFiles, extTotalFiles ->
                         emitExtractProgress(extDoneBytes, extTotalBytes, extDoneFiles, extTotalFiles, force = false)
                     }
@@ -1017,18 +1197,20 @@ object OnlineInstaller {
         }
 
         // Only remove staging metadata files after the final directory swap has succeeded.
+        // Check name BEFORE f.isFile to avoid FUSE stat() calls on non-marker entries.
         finalDir.listFiles()?.forEach { f ->
-            if (f.isFile && (
-                f.name == STAGING_MARKER ||
-                f.name == STAGING_RESUMABLE_MARKER ||
-                f.name == STAGING_CANCELLED_MARKER ||
-                (f.name.startsWith(".extracted_") && f.name.endsWith(".ok")) ||
-                (f.name.startsWith(".pending_") && f.name.endsWith(".zip"))
-            )) {
+            val name = f.name
+            if ((name == STAGING_MARKER ||
+                name == STAGING_RESUMABLE_MARKER ||
+                name == STAGING_CANCELLED_MARKER ||
+                (name.startsWith(".extracted_") && name.endsWith(".ok")) ||
+                (name.startsWith(".pending_") && name.endsWith(".zip"))) &&
+                f.isFile
+            ) {
                 runCatching { f.delete() }
             }
         }
-        backupOld?.let { runCatching { it.deleteRecursively() } }
+        backupOld?.let { runCatching { AppStorage.trashDirectoryAsync(it) } }
         return finalDir
     }
 
@@ -1167,7 +1349,7 @@ object OnlineInstaller {
                         append = false
                         written = 0L
                     }
-                    else -> throw IOException("HTTP $code for $url")
+                    else -> throw HttpStatusException(code, "HTTP $code for $url")
                 }
 
                 val digest: MessageDigest? = if (!append) MessageDigest.getInstance("SHA-256") else null
@@ -1179,9 +1361,13 @@ object OnlineInstaller {
                             val n = input.read(buf)
                             if (n < 0) break
                             if (n == 0) continue
+                            written += n
+                            if (written > expectedSize) {
+                                partFile.delete()
+                                throw FatalDownloadException("Server response exceeds expected size ($expectedSize)")
+                            }
                             output.write(buf, 0, n)
                             digest?.update(buf, 0, n)
-                            written += n
                             onBytes(written, n.toLong())
                         }
                         output.flush()
@@ -1196,12 +1382,30 @@ object OnlineInstaller {
                 throw e
             } catch (e: InstallCancelledException) {
                 throw e
+            } catch (e: FatalDownloadException) {
+                throw e
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 checkAbort()
                 throw InstallCancelledException()
+            } catch (e: HttpStatusException) {
+                checkAbort()
+                if (e.isPermanentClientError()) throw e
+                lastErr = e
+                if (attempt < 4) {
+                    try {
+                        Thread.sleep(1500L * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        checkAbort()
+                        throw InstallCancelledException()
+                    }
+                }
             } catch (e: Exception) {
                 checkAbort()
+                if (Iso9660Extractor.isNoSpaceException(e)) {
+                    throw e
+                }
                 lastErr = e
                 if (attempt < 4) {
                     try {
@@ -1226,6 +1430,7 @@ object OnlineInstaller {
         zipFile: File,
         destDir: File,
         checkAbort: () -> Unit,
+        skipPreflightFullSize: Boolean = false,
         onProgress: ((doneBytes: Long, totalBytes: Long, doneFiles: Int, totalFiles: Int) -> Unit)? = null
     ) {
         destDir.mkdirs()
@@ -1243,7 +1448,8 @@ object OnlineInstaller {
                         true
                     }
                 },
-                onDetailedProgress = onProgress
+                onDetailedProgress = onProgress,
+                skipPreflightFullSize = skipPreflightFullSize
             )
             capturedAbort?.let { throw it }
             if (res.passwordProtected) {
@@ -1358,7 +1564,7 @@ object OnlineInstaller {
                 lastCharsetErr = e
             } finally {
                 if (!attemptSucceeded || attemptDir.exists()) {
-                    runCatching { attemptDir.deleteRecursively() }
+                    runCatching { AppStorage.trashDirectoryAsync(attemptDir) }
                 }
             }
         }
@@ -1390,6 +1596,7 @@ object OnlineInstaller {
             }
             activeConnections?.add(conn)
             try {
+                checkAbort?.invoke()
                 val code = conn.responseCode
                 if (code == HttpURLConnection.HTTP_MOVED_PERM ||
                     code == HttpURLConnection.HTTP_MOVED_TEMP ||

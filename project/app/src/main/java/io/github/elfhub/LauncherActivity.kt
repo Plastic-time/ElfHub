@@ -65,6 +65,7 @@ class LauncherActivity : ThemedActivity() {
     private lateinit var adapter: GameCardAdapter
     private var progressDialog: Dialog? = null
     private var migrationDialog: Dialog? = null
+    private val trackedDialogs = mutableListOf<Dialog>()
     private var onboardingLaunched = false
     private var availableRelease: String? = null
     private var backgroundUpdateCheckStarted = false
@@ -84,6 +85,21 @@ class LauncherActivity : ThemedActivity() {
 
     private val migrationListener: (StorageMigrationState) -> Unit = { st ->
         renderMigrationState(st)
+    }
+
+    private fun <T : Dialog> trackDialog(dlg: T): T {
+        trackedDialogs.removeAll { !it.isShowing }
+        trackedDialogs.add(dlg)
+        return dlg
+    }
+
+    private fun dismissTrackedDialogs() {
+        for (dlg in trackedDialogs.toList()) {
+            if (dlg.isShowing) {
+                try { dlg.dismiss() } catch (_: Throwable) {}
+            }
+        }
+        trackedDialogs.clear()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -246,6 +262,7 @@ class LauncherActivity : ThemedActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (recreatingForTheme) return
         InstallManager.addListener(installListener)
         AppStorage.addMigrationListener(migrationListener)
         renderMigrationState(AppStorage.migrationState)
@@ -270,26 +287,28 @@ class LauncherActivity : ThemedActivity() {
         if (!AppStorage.hasPermission(this)) {
             if (!storagePermissionPrompted) {
                 storagePermissionPrompted = true
-                AlertDialog.Builder(this)
-                    .setTitle(R.string.storage_location)
-                    .setMessage(
-                        GamepadBridge.tr(
-                            this,
-                            "当前尚未授予“所有文件访问权限”，游戏与存档会暂时存放在应用专属目录。\n\n授予权限后将自动启用公共目录：${AppStorage.sharedStorageDirectory().absolutePath}",
-                            "ストレージ権限がまだ許可されていないため、現在はアプリ専用フォルダに保存されます。\n\n許可すると共有フォルダ（${AppStorage.sharedStorageDirectory().absolutePath}）が有効になります。",
-                            "All-files storage access is not granted yet, so games and saves are temporarily stored in app-private storage.\n\nGrant access to use the shared folder: ${AppStorage.sharedStorageDirectory().absolutePath}"
+                trackDialog(
+                    AlertDialog.Builder(this)
+                        .setTitle(R.string.storage_location)
+                        .setMessage(
+                            GamepadBridge.tr(
+                                this,
+                                "当前尚未授予“所有文件访问权限”，游戏与存档会暂时存放在应用专属目录。\n\n授予权限后将自动启用公共目录：${AppStorage.sharedStorageDirectory().absolutePath}",
+                                "ストレージ権限がまだ許可されていないため、現在はアプリ専用フォルダに保存されます。\n\n許可すると共有フォルダ（${AppStorage.sharedStorageDirectory().absolutePath}）が有効になります。",
+                                "All-files storage access is not granted yet, so games and saves are temporarily stored in app-private storage.\n\nGrant access to use the shared folder: ${AppStorage.sharedStorageDirectory().absolutePath}"
+                            )
                         )
-                    )
-                    .setPositiveButton(GamepadBridge.tr(this, "去授权", "許可する", "Grant Access")) { _, _ ->
-                        requestSharedStorageAccess()
-                    }
-                    .setNegativeButton(GamepadBridge.tr(this, "改用应用专属目录", "アプリ専用に変更", "Use App-Private")) { _, _ ->
-                        AppSettings.setPublicStorage(this, false)
-                        ErrorReportKit.markExistingCrashesSeen(this)
-                    }
-                    .setNeutralButton(R.string.cancel, null)
-                    .show()
-                    .also { UiKit.tintAlertDialog(it, UiKit.primaryColor(this)) }
+                        .setPositiveButton(GamepadBridge.tr(this, "去授权", "許可する", "Grant Access")) { _, _ ->
+                            requestSharedStorageAccess()
+                        }
+                        .setNegativeButton(GamepadBridge.tr(this, "改用应用专属目录", "アプリ専用に変更", "Use App-Private")) { _, _ ->
+                            AppSettings.setPublicStorage(this, false)
+                            ErrorReportKit.markExistingCrashesSeen(this)
+                        }
+                        .setNeutralButton(R.string.cancel, null)
+                        .show()
+                        .also { UiKit.tintAlertDialog(it, UiKit.primaryColor(this)) }
+                )
             }
             return
         }
@@ -343,6 +362,7 @@ class LauncherActivity : ThemedActivity() {
         AppStorage.removeMigrationListener(migrationListener)
         dismissProgressDialog()
         dismissMigrationDialog()
+        dismissTrackedDialogs()
         super.onDestroy()
     }
 
@@ -506,6 +526,7 @@ class LauncherActivity : ThemedActivity() {
     }
 
     private fun renderInstallState(st: InstallState) {
+        if (isFinishing || isDestroyed) return
         when (st) {
             is InstallState.Idle -> {
                 lastInstallingStateKey = null
@@ -556,12 +577,14 @@ class LauncherActivity : ThemedActivity() {
                 InstallManager.consumeTerminalState()
                 adapter.notifyDataSetChanged()
                 if (st.passwordProtected) {
-                    AlertDialog.Builder(this)
-                        .setTitle(R.string.import_dialog_title)
-                        .setMessage(st.errorMessage)
-                        .setPositiveButton(R.string.ok, null)
-                        .show()
-                        .also { UiKit.tintAlertDialog(it, UiKit.primaryColor(this)) }
+                    trackDialog(
+                        AlertDialog.Builder(this)
+                            .setTitle(R.string.import_dialog_title)
+                            .setMessage(st.errorMessage)
+                            .setPositiveButton(R.string.ok, null)
+                            .show()
+                            .also { UiKit.tintAlertDialog(it, UiKit.primaryColor(this)) }
+                    )
                 } else {
                     Toast.makeText(this, getString(R.string.import_failed, st.errorMessage), Toast.LENGTH_LONG).show()
                 }
@@ -595,12 +618,14 @@ class LauncherActivity : ThemedActivity() {
             Toast.makeText(this, R.string.settings_clear_cache_busy_toast, Toast.LENGTH_SHORT).show()
             return
         }
-        ElfRuntimeUtils.showLocalGameImportDialog(
-            activity = this,
-            titleRes = R.string.import_dialog_title,
-            archiveReqCode = REQ_IMPORT_ARCHIVE,
-            dirReqCode = REQ_IMPORT_FOLDER,
-            accentColor = UiKit.primaryColor(this)
+        trackDialog(
+            ElfRuntimeUtils.showLocalGameImportDialog(
+                activity = this,
+                titleRes = R.string.import_dialog_title,
+                archiveReqCode = REQ_IMPORT_ARCHIVE,
+                dirReqCode = REQ_IMPORT_FOLDER,
+                accentColor = UiKit.primaryColor(this)
+            )
         )
     }
 

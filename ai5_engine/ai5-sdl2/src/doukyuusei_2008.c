@@ -33,6 +33,7 @@
 #include "ai5/mes.h"
 
 #include "ai5.h"
+#include "ai5_android.h"
 #include "ai5_encoding.h"
 #include "asset.h"
 #include "audio.h"
@@ -224,6 +225,11 @@ static struct {
 	bool status_rendered;
 	SDL_Surface *status_surf; /* 640x32 RGB24 pre-rendered statusbar */
 	bool overlay_dirty;
+	bool mes_dirty;
+	bool status_dirty;
+	bool prev_mes_visible;
+	bool prev_status_visible;
+	int prev_status_y;
 } d2008_meswnd = {0};
 
 /* Forward declarations */
@@ -498,6 +504,7 @@ static void d2008_draw_text_common(const char *text)
 	mem_set_sysvar16(mes_sysvar16_text_cursor_y, y);
 
 	if (surface == 1 && d2008_meswnd.mes_visible) {
+		d2008_meswnd.mes_dirty = true;
 		d2008_meswnd.overlay_dirty = true;
 		d2008_meswnd_refresh_overlay();
 	}
@@ -1061,6 +1068,7 @@ static void d2008_meswnd_update_statusbar(void)
 
 	draw_status_money(money);
 	d2008_meswnd.status_rendered = true;
+	d2008_meswnd.status_dirty = true;
 	d2008_meswnd.overlay_dirty = true;
 }
 
@@ -1068,13 +1076,47 @@ static void d2008_meswnd_refresh_overlay(void)
 {
 	d2008_meswnd.overlay_dirty = false;
 	if (!d2008_meswnd.mes_visible && !d2008_meswnd.status_visible) {
-		gfx_overlay_disable(0);
+		if (gfx.overlay[0].s) {
+			uint32_t clear = SDL_MapRGBA(gfx.overlay[0].s->format, 0, 0, 0, 0);
+			if (d2008_meswnd.prev_mes_visible) {
+				SDL_Rect r = { 0, 392, 640, 74 };
+				SDL_FillRect(gfx.overlay[0].s, &r, clear);
+				gfx_dirty(gfx.screen, 0, 392, 640, 74);
+			}
+			if (d2008_meswnd.prev_status_visible) {
+				SDL_Rect r = { 0, d2008_meswnd.prev_status_y, 640, 32 };
+				SDL_FillRect(gfx.overlay[0].s, &r, clear);
+				gfx_dirty(gfx.screen, 0, d2008_meswnd.prev_status_y, 640, 32);
+			}
+		}
+		d2008_meswnd.prev_mes_visible = false;
+		d2008_meswnd.prev_status_visible = false;
+		d2008_meswnd.mes_dirty = false;
+		d2008_meswnd.status_dirty = false;
+		gfx.overlay[0].enabled = false;
 		return;
 	}
-	SDL_Surface *ov = gfx_get_overlay(0);
-	SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
 
-	if (d2008_meswnd.mes_visible) {
+	SDL_Surface *ov = gfx_get_overlay(0);
+	uint32_t clear = SDL_MapRGBA(ov->format, 0, 0, 0, 0);
+
+	if (d2008_meswnd.prev_mes_visible && !d2008_meswnd.mes_visible) {
+		SDL_Rect r = { 0, 392, 640, 74 };
+		SDL_FillRect(ov, &r, clear);
+		gfx_dirty(gfx.screen, 0, 392, 640, 74);
+	}
+	if (d2008_meswnd.prev_status_visible
+			&& (!d2008_meswnd.status_visible
+				|| d2008_meswnd.prev_status_y != d2008_meswnd.status_y)) {
+		SDL_Rect r = { 0, d2008_meswnd.prev_status_y, 640, 32 };
+		SDL_FillRect(ov, &r, clear);
+		gfx_dirty(gfx.screen, 0, d2008_meswnd.prev_status_y, 640, 32);
+	}
+
+	if (d2008_meswnd.mes_visible
+			&& (!d2008_meswnd.prev_mes_visible || d2008_meswnd.mes_dirty)) {
+		SDL_Rect mes_r = { 0, 392, 640, 74 };
+		SDL_FillRect(ov, &mes_r, clear);
 		// Frame from Surface 4 (0, 0, 640, 74) -> (0, 392)
 		gfx_alpha_blit_to_rgba32(0, 0, 640, 74, 4, 0, 392, ov, true);
 		// Dialogue text from Surface 1 (0, 0, 640, 74) -> (0, 392)
@@ -1083,33 +1125,44 @@ static void d2008_meswnd_refresh_overlay(void)
 		if (mem_get_var4(4013) == 1) {
 			gfx_masked_blit_to_rgba32(0, 0, 72, 74, 8, 0, 392, ov, 0x00ff00);
 		}
+		gfx_dirty(gfx.screen, 0, 392, 640, 74);
 	}
 
 	if (d2008_meswnd.status_visible) {
 		if (!d2008_meswnd.status_rendered)
 			d2008_meswnd_update_statusbar();
-		if (d2008_meswnd.status_surf) {
-			SDL_Surface *st = d2008_meswnd.status_surf;
-			int sy = d2008_meswnd.status_y;
-			if (SDL_MUSTLOCK(st)) SDL_LockSurface(st);
-			if (SDL_MUSTLOCK(ov)) SDL_LockSurface(ov);
-			for (int row = 0; row < 32 && sy + row < ov->h; row++) {
-				const uint8_t *sp = (const uint8_t*)st->pixels + (size_t)row * st->pitch;
-				uint8_t *dp = (uint8_t*)ov->pixels + (size_t)(sy + row) * ov->pitch;
-				for (int col = 0; col < 640 && col < ov->w; col++, sp += 3, dp += 4) {
-					dp[0] = sp[0];
-					dp[1] = sp[1];
-					dp[2] = sp[2];
-					dp[3] = 0xff;
+		if (!d2008_meswnd.prev_status_visible
+				|| d2008_meswnd.prev_status_y != d2008_meswnd.status_y
+				|| d2008_meswnd.status_dirty) {
+			if (d2008_meswnd.status_surf) {
+				SDL_Surface *st = d2008_meswnd.status_surf;
+				int sy = d2008_meswnd.status_y;
+				if (SDL_MUSTLOCK(st)) SDL_LockSurface(st);
+				if (SDL_MUSTLOCK(ov)) SDL_LockSurface(ov);
+				for (int row = 0; row < 32 && sy + row < ov->h; row++) {
+					const uint8_t *sp = (const uint8_t*)st->pixels + (size_t)row * st->pitch;
+					uint8_t *dp = (uint8_t*)ov->pixels + (size_t)(sy + row) * ov->pitch;
+					for (int col = 0; col < 640 && col < ov->w; col++, sp += 3, dp += 4) {
+						dp[0] = sp[0];
+						dp[1] = sp[1];
+						dp[2] = sp[2];
+						dp[3] = 0xff;
+					}
 				}
+				if (SDL_MUSTLOCK(ov)) SDL_UnlockSurface(ov);
+				if (SDL_MUSTLOCK(st)) SDL_UnlockSurface(st);
+				gfx_dirty(gfx.screen, 0, sy, 640, 32);
 			}
-			if (SDL_MUSTLOCK(ov)) SDL_UnlockSurface(ov);
-			if (SDL_MUSTLOCK(st)) SDL_UnlockSurface(st);
 		}
 	}
 
-	gfx_overlay_enable(0);
-	gfx_screen_dirty();
+	d2008_meswnd.prev_mes_visible = d2008_meswnd.mes_visible;
+	d2008_meswnd.prev_status_visible = d2008_meswnd.status_visible;
+	d2008_meswnd.prev_status_y = d2008_meswnd.status_y;
+	d2008_meswnd.mes_dirty = false;
+	d2008_meswnd.status_dirty = false;
+	d2008_meswnd.overlay_dirty = false;
+	gfx.overlay[0].enabled = true;
 }
 
 /* ======================== Modal Helper Drawing ======================== */
@@ -1368,16 +1421,20 @@ static void d2008_sys_savedata(struct param_list *params)
 		unsigned slot = vm_expr_param(params, 1);
 		if (!d2008_read_flag_file(slot, buf))
 			break;
-		memcpy(memory_raw, buf, msz);
-		d2008_mem_restore();
 		char mes[129];
-		memcpy(mes, memory_raw, 128);
+		memcpy(mes, buf, 128);
 		mes[128] = '\0';
-		if (mes[0]) {
-			vm_load_mes(mes);
-			vm_flag_on(FLAG_RETURN);
+		if (mes[0] == '\0' || !asset_mes_exists(mes)) {
+			WARNING("d2008 SYS[4](0): save slot %u has invalid MES \"%s\"; ignoring", slot, mes);
+			break;
 		}
-		break;
+		memcpy(memory_raw, buf, msz);
+		free(buf);
+		buf = NULL;
+		d2008_mem_restore();
+		vm_load_mes(mes);
+		vm_flag_on(FLAG_RETURN);
+		return;
 	}
 	case 1: { // Save full memory_raw[0..msz]
 		unsigned slot = vm_expr_param(params, 1);
@@ -1748,8 +1805,10 @@ static void d2008_sys_graphics(struct param_list *params)
 		int dy = (int)vm_expr_param(params, 7);
 		unsigned dst = vm_expr_param(params, 8);
 		gfx_copy(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst);
-		if (dst == 1 && d2008_meswnd.mes_visible)
+		if (dst == 1 && d2008_meswnd.mes_visible) {
+			d2008_meswnd.mes_dirty = true;
 			d2008_meswnd.overlay_dirty = true;
+		}
 		break;
 	}
 	case 1: { // copy_masked
@@ -1763,8 +1822,10 @@ static void d2008_sys_graphics(struct param_list *params)
 		unsigned dst = vm_expr_param(params, 8);
 		gfx_copy_masked(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst,
 				mem_get_sysvar32(9));
-		if (dst == 1 && d2008_meswnd.mes_visible)
+		if (dst == 1 && d2008_meswnd.mes_visible) {
+			d2008_meswnd.mes_dirty = true;
 			d2008_meswnd.overlay_dirty = true;
+		}
 		break;
 	}
 	case 2: { // fill dst_surface with bg_color
@@ -1776,8 +1837,10 @@ static void d2008_sys_graphics(struct param_list *params)
 		uint32_t bg, fg;
 		gfx_text_get_colors(&bg, &fg);
 		gfx_fill(x1, y1, x2 - x1 + 1, y2 - y1 + 1, dst, bg);
-		if (dst == 1 && d2008_meswnd.mes_visible)
+		if (dst == 1 && d2008_meswnd.mes_visible) {
+			d2008_meswnd.mes_dirty = true;
 			d2008_meswnd.overlay_dirty = true;
+		}
 		break;
 	}
 	case 3: { // copy_swap
@@ -1866,8 +1929,10 @@ static void d2008_sys_graphics(struct param_list *params)
 		int dy = (int)vm_expr_param(params, 7);
 		unsigned dst = vm_expr_param(params, 8);
 		gfx_copy_alpha(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst);
-		if (dst == 1 && d2008_meswnd.mes_visible)
+		if (dst == 1 && d2008_meswnd.mes_visible) {
+			d2008_meswnd.mes_dirty = true;
 			d2008_meswnd.overlay_dirty = true;
+		}
 		break;
 	}
 	case 8: { // copy RGB + alpha
@@ -1880,8 +1945,10 @@ static void d2008_sys_graphics(struct param_list *params)
 		int dy = (int)vm_expr_param(params, 7);
 		unsigned dst = vm_expr_param(params, 8);
 		gfx_copy_with_alpha(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst);
-		if (dst == 1 && d2008_meswnd.mes_visible)
+		if (dst == 1 && d2008_meswnd.mes_visible) {
+			d2008_meswnd.mes_dirty = true;
 			d2008_meswnd.overlay_dirty = true;
+		}
 		break;
 	}
 	case 9: { // copy masked RGB + alpha
@@ -1895,8 +1962,10 @@ static void d2008_sys_graphics(struct param_list *params)
 		unsigned dst = vm_expr_param(params, 8);
 		gfx_copy_masked_with_alpha(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src, dx, dy, dst,
 				mem_get_sysvar32(9));
-		if (dst == 1 && d2008_meswnd.mes_visible)
+		if (dst == 1 && d2008_meswnd.mes_visible) {
+			d2008_meswnd.mes_dirty = true;
 			d2008_meswnd.overlay_dirty = true;
+		}
 		break;
 	}
 	case 10: { // fill bg_color AND clear alpha to 0x00
@@ -1909,6 +1978,7 @@ static void d2008_sys_graphics(struct param_list *params)
 		gfx_text_get_colors(&bg, &fg);
 		gfx_fill_clear_alpha(x1, y1, x2 - x1 + 1, y2 - y1 + 1, dst, bg);
 		if (dst == 1 && d2008_meswnd.mes_visible) {
+			d2008_meswnd.mes_dirty = true;
 			d2008_meswnd.overlay_dirty = true;
 			d2008_meswnd_refresh_overlay();
 		}
@@ -2063,20 +2133,25 @@ static void d2008_show_backlog_ui(void)
 				stroke_rgba32_rect(ov, 26, y, 588, 72, 60, 120, 180, 220);
 				// Wrap text at ~34 chars per line, up to 3 lines
 				const char *p = d2008_backlog[i].text;
+				const char *end = p + strlen(p);
 				int ly = y + 8;
-				for (int line = 0; line < 3 && *p; line++, ly += 20) {
+				for (int line = 0; line < 3 && p < end && *p; line++, ly += 20) {
 					char lbuf[128];
 					size_t li = 0;
 					int cols = 0;
-					while (*p && cols < 34 && li + 4 < sizeof(lbuf)) {
-						if (SJIS_2BYTE(*p) && p[1]) {
-							lbuf[li++] = *p++;
-							lbuf[li++] = *p++;
-							cols += 1;
-						} else {
-							lbuf[li++] = *p++;
-							cols += 1;
-						}
+					while (p < end && *p && cols < 34) {
+						unsigned clen = ai5_encoding_char_len(p);
+						if (clen == 0)
+							clen = 1;
+						size_t rem = (size_t)(end - p);
+						if (clen > rem)
+							clen = (unsigned)rem;
+						if (li + clen >= sizeof(lbuf))
+							break;
+						memcpy(lbuf + li, p, clen);
+						li += clen;
+						p += clen;
+						cols += 1;
 					}
 					lbuf[li] = '\0';
 					draw_encoded_on_rgba32(ov, 36, ly, lbuf, white_c, black_c);
@@ -2361,6 +2436,8 @@ static void d2008_util_meswnd(struct param_list *params)
 	case 1: {
 		bool show = (vm_expr_param(params, 2) == 1);
 		d2008_meswnd.mes_visible = show;
+		if (show)
+			d2008_meswnd.mes_dirty = true;
 		d2008_meswnd.status_y = 360;
 		d2008_meswnd.status_visible = show && (mem_get_var4(4006) == 1);
 		d2008_meswnd_refresh_overlay();
@@ -2379,6 +2456,8 @@ static void d2008_util_meswnd(struct param_list *params)
 	case 3: {
 		bool show = (vm_expr_param(params, 2) == 1);
 		d2008_meswnd.mes_visible = show;
+		if (show)
+			d2008_meswnd.mes_dirty = true;
 		d2008_meswnd_refresh_overlay();
 		break;
 	}
@@ -2845,6 +2924,139 @@ static void d2008_util_scroll_wipe(struct param_list *params)
 	gfx_update();
 }
 
+static size_t d2008_backspace_encoded(uint8_t *buf, size_t len)
+{
+	if (len == 0)
+		return 0;
+	size_t pos = 0, last_pos = 0;
+	while (pos < len) {
+		last_pos = pos;
+		unsigned clen = ai5_encoding_char_len((const char *)buf + pos);
+		if (clen == 0 || pos + clen > len)
+			clen = 1;
+		pos += clen;
+	}
+	buf[last_pos] = '\0';
+	return last_pos;
+}
+
+static bool d2008_append_text_input(uint8_t *buf, size_t *len_p, size_t max_len, const char *utf8_text)
+{
+	if (!utf8_text || !utf8_text[0])
+		return false;
+	bool changed = false;
+	enum ai5_encoding enc = ai5_encoding_effective();
+	if (enc == AI5_ENC_UTF8) {
+		const uint8_t *p = (const uint8_t *)utf8_text;
+		while (*p) {
+			unsigned clen = 1;
+			uint8_t b0 = *p;
+			if (b0 < 0x80) {
+				if (b0 < 0x20 || b0 == 0x7f) {
+					p++;
+					continue;
+				}
+				clen = 1;
+			} else if ((b0 & 0xE0) == 0xC0 && p[1] && (p[1] & 0xC0) == 0x80) {
+				clen = 2;
+			} else if ((b0 & 0xF0) == 0xE0 && p[1] && p[2]
+					&& (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+				clen = 3;
+			} else if ((b0 & 0xF8) == 0xF0 && p[1] && p[2] && p[3]
+					&& (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80
+					&& (p[3] & 0xC0) == 0x80) {
+				clen = 4;
+			} else {
+				p++;
+				continue;
+			}
+			if (*len_p + clen > max_len)
+				break;
+			memcpy(buf + *len_p, p, clen);
+			*len_p += clen;
+			buf[*len_p] = '\0';
+			changed = true;
+			p += clen;
+		}
+	} else {
+		string conv = utf8_cstring_to_sjis(utf8_text, strlen(utf8_text));
+		if (conv) {
+			size_t conv_len = string_length(conv);
+			size_t pos = 0;
+			while (pos < conv_len) {
+				uint8_t b0 = (uint8_t)conv[pos];
+				if (b0 < 0x20 || b0 == 0x7f) {
+					pos++;
+					continue;
+				}
+				unsigned clen = ai5_encoding_char_len(conv + pos);
+				if (clen == 0 || pos + clen > conv_len)
+					clen = 1;
+				if (*len_p + clen > max_len)
+					break;
+				memcpy(buf + *len_p, conv + pos, clen);
+				*len_p += clen;
+				buf[*len_p] = '\0';
+				changed = true;
+				pos += clen;
+			}
+			string_free(conv);
+		}
+	}
+	return changed;
+}
+
+static void d2008_mouse_event_to_logical(int bx, int by, int *mx, int *my)
+{
+	int rlw = 0, rlh = 0;
+	if (gfx.renderer)
+		SDL_RenderGetLogicalSize(gfx.renderer, &rlw, &rlh);
+	if (rlw > 0 && rlh > 0) {
+		/* SDL_RendererEventWatch already converted button.x/y into logical coordinates. */
+		*mx = bx;
+		*my = by;
+	} else if (gfx.renderer) {
+		float fx = (float)bx, fy = (float)by;
+		SDL_RenderWindowToLogical(gfx.renderer, bx, by, &fx, &fy);
+		*mx = (int)fx;
+		*my = (int)fy;
+	} else {
+		*mx = bx;
+		*my = by;
+	}
+}
+
+static bool d2008_touch_event_to_logical(float nx, float ny, int *mx, int *my)
+{
+	int rlw = 0, rlh = 0;
+	if (gfx.renderer)
+		SDL_RenderGetLogicalSize(gfx.renderer, &rlw, &rlh);
+	if (rlw > 0 && rlh > 0) {
+		float fx = nx * (float)gfx_view.w;
+		float fy = ny * (float)gfx_view.h;
+		if (fx < 0.0f) fx = 0.0f;
+		if (fy < 0.0f) fy = 0.0f;
+		if (fx >= (float)gfx_view.w) fx = (float)(gfx_view.w - 1);
+		if (fy >= (float)gfx_view.h) fy = (float)(gfx_view.h - 1);
+		*mx = (int)fx;
+		*my = (int)fy;
+		return true;
+	}
+	int win_w = (int)gfx_view.w, win_h = (int)gfx_view.h;
+	if (gfx.window)
+		SDL_GetWindowSize(gfx.window, &win_w, &win_h);
+	int px = (int)(nx * (float)win_w);
+	int py = (int)(ny * (float)win_h);
+	float fx = (float)px, fy = (float)py;
+	if (gfx.renderer)
+		SDL_RenderWindowToLogical(gfx.renderer, px, py, &fx, &fy);
+	if (fx < 0.0f || fx >= (float)gfx_view.w || fy < 0.0f || fy >= (float)gfx_view.h)
+		return false;
+	*mx = (int)fx;
+	*my = (int)fy;
+	return true;
+}
+
 /* UTIL[9]: CInputName — interactive name input dialog (mouse/touch/keyboard/gamepad) */
 static void d2008_util_input_name(struct param_list *params)
 {
@@ -2854,6 +3066,7 @@ static void d2008_util_input_name(struct param_list *params)
 	memcpy(def_raw, memory_raw + D2008_NAME_OFF, 20);
 	uint8_t cur_raw[20];
 	memcpy(cur_raw, def_raw, 20);
+	cur_raw[19] = '\0';
 
 	// Trim trailing full-width spaces (0xA1 0xA1 in GBK or 0x81 0x40 in SJIS) for display
 	size_t raw_len = strnlen((const char*)cur_raw, 19);
@@ -2868,6 +3081,7 @@ static void d2008_util_input_name(struct param_list *params)
 	}
 	if (raw_len == 0) {
 		memcpy(cur_raw, def_raw, 20);
+		cur_raw[19] = '\0';
 		raw_len = strnlen((const char*)cur_raw, 19);
 	}
 
@@ -2884,14 +3098,96 @@ static void d2008_util_input_name(struct param_list *params)
 
 	int sel_btn = 0; // 0=OK, 1=Default, 2=Backspace
 	bool done = false;
+	bool dirty = true;
 
 	while (!done && !vm_restart_requested()) {
-		// Handle direct SDL text/key events in addition to normal input
-		SDL_Event e;
-		while (SDL_PollEvent(&e)) {
-			if (e.type == SDL_QUIT) {
+		if (atomic_load(&g_ai5_quit_requested)) {
+			SDL_StopTextInput();
+			sys_exit(0);
+		}
+
+		bool bg_needs_resize = false;
+		bool bg_needs_recreate = false;
+		while (gfx_is_backgrounded()) {
+			if (atomic_load(&g_ai5_quit_requested)) {
 				SDL_StopTextInput();
 				sys_exit(0);
+			}
+			SDL_Event bg_ev;
+			if (SDL_WaitEventTimeout(&bg_ev, 100)) {
+				if (bg_ev.type == SDL_QUIT || bg_ev.type == SDL_APP_TERMINATING) {
+					atomic_store(&g_ai5_quit_requested, true);
+					SDL_StopTextInput();
+					sys_exit(0);
+				}
+				if (bg_ev.type == SDL_APP_DIDENTERFOREGROUND) {
+					mixer_pause(false);
+					if (gfx.renderer)
+						SDL_RenderSetLogicalSize(gfx.renderer, gfx_view.w, gfx_view.h);
+					gfx_recreate_texture();
+					dirty = true;
+					bg_needs_resize = false;
+					bg_needs_recreate = false;
+					break;
+				}
+				if (bg_ev.type == SDL_APP_WILLENTERBACKGROUND
+						|| bg_ev.type == SDL_APP_DIDENTERBACKGROUND) {
+					mixer_pause(true);
+				} else if (bg_ev.type == SDL_WINDOWEVENT
+						&& bg_ev.window.windowID == gfx.window_id) {
+					if (bg_ev.window.event == SDL_WINDOWEVENT_RESIZED
+							|| bg_ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+						bg_needs_resize = true;
+					} else if (bg_ev.window.event == SDL_WINDOWEVENT_CLOSE) {
+						if (gfx_confirm_quit()) {
+							SDL_StopTextInput();
+							sys_exit(0);
+						}
+					}
+				} else if (bg_ev.type == SDL_RENDER_DEVICE_RESET
+						|| bg_ev.type == SDL_RENDER_TARGETS_RESET) {
+					bg_needs_recreate = true;
+				}
+			}
+		}
+		if (bg_needs_resize || bg_needs_recreate) {
+			if (gfx.renderer && !gfx_is_backgrounded())
+				SDL_RenderSetLogicalSize(gfx.renderer, gfx_view.w, gfx_view.h);
+			if (bg_needs_recreate)
+				gfx_recreate_texture();
+			dirty = true;
+		}
+
+		// Handle direct SDL text/key/lifecycle events
+		SDL_Event e;
+		while (SDL_PollEvent(&e)) {
+			if (e.type == SDL_QUIT || e.type == SDL_APP_TERMINATING) {
+				atomic_store(&g_ai5_quit_requested, true);
+				SDL_StopTextInput();
+				sys_exit(0);
+			} else if (e.type == SDL_APP_WILLENTERBACKGROUND
+					|| e.type == SDL_APP_DIDENTERBACKGROUND) {
+				mixer_pause(true);
+			} else if (e.type == SDL_APP_DIDENTERFOREGROUND) {
+				mixer_pause(false);
+				if (gfx.renderer)
+					SDL_RenderSetLogicalSize(gfx.renderer, gfx_view.w, gfx_view.h);
+				gfx_recreate_texture();
+				dirty = true;
+			} else if (e.type == SDL_RENDER_DEVICE_RESET
+					|| e.type == SDL_RENDER_TARGETS_RESET) {
+				gfx_recreate_texture();
+				dirty = true;
+			} else if (e.type == SDL_WINDOWEVENT) {
+				handle_window_event(&e.window);
+				if (e.window.windowID == gfx.window_id
+						&& (e.window.event == SDL_WINDOWEVENT_EXPOSED
+							|| e.window.event == SDL_WINDOWEVENT_RESIZED
+							|| e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED
+							|| e.window.event == SDL_WINDOWEVENT_SHOWN
+							|| e.window.event == SDL_WINDOWEVENT_RESTORED)) {
+					dirty = true;
+				}
 			} else if (e.type == SDL_KEYDOWN) {
 				SDL_Keycode k = e.key.keysym.sym;
 				if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) {
@@ -2899,120 +3195,132 @@ static void d2008_util_input_name(struct param_list *params)
 						done = true;
 					} else if (sel_btn == 1) {
 						memcpy(cur_raw, def_raw, 20);
+						cur_raw[19] = '\0';
 						raw_len = strnlen((const char*)cur_raw, 19);
+						dirty = true;
 					} else if (sel_btn == 2 && raw_len > 0) {
-						if (raw_len >= 2 && (cur_raw[raw_len - 2] >= 0x80))
-							raw_len -= 2;
-						else
-							raw_len -= 1;
-						cur_raw[raw_len] = '\0';
+						raw_len = d2008_backspace_encoded(cur_raw, raw_len);
+						dirty = true;
 					}
 				} else if (k == SDLK_BACKSPACE && raw_len > 0) {
-					if (raw_len >= 2 && (cur_raw[raw_len - 2] >= 0x80))
-						raw_len -= 2;
-					else
-						raw_len -= 1;
-					cur_raw[raw_len] = '\0';
+					raw_len = d2008_backspace_encoded(cur_raw, raw_len);
+					dirty = true;
 				} else if (k == SDLK_LEFT) {
 					sel_btn = (sel_btn + 2) % 3;
+					dirty = true;
 				} else if (k == SDLK_RIGHT) {
 					sel_btn = (sel_btn + 1) % 3;
+					dirty = true;
 				} else if (k == SDLK_ESCAPE) {
 					done = true;
 				}
 			} else if (e.type == SDL_TEXTINPUT) {
-				const char *t = e.text.text;
-				for (size_t k = 0; t[k] && raw_len < 8; k++) {
-					unsigned char ch = (unsigned char)t[k];
-					if (ch >= 0x20 && ch < 0x7f) {
-						cur_raw[raw_len++] = ch;
-						cur_raw[raw_len] = '\0';
-					}
-				}
+				if (d2008_append_text_input(cur_raw, &raw_len, sizeof(cur_raw) - 1, e.text.text))
+					dirty = true;
 			} else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
-				int mx = e.button.x, my = e.button.y;
+				if (e.button.windowID != 0 && e.button.windowID != gfx.window_id)
+					continue;
+				int mx = 0, my = 0;
+				d2008_mouse_event_to_logical(e.button.x, e.button.y, &mx, &my);
 				if (mx >= ok_btn.x && mx < ok_btn.x + ok_btn.w
 						&& my >= ok_btn.y && my < ok_btn.y + ok_btn.h) {
 					done = true;
 				} else if (mx >= def_btn.x && mx < def_btn.x + def_btn.w
 						&& my >= def_btn.y && my < def_btn.y + def_btn.h) {
 					memcpy(cur_raw, def_raw, 20);
+					cur_raw[19] = '\0';
 					raw_len = strnlen((const char*)cur_raw, 19);
+					dirty = true;
 				} else if (mx >= bs_btn.x && mx < bs_btn.x + bs_btn.w
 						&& my >= bs_btn.y && my < bs_btn.y + bs_btn.h) {
 					if (raw_len > 0) {
-						if (raw_len >= 2 && (cur_raw[raw_len - 2] >= 0x80))
-							raw_len -= 2;
-						else
-							raw_len -= 1;
-						cur_raw[raw_len] = '\0';
+						raw_len = d2008_backspace_encoded(cur_raw, raw_len);
+						dirty = true;
 					}
 				} else {
 					// Clicking anywhere on the name confirm dialog also confirms if empty/default
 					done = true;
 				}
-			} else if (e.type == SDL_FINGERDOWN) {
-				int mx = (int)(e.tfinger.x * 640.0f);
-				int my = (int)(e.tfinger.y * 480.0f);
+			} else if (e.type == SDL_FINGERDOWN && e.tfinger.pressure >= 0.0f) {
+				int mx = 0, my = 0;
+				if (!d2008_touch_event_to_logical(e.tfinger.x, e.tfinger.y, &mx, &my))
+					continue;
 				if (mx >= def_btn.x && mx < def_btn.x + def_btn.w
 						&& my >= def_btn.y && my < def_btn.y + def_btn.h) {
 					memcpy(cur_raw, def_raw, 20);
+					cur_raw[19] = '\0';
 					raw_len = strnlen((const char*)cur_raw, 19);
+					dirty = true;
 				} else if (mx >= bs_btn.x && mx < bs_btn.x + bs_btn.w
 						&& my >= bs_btn.y && my < bs_btn.y + bs_btn.h) {
 					if (raw_len > 0) {
-						if (raw_len >= 2 && (cur_raw[raw_len - 2] >= 0x80))
-							raw_len -= 2;
-						else
-							raw_len -= 1;
-						cur_raw[raw_len] = '\0';
+						raw_len = d2008_backspace_encoded(cur_raw, raw_len);
+						dirty = true;
 					}
 				} else {
 					done = true;
 				}
 			} else if (e.type == SDL_CONTROLLERBUTTONDOWN) {
-				if (e.cbutton.button == SDL_CONTROLLER_BUTTON_A)
+				if (e.cbutton.button == SDL_CONTROLLER_BUTTON_A) {
+					if (sel_btn == 0) {
+						done = true;
+					} else if (sel_btn == 1) {
+						memcpy(cur_raw, def_raw, 20);
+						cur_raw[19] = '\0';
+						raw_len = strnlen((const char*)cur_raw, 19);
+						dirty = true;
+					} else if (sel_btn == 2 && raw_len > 0) {
+						raw_len = d2008_backspace_encoded(cur_raw, raw_len);
+						dirty = true;
+					}
+				} else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_B) {
 					done = true;
-				else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT)
+				} else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT) {
 					sel_btn = (sel_btn + 2) % 3;
-				else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT)
+					dirty = true;
+				} else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) {
 					sel_btn = (sel_btn + 1) % 3;
+					dirty = true;
+				}
 			}
 		}
 
-		// Draw modal name input panel
-		SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 128));
-		fill_rgba32_rect(ov, 110, 130, 420, 200, 28, 36, 54, 236);
-		stroke_rgba32_rect(ov, 110, 130, 420, 200, 90, 195, 250, 255);
+		if (dirty && !gfx_is_backgrounded()) {
+			// Draw modal name input panel
+			SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 128));
+			fill_rgba32_rect(ov, 110, 130, 420, 200, 28, 36, 54, 236);
+			stroke_rgba32_rect(ov, 110, 130, 420, 200, 90, 195, 250, 255);
 
-		SDL_Color white = { 255, 255, 255, 255 };
-		SDL_Color cyan  = { 150, 225, 255, 255 };
-		SDL_Color yellow = { 255, 240, 120, 255 };
-		SDL_Color black = { 0, 0, 0, 255 };
+			SDL_Color white = { 255, 255, 255, 255 };
+			SDL_Color cyan  = { 150, 225, 255, 255 };
+			SDL_Color yellow = { 255, 240, 120, 255 };
+			SDL_Color black = { 0, 0, 0, 255 };
 
-		draw_utf8_on_rgba32(ov, 140, 150, "主人公の名前 / 主角姓名", cyan, black);
+			draw_utf8_on_rgba32(ov, 140, 150, "主人公の名前 / 主角姓名", cyan, black);
 
-		// Name display field
-		fill_rgba32_rect(ov, 150, 188, 340, 44, 16, 20, 32, 255);
-		stroke_rgba32_rect(ov, 150, 188, 340, 44, 160, 210, 255, 255);
-		draw_encoded_on_rgba32(ov, 170, 202, (const char*)cur_raw, white, black);
+			// Name display field
+			fill_rgba32_rect(ov, 150, 188, 340, 44, 16, 20, 32, 255);
+			stroke_rgba32_rect(ov, 150, 188, 340, 44, 160, 210, 255, 255);
+			draw_encoded_on_rgba32(ov, 170, 202, (const char*)cur_raw, white, black);
 
-		// Buttons
-		const SDL_Rect *btns[3] = { &ok_btn, &def_btn, &bs_btn };
-		const char *bnames[3] = { "决定 OK", "默认", "删除" };
-		for (int i = 0; i < 3; i++) {
-			bool hi = (sel_btn == i);
-			fill_rgba32_rect(ov, btns[i]->x, btns[i]->y, btns[i]->w, btns[i]->h,
-					hi ? 180 : 56, hi ? 95 : 70, hi ? 120 : 96, 240);
-			stroke_rgba32_rect(ov, btns[i]->x, btns[i]->y, btns[i]->w, btns[i]->h,
-					hi ? 255 : 100, hi ? 220 : 185, hi ? 140 : 240, 255);
-			draw_utf8_on_rgba32(ov, btns[i]->x + 18, btns[i]->y + 12,
-					bnames[i], hi ? yellow : white, black);
+			// Buttons
+			const SDL_Rect *btns[3] = { &ok_btn, &def_btn, &bs_btn };
+			const char *bnames[3] = { "决定 OK", "默认", "删除" };
+			for (int i = 0; i < 3; i++) {
+				bool hi = (sel_btn == i);
+				fill_rgba32_rect(ov, btns[i]->x, btns[i]->y, btns[i]->w, btns[i]->h,
+						hi ? 180 : 56, hi ? 95 : 70, hi ? 120 : 96, 240);
+				stroke_rgba32_rect(ov, btns[i]->x, btns[i]->y, btns[i]->w, btns[i]->h,
+						hi ? 255 : 100, hi ? 220 : 185, hi ? 140 : 240, 255);
+				draw_utf8_on_rgba32(ov, btns[i]->x + 18, btns[i]->y + 12,
+						bnames[i], hi ? yellow : white, black);
+			}
+
+			gfx_overlay_enable(1);
+			gfx_screen_dirty();
+			gfx_update();
+			dirty = false;
 		}
-
-		gfx_overlay_enable(1);
-		gfx_screen_dirty();
-		gfx_update();
 		vm_delay(16);
 	}
 

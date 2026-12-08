@@ -379,7 +379,7 @@ static uint16_t read_value(struct anim_stream *anim)
 	return code;
 }
 
-static bool anim_stream_draw(struct anim_stream *anim, uint8_t i)
+static bool anim_stream_draw(struct anim_stream *anim, uint16_t i)
 {
 	if (i < 20) {
 		WARNING("Invalid draw call index: %u", i);
@@ -389,13 +389,17 @@ static bool anim_stream_draw(struct anim_stream *anim, uint8_t i)
 		return false;
 
 	// compute offset
-	unsigned off;
+	uint32_t off;
 	if (anim_type == ANIM_S4) {
-		off = 1 + anim->file_data[0] * 2 + (i - 20) * anim_draw_call_size;
+		off = 1u + (uint32_t)anim->file_data[0] * 2u + (uint32_t)(i - 20) * anim_draw_call_size;
 	} else if (anim_type == ANIM_A8) {
-		off = 1 + 10 * 2 + (i - 20) * anim_draw_call_size;
+		off = 1u + 10u * 2u + (uint32_t)(i - 20) * anim_draw_call_size;
 	} else {
-		off = 2 + 100 * 4 + (i - 20) * anim_draw_call_size;
+		if (!mem_ptr_valid(anim->file_data, 2) || (unsigned)(i - 20) >= le_get16(anim->file_data, 0)) {
+			WARNING("Invalid draw call index: %u", (unsigned)(i - 20));
+			return false;
+		}
+		off = 2u + 100u * 4u + (uint32_t)(i - 20) * anim_draw_call_size;
 	}
 	if (!mem_ptr_valid(anim->file_data + off, anim_draw_call_size)) {
 		WARNING("Animation draw call %u out of bounds (off=0x%x)", i, off);

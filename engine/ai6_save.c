@@ -991,34 +991,46 @@ int ai6_save_read_range(const char *save_dir, int slot, Ai6Vm *vm, int kind, int
         return -1;
     }
     if (kind == 3) {
-        unsigned end = (unsigned)start;
-        for (int i = 0; i < count && start + i < AI6_VM_BYTES_CAP; i++) {
-            vm->bytes[start + i] = tmp->bytes[start + i];
-            end = (unsigned)(start + i + 1);
+        if (start < AI6_VM_BYTES_CAP) {
+            unsigned end = (unsigned)start;
+            for (int i = 0; i < count && i < AI6_VM_BYTES_CAP - start; i++) {
+                vm->bytes[start + i] = tmp->bytes[start + i];
+                end = (unsigned)(start + i + 1);
+            }
+            if (end > (unsigned)AI6_VM_BYTES_CAP) end = AI6_VM_BYTES_CAP;
+            if (end > (unsigned)start && end > vm->byte_count) vm->byte_count = end;
         }
-        if (end > vm->byte_count) vm->byte_count = end;
     } else if (kind == 4) {
-        unsigned end = (unsigned)start;
-        for (int i = 0; i < count && start + i < AI6_VM_WORDS_CAP; i++) {
-            vm->words[start + i] = tmp->words[start + i];
-            end = (unsigned)(start + i + 1);
+        if (start < AI6_VM_WORDS_CAP) {
+            unsigned end = (unsigned)start;
+            for (int i = 0; i < count && i < AI6_VM_WORDS_CAP - start; i++) {
+                vm->words[start + i] = tmp->words[start + i];
+                end = (unsigned)(start + i + 1);
+            }
+            if (end > (unsigned)AI6_VM_WORDS_CAP) end = AI6_VM_WORDS_CAP;
+            if (end > (unsigned)start && end > vm->word_count) vm->word_count = end;
         }
-        if (end > vm->word_count) vm->word_count = end;
     } else if (kind == 5) {
-        unsigned end = (unsigned)start;
-        for (int i = 0; i < count && start + i < AI6_VM_GBYTES_CAP; i++) {
-            vm->gbytes[start + i] = tmp->gbytes[start + i];
-            end = (unsigned)(start + i + 1);
+        if (start < AI6_VM_GBYTES_CAP) {
+            unsigned end = (unsigned)start;
+            for (int i = 0; i < count && i < AI6_VM_GBYTES_CAP - start; i++) {
+                vm->gbytes[start + i] = tmp->gbytes[start + i];
+                end = (unsigned)(start + i + 1);
+            }
+            if (end > (unsigned)AI6_VM_GBYTES_CAP) end = AI6_VM_GBYTES_CAP;
+            if (end > (unsigned)start && end > vm->gbyte_count) vm->gbyte_count = end;
         }
-        if (end > vm->gbyte_count) vm->gbyte_count = end;
     } else if (kind == 6) {
-        unsigned end = (unsigned)start;
-        for (int i = 0; i < count && start + i < AI6_VM_GLOBALS_CAP; i++) {
-            ai6_val_free(&vm->globals[1][start + i]);
-            vm->globals[1][start + i] = ai6_val_dup(&tmp->globals[1][start + i]);
-            end = (unsigned)(start + i + 1);
+        if (start < AI6_VM_GLOBALS_CAP) {
+            unsigned end = (unsigned)start;
+            for (int i = 0; i < count && i < AI6_VM_GLOBALS_CAP - start; i++) {
+                ai6_val_free(&vm->globals[1][start + i]);
+                vm->globals[1][start + i] = ai6_val_dup(&tmp->globals[1][start + i]);
+                end = (unsigned)(start + i + 1);
+            }
+            if (end > (unsigned)AI6_VM_GLOBALS_CAP) end = AI6_VM_GLOBALS_CAP;
+            if (end > (unsigned)start && end > vm->global_count[1]) vm->global_count[1] = end;
         }
-        if (end > vm->global_count[1]) vm->global_count[1] = end;
     }
     ai6_vm_destroy(tmp);
     return 0;
@@ -1059,34 +1071,46 @@ int ai6_save_write_range(const char *save_dir, int slot, const Ai6Vm *vm, int ki
     }
 
     if (kind == 7) {
-        unsigned end = (unsigned)start;
-        for (int i = 0; i < count && start + i < AI6_VM_BYTES_CAP; i++) {
-            tmp->bytes[start + i] = vm->bytes[start + i];
-            end = (unsigned)(start + i + 1);
+        if (start < AI6_VM_BYTES_CAP) {
+            unsigned end = (unsigned)start;
+            for (int i = 0; i < count && i < AI6_VM_BYTES_CAP - start; i++) {
+                tmp->bytes[start + i] = vm->bytes[start + i];
+                end = (unsigned)(start + i + 1);
+            }
+            if (end > (unsigned)AI6_VM_BYTES_CAP) end = AI6_VM_BYTES_CAP;
+            if (end > (unsigned)start && end > tmp->byte_count) tmp->byte_count = end;
         }
-        if (end > tmp->byte_count) tmp->byte_count = end;
     } else if (kind == 8) {
-        unsigned end = (unsigned)start;
-        for (int i = 0; i < count && start + i < AI6_VM_WORDS_CAP; i++) {
-            tmp->words[start + i] = vm->words[start + i];
-            end = (unsigned)(start + i + 1);
+        if (start < AI6_VM_WORDS_CAP) {
+            unsigned end = (unsigned)start;
+            for (int i = 0; i < count && i < AI6_VM_WORDS_CAP - start; i++) {
+                tmp->words[start + i] = vm->words[start + i];
+                end = (unsigned)(start + i + 1);
+            }
+            if (end > (unsigned)AI6_VM_WORDS_CAP) end = AI6_VM_WORDS_CAP;
+            if (end > (unsigned)start && end > tmp->word_count) tmp->word_count = end;
         }
-        if (end > tmp->word_count) tmp->word_count = end;
     } else if (kind == 9) {
-        unsigned end = (unsigned)start;
-        for (int i = 0; i < count && start + i < AI6_VM_GBYTES_CAP; i++) {
-            tmp->gbytes[start + i] = vm->gbytes[start + i];
-            end = (unsigned)(start + i + 1);
+        if (start < AI6_VM_GBYTES_CAP) {
+            unsigned end = (unsigned)start;
+            for (int i = 0; i < count && i < AI6_VM_GBYTES_CAP - start; i++) {
+                tmp->gbytes[start + i] = vm->gbytes[start + i];
+                end = (unsigned)(start + i + 1);
+            }
+            if (end > (unsigned)AI6_VM_GBYTES_CAP) end = AI6_VM_GBYTES_CAP;
+            if (end > (unsigned)start && end > tmp->gbyte_count) tmp->gbyte_count = end;
         }
-        if (end > tmp->gbyte_count) tmp->gbyte_count = end;
     } else if (kind == 10) {
-        unsigned end = (unsigned)start;
-        for (int i = 0; i < count && start + i < AI6_VM_GLOBALS_CAP; i++) {
-            ai6_val_free(&tmp->globals[1][start + i]);
-            tmp->globals[1][start + i] = ai6_val_dup(&vm->globals[1][start + i]);
-            end = (unsigned)(start + i + 1);
+        if (start < AI6_VM_GLOBALS_CAP) {
+            unsigned end = (unsigned)start;
+            for (int i = 0; i < count && i < AI6_VM_GLOBALS_CAP - start; i++) {
+                ai6_val_free(&tmp->globals[1][start + i]);
+                tmp->globals[1][start + i] = ai6_val_dup(&vm->globals[1][start + i]);
+                end = (unsigned)(start + i + 1);
+            }
+            if (end > (unsigned)AI6_VM_GLOBALS_CAP) end = AI6_VM_GLOBALS_CAP;
+            if (end > (unsigned)start && end > tmp->global_count[1]) tmp->global_count[1] = end;
         }
-        if (end > tmp->global_count[1]) tmp->global_count[1] = end;
     }
 
     uint32_t ckpt = (uint32_t)tmp->globals[0][48].number;

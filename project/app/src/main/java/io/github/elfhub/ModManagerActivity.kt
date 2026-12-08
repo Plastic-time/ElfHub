@@ -23,6 +23,8 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -46,6 +48,13 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         private const val APPLY_SPACE_MARGIN_BYTES = 24L * 1024L * 1024L
         private val PAYLOAD_DIR_NAMES = setOf("data", "mes", "layer", "music", "voice", "effect", "cg", "bgm", "se", "script", "patch")
         private val DOC_ONLY_EXTENSIONS = setOf("txt", "md", "html", "htm", "url", "rtf", "nfo", "pdf", "lnk")
+
+        // Application-scoped single-thread executor and global lock matching SaveManagerActivity so
+        // Activity recreation never interrupts an in-progress apply/restore or starts a concurrent one.
+        private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "ModManagerIO").apply { isDaemon = true }
+        }
+        private val globalModTxInProgress = AtomicBoolean(false)
     }
 
     private enum class ApplyResult { APPLIED, WIN_ONLY }
@@ -75,12 +84,13 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
     private var backedUpFiles: List<BackupFileItem> = emptyList()
     private var latestSnapshot: ModSnapshot? = null
     private lateinit var adapter: BackupAdapter
-    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "ModManagerIO").apply { isDaemon = true }
-    }
     private val refreshGeneration = AtomicInteger(0)
     @Volatile
     private var activeCancelFlag: AtomicBoolean? = null
+    @Volatile
+    private var activeOpState: AtomicInteger? = null
+    @Volatile
+    private var activeNetConnections: MutableSet<HttpURLConnection>? = null
     private var activeProgressDialog: Dialog? = null
 
     override fun activeGameAccentColor(): Int =
@@ -152,11 +162,20 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
 
     override fun onDestroy() {
         refreshGeneration.incrementAndGet()
-        activeCancelFlag?.set(true)
+        val opState = activeOpState
+        val cancelFlag = activeCancelFlag
+        val netConns = activeNetConnections
+        if (opState != null && cancelFlag != null && opState.compareAndSet(STATE_RUNNING, STATE_CANCELLED)) {
+            cancelFlag.set(true)
+            if (netConns != null) {
+                OnlineInstaller.disconnectConnectionsAsync(netConns)
+            }
+        }
+        activeOpState = null
         activeCancelFlag = null
+        activeNetConnections = null
         try { if (activeProgressDialog?.isShowing == true) activeProgressDialog?.dismiss() } catch (_: Throwable) {}
         activeProgressDialog = null
-        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -272,11 +291,15 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         return true
     }
 
-    private fun ensureSpaceAvailable(dir: File, neededBytes: Long) {
+    private fun ensureSpaceAvailable(
+        dir: File,
+        neededBytes: Long,
+        noSpaceMsg: String = getString(R.string.import_no_space)
+    ) {
         val target = if (dir.exists()) dir else (dir.parentFile ?: dir)
         val avail = StatFs(target.absolutePath).availableBytes
         if (avail < neededBytes) {
-            throw IOException(getString(R.string.import_no_space))
+            throw IOException(noSpaceMsg)
         }
     }
 
@@ -285,7 +308,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             AppStorage.notifyMigrationInProgress(this)
             return
         }
-        if (activeCancelFlag != null || blockIfGameRunning()) return
+        if (globalModTxInProgress.get() || blockIfGameRunning()) return
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
@@ -335,7 +358,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             AppStorage.notifyMigrationInProgress(this)
             return
         }
-        if (activeCancelFlag != null || blockIfGameRunning()) return
+        if (globalModTxInProgress.get() || blockIfGameRunning()) return
         if (requireGameRootOrToast() == null) return
         if (!AppSettings.isOnlineInstallEnabled(this)) {
             AlertDialog.Builder(this)
@@ -360,10 +383,13 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             return
         }
         val root = requireGameRootOrToast() ?: return
-        if (activeCancelFlag != null || blockIfGameRunning()) return
+        if (blockIfGameRunning() || !globalModTxInProgress.compareAndSet(false, true)) return
         val cancelled = AtomicBoolean(false)
         val opState = AtomicInteger(STATE_RUNNING)
+        val activeConns = Collections.synchronizedSet(HashSet<HttpURLConnection>())
         activeCancelFlag = cancelled
+        activeOpState = opState
+        activeNetConnections = activeConns
 
         val onColor = UiKit.accentOnSurface(this, entry.accentColor)
         val dlg = Dialog(this).apply {
@@ -386,6 +412,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                     if (opState.compareAndSet(STATE_RUNNING, STATE_CANCELLED)) {
                         cancelled.set(true)
                         isEnabled = false
+                        OnlineInstaller.disconnectConnectionsAsync(activeConns)
                     }
                 }
             }
@@ -396,14 +423,20 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         val textView = dlg.findViewById<TextView>(R.id.text)
         val bar = dlg.findViewById<ProgressBar>(R.id.progress_bar)
         val cancelBtn = dlg.findViewById<Button>(R.id.btn_cancel_install)
+        val appCtx = applicationContext
+        val noSpaceMsg = getString(R.string.import_no_space)
         var lastUiUpdateMs = 0L
 
         try {
             ioExecutor.execute {
-            val cacheDir = AppStorage.cacheDir(this)
+            val cacheDir = AppStorage.cacheDir(appCtx)
             val stage = File(cacheDir, "online_patch_${System.currentTimeMillis()}")
             try {
-                val manifest = OnlineInstaller.fetchManifest(cdnBase)
+                val manifest = OnlineInstaller.fetchManifest(
+                    cdnBaseUrl = cdnBase,
+                    checkAbort = { if (cancelled.get()) throw InstallCancelledException() },
+                    activeConnections = activeConns
+                )
                 if (cancelled.get()) throw InstallCancelledException()
                 val cnEntries = OnlineInstaller.findOnlineCnPatchEntries(manifest)
                 if (cnEntries.isEmpty()) {
@@ -423,8 +456,8 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                     ArchiveExtractor.saturatingMul2Bytes(archiveTotalBytes),
                     PATCH_SPACE_MARGIN_BYTES
                 )
-                ensureSpaceAvailable(cacheDir, preflightNeeded)
-                ensureSpaceAvailable(root, preflightNeeded)
+                ensureSpaceAvailable(cacheDir, preflightNeeded, noSpaceMsg)
+                ensureSpaceAvailable(root, preflightNeeded, noSpaceMsg)
 
                 val zipDir = File(stage, ".zips").apply { mkdirs() }
                 val extractDir = File(stage, "payload").apply { mkdirs() }
@@ -435,7 +468,8 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                         cdnBase = cdnBase,
                         entry = patchEntry,
                         destZip = destZip,
-                        cancelled = cancelled
+                        cancelled = cancelled,
+                        activeConnections = activeConns
                     ) { done, total, phase ->
                         val now = SystemClock.elapsedRealtime()
                         if (phase == "download" && now - lastUiUpdateMs < 150L && done < total) return@downloadAndVerifyPatchZip
@@ -472,7 +506,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                         cancelBtn?.isEnabled = false
                     }
                 }
-                val applyResult = applyStagedPatchDir(extractDir, root)
+                val applyResult = applyStagedPatchDir(extractDir, root, noSpaceMsg)
                 stage.deleteRecursively()
                 runOnUiThread {
                     safeDismissActiveProgress(dlg)
@@ -512,10 +546,16 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 }
             } finally {
                 if (activeCancelFlag === cancelled) activeCancelFlag = null
+                if (activeOpState === opState) activeOpState = null
+                if (activeNetConnections === activeConns) activeNetConnections = null
+                globalModTxInProgress.set(false)
             }
             }
         } catch (_: RejectedExecutionException) {
             if (activeCancelFlag === cancelled) activeCancelFlag = null
+            if (activeOpState === opState) activeOpState = null
+            if (activeNetConnections === activeConns) activeNetConnections = null
+            globalModTxInProgress.set(false)
             safeDismissActiveProgress(dlg)
         }
     }
@@ -526,10 +566,12 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             return
         }
         val root = requireGameRootOrToast() ?: return
-        if (activeCancelFlag != null || blockIfGameRunning()) return
+        if (blockIfGameRunning() || !globalModTxInProgress.compareAndSet(false, true)) return
         val cancelled = AtomicBoolean(false)
         val opState = AtomicInteger(STATE_RUNNING)
         activeCancelFlag = cancelled
+        activeOpState = opState
+        activeNetConnections = null
 
         val onColor = UiKit.accentOnSurface(this, entry.accentColor)
         val progress = Dialog(this).apply {
@@ -558,15 +600,17 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         }
         val textView = progress.findViewById<TextView>(R.id.text)
         val cancelBtn = progress.findViewById<Button>(R.id.btn_cancel_install)
+        val appCtx = applicationContext
+        val noSpaceMsg = getString(R.string.import_no_space)
         activeProgressDialog = progress
         if (!isFinishing && !isDestroyed) progress.show()
 
         try {
             ioExecutor.execute {
-            val cacheDir = AppStorage.cacheDir(this)
+            val cacheDir = AppStorage.cacheDir(appCtx)
             val stage = File(cacheDir, "patch_${System.currentTimeMillis()}")
             try {
-                val archiveSize = ArchiveExtractor.querySafSizeBytes(this, uri).coerceAtLeast(0L)
+                val archiveSize = ArchiveExtractor.querySafSizeBytes(appCtx, uri).coerceAtLeast(0L)
                 val preflightNeeded = if (archiveSize > 0L) {
                     ArchiveExtractor.saturatingAddBytes(
                         ArchiveExtractor.saturatingMul2Bytes(archiveSize),
@@ -575,11 +619,11 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 } else {
                     PATCH_SPACE_MARGIN_BYTES
                 }
-                ensureSpaceAvailable(cacheDir, preflightNeeded)
-                ensureSpaceAvailable(root, preflightNeeded)
+                ensureSpaceAvailable(cacheDir, preflightNeeded, noSpaceMsg)
+                ensureSpaceAvailable(root, preflightNeeded, noSpaceMsg)
 
                 val res = ArchiveExtractor.extractUriToDirectory(
-                    context = this,
+                    context = appCtx,
                     uri = uri,
                     destDir = stage,
                     isCancelled = { cancelled.get() }
@@ -603,7 +647,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                         textView?.text = getString(R.string.mod_mgr_applying)
                     }
                 }
-                val applyResult = applyStagedPatchDir(stage, root)
+                val applyResult = applyStagedPatchDir(stage, root, noSpaceMsg)
                 stage.deleteRecursively()
                 runOnUiThread {
                     safeDismissActiveProgress(progress)
@@ -643,10 +687,14 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 }
             } finally {
                 if (activeCancelFlag === cancelled) activeCancelFlag = null
+                if (activeOpState === opState) activeOpState = null
+                globalModTxInProgress.set(false)
             }
             }
         } catch (_: RejectedExecutionException) {
             if (activeCancelFlag === cancelled) activeCancelFlag = null
+            if (activeOpState === opState) activeOpState = null
+            globalModTxInProgress.set(false)
             safeDismissActiveProgress(progress)
         }
     }
@@ -691,7 +739,11 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         }.getOrDefault(false)
     }
 
-    private fun applyStagedPatchDir(stage: File, root: File): ApplyResult {
+    private fun applyStagedPatchDir(
+        stage: File,
+        root: File,
+        noSpaceMsg: String = getString(R.string.import_no_space)
+    ): ApplyResult {
         val isAi5Game = (::entry.isInitialized && entry.engine == ElfEngine.AI5WIN) ||
             GameCatalog.detectEngine(root) == ElfEngine.AI5WIN
         val payloadRoot = unwrapPatchDir(stage)
@@ -784,7 +836,8 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             ArchiveExtractor.saturatingAddBytes(
                 ArchiveExtractor.saturatingAddBytes(totalCopyBytes, backupBytes),
                 APPLY_SPACE_MARGIN_BYTES
-            )
+            ),
+            noSpaceMsg
         )
 
         // Phase 1: Back up ALL overwritten originals atomically before touching any live file.
@@ -953,7 +1006,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             return
         }
         val root = requireGameRootOrToast() ?: return
-        if (activeCancelFlag != null || blockIfGameRunning()) return
+        if (globalModTxInProgress.get() || blockIfGameRunning()) return
         val snap = latestSnapshot
         val hasManaged = (snap?.backedUpFiles?.isNotEmpty() == true) || ((snap?.addedCount ?: 0) > 0)
         if (!hasManaged) {
@@ -987,9 +1040,8 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             AppStorage.notifyMigrationInProgress(this)
             return
         }
-        if (activeCancelFlag != null || blockIfGameRunning()) return
-        val restoreGuard = AtomicBoolean(false)
-        activeCancelFlag = restoreGuard
+        if (blockIfGameRunning() || !globalModTxInProgress.compareAndSet(false, true)) return
+        val noSpaceMsg = getString(R.string.import_no_space)
         val dlg = InstallManager.showIndefiniteDialog(
             this,
             getString(R.string.action_uninstall_mod),
@@ -1007,6 +1059,12 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                 // 1. Restore all backed-up originals first (keeping backup dir intact until all restores succeed).
                 val restoredPaths = HashSet<String>()
                 val backups = listBackedUpFiles(bdir)
+                val maxBackupBytes = backups.maxOfOrNull { it.length().coerceAtLeast(0L) } ?: 0L
+                ensureSpaceAvailable(
+                    root,
+                    ArchiveExtractor.saturatingAddBytes(maxBackupBytes, APPLY_SPACE_MARGIN_BYTES),
+                    noSpaceMsg
+                )
                 val allBackupTargetPaths = HashSet<String>(backups.size)
                 for (bak in backups) {
                     val rel = bak.relativeTo(bdir).path
@@ -1079,11 +1137,11 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
                     }
                 }
             } finally {
-                if (activeCancelFlag === restoreGuard) activeCancelFlag = null
+                globalModTxInProgress.set(false)
             }
             }
         } catch (_: RejectedExecutionException) {
-            if (activeCancelFlag === restoreGuard) activeCancelFlag = null
+            globalModTxInProgress.set(false)
             safeDismissActiveProgress(dlg)
         }
     }

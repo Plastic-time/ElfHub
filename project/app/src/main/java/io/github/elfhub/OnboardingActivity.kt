@@ -171,7 +171,16 @@ class OnboardingActivity : ThemedActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (awaitingPermission && AppStorage.hasPermission(this)) finishStorageSelection()
+        if (recreatingForTheme) return
+        if (awaitingPermission) {
+            if (AppStorage.hasPermission(this)) {
+                finishStorageSelection()
+            } else {
+                awaitingPermission = false
+                findViewById<Button>(R.id.onboarding_next)?.isEnabled = true
+                findViewById<Button>(R.id.onboarding_back)?.isEnabled = true
+            }
+        }
     }
 
     private fun finishStorageSelection() {

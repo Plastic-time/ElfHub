@@ -69,6 +69,11 @@ int zip_extract_parallel_fd(
 	zip_par_result_t *out_res
 );
 
+/* Fast multi-threaded recursive directory deleter using openat/unlinkat (O_NOFOLLOW).
+ * Deletes all contents and the directory itself without following symlinks.
+ * Returns 0 on success (or if path does not exist), -1 on failure. */
+int delete_dir_parallel(const char *root_path, int thread_count);
+
 #ifdef __cplusplus
 }
 #endif

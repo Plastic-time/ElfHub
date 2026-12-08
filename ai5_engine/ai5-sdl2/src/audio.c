@@ -40,7 +40,6 @@ void audio_init(void)
 static void channel_stop(struct channel *ch)
 {
 	if (ch->ch) {
-		mixer_stream_stop(ch->ch);
 		mixer_stream_close(ch->ch);
 		ch->ch = NULL;
 	}

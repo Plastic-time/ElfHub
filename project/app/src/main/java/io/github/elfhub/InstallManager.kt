@@ -52,13 +52,14 @@ object InstallManager {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<(InstallState) -> Unit>()
     private val installLock = AtomicBoolean(false)
+    private val isBackgrounded = AtomicBoolean(false)
 
     @Volatile
     var state: InstallState = InstallState.Idle
         private set
 
-    private var activePaused: AtomicBoolean? = null
-    private var activeCancelled: AtomicBoolean? = null
+    @Volatile private var activePaused: AtomicBoolean? = null
+    @Volatile private var activeCancelled: AtomicBoolean? = null
 
     private const val IMPORT_SPACE_MARGIN_BYTES = 32L * 1024L * 1024L
     private const val FOLDER_COPY_BUFFER_BYTES = 256 * 1024
@@ -91,7 +92,7 @@ object InstallManager {
 
     fun moveToBackground(context: Context) {
         val cur = state as? InstallState.Installing ?: return
-        if (!cur.backgrounded) {
+        if (isBackgrounded.compareAndSet(false, true)) {
             publish(cur.copy(backgrounded = true))
             Toast.makeText(context, R.string.install_background_toast, Toast.LENGTH_SHORT).show()
         }
@@ -99,17 +100,19 @@ object InstallManager {
 
     fun restoreDialog() {
         val cur = state as? InstallState.Installing ?: return
-        if (cur.backgrounded) {
+        if (isBackgrounded.compareAndSet(true, false)) {
             publish(cur.copy(backgrounded = false))
         }
     }
 
     fun pauseCurrent() {
         activePaused?.set(true)
+        OnlineInstaller.disconnectActiveInstallConnections()
     }
 
     fun cancelCurrent() {
         activeCancelled?.set(true)
+        OnlineInstaller.disconnectActiveInstallConnections()
     }
 
     fun consumeTerminalState() {
@@ -126,6 +129,11 @@ object InstallManager {
         }
         if (!installLock.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
+        if (AppStorage.isMigrationInProgress()) {
+            installLock.set(false)
+            mainHandler.post { AppStorage.notifyMigrationInProgress(appCtx) }
+            return
+        }
         val lctx = AppSettings.wrapThemeContext(appCtx)
         if (ElfRuntimeUtils.isGameProcessRunning(appCtx) && AppSettings.getRunningGameId(appCtx) == gameId) {
             installLock.set(false)
@@ -151,9 +159,16 @@ object InstallManager {
         val cancelled = AtomicBoolean(false)
         activePaused = paused
         activeCancelled = cancelled
+        isBackgrounded.set(false)
 
-        InstallForegroundService.pauseCallback = { paused.set(true) }
-        InstallForegroundService.cancelCallback = { cancelled.set(true) }
+        InstallForegroundService.pauseCallback = {
+            paused.set(true)
+            OnlineInstaller.disconnectActiveInstallConnections()
+        }
+        InstallForegroundService.cancelCallback = {
+            cancelled.set(true)
+            OnlineInstaller.disconnectActiveInstallConnections()
+        }
         InstallForegroundService.startSession(
             context = appCtx,
             title = title,
@@ -247,7 +262,7 @@ object InstallManager {
                         isCancellable = true,
                         isResumable = true
                     )
-                    val bg = (state as? InstallState.Installing)?.backgrounded == true
+                    val bg = isBackgrounded.get()
                     publish(
                         InstallState.Installing(
                             targetGameId = gameId,
@@ -260,7 +275,7 @@ object InstallManager {
                         )
                     )
                 }
-                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                val wasBackgrounded = isBackgrounded.get()
                 InstallForegroundService.finishSessionSucceeded(appCtx, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Succeeded(gameId, lctx.getString(R.string.install_done_toast)))
             } catch (_: InstallPausedException) {
@@ -271,10 +286,11 @@ object InstallManager {
                 publish(InstallState.Cancelled(gameId, paused = false))
             } catch (e: Throwable) {
                 val errMsg = e.message ?: e.javaClass.simpleName
-                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                val wasBackgrounded = isBackgrounded.get()
                 InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Failed(gameId, errMsg))
             } finally {
+                isBackgrounded.set(false)
                 activePaused = null
                 activeCancelled = null
                 InstallForegroundService.pauseCallback = null
@@ -292,6 +308,11 @@ object InstallManager {
         }
         if (!installLock.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
+        if (AppStorage.isMigrationInProgress()) {
+            installLock.set(false)
+            mainHandler.post { AppStorage.notifyMigrationInProgress(appCtx) }
+            return
+        }
         val lctx = AppSettings.wrapThemeContext(appCtx)
         if (!targetGameId.isNullOrBlank() &&
             ElfRuntimeUtils.isGameProcessRunning(appCtx) &&
@@ -323,6 +344,7 @@ object InstallManager {
         val cancelled = AtomicBoolean(false)
         activePaused = null
         activeCancelled = cancelled
+        isBackgrounded.set(false)
 
         InstallForegroundService.pauseCallback = null
         InstallForegroundService.cancelCallback = { cancelled.set(true) }
@@ -383,7 +405,7 @@ object InstallManager {
                             isCancellable = true,
                             isResumable = false
                         )
-                        val bg = (state as? InstallState.Installing)?.backgrounded == true
+                        val bg = isBackgrounded.get()
                         publish(
                             InstallState.Installing(
                                 targetGameId = targetGameId,
@@ -420,7 +442,7 @@ object InstallManager {
                         val isBinFallback = displayName?.lowercase(Locale.ROOT)?.endsWith(".bin") == true &&
                             e.message?.contains("Unsupported or invalid ISO9660", ignoreCase = true) == true
                         if (!isBinFallback) throw e
-                        runCatching { staging.deleteRecursively() }
+                        runCatching { AppStorage.trashDirectoryAsync(staging) }
                         staging.mkdirs()
                     }
                 }
@@ -435,7 +457,7 @@ object InstallManager {
                     )
                     if (cancelled.get()) throw InstallCancelledException()
                     if (res.passwordProtected) {
-                        staging.deleteRecursively()
+                        runCatching { AppStorage.trashDirectoryAsync(staging) }
                         InstallForegroundService.finishSessionFailed(appCtx, "Encrypted archive", postResultNotification = false)
                         publish(
                             InstallState.Failed(
@@ -504,7 +526,7 @@ object InstallManager {
                 replaceDirectoryAtomically(sourceToMove, finalDir)
 
                 val successMsg = buildImportSuccessMessage(lctx, matchedEntry, targetGameId)
-                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                val wasBackgrounded = isBackgrounded.get()
                 InstallForegroundService.finishSessionSucceeded(appCtx, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Succeeded(destId, successMsg))
             } catch (_: InstallCancelledException) {
@@ -512,18 +534,19 @@ object InstallManager {
                 publish(InstallState.Cancelled(targetGameId, paused = false))
             } catch (e: GameList.InstallFailureException) {
                 val errMsg = lctx.getString(e.messageRes)
-                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                val wasBackgrounded = isBackgrounded.get()
                 InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Failed(targetGameId, errMsg))
             } catch (e: Throwable) {
                 val errMsg = e.message ?: e.javaClass.simpleName
-                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                val wasBackgrounded = isBackgrounded.get()
                 InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Failed(targetGameId, errMsg))
             } finally {
                 if (staging.exists()) {
-                    runCatching { staging.deleteRecursively() }
+                    runCatching { AppStorage.trashDirectoryAsync(staging) }
                 }
+                isBackgrounded.set(false)
                 activeCancelled = null
                 InstallForegroundService.cancelCallback = null
                 installLock.set(false)
@@ -650,7 +673,7 @@ object InstallManager {
             }
             throw IOException("Failed to move imported files to ${finalDir.name}")
         }
-        backupOld?.let { runCatching { it.deleteRecursively() } }
+        backupOld?.let { runCatching { AppStorage.trashDirectoryAsync(it) } }
     }
 
     private fun listSafChildren(context: Context, treeUri: Uri, parentDocId: String): List<SafDocument> {
@@ -763,15 +786,6 @@ object InstallManager {
         )?.root
     }
 
-    private fun resolveCaseInsensitiveSubdir(parent: File, name: String): File {
-        val exact = File(parent, name)
-        if (exact.isDirectory) return exact
-        val existing = parent.listFiles()?.firstOrNull {
-            it.isDirectory && it.name.equals(name, ignoreCase = true)
-        }
-        return existing ?: exact
-    }
-
     fun startLocalFolderImport(context: Context, treeUri: Uri, targetGameId: String?) {
         if (AppStorage.isMigrationInProgress()) {
             val appCtx = context.applicationContext
@@ -780,6 +794,11 @@ object InstallManager {
         }
         if (!installLock.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
+        if (AppStorage.isMigrationInProgress()) {
+            installLock.set(false)
+            mainHandler.post { AppStorage.notifyMigrationInProgress(appCtx) }
+            return
+        }
         val lctx = AppSettings.wrapThemeContext(appCtx)
         if (!targetGameId.isNullOrBlank() &&
             ElfRuntimeUtils.isGameProcessRunning(appCtx) &&
@@ -811,6 +830,7 @@ object InstallManager {
         val cancelled = AtomicBoolean(false)
         activePaused = null
         activeCancelled = cancelled
+        isBackgrounded.set(false)
 
         InstallForegroundService.pauseCallback = null
         InstallForegroundService.cancelCallback = { cancelled.set(true) }
@@ -882,7 +902,8 @@ object InstallManager {
                     throw IOException("Cannot create import staging directory")
                 }
                 staging = stageDir
-                val stageCanonPrefix = stageDir.canonicalPath + File.separator
+                AppStorage.ensureNoMedia(stageDir)
+                val pathResolver = ArchiveExtractor.CaseInsensitivePathResolver(stageDir)
 
                 val buffer = ByteArray(FOLDER_COPY_BUFFER_BYTES)
                 var copied = 0L
@@ -912,7 +933,7 @@ object InstallManager {
                         isResumable = false,
                         forceImmediate = force
                     )
-                    val bg = (state as? InstallState.Installing)?.backgrounded == true
+                    val bg = isBackgrounded.get()
                     publish(
                         InstallState.Installing(
                             targetGameId = targetGameId,
@@ -942,26 +963,15 @@ object InstallManager {
                         }
                     }
 
-                    var parentDir = stageDir
                     for (part in item.relParts) {
                         if (part.isEmpty() || part == "." || part == ".." || '/' in part || '\\' in part || '\u0000' in part) {
                             throw IOException("Invalid path segment: ${item.displayName}")
                         }
                     }
-                    for (i in 0 until item.relParts.size - 1) {
-                        val nextDir = resolveCaseInsensitiveSubdir(parentDir, item.relParts[i])
-                        if (!nextDir.canonicalPath.startsWith(stageCanonPrefix)) {
-                            throw IOException("Invalid directory path: ${item.displayName}")
-                        }
-                        if (!nextDir.isDirectory && !nextDir.mkdir()) {
-                            throw IOException("Cannot create directory: ${item.relParts[i]}")
-                        }
-                        parentDir = nextDir
-                    }
-                    val targetFile = File(parentDir, item.relParts.last())
-                    if (!targetFile.canonicalPath.startsWith(stageCanonPrefix)) {
-                        throw IOException("Invalid target path: ${item.displayName}")
-                    }
+                    val targetFile = pathResolver.resolveFile(
+                        item.relParts.joinToString("/"),
+                        createParentDirs = true
+                    ) ?: throw IOException("Invalid target path: ${item.displayName}")
 
                     val input = appCtx.contentResolver.openInputStream(item.uri)
                         ?: throw IOException("Cannot open ${item.displayName}")
@@ -1018,7 +1028,7 @@ object InstallManager {
                 replaceDirectoryAtomically(sourceToMove, finalDir)
 
                 val successMsg = buildImportSuccessMessage(lctx, matchedEntry, targetGameId)
-                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                val wasBackgrounded = isBackgrounded.get()
                 InstallForegroundService.finishSessionSucceeded(appCtx, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Succeeded(destId, successMsg))
             } catch (_: InstallCancelledException) {
@@ -1026,18 +1036,19 @@ object InstallManager {
                 publish(InstallState.Cancelled(targetGameId, paused = false))
             } catch (e: GameList.InstallFailureException) {
                 val errMsg = lctx.getString(e.messageRes)
-                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                val wasBackgrounded = isBackgrounded.get()
                 InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Failed(targetGameId, errMsg))
             } catch (e: Throwable) {
                 val errMsg = e.message ?: e.javaClass.simpleName
-                val wasBackgrounded = (state as? InstallState.Installing)?.backgrounded == true
+                val wasBackgrounded = isBackgrounded.get()
                 InstallForegroundService.finishSessionFailed(appCtx, errMsg, postResultNotification = wasBackgrounded || listeners.isEmpty())
                 publish(InstallState.Failed(targetGameId, errMsg))
             } finally {
                 staging?.let { dir ->
-                    if (dir.exists()) runCatching { dir.deleteRecursively() }
+                    if (dir.exists()) runCatching { AppStorage.trashDirectoryAsync(dir) }
                 }
+                isBackgrounded.set(false)
                 activePaused = null
                 activeCancelled = null
                 InstallForegroundService.pauseCallback = null

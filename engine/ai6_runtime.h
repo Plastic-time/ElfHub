@@ -246,6 +246,7 @@ typedef struct {
     float wait_timer_sec;
     int extra_ret_mode;     /* 0=none, 1=push_int(extra_ret_val), 2=set g0[15]=extra_ret_val */
     int32_t extra_ret_val;
+    int config_from_script; /* 1 when AI6_MODE_CONFIG was opened by script CConfig, 0 for JNI overlay */
 
     /* Title */
     int title_page;      /* 0=main, 1=extra */
@@ -413,11 +414,12 @@ typedef struct {
     int frame_dirty;
     int screen_dirty;        /* 1 when rt->screen.bgra was modified and needs GPU texture upload */
     int movie_wait_push;     /* 1 when AI6_MODE_MOVIE_WAIT must push 0 (done) / 1 (skip) on exit */
-    int ui_last_mode;        /* idle-redraw cache for AI6_MODE_WAIT_CLICK / AI6_MODE_MOVIE_WAIT */
+    int ui_last_mode;        /* idle-redraw cache for AI6_MODE_WAIT_CLICK / AI6_MODE_MOVIE_WAIT / static modes */
     size_t ui_last_drawn_chars;
     int ui_last_blink_on;
     int ui_last_msg_hide;
     int ui_last_auto_skip;
+    int ui_last_mouse_down;
 } Ai6Runtime;
 
 Ai6Runtime *ai6_runtime_create(const char *game_dir, const char *save_dir,
