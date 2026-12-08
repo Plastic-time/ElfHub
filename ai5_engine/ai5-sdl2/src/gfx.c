@@ -2146,26 +2146,19 @@ void gfx_draw_cg(unsigned i, struct cg *cg)
 	gfx_draw_cg_at(i, cg, (int)cg->metrics.x, (int)cg->metrics.y);
 }
 
-void gfx_copy_alpha(int src_x, int src_y, int w, int h, unsigned src_i, int dst_x,
-		int dst_y, unsigned dst_i)
+// Blend src_i onto dst_i through an alpha plane laid out like src_i.
+static void gfx_copy_alpha_blend(int src_x, int src_y, int w, int h, unsigned src_i,
+		const uint8_t *src_alpha, int dst_x, int dst_y, unsigned dst_i)
 {
-	if (unlikely(src_i >= GFX_NR_SURFACES || dst_i >= GFX_NR_SURFACES))
-		return;
 	struct gfx_surface *ss = &gfx.surface[src_i];
 	struct gfx_surface *ds = &gfx.surface[dst_i];
-	if (unlikely(!ss->s || !ds->s))
-		return;
-	if (!ss->alpha) {
-		gfx_copy(src_x, src_y, w, h, src_i, dst_x, dst_y, dst_i);
-		return;
-	}
 	SDL_Rect src_r = { src_x, src_y, w, h };
 	SDL_Point dst_p = { dst_x, dst_y };
 	if (!gfx_copy_begin(ss->s, &src_r, ds->s, &dst_p))
 		return;
 	for (int row = 0; row < src_r.h; row++) {
 		const uint8_t *sp = (const uint8_t*)ss->s->pixels + (size_t)(src_r.y + row) * ss->s->pitch + src_r.x * 3;
-		const uint8_t *sa = ss->alpha + (size_t)(src_r.y + row) * ss->s->w + src_r.x;
+		const uint8_t *sa = src_alpha + (size_t)(src_r.y + row) * ss->s->w + src_r.x;
 		uint8_t *dp = (uint8_t*)ds->s->pixels + (size_t)(dst_p.y + row) * ds->s->pitch + dst_p.x * 3;
 		uint8_t *da = ds->alpha ? (ds->alpha + (size_t)(dst_p.y + row) * ds->s->w + dst_p.x) : NULL;
 		for (int col = 0; col < src_r.w; col++, sp += 3, dp += 3) {
@@ -2191,6 +2184,32 @@ void gfx_copy_alpha(int src_x, int src_y, int w, int h, unsigned src_i, int dst_
 	}
 	gfx_copy_end(ss->s, ds->s);
 	gfx_dirty(dst_i, dst_p.x, dst_p.y, src_r.w, src_r.h);
+}
+
+void gfx_copy_alpha(int src_x, int src_y, int w, int h, unsigned src_i, int dst_x,
+		int dst_y, unsigned dst_i)
+{
+	if (unlikely(src_i >= GFX_NR_SURFACES || dst_i >= GFX_NR_SURFACES))
+		return;
+	struct gfx_surface *ss = &gfx.surface[src_i];
+	struct gfx_surface *ds = &gfx.surface[dst_i];
+	if (unlikely(!ss->s || !ds->s))
+		return;
+	if (!ss->alpha) {
+		gfx_copy(src_x, src_y, w, h, src_i, dst_x, dst_y, dst_i);
+		return;
+	}
+	gfx_copy_alpha_blend(src_x, src_y, w, h, src_i, ss->alpha, dst_x, dst_y, dst_i);
+}
+
+void gfx_copy_alpha_plane(int src_x, int src_y, int w, int h, unsigned src_i,
+		const uint8_t *alpha, int dst_x, int dst_y, unsigned dst_i)
+{
+	if (unlikely(src_i >= GFX_NR_SURFACES || dst_i >= GFX_NR_SURFACES || !alpha))
+		return;
+	if (unlikely(!gfx.surface[src_i].s || !gfx.surface[dst_i].s))
+		return;
+	gfx_copy_alpha_blend(src_x, src_y, w, h, src_i, alpha, dst_x, dst_y, dst_i);
 }
 
 void gfx_copy_with_alpha(int src_x, int src_y, int w, int h, unsigned src_i, int dst_x,

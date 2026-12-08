@@ -104,6 +104,10 @@ void gfx_draw_cg(unsigned i, struct cg *cg);
 void gfx_draw_cg_at(unsigned i, struct cg *cg, int dst_x, int dst_y);
 void gfx_copy_alpha(int src_x, int src_y, int w, int h, unsigned src_i, int dst_x,
 		int dst_y, unsigned dst_i);
+// Like gfx_copy_alpha, but the alpha comes from a caller-owned plane that has
+// one byte per pixel of surface src_i.
+void gfx_copy_alpha_plane(int src_x, int src_y, int w, int h, unsigned src_i,
+		const uint8_t *alpha, int dst_x, int dst_y, unsigned dst_i);
 void gfx_copy_with_alpha(int src_x, int src_y, int w, int h, unsigned src_i, int dst_x,
 		int dst_y, unsigned dst_i);
 void gfx_copy_masked_with_alpha(int src_x, int src_y, int w, int h, unsigned src_i,
