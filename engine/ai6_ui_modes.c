@@ -38,6 +38,11 @@ static void force_opaque_alpha(Ai6Image *img) {
     for (size_t i = 0; i < n; i++, p += 4) p[3] = 255;
 }
 
+static inline unsigned ui_div255_u(unsigned x) {
+    x += 128u;
+    return (x + (x >> 8)) >> 8;
+}
+
 void ai6_ui_draw_rect(Ai6Image *dst, int x, int y, int w, int h,
                       uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (!dst || !dst->bgra || dst->w <= 0 || dst->h <= 0 || a == 0 || w <= 0 || h <= 0) return;
@@ -58,20 +63,25 @@ void ai6_ui_draw_rect(Ai6Image *dst, int x, int y, int w, int h,
             }
         } else {
             unsigned inv = 255u - a;
+            unsigned ba = (unsigned)b * (unsigned)a;
+            unsigned ga = (unsigned)g * (unsigned)a;
+            unsigned ra = (unsigned)r * (unsigned)a;
             for (int px = ix0; px < ix1; px++, dp += 4) {
                 unsigned dst_a = dp[3];
-                unsigned out_a = a + (dst_a * inv + 127u) / 255u;
                 if (dst_a == 255u) {
-                    dp[0] = (uint8_t)((b * a + dp[0] * inv + 127u) / 255u);
-                    dp[1] = (uint8_t)((g * a + dp[1] * inv + 127u) / 255u);
-                    dp[2] = (uint8_t)((r * a + dp[2] * inv + 127u) / 255u);
+                    dp[0] = (uint8_t)ui_div255_u(ba + (unsigned)dp[0] * inv);
+                    dp[1] = (uint8_t)ui_div255_u(ga + (unsigned)dp[1] * inv);
+                    dp[2] = (uint8_t)ui_div255_u(ra + (unsigned)dp[2] * inv);
                     dp[3] = 255;
-                } else if (out_a > 0u) {
-                    unsigned dst_w = (dst_a * inv + 127u) / 255u;
-                    dp[0] = (uint8_t)((b * a + dp[0] * dst_w + out_a / 2u) / out_a);
-                    dp[1] = (uint8_t)((g * a + dp[1] * dst_w + out_a / 2u) / out_a);
-                    dp[2] = (uint8_t)((r * a + dp[2] * dst_w + out_a / 2u) / out_a);
-                    dp[3] = (uint8_t)out_a;
+                } else {
+                    unsigned dst_w = ui_div255_u(dst_a * inv);
+                    unsigned out_a = (unsigned)a + dst_w;
+                    if (out_a > 0u) {
+                        dp[0] = (uint8_t)((ba + (unsigned)dp[0] * dst_w + out_a / 2u) / out_a);
+                        dp[1] = (uint8_t)((ga + (unsigned)dp[1] * dst_w + out_a / 2u) / out_a);
+                        dp[2] = (uint8_t)((ra + (unsigned)dp[2] * dst_w + out_a / 2u) / out_a);
+                        dp[3] = (uint8_t)out_a;
+                    }
                 }
             }
         }
@@ -265,15 +275,7 @@ static void resolve_cur_text_info(Ai6Runtime *rt, Ai6Encoding *out_enc, size_t *
     if (out_cps) *out_cps = rt->cur_text_total_cps;
 }
 
-static void draw_message_box(Ai6Runtime *rt, float dt_sec) {
-    if (!rt->msg_visible || rt->msg_hide_ui || !rt->cur_text[0]) return;
-    int W = rt->screen.w, H = rt->screen.h;
-    int bx, by, bw, bh;
-    calc_msg_box(W, H, &bx, &by, &bw, &bh);
-    ai6_ui_draw_rect(&rt->screen, bx, by, bw, bh, 12, 10, 18, (uint8_t)rt->msg_box_alpha);
-    ai6_ui_draw_border(&rt->screen, bx, by, bw, bh, 210, 175, 190, 160);
-
-    /* Advance text reveal (cached encoding & total codepoints per dialogue string) */
+static void advance_text_reveal(Ai6Runtime *rt, float dt_sec, Ai6Encoding *out_enc, size_t *out_total_cps) {
     Ai6Encoding text_enc = rt->encoding;
     size_t total_cps = 0;
     resolve_cur_text_info(rt, &text_enc, &total_cps);
@@ -283,6 +285,17 @@ static void draw_message_box(Ai6Runtime *rt, float dt_sec) {
         rt->text_reveal_chars += dt_sec * cps_rate * (float)rt->speed_mult;
         if (rt->text_reveal_chars > (float)total_cps) rt->text_reveal_chars = (float)total_cps;
     }
+    if (out_enc) *out_enc = text_enc;
+    if (out_total_cps) *out_total_cps = total_cps;
+}
+
+static void draw_message_box_rendered(Ai6Runtime *rt, Ai6Encoding text_enc, size_t total_cps) {
+    if (!rt->msg_visible || rt->msg_hide_ui || !rt->cur_text[0]) return;
+    int W = rt->screen.w, H = rt->screen.h;
+    int bx, by, bw, bh;
+    calc_msg_box(W, H, &bx, &by, &bw, &bh);
+    ai6_ui_draw_rect(&rt->screen, bx, by, bw, bh, 12, 10, 18, (uint8_t)rt->msg_box_alpha);
+    ai6_ui_draw_border(&rt->screen, bx, by, bw, bh, 210, 175, 190, 160);
 
     /* Draw revealed glyphs */
     if (rt->font) {
@@ -335,6 +348,14 @@ static void draw_message_box(Ai6Runtime *rt, float dt_sec) {
         if (ty_off < 2) ty_off = 2;
         draw_str_utf8(rt, x + tx_off, sy + ty_off, btn_w - 6, bfont, k_btns[i], 245, 245, 250);
     }
+}
+
+static void draw_message_box(Ai6Runtime *rt, float dt_sec) {
+    if (!rt->msg_visible || rt->msg_hide_ui || !rt->cur_text[0]) return;
+    Ai6Encoding text_enc = rt->encoding;
+    size_t total_cps = 0;
+    advance_text_reveal(rt, dt_sec, &text_enc, &total_cps);
+    draw_message_box_rendered(rt, text_enc, total_cps);
 }
 
 static int handle_message_toolbar_click(Ai6Runtime *rt) {
@@ -5485,7 +5506,7 @@ static void update_draw_movie_view(Ai6Runtime *rt, float dt_sec) {
                 free(raw);
                 if (ai6_movie_play_entry(&rt->movie, rt->game_dir, 0) == 0) {
                     const Ai6MovEntry *e = &rt->movie.table.entries[0];
-                    if (e->wav_name[0]) ai6_audio_se_play(rt->audio, 2, e->wav_name, 1);
+                    if (e->wav_name[0]) ai6_audio_se_play(rt->audio, 2, e->wav_name, 0);
                 }
             }
         }
@@ -6918,50 +6939,120 @@ static void update_draw_option(Ai6Runtime *rt) {
 
 void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
     if (!rt || !rt->screen.bgra) return;
+
+    /* Handle AI6_MODE_WAIT_CLICK input & immediate VM advance BEFORE compositing so tapping
+     * to advance dialogue renders the next line on the SAME frame (zero 1-frame stale lag),
+     * and truly idle frames skip full-screen CPU recomposition + GPU texture upload. */
+    if (rt->mode == AI6_MODE_WAIT_CLICK) {
+        Ai6Encoding text_enc = rt->encoding;
+        size_t total_cps = 0;
+        if (rt->msg_visible && !rt->msg_hide_ui && rt->cur_text[0]) {
+            advance_text_reveal(rt, dt_sec, &text_enc, &total_cps);
+        } else {
+            resolve_cur_text_info(rt, &text_enc, &total_cps);
+        }
+
+        if (handle_message_toolbar_click(rt)) {
+            rt->frame_dirty = 1;
+        } else if (rt->mouse_rclicked || rt->key_cancel) {
+            rt->mouse_rclicked = 0;
+            rt->key_cancel = 0;
+            rt->msg_hide_ui = !rt->msg_hide_ui;
+            rt->frame_dirty = 1;
+        } else if (rt->wheel_delta > 0) {
+            ai6_runtime_open_backlog(rt);
+            rt->frame_dirty = 1;
+        } else {
+            int text_done = ((size_t)rt->text_reveal_chars >= total_cps);
+            int advance_line = 0;
+            if (rt->auto_mode && text_done && !ai6_audio_voice_playing(rt->audio)) {
+                rt->auto_timer += dt_sec;
+                if (rt->auto_timer >= 1.2f) advance_line = 1;
+            }
+            if (rt->skip_mode || rt->key_ctrl) {
+                advance_line = 1;
+            } else if (rt->mouse_clicked || rt->key_enter) {
+                rt->mouse_clicked = 0;
+                rt->key_enter = 0;
+                if (rt->msg_hide_ui) {
+                    rt->msg_hide_ui = 0;
+                    rt->frame_dirty = 1;
+                } else if (!text_done) {
+                    rt->text_reveal_chars = (float)total_cps;
+                    rt->frame_dirty = 1;
+                } else {
+                    advance_line = 1;
+                }
+            }
+            if (advance_line) {
+                rt->cur_speaker[0] = 0;
+                rt->cur_text[0] = 0;
+                rt->cur_text_len = 0;
+                rt->mode = AI6_MODE_RUNNING;
+                rt->frame_dirty = 1;
+                ai6_runtime_step_vm(rt);
+                if (rt->mode == AI6_MODE_WAIT_CLICK && rt->msg_visible && !rt->msg_hide_ui && rt->cur_text[0]) {
+                    advance_text_reveal(rt, dt_sec, &text_enc, &total_cps);
+                }
+            }
+        }
+
+        if (rt->mode == AI6_MODE_WAIT_CLICK) {
+            size_t cur_drawn = (size_t)rt->text_reveal_chars;
+            if (cur_drawn > total_cps) cur_drawn = total_cps;
+            int blink_on = (cur_drawn >= total_cps && rt->msg_visible && !rt->msg_hide_ui && rt->cur_text[0])
+                ? (int)((rt->tick_ms / 380u) & 1u) : 0;
+            int auto_skip = (rt->auto_mode ? 1 : 0) | (rt->skip_mode ? 2 : 0);
+            int char_needs_draw = (rt->char_dirty && rt->char_visible && rt->char_base.bgra);
+            int need_draw = (rt->frame_dirty || char_needs_draw ||
+                             rt->ui_last_mode != (int)AI6_MODE_WAIT_CLICK ||
+                             rt->ui_last_drawn_chars != cur_drawn ||
+                             rt->ui_last_blink_on != blink_on ||
+                             rt->ui_last_msg_hide != rt->msg_hide_ui ||
+                             rt->ui_last_auto_skip != auto_skip ||
+                             rt->status_timer > 0.0f ||
+                             rt->mouse_moved || rt->shake_frames > 0);
+            if (!need_draw) {
+                return;
+            }
+            composite_base_scene(rt);
+            draw_message_box_rendered(rt, text_enc, total_cps);
+            if (rt->status_timer > 0.0f && rt->status_msg[0]) {
+                int W = rt->screen.w;
+                rt->status_timer -= dt_sec;
+                if (rt->status_timer < 0.0f) rt->status_timer = 0.0f;
+                int tw = 340;
+                if (tw > W - 32) tw = W - 32;
+                int th = 34;
+                int tx = (W - tw) / 2;
+                int ty = 56;
+                ai6_ui_draw_rect(&rt->screen, tx, ty, tw, th, 18, 16, 28, 220);
+                ai6_ui_draw_border(&rt->screen, tx, ty, tw, th, 235, 110, 165, 220);
+                draw_str_utf8(rt, tx + 14, ty + 7, tw - 28, 16, rt->status_msg, 255, 248, 252);
+            }
+            rt->frame_dirty = 0;
+            rt->screen_dirty = 1;
+            rt->ui_last_mode = (int)AI6_MODE_WAIT_CLICK;
+            rt->ui_last_drawn_chars = cur_drawn;
+            rt->ui_last_blink_on = blink_on;
+            rt->ui_last_msg_hide = rt->msg_hide_ui;
+            rt->ui_last_auto_skip = auto_skip;
+            return;
+        }
+    }
+
+    /* Idle skip for AI6_MODE_MOVIE_WAIT on vblanks without a new decoded movie frame */
+    if (rt->mode == AI6_MODE_MOVIE_WAIT &&
+        !rt->frame_dirty && !(rt->char_dirty && rt->char_visible && rt->char_base.bgra) &&
+        rt->ui_last_mode == (int)AI6_MODE_MOVIE_WAIT &&
+        rt->status_timer <= 0.0f && rt->shake_frames == 0) {
+        return;
+    }
+
     composite_base_scene(rt);
 
     int W = rt->screen.w, H = rt->screen.h;
     switch (rt->mode) {
-    case AI6_MODE_WAIT_CLICK: {
-        draw_message_box(rt, dt_sec);
-        if (handle_message_toolbar_click(rt)) break;
-
-        size_t total_cps = 0;
-        resolve_cur_text_info(rt, NULL, &total_cps);
-        int text_done = ((size_t)rt->text_reveal_chars >= total_cps);
-
-        if (rt->mouse_rclicked || rt->key_cancel) {
-            rt->mouse_rclicked = 0;
-            rt->key_cancel = 0;
-            rt->msg_hide_ui = !rt->msg_hide_ui;
-            break;
-        }
-        if (rt->wheel_delta > 0) {
-            ai6_runtime_open_backlog(rt);
-            break;
-        }
-        if (rt->auto_mode && text_done && !ai6_audio_voice_playing(rt->audio)) {
-            rt->auto_timer += dt_sec;
-            if (rt->auto_timer >= 1.2f) {
-                rt->cur_speaker[0] = 0; rt->cur_text[0] = 0; rt->cur_text_len = 0;
-                rt->mode = AI6_MODE_RUNNING;
-            }
-        }
-        if (rt->skip_mode || rt->key_ctrl) {
-            rt->cur_speaker[0] = 0; rt->cur_text[0] = 0; rt->cur_text_len = 0;
-            rt->mode = AI6_MODE_RUNNING;
-        } else if (rt->mouse_clicked || rt->key_enter) {
-            if (rt->msg_hide_ui) {
-                rt->msg_hide_ui = 0;
-            } else if (!text_done) {
-                rt->text_reveal_chars = (float)total_cps;
-            } else {
-                rt->cur_speaker[0] = 0; rt->cur_text[0] = 0; rt->cur_text_len = 0;
-                rt->mode = AI6_MODE_RUNNING;
-            }
-        }
-        break;
-    }
     case AI6_MODE_MOVIE_WAIT:   break;
     case AI6_MODE_TITLE:        update_draw_title(rt); break;
     case AI6_MODE_CHOICE:
@@ -7048,4 +7139,7 @@ void ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec) {
         ai6_ui_draw_border(&rt->screen, tx, ty, tw, th, 235, 110, 165, 220);
         draw_str_utf8(rt, tx + 14, ty + 7, tw - 28, 16, rt->status_msg, 255, 248, 252);
     }
+    rt->frame_dirty = 0;
+    rt->screen_dirty = 1;
+    rt->ui_last_mode = (int)rt->mode;
 }

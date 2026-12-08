@@ -1005,6 +1005,8 @@ static void load_mov_file(Ai6Runtime *rt, const char *name) {
     }
 }
 
+static void rt_present_movie_frame(Ai6Runtime *rt);
+
 int ai6_runtime_resize_screen(Ai6Runtime *rt, int w, int h) {
     if (!rt || w < 320 || w > 1920 || h < 240 || h > 1200) return -1;
     int all_match = (rt->screen_w == w && rt->screen_h == h &&
@@ -1054,6 +1056,8 @@ int ai6_runtime_resize_screen(Ai6Runtime *rt, int w, int h) {
     rt->screen_w = w;
     rt->screen_h = h;
     rt->frame_dirty = 1;
+    rt->screen_dirty = 1;
+    rt->ui_last_mode = -1;
     log_msg("[ai6] Resized screen canvas to %dx%d (all layers 0..5)", w, h);
     return 0;
 }
@@ -1074,6 +1078,9 @@ static void char_clear_all(Ai6Runtime *rt) {
     rt->char_blink_valid = 0;
     rt->char_expr_bank = -1;
     rt->char_expr_cell = -1;
+    rt->frame_dirty = 1;
+    rt->screen_dirty = 1;
+    rt->ui_last_mode = -1;
 }
 
 static void blit_char_ax_desc(Ai6Image *dst, const Ai6Image *src, const Ai6AxDesc *d) {
@@ -2038,6 +2045,9 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     rt->dr_hover = -1;
     rt->char_expr_bank = -1;
     rt->char_expr_cell = -1;
+    rt->frame_dirty = 1;
+    rt->screen_dirty = 1;
+    rt->ui_last_mode = -1;
     rt->k2_music_hover = -1;
     rt->k2_cg_loaded_tab = -1;
     rt->k2_cg_loaded_page = -1;
@@ -2758,6 +2768,9 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
         rt->area_names[i][0] = 0;
     }
     ai6_movie_stop(&rt->movie);
+    rt->movie_wait_push = 0;
+    rt->screen_dirty = 1;
+    rt->ui_last_mode = -1;
     ai6_audio_bgm_stop(rt->audio);
     for (int ch = 0; ch < AI6_SE_CHANNELS; ch++) {
         ai6_audio_se_stop(rt->audio, ch);
@@ -5463,55 +5476,141 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         break;
     }
     case 24: { /* CFuncMovie (.mov / .vsd) */
-        if (rt->profile == AI6_PROFILE_KAWA2) {
+        if (rt->profile == AI6_PROFILE_KAWA2 ||
+            rt->profile == AI6_PROFILE_DEBRIS ||
+            rt->profile == AI6_PROFILE_GATENKEI ||
+            rt->profile == AI6_PROFILE_MARO1 ||
+            rt->profile == AI6_PROFILE_MARO2 ||
+            rt->profile == AI6_PROFILE_MARO3 ||
+            rt->profile == AI6_PROFILE_OTTO) {
+            /* Late-AI6WIN CFuncMovie (AI6WIN.exe 0x4d11b0, sub 0..6):
+             * 0=PlayRawVsd(1), 1=PlayMov(2: mov, entry), 2=Stop(0), 3=Wait(0)->push 0/1,
+             * 4=Pause(0), 5=Resume(0), 6=ChangeEntry(1) */
             switch (sub) {
-            case 0: pop_discard(v, 1); break; /* .vsd */
-            case 1: pop_discard(v, 2); break; /* (.mov, mode) */
+            case 0: {
+                char fn[128]; pop_s(v, fn, sizeof(fn));
+                ai6_audio_se_stop(rt->audio, 2);
+                if (fn[0] && ai6_movie_play_vsd_direct(&rt->movie, rt->game_dir, fn, 0, 0, 0) == 0) {
+                    rt_present_movie_frame(rt);
+                }
+                break;
+            }
+            case 1: {
+                Ai6Value v0, v1;
+                char fn[128] = "";
+                int entry = 0;
+                if (ai6_vm_pop(v, &v0) == 0) {
+                    if (v0.str && v0.str[0]) snprintf(fn, sizeof(fn), "%.127s", v0.str);
+                    else entry = v0.number;
+                    ai6_val_free(&v0);
+                }
+                if (ai6_vm_pop(v, &v1) == 0) {
+                    if (v1.str && v1.str[0] && !fn[0]) snprintf(fn, sizeof(fn), "%.127s", v1.str);
+                    else if (!v1.str) entry = v1.number;
+                    ai6_val_free(&v1);
+                }
+                ai6_audio_se_stop(rt->audio, 2);
+                if (fn[0]) {
+                    if (is_mov_filename(fn)) {
+                        load_mov_file(rt, fn);
+                        if (ai6_movie_play_entry(&rt->movie, rt->game_dir, entry) == 0) {
+                            rt_present_movie_frame(rt);
+                            if (rt->movie.cur_wav[0]) {
+                                ai6_audio_se_play(rt->audio, 2, rt->movie.cur_wav, 0);
+                            }
+                        }
+                    } else if (ai6_movie_play_vsd_direct(&rt->movie, rt->game_dir, fn, 0, 0, entry ? 1 : 0) == 0) {
+                        rt_present_movie_frame(rt);
+                    }
+                }
+                break;
+            }
             case 2:
                 ai6_movie_stop(&rt->movie);
                 ai6_audio_se_stop(rt->audio, 2);
+                rt->movie_wait_push = 0;
                 break;
-            case 3: /* wait + push 0 */
-                if (rt->movie.active && !rt->skip_mode) rt->mode = AI6_MODE_MOVIE_WAIT;
-                ai6_vm_push_int(v, 0);
+            case 3: /* Wait + push (0=completed, 1=skipped) */
+                if (rt->movie.active && !rt->skip_mode) {
+                    rt->movie_wait_push = 1;
+                    rt->mode = AI6_MODE_MOVIE_WAIT;
+                } else {
+                    ai6_vm_push_int(v, 0);
+                }
                 break;
-            case 4: rt->movie.paused = 1; break;
-            case 5: rt->movie.paused = 0; break;
-            case 6: pop_discard(v, 1); break;
+            case 4:
+                rt->movie.paused = 1;
+                ai6_audio_se_stop(rt->audio, 2);
+                break;
+            case 5:
+                rt->movie.paused = 0;
+                break;
+            case 6: {
+                int entry = pop_i(v);
+                if (ai6_movie_change_entry(&rt->movie, entry) != 0 && rt->movie.table.count > 0) {
+                    ai6_audio_se_stop(rt->audio, 2);
+                    if (ai6_movie_play_entry(&rt->movie, rt->game_dir, entry) == 0) {
+                        rt_present_movie_frame(rt);
+                        if (rt->movie.cur_wav[0]) {
+                            ai6_audio_se_play(rt->audio, 2, rt->movie.cur_wav, 0);
+                        }
+                    }
+                }
+                break;
+            }
             default: break;
             }
             break;
         }
         if (rt->profile == AI6_PROFILE_WORDS_WORTH) {
             switch (sub) {
-            case 0: pop_discard(v, 1); break; /* .vsd */
+            case 0: {
+                char fn[128]; pop_s(v, fn, sizeof(fn));
+                ai6_audio_se_stop(rt->audio, 2);
+                if (fn[0] && ai6_movie_play_vsd_direct(&rt->movie, rt->game_dir, fn, 0, 0, 0) == 0) {
+                    rt_present_movie_frame(rt);
+                }
+                break;
+            }
             case 2:
                 ai6_movie_stop(&rt->movie);
                 ai6_audio_se_stop(rt->audio, 2);
                 break;
             case 3: /* wait/play (pop 0) */
-                if (rt->movie.active && !rt->skip_mode) rt->mode = AI6_MODE_MOVIE_WAIT;
+                if (rt->movie.active && !rt->skip_mode) {
+                    rt->movie_wait_push = 0;
+                    rt->mode = AI6_MODE_MOVIE_WAIT;
+                }
                 break;
             default: break;
             }
             break;
         }
         switch (sub) {
-        case 0: { /* Load .mov */
+        case 0: { /* PlayFull (vsd, loop) or Load .mov (fn, slot) */
             char fn[128]; pop_s(v, fn, sizeof(fn));
-            int slot = pop_i(v);
-            if (slot >= 0 && slot < 4) {
-                snprintf(rt->area_names[slot], sizeof(rt->area_names[slot]), "%.63s", fn);
+            int arg1 = pop_i(v);
+            if (is_mov_filename(fn)) {
+                if (arg1 >= 0 && arg1 < 4) {
+                    snprintf(rt->area_names[arg1], sizeof(rt->area_names[arg1]), "%.63s", fn);
+                }
+                load_mov_file(rt, fn);
+            } else if (fn[0]) {
+                ai6_audio_se_stop(rt->audio, 2);
+                if (ai6_movie_play_vsd_direct(&rt->movie, rt->game_dir, fn, 0, 0, arg1 ? 1 : 0) == 0) {
+                    rt_present_movie_frame(rt);
+                }
             }
-            load_mov_file(rt, fn);
             break;
         }
         case 1:
             ai6_movie_stop(&rt->movie);
             ai6_audio_se_stop(rt->audio, 2);
+            rt->movie_wait_push = 0;
             break;
         case 2: /* Wait for active movie playback to finish (0 pushes; click/ESC skips) */
             if (rt->movie.active && !rt->skip_mode) {
+                rt->movie_wait_push = 0;
                 rt->mode = AI6_MODE_MOVIE_WAIT;
             }
             break;
@@ -5539,29 +5638,57 @@ static void dispatch_syscall(Ai6Runtime *rt) {
                     if (ai6_movie_play_vsd_direct(&rt->movie, rt->game_dir, fn,
                                                   start_f, end_f, loop_f ? 1 : 0) == 0) {
                         if (aud_fn[0]) {
-                            ai6_audio_se_play(rt->audio, 2, aud_fn, loop_f ? 1 : 0);
+                            snprintf(rt->movie.cur_wav, sizeof(rt->movie.cur_wav), "%.127s", aud_fn);
+                            ai6_audio_se_play(rt->audio, 2, aud_fn, 0);
                         }
+                        rt_present_movie_frame(rt);
                     }
                 }
             }
             if (idx >= 0 && ai6_movie_play_entry(&rt->movie, rt->game_dir, idx) == 0) {
-                const Ai6MovEntry *e = &rt->movie.table.entries[idx];
-                const char *wav = aud_fn[0] ? aud_fn : e->wav_name;
-                if (wav && wav[0]) ai6_audio_se_play(rt->audio, 2, wav, e->loop || loop_f);
+                const char *wav = aud_fn[0] ? aud_fn : rt->movie.cur_wav;
+                if (aud_fn[0]) {
+                    snprintf(rt->movie.cur_wav, sizeof(rt->movie.cur_wav), "%.127s", aud_fn);
+                }
+                if (wav && wav[0]) ai6_audio_se_play(rt->audio, 2, wav, 0);
+                rt_present_movie_frame(rt);
             }
             break;
         }
-        case 4: { (void)pop_i(v); (void)pop_i(v); break; }
-        case 5: { (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); break; }
-        case 6: { (void)pop_i(v); break; }
-        case 7: rt->movie.paused = 1; break;
-        case 8: rt->movie.paused = 0; break;
-        case 9: {
+        case 4: { /* SetNextRange(start, end) (AI6WIN.exe 0x44c8e0) */
+            int sf = pop_i(v), ef = pop_i(v);
+            ai6_movie_set_next_range(&rt->movie, NULL, sf, ef, -1);
+            break;
+        }
+        case 5: { /* SetNextRangeWithWav(wav, start, end) (AI6WIN.exe 0x44c950) */
+            char wav[128]; pop_s(v, wav, sizeof(wav));
+            int sf = pop_i(v), ef = pop_i(v);
+            ai6_movie_set_next_range(&rt->movie, wav, sf, ef, -1);
+            break;
+        }
+        case 6: { /* SetLoop(loop) (AI6WIN.exe 0x44ca60) */
+            int lf = pop_i(v);
+            ai6_movie_set_loop(&rt->movie, lf);
+            break;
+        }
+        case 7:
+            rt->movie.paused = 1;
+            ai6_audio_se_stop(rt->audio, 2);
+            break;
+        case 8:
+            rt->movie.paused = 0;
+            break;
+        case 9: { /* PlayMovEntry(entry, slot) (AI6WIN.exe 0x44cb20) */
             int entry = pop_i(v), slot = pop_i(v);
             ai6_audio_se_stop(rt->audio, 2);
             if (ai6_movie_play_entry(&rt->movie, rt->game_dir, entry) == 0) {
                 const Ai6MovEntry *e = &rt->movie.table.entries[entry];
-                if (e->wav_name[0]) ai6_audio_se_play(rt->audio, 2, e->wav_name, e->loop);
+                if (rt->movie.cur_wav[0]) ai6_audio_se_play(rt->audio, 2, rt->movie.cur_wav, 0);
+                rt_present_movie_frame(rt);
+                if (e->wait_end && !rt->skip_mode) {
+                    rt->movie_wait_push = 0;
+                    rt->mode = AI6_MODE_MOVIE_WAIT;
+                }
             } else {
                 /* Defensive VSD fallback (e.g. biniku_gaiden 1巻..4巻 when external .vsd files are absent):
                  * load matching <stem>.rmt or g1[1].str (.rmt) onto layers[0] and play entry audio if available. */
@@ -5598,12 +5725,24 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             }
             break;
         }
-        case 10: {
+        case 10: { /* ChangeMovEntry(entry, slot) (AI6WIN.exe 0x44cf20: seamless at EC_COMPLETE) */
             int entry = pop_i(v), slot = pop_i(v); (void)slot;
-            if (rt->movie.active && ai6_movie_play_entry(&rt->movie, rt->game_dir, entry) == 0) {
-                ai6_audio_se_stop(rt->audio, 2);
+            if (ai6_movie_change_entry(&rt->movie, entry) == 0) {
                 const Ai6MovEntry *e = &rt->movie.table.entries[entry];
-                if (e->wav_name[0]) ai6_audio_se_play(rt->audio, 2, e->wav_name, e->loop);
+                if (e->wait_end && !rt->skip_mode) {
+                    rt->movie_wait_push = 0;
+                    rt->mode = AI6_MODE_MOVIE_WAIT;
+                }
+            } else if (rt->movie.table.count > 0 &&
+                       ai6_movie_play_entry(&rt->movie, rt->game_dir, entry) == 0) {
+                const Ai6MovEntry *e = &rt->movie.table.entries[entry];
+                ai6_audio_se_stop(rt->audio, 2);
+                if (rt->movie.cur_wav[0]) ai6_audio_se_play(rt->audio, 2, rt->movie.cur_wav, 0);
+                rt_present_movie_frame(rt);
+                if (e->wait_end && !rt->skip_mode) {
+                    rt->movie_wait_push = 0;
+                    rt->mode = AI6_MODE_MOVIE_WAIT;
+                }
             }
             break;
         }
@@ -6020,6 +6159,23 @@ static void blit_scaled_letterbox(Ai6Image *dst, const Ai6Image *src) {
     }
 }
 
+static void rt_present_movie_frame(Ai6Runtime *rt) {
+    if (!rt || !rt->movie.bgra || !rt->layers[0].bgra) return;
+    if (rt->movie.width == rt->layers[0].w && rt->movie.height == rt->layers[0].h) {
+        memcpy(rt->layers[0].bgra, rt->movie.bgra,
+               (size_t)rt->layers[0].w * (size_t)rt->layers[0].h * 4u);
+    } else {
+        Ai6Image mf = { 0, 0, rt->movie.width, rt->movie.height, rt->movie.bgra };
+        blit_scaled_letterbox(&rt->layers[0], &mf);
+    }
+    rt->map3d_visible = 0;
+    rt->frame_dirty = 1;
+}
+
+void ai6_runtime_step_vm(Ai6Runtime *rt) {
+    step_vm(rt);
+}
+
 int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
     if (!rt) return -1;
     if (dt_ms > 100) dt_ms = 100;
@@ -6032,7 +6188,13 @@ int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
         int debris_inline_movie = (rt->profile == AI6_PROFILE_DEBRIS &&
             (rt->mode == AI6_MODE_MOVIE_VIEW ||
              (rt->mode == AI6_MODE_CG_GALLERY && rt->debris_cg_end_playing)));
+        char trig_wav[128];
+        if (!debris_inline_movie &&
+            ai6_movie_take_wav_trigger(&rt->movie, trig_wav, sizeof(trig_wav))) {
+            ai6_audio_se_play(rt->audio, 2, trig_wav, 0);
+        }
         if (debris_inline_movie) {
+            (void)ai6_movie_take_wav_trigger(&rt->movie, NULL, 0);
             if (mrc == 1) {
                 rt->frame_dirty = 1;
             } else if (mrc == 2) {
@@ -6045,22 +6207,22 @@ int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
                 }
             }
         } else if (mrc == 1 && rt->movie.bgra && rt->layers[0].bgra) {
-            Ai6Image mf = { 0, 0, rt->movie.width, rt->movie.height, rt->movie.bgra };
-            blit_scaled_letterbox(&rt->layers[0], &mf);
-            rt->map3d_visible = 0;
-            rt->frame_dirty = 1;
+            rt_present_movie_frame(rt);
         } else if (mrc == 2) {
             ai6_movie_stop(&rt->movie);
             ai6_audio_se_stop(rt->audio, 2);
+            rt->frame_dirty = 1;
         }
     }
     if (rt->audio && (rt->tick_ms / 500u) != ((rt->tick_ms - dt_ms) / 500u)) {
         ai6_audio_reap_stopped(rt->audio);
     }
+    /* Exact AI6WIN.exe CMsgTaskList::Update (0x464364 Biniku / 0x4d669d Debris):
+     * 15 ms threshold (>=16 ms per tick, single step per update without catch-up burst). */
     if (rt->ax.data && (rt->ax_is_char || (rt->mode != AI6_MODE_TRANSITION && !rt->fade_visible))) {
         rt->ax.accum_ms += dt_ms;
-        while (rt->ax.accum_ms >= 33) {
-            rt->ax.accum_ms -= 33;
+        if (rt->ax.accum_ms >= 16) {
+            rt->ax.accum_ms = 0;
             ai6_ax_tick(&rt->ax, ax_draw_callback, rt);
         }
     }
@@ -6084,11 +6246,16 @@ int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
             step_vm(rt);
         }
     } else if (rt->mode == AI6_MODE_MOVIE_WAIT) {
-        if (!rt->movie.active || rt->mouse_clicked || rt->mouse_rclicked ||
-            rt->key_enter || rt->key_cancel || rt->skip_mode) {
+        int skipped = (rt->mouse_clicked || rt->mouse_rclicked ||
+                       rt->key_enter || rt->key_cancel || rt->skip_mode);
+        if (!rt->movie.active || skipped) {
             if (rt->movie.active) {
                 ai6_movie_stop(&rt->movie);
                 ai6_audio_se_stop(rt->audio, 2);
+            }
+            if (rt->movie_wait_push) {
+                ai6_vm_push_int(rt->vm, skipped ? 1 : 0);
+                rt->movie_wait_push = 0;
             }
             rt->mouse_clicked = 0;
             rt->mouse_rclicked = 0;
@@ -6099,9 +6266,11 @@ int ai6_runtime_tick(Ai6Runtime *rt, uint32_t dt_ms) {
         }
     } else if (rt->mode == AI6_MODE_TRANSITION) {
         rt->trans_prog += dt_sec / (rt->trans_dur > 0.01f ? rt->trans_dur : 0.01f);
+        rt->frame_dirty = 1;
         if (rt->trans_prog >= 1.0f || rt->mouse_clicked || rt->key_enter || rt->skip_mode) {
             rt->trans_prog = 1.0f;
             ai6_image_blit(&rt->screen, 0, 0, &rt->trans_to, 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+            rt->screen_dirty = 1;
             /* P1-5: consume click/enter so it doesn't leak into the next dialogue/title */
             rt->mouse_clicked = 0;
             rt->key_enter = 0;
@@ -6178,10 +6347,10 @@ void ai6_runtime_key(Ai6Runtime *rt, int sdl_keycode, int down) {
     }
 }
 
-void ai6_runtime_toggle_skip(Ai6Runtime *rt) { if (rt) { rt->skip_mode = !rt->skip_mode; if (rt->skip_mode) rt->auto_mode = 0; } }
-void ai6_runtime_toggle_auto(Ai6Runtime *rt) { if (rt) { rt->auto_mode = !rt->auto_mode; if (rt->auto_mode) rt->skip_mode = 0; } }
-void ai6_runtime_set_skip(Ai6Runtime *rt, int enable) { if (rt) { rt->skip_mode = enable ? 1 : 0; if (rt->skip_mode) rt->auto_mode = 0; } }
-void ai6_runtime_set_auto(Ai6Runtime *rt, int enable) { if (rt) { rt->auto_mode = enable ? 1 : 0; if (rt->auto_mode) rt->skip_mode = 0; } }
+void ai6_runtime_toggle_skip(Ai6Runtime *rt) { if (rt) { rt->skip_mode = !rt->skip_mode; if (rt->skip_mode) rt->auto_mode = 0; rt->frame_dirty = 1; } }
+void ai6_runtime_toggle_auto(Ai6Runtime *rt) { if (rt) { rt->auto_mode = !rt->auto_mode; if (rt->auto_mode) rt->skip_mode = 0; rt->frame_dirty = 1; } }
+void ai6_runtime_set_skip(Ai6Runtime *rt, int enable) { if (rt) { rt->skip_mode = enable ? 1 : 0; if (rt->skip_mode) rt->auto_mode = 0; rt->frame_dirty = 1; } }
+void ai6_runtime_set_auto(Ai6Runtime *rt, int enable) { if (rt) { rt->auto_mode = enable ? 1 : 0; if (rt->auto_mode) rt->skip_mode = 0; rt->frame_dirty = 1; } }
 void ai6_runtime_set_speed(Ai6Runtime *rt, int mult) { if (rt) rt->speed_mult = (mult < 1 ? 1 : mult > 4 ? 4 : mult); }
 
 void ai6_runtime_open_backlog(Ai6Runtime *rt) {
@@ -6229,6 +6398,10 @@ void ai6_runtime_return_title(Ai6Runtime *rt) {
     if (!rt || !rt->vm) return;
     ai6_save_merge_global(rt->save_dir, rt->vm);
     ai6_movie_stop(&rt->movie);
+    rt->movie_wait_push = 0;
+    rt->frame_dirty = 1;
+    rt->screen_dirty = 1;
+    rt->ui_last_mode = -1;
     ai6_audio_bgm_stop(rt->audio);
     for (int ch = 0; ch < AI6_SE_CHANNELS; ch++) {
         ai6_audio_se_stop(rt->audio, ch);

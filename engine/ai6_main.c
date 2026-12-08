@@ -451,8 +451,16 @@ int main(int argc, char **argv) {
 
     SDL_AddEventWatch(app_event_watch, NULL);
 
-    Uint32 last_ticks = SDL_GetTicks();
+    SDL_RendererInfo rinfo;
+    memset(&rinfo, 0, sizeof(rinfo));
+    int has_vsync = (SDL_GetRendererInfo(ren, &rinfo) == 0 &&
+                     (rinfo.flags & SDL_RENDERER_PRESENTVSYNC) != 0);
+    double perf_freq = (double)SDL_GetPerformanceFrequency();
+    Uint64 last_perf = SDL_GetPerformanceCounter();
+    double dt_frac_ms = 0.0;
+    int fast_present_streak = 0;
     int need_tex_recreate = 0;
+    int need_tex_upload = 1;
     int two_finger_down = 0;
     int finger1_active = 0;
     SDL_FingerID finger1_id = 0;
@@ -504,7 +512,11 @@ int main(int argc, char **argv) {
                         SDL_RenderSetLogicalSize(ren, rt->screen_w, rt->screen_h);
                     }
                     render_unlock();
-                    last_ticks = SDL_GetTicks();
+                    need_tex_upload = 1;
+                    rt->frame_dirty = 1;
+                    rt->screen_dirty = 1;
+                    last_perf = SDL_GetPerformanceCounter();
+                    dt_frac_ms = 0.0;
                 }
                 break;
             case SDL_WINDOWEVENT:
@@ -535,6 +547,7 @@ int main(int argc, char **argv) {
                         ALOGE("Failed to recreate texture after render reset: %s", SDL_GetError());
                     }
                     need_tex_recreate = 0;
+                    need_tex_upload = 1;
                 } else {
                     need_tex_recreate = 1;
                 }
@@ -659,14 +672,21 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        Uint32 now = SDL_GetTicks();
-        Uint32 dt = now - last_ticks;
-        last_ticks = now;
-        if (dt == 0) dt = 1;
+        Uint64 perf_now = SDL_GetPerformanceCounter();
+        double elapsed_ms = (perf_freq > 0.0)
+            ? ((double)(perf_now - last_perf) * 1000.0 / perf_freq)
+            : 16.0;
+        last_perf = perf_now;
+        if (elapsed_ms < 0.0) elapsed_ms = 0.0;
+        if (elapsed_ms > 100.0) elapsed_ms = 100.0;
+        dt_frac_ms += elapsed_ms;
+        Uint32 dt = (Uint32)dt_frac_ms;
+        if (dt > 0u) dt_frac_ms -= (double)dt;
 
         if (ai6_runtime_tick(rt, dt) != 0) break;
         sync_skip_auto_mirror(rt);
 
+        double present_ms = 0.0;
         render_lock();
         if (!atomic_load(&g_app_paused) && rt->screen.bgra) {
             if (need_tex_recreate || !tex || rt->screen_w != tex_w || rt->screen_h != tex_h) {
@@ -677,26 +697,51 @@ int main(int argc, char **argv) {
                 tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
                                         tex_w, tex_h);
                 need_tex_recreate = 0;
+                need_tex_upload = 1;
             }
             if (tex && rt->screen.w == tex_w && rt->screen.h == tex_h) {
-                if (SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4) != 0) {
-                    SDL_DestroyTexture(tex);
-                    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
-                                            tex_w, tex_h);
-                    if (tex) SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4);
+                if (rt->screen_dirty || need_tex_upload) {
+                    if (SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4) != 0) {
+                        SDL_DestroyTexture(tex);
+                        tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+                                                tex_w, tex_h);
+                        if (tex) SDL_UpdateTexture(tex, NULL, rt->screen.bgra, rt->screen.w * 4);
+                    }
+                    rt->screen_dirty = 0;
+                    need_tex_upload = 0;
                 }
                 if (tex) {
                     SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
                     SDL_RenderClear(ren);
                     SDL_RenderCopy(ren, tex, NULL, NULL);
+                    Uint64 p0 = SDL_GetPerformanceCounter();
                     SDL_RenderPresent(ren);
+                    Uint64 p1 = SDL_GetPerformanceCounter();
+                    if (perf_freq > 0.0) {
+                        present_ms = (double)(p1 - p0) * 1000.0 / perf_freq;
+                    }
                 }
             }
         }
         render_unlock();
 
-        Uint32 frame_ms = SDL_GetTicks() - now;
-        if (frame_ms < 16) SDL_Delay(16 - frame_ms);
+        double frame_ms = (perf_freq > 0.0)
+            ? ((double)(SDL_GetPerformanceCounter() - perf_now) * 1000.0 / perf_freq)
+            : 16.0;
+        /* Only sleep when VSync is absent or non-blocking (never double-sleep after VSync,
+         * which causes 30fps drops on 60Hz and 40fps judder on 90/120Hz Android screens). */
+        if (has_vsync) {
+            if (present_ms < 2.0 && frame_ms < 6.0) {
+                fast_present_streak++;
+            } else {
+                fast_present_streak = 0;
+            }
+            if (fast_present_streak >= 3 && frame_ms < 15.0) {
+                SDL_Delay((Uint32)(15.0 - frame_ms));
+            }
+        } else if (frame_ms < 16.0) {
+            SDL_Delay((Uint32)(16.0 - frame_ms));
+        }
     }
 
     int fatal_exit = rt->fatal_error;

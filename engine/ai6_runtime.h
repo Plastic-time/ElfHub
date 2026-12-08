@@ -411,6 +411,13 @@ typedef struct {
     char status_msg[256];
     float status_timer;
     int frame_dirty;
+    int screen_dirty;        /* 1 when rt->screen.bgra was modified and needs GPU texture upload */
+    int movie_wait_push;     /* 1 when AI6_MODE_MOVIE_WAIT must push 0 (done) / 1 (skip) on exit */
+    int ui_last_mode;        /* idle-redraw cache for AI6_MODE_WAIT_CLICK / AI6_MODE_MOVIE_WAIT */
+    size_t ui_last_drawn_chars;
+    int ui_last_blink_on;
+    int ui_last_msg_hide;
+    int ui_last_auto_skip;
 } Ai6Runtime;
 
 Ai6Runtime *ai6_runtime_create(const char *game_dir, const char *save_dir,
@@ -463,5 +470,6 @@ int         ai6_runtime_load_image(Ai6Runtime *rt, const char *name, Ai6Image *o
 int         ai6_runtime_read_data(Ai6Runtime *rt, const char *name, uint8_t **out_data, size_t *out_size);
 int         ai6_runtime_load_rmt_to_layer(Ai6Runtime *rt, int layer, const char *name);
 void        ai6_runtime_composite_char(Ai6Runtime *rt, Ai6Image *dst, int off_x, int off_y);
+void        ai6_runtime_step_vm(Ai6Runtime *rt);
 
 #endif /* AI6_RUNTIME_H */

@@ -15,8 +15,8 @@
 #define AI6_AUDIO_MAX_FRAMES   (44100u * 60u * 15u) /* 15 min cap */
 #define AI6_AUDIO_MAX_PCM_BYTES (128u * 1024u * 1024u)
 #define AI6_SE_CACHE_MAX_ENTRIES 24
-#define AI6_SE_CACHE_MAX_CLIP_BYTES (256u * 1024u)
-#define AI6_SE_CACHE_MAX_TOTAL_BYTES (4u * 1024u * 1024u)
+#define AI6_SE_CACHE_MAX_CLIP_BYTES (2u * 1024u * 1024u)
+#define AI6_SE_CACHE_MAX_TOTAL_BYTES (8u * 1024u * 1024u)
 
 typedef struct {
     char     name[128];
