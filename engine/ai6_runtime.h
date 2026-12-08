@@ -337,6 +337,34 @@ typedef struct {
     Ai6Image k2_nawa_bg;
     Ai6Image k2_nawa_parts;
     int      k2_nawa_hover;
+    /* Native ningen_debris Omake (CG / Scene / Music / Movie) */
+    Ai6Area  debris_cg_area[2];       /* cgmode00.area, cgmode01.area */
+    Ai6Image debris_cg_parts;         /* cgmode_p.akb (976x516) */
+    Ai6Image debris_cg_page_sheet;    /* cg_p01.akb .. cg_p08.akb */
+    int      debris_cg_loaded_page;   /* -1 if none, else 0..7 */
+    Ai6Image debris_cg_var_sheet;     /* cg_ev*.akb (variation thumbnails) */
+    int      debris_cg_loaded_group;  /* -1 if none, else 0..152 */
+    int      debris_cg_view_stage;    /* 0=page grid, 1=variation picker, 2=fullscreen */
+    int      debris_cg_end_playing;   /* 1 when playing end.VSD for cg_end */
+    Ai6Area  debris_sc_area;          /* scmode.area */
+    Ai6Image debris_sc_parts;         /* scenemode_p.akb (976x516) */
+    Ai6Image debris_sc_thumbs[13];    /* current page's 13 sn_*.akb */
+    int      debris_sc_thumb_page;    /* -1 if none, else 0..7 */
+    int      debris_sc_anim_idx;      /* hovered slot index (0..12) or -1 */
+    int      debris_sc_anim_frame;    /* current animation frame index */
+    float    debris_sc_anim_timer;    /* elapsed seconds on current frame */
+    Ai6Area  debris_music_area;       /* musicmode.area */
+    Ai6Image debris_music_parts;      /* music_p.akb (1216x532) */
+    Ai6Area  debris_mov_area;         /* movie.area */
+    Ai6Image debris_mov_parts;        /* moviemode_p.akb (609x1392) */
+    int      debris_mov_hover;        /* -1 or 0..41 */
+    int      debris_mov_preview_idx;  /* -1 or 0..41 currently previewing */
+    /* Dynamic generic CG gallery cache (gatenkei / maro1..3 / otto) */
+    int      gen_cg_count;
+    int      gen_cg_arc_indices[1024];
+    int      gen_cg_cache_valid;
+    int      gen_cg_cache_otto_sub;
+    int      gen_cg_view_idx;         /* -1 = grid, >=0 = fullscreen index */
     int bgm_playing_idx;
     int dresser_char;
     int dresser_outfit;
