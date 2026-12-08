@@ -70,7 +70,9 @@
     <string name="online_base_confirm_msg">%1$s をダウンロードして導入しますか？レジュームに対応しています。</string>
     <string name="online_base_confirm_msg_size">%1$s を導入しますか？約 %2$s、レジュームに対応しています。</string>
     <string name="online_base_download_progress">ダウンロード中 %1$d/%2$d · %3$d%% · %4$s\n%5$d / %6$d MB · %7$s</string>
+    <string name="online_extract_progress">展開中 %1$d/%2$d · %3$d%% · %4$s\n%5$d / %6$d MB · %7$s</string>
     <string name="import_extract_progress">%1$d MB 展開済 · %2$d ファイル</string>
+    <string name="import_extract_progress_detailed">%1$d / %2$d MB 展開済 · %3$d / %4$d ファイル</string>
     <string name="online_download_paused_toast">一時停止しました。再開可能です</string>
     <string name="install_cancelled_toast">キャンセルしました</string>
     <string name="install_done_toast">インストール完了</string>

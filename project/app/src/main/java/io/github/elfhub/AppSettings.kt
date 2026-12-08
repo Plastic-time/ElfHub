@@ -1197,10 +1197,33 @@ object AppStorage {
         return if ((dir.isDirectory || dir.mkdirs()) && dir.canWrite()) dir else null
     }
 
+    private val ensuredNoMediaPaths = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * Places an empty `.nomedia` marker inside game/save/font directories on shared storage so
+     * Android's MediaProvider skips MediaScanner/audio indexing (critical for games like YU-NO
+     * with 30,000+ loose `.ogg` voice files) and keeps game voices out of music apps.
+     */
+    fun ensureNoMedia(dir: File) {
+        val path = dir.absolutePath
+        if (!ensuredNoMediaPaths.add(path)) return
+        runCatching {
+            if (dir.isDirectory || dir.mkdirs()) {
+                val marker = File(dir, ".nomedia")
+                if (!marker.exists()) {
+                    marker.createNewFile()
+                }
+            }
+        }
+    }
+
     fun ensurePublicDirectories(context: Context): File? {
         val root = publicRoot(context) ?: return null
         for (sub in MIGRATE_SUBDIRS) {
-            File(root, sub).mkdirs()
+            val subDir = File(root, sub).apply { mkdirs() }
+            if (sub != "screenshots") {
+                ensureNoMedia(subDir)
+            }
         }
         return root
     }
@@ -1227,8 +1250,14 @@ object AppStorage {
         return roots.toList()
     }
 
-    fun gamesDir(context: Context): File = File(rootDir(context), "games").apply { mkdirs() }
-    fun savesRootDir(context: Context): File = File(rootDir(context), "saves").apply { mkdirs() }
+    fun gamesDir(context: Context): File = File(rootDir(context), "games").apply {
+        mkdirs()
+        ensureNoMedia(this)
+    }
+    fun savesRootDir(context: Context): File = File(rootDir(context), "saves").apply {
+        mkdirs()
+        ensureNoMedia(this)
+    }
     fun gameSaveDir(context: Context, gameId: String): File = File(savesRootDir(context), gameId).apply { mkdirs() }
     fun screenshotsDir(context: Context): File = File(rootDir(context), "screenshots").apply { mkdirs() }
     fun cacheDir(context: Context): File = File(context.cacheDir, "elfhub_tmp").apply { mkdirs() }
@@ -1237,10 +1266,10 @@ object AppStorage {
 
     private fun isMigratableEntry(f: File): Boolean {
         val n = f.name
-        if (n.startsWith(".staging_") || n.startsWith(".import_") || n.startsWith(".migrating_") || n.endsWith(".tmp")) {
+        if (n == ".nomedia" || n.startsWith(".staging_") || n.startsWith(".import_") || n.startsWith(".migrating_") || n.endsWith(".tmp")) {
             return false
         }
-        return if (f.isDirectory) f.listFiles()?.isNotEmpty() == true else f.isFile
+        return if (f.isDirectory) f.listFiles()?.any { it.name != ".nomedia" } == true else f.isFile
     }
 
     fun hasPrivateDataToMigrate(context: Context): Boolean {

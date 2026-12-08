@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <archive.h>
 #include <archive_entry.h>
+#include "zip_parallel.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <locale.h>
@@ -583,8 +584,13 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 	int extracted_files = -1;
 	struct extracted_path *paths = NULL;
 	char *pending_path = NULL;
+	uint8_t *wbuf = (uint8_t *)malloc(256 * 1024);
+	if (!wbuf) {
+		throw_io_exception(env, "Out of memory allocating write buffer");
+		goto cleanup;
+	}
 
-	if (archive_read_open_fd(a, (int)fd, 131072) != ARCHIVE_OK) {
+	if (archive_read_open_fd(a, (int)fd, 524288) != ARCHIVE_OK) {
 		const char *err = archive_error_string(a);
 		char msg[512];
 		snprintf(msg, sizeof(msg), "Cannot open archive: %s", err ? err : "unsupported or corrupt file");
@@ -596,6 +602,7 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 	struct archive_entry *entry = NULL;
 	int64_t total_written = 0;
 	int64_t last_reported = 0;
+	int last_reported_count = 0;
 	int count = 0;
 
 	for (;;) {
@@ -754,6 +761,7 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 		size_t chunk_len = 0;
 		la_int64_t chunk_off = 0;
 		int64_t cur_off = 0;
+		size_t wbuf_used = 0;
 
 		for (;;) {
 			int dr = archive_read_data_block(a, &chunk, &chunk_len, &chunk_off);
@@ -781,6 +789,23 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 				goto cleanup;
 			}
 			if (chunk_off > cur_off) {
+				if (wbuf_used > 0) {
+					int flush_err = 0;
+					if (write_all_fd(out_fd, wbuf, wbuf_used, &flush_err) != 0) {
+						close(out_fd);
+						unlink(utf8_out_path);
+						char msg[512];
+						if (flush_err == ENOSPC || flush_err == EDQUOT) {
+							snprintf(msg, sizeof(msg), "ENOSPC: No space left on device");
+						} else {
+							snprintf(msg, sizeof(msg), "Write failed: %s", strerror(flush_err));
+						}
+						LOGE("%s", msg);
+						throw_io_exception(env, msg);
+						goto cleanup;
+					}
+					wbuf_used = 0;
+				}
 				int64_t gap = (int64_t)chunk_off - cur_off;
 				if (gap > MAX_TOTAL_APPARENT_BYTES - total_written) {
 					close(out_fd);
@@ -790,6 +815,7 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 				}
 				total_written += gap;
 				last_reported = total_written;
+				last_reported_count = count;
 				(*env)->CallVoidMethod(env, callback, midOnProgress, (jlong)total_written);
 				if ((*env)->ExceptionCheck(env)) {
 					close(out_fd);
@@ -822,23 +848,46 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 					goto cleanup;
 				}
 				int write_err = 0;
-				if (write_all_fd(out_fd, (const uint8_t *)chunk, chunk_len, &write_err) != 0) {
-					close(out_fd);
-					unlink(utf8_out_path);
-					char msg[512];
-					if (write_err == ENOSPC || write_err == EDQUOT) {
-						snprintf(msg, sizeof(msg), "ENOSPC: No space left on device");
-					} else {
-						snprintf(msg, sizeof(msg), "Write failed: %s", strerror(write_err));
+				const size_t WBUF_CAP = 256 * 1024;
+				if (wbuf_used > 0 && wbuf_used + chunk_len > WBUF_CAP) {
+					if (write_all_fd(out_fd, wbuf, wbuf_used, &write_err) != 0) {
+						close(out_fd);
+						unlink(utf8_out_path);
+						char msg[512];
+						if (write_err == ENOSPC || write_err == EDQUOT) {
+							snprintf(msg, sizeof(msg), "ENOSPC: No space left on device");
+						} else {
+							snprintf(msg, sizeof(msg), "Write failed: %s", strerror(write_err));
+						}
+						LOGE("%s", msg);
+						throw_io_exception(env, msg);
+						goto cleanup;
 					}
-					LOGE("%s", msg);
-					throw_io_exception(env, msg);
-					goto cleanup;
+					wbuf_used = 0;
+				}
+				if (chunk_len >= WBUF_CAP) {
+					if (write_all_fd(out_fd, (const uint8_t *)chunk, chunk_len, &write_err) != 0) {
+						close(out_fd);
+						unlink(utf8_out_path);
+						char msg[512];
+						if (write_err == ENOSPC || write_err == EDQUOT) {
+							snprintf(msg, sizeof(msg), "ENOSPC: No space left on device");
+						} else {
+							snprintf(msg, sizeof(msg), "Write failed: %s", strerror(write_err));
+						}
+						LOGE("%s", msg);
+						throw_io_exception(env, msg);
+						goto cleanup;
+					}
+				} else {
+					memcpy(wbuf + wbuf_used, chunk, chunk_len);
+					wbuf_used += chunk_len;
 				}
 				cur_off += (int64_t)chunk_len;
 				total_written += (int64_t)chunk_len;
 				if (total_written - last_reported >= (2 * 1024 * 1024)) {
 					last_reported = total_written;
+					last_reported_count = count;
 					(*env)->CallVoidMethod(env, callback, midOnProgress, (jlong)total_written);
 					if ((*env)->ExceptionCheck(env)) {
 						close(out_fd);
@@ -847,6 +896,24 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 					}
 				}
 			}
+		}
+
+		if (wbuf_used > 0) {
+			int flush_err = 0;
+			if (write_all_fd(out_fd, wbuf, wbuf_used, &flush_err) != 0) {
+				close(out_fd);
+				unlink(utf8_out_path);
+				char msg[512];
+				if (flush_err == ENOSPC || flush_err == EDQUOT) {
+					snprintf(msg, sizeof(msg), "ENOSPC: No space left on device");
+				} else {
+					snprintf(msg, sizeof(msg), "Write failed: %s", strerror(flush_err));
+				}
+				LOGE("%s", msg);
+				throw_io_exception(env, msg);
+				goto cleanup;
+			}
+			wbuf_used = 0;
 		}
 
 		if ((int64_t)entry_size > cur_off) {
@@ -905,26 +972,37 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 			goto cleanup;
 		}
 	entry_complete:;
-		char *name = relative_link_name(raw_path);
-		if (name) {
-			struct extracted_path *saved = malloc(sizeof(*saved));
-			if (!saved) {
-				free(name);
-				throw_io_exception(env, "Out of memory recording extracted archive path");
-				goto cleanup;
+		/* ZIP format never contains hard links; skip per-entry linked-list tracking for ZIP. */
+		if ((archive_format(a) & ARCHIVE_FORMAT_BASE_MASK) != ARCHIVE_FORMAT_ZIP) {
+			char *name = relative_link_name(raw_path);
+			if (name) {
+				struct extracted_path *saved = malloc(sizeof(*saved));
+				if (!saved) {
+					free(name);
+					throw_io_exception(env, "Out of memory recording extracted archive path");
+					goto cleanup;
+				}
+				saved->name = name;
+				saved->path = pending_path;
+				saved->next = paths;
+				paths = saved;
+				pending_path = NULL;
 			}
-			saved->name = name;
-			saved->path = pending_path;
-			saved->next = paths;
-			paths = saved;
-			pending_path = NULL;
 		}
 		free(pending_path);
 		pending_path = NULL;
 		count++;
+		if (count - last_reported_count >= 128) {
+			last_reported = total_written;
+			last_reported_count = count;
+			(*env)->CallVoidMethod(env, callback, midOnProgress, (jlong)total_written);
+			if ((*env)->ExceptionCheck(env)) {
+				goto cleanup;
+			}
+		}
 	}
 
-	if (total_written != last_reported) {
+	if (total_written != last_reported || count != last_reported_count) {
 		(*env)->CallVoidMethod(env, callback, midOnProgress, (jlong)total_written);
 		if ((*env)->ExceptionCheck(env)) {
 			goto cleanup;
@@ -934,6 +1012,7 @@ Java_io_github_elfhub_ArchiveExtractor_nativeExtractFd(
 	extracted_files = count;
 
 cleanup:
+	free(wbuf);
 	free(pending_path);
 	while (paths) {
 		struct extracted_path *next = paths->next;
@@ -944,4 +1023,189 @@ cleanup:
 	}
 	archive_read_free(a);
 	return (jint)extracted_files;
+}
+
+typedef struct {
+	JNIEnv *env;
+	jobject callback;
+	jmethodID midDecodeBatch;
+	jmethodID midOnZipProgress;
+} zip_fast_jni_ctx_t;
+
+static int jni_zip_decode_non_utf8_batch(
+	void *user_ctx,
+	const uint8_t *const *raw_names,
+	const size_t *raw_lens,
+	size_t count,
+	char **out_utf8)
+{
+	zip_fast_jni_ctx_t *jctx = (zip_fast_jni_ctx_t *)user_ctx;
+	JNIEnv *env = jctx->env;
+	if (count == 0) return 0;
+	if (count > (size_t)INT32_MAX) return -1;
+
+	jclass byteArrCls = (*env)->FindClass(env, "[B");
+	if (!byteArrCls || (*env)->ExceptionCheck(env)) {
+		if (byteArrCls) (*env)->DeleteLocalRef(env, byteArrCls);
+		return -1;
+	}
+	jobjectArray jArr = (*env)->NewObjectArray(env, (jsize)count, byteArrCls, NULL);
+	(*env)->DeleteLocalRef(env, byteArrCls);
+	if (!jArr || (*env)->ExceptionCheck(env)) {
+		if (jArr) (*env)->DeleteLocalRef(env, jArr);
+		return -1;
+	}
+
+	for (size_t i = 0; i < count; i++) {
+		jbyteArray jb = (*env)->NewByteArray(env, (jsize)raw_lens[i]);
+		if (!jb || (*env)->ExceptionCheck(env)) {
+			if (jb) (*env)->DeleteLocalRef(env, jb);
+			(*env)->DeleteLocalRef(env, jArr);
+			return -1;
+		}
+		if (raw_lens[i] > 0) {
+			(*env)->SetByteArrayRegion(env, jb, 0, (jsize)raw_lens[i], (const jbyte *)raw_names[i]);
+			if ((*env)->ExceptionCheck(env)) {
+				(*env)->DeleteLocalRef(env, jb);
+				(*env)->DeleteLocalRef(env, jArr);
+				return -1;
+			}
+		}
+		(*env)->SetObjectArrayElement(env, jArr, (jsize)i, jb);
+		(*env)->DeleteLocalRef(env, jb);
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->DeleteLocalRef(env, jArr);
+			return -1;
+		}
+	}
+
+	jobjectArray jDecoded = (jobjectArray)(*env)->CallObjectMethod(
+		env, jctx->callback, jctx->midDecodeBatch, jArr);
+	(*env)->DeleteLocalRef(env, jArr);
+	if ((*env)->ExceptionCheck(env) || !jDecoded) {
+		if (jDecoded) (*env)->DeleteLocalRef(env, jDecoded);
+		return -1;
+	}
+
+	jsize retLen = (*env)->GetArrayLength(env, jDecoded);
+	if ((size_t)retLen < count) {
+		(*env)->DeleteLocalRef(env, jDecoded);
+		return -1;
+	}
+
+	for (size_t i = 0; i < count; i++) {
+		jstring js = (jstring)(*env)->GetObjectArrayElement(env, jDecoded, (jsize)i);
+		if ((*env)->ExceptionCheck(env)) {
+			if (js) (*env)->DeleteLocalRef(env, js);
+			(*env)->DeleteLocalRef(env, jDecoded);
+			return -1;
+		}
+		if (!js) {
+			out_utf8[i] = NULL;
+			continue;
+		}
+		const char *mutf8 = (*env)->GetStringUTFChars(env, js, NULL);
+		if (!mutf8 || (*env)->ExceptionCheck(env)) {
+			(*env)->DeleteLocalRef(env, js);
+			(*env)->DeleteLocalRef(env, jDecoded);
+			return -1;
+		}
+		int has_nul = (strstr(mutf8, "\xc0\x80") != NULL);
+		char *u8 = has_nul ? NULL : mutf8_to_utf8_alloc(mutf8);
+		(*env)->ReleaseStringUTFChars(env, js, mutf8);
+		(*env)->DeleteLocalRef(env, js);
+		out_utf8[i] = u8;
+	}
+
+	(*env)->DeleteLocalRef(env, jDecoded);
+	return 0;
+}
+
+static int jni_zip_on_progress(
+	void *user_ctx,
+	int64_t done_bytes,
+	int64_t total_bytes,
+	int32_t done_files,
+	int32_t total_files)
+{
+	zip_fast_jni_ctx_t *jctx = (zip_fast_jni_ctx_t *)user_ctx;
+	JNIEnv *env = jctx->env;
+	jboolean cont = (*env)->CallBooleanMethod(
+		env, jctx->callback, jctx->midOnZipProgress,
+		(jlong)done_bytes, (jlong)total_bytes, (jint)done_files, (jint)total_files);
+	if ((*env)->ExceptionCheck(env)) {
+		return -1;
+	}
+	return (cont == JNI_TRUE) ? 0 : -1;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_github_elfhub_ArchiveExtractor_nativeExtractZipParallel(
+	JNIEnv *env, jclass clazz, jint fd, jstring jDestDir, jint threadCount, jobject callback)
+{
+	(void)clazz;
+	pthread_once(&g_locale_once, init_utf8_locale);
+
+	if (fd < 0 || !jDestDir || !callback) {
+		throw_io_exception(env, "Invalid arguments to nativeExtractZipParallel");
+		return -1;
+	}
+
+	const char *mutf8_dest = (*env)->GetStringUTFChars(env, jDestDir, NULL);
+	if (!mutf8_dest || (*env)->ExceptionCheck(env)) {
+		return -1;
+	}
+	int has_nul = (strstr(mutf8_dest, "\xc0\x80") != NULL);
+	char *dest_dir = has_nul ? NULL : mutf8_to_utf8_alloc(mutf8_dest);
+	(*env)->ReleaseStringUTFChars(env, jDestDir, mutf8_dest);
+	if (!dest_dir || !dest_dir[0]) {
+		free(dest_dir);
+		throw_io_exception(env, "Invalid destination directory path");
+		return -1;
+	}
+
+	jclass cbCls = (*env)->GetObjectClass(env, callback);
+	if (!cbCls || (*env)->ExceptionCheck(env)) {
+		free(dest_dir);
+		return -1;
+	}
+	jmethodID midDecodeBatch = (*env)->GetMethodID(env, cbCls, "decodeNonUtf8Names", "([[B)[Ljava/lang/String;");
+	if (!midDecodeBatch || (*env)->ExceptionCheck(env)) {
+		(*env)->DeleteLocalRef(env, cbCls);
+		free(dest_dir);
+		return -1;
+	}
+	jmethodID midOnZipProgress = (*env)->GetMethodID(env, cbCls, "onZipProgress", "(JJII)Z");
+	if (!midOnZipProgress || (*env)->ExceptionCheck(env)) {
+		(*env)->DeleteLocalRef(env, cbCls);
+		free(dest_dir);
+		return -1;
+	}
+	(*env)->DeleteLocalRef(env, cbCls);
+
+	zip_fast_jni_ctx_t jctx;
+	jctx.env = env;
+	jctx.callback = callback;
+	jctx.midDecodeBatch = midDecodeBatch;
+	jctx.midOnZipProgress = midOnZipProgress;
+
+	zip_par_callbacks_t cbs;
+	cbs.decode_non_utf8_batch = jni_zip_decode_non_utf8_batch;
+	cbs.on_progress = jni_zip_on_progress;
+	cbs.user_ctx = &jctx;
+
+	zip_par_result_t res;
+	int rc = zip_extract_parallel_fd((int)fd, dest_dir, (int)threadCount, &cbs, &res);
+	free(dest_dir);
+
+	if (rc == ZIP_PAR_FALLBACK) {
+		return (jint)ZIP_PAR_FALLBACK;
+	}
+	if (rc < 0) {
+		if (!(*env)->ExceptionCheck(env) && !res.aborted_by_callback) {
+			throw_io_exception(env, res.error_msg[0] ? res.error_msg : "Parallel ZIP extraction error");
+		}
+		return -1;
+	}
+	return (jint)rc;
 }

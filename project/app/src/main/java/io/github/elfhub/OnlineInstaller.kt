@@ -61,7 +61,11 @@ data class OnlineInstallProgress(
     val doneBytes: Long,
     val totalBytes: Long,
     val speedBps: Long,
-    val phase: String
+    val phase: String,
+    val extractDoneBytes: Long = 0L,
+    val extractTotalBytes: Long = 0L,
+    val extractDoneFiles: Int = 0,
+    val extractTotalFiles: Int = 0
 )
 
 class InstallPausedException : IOException("Paused")
@@ -430,9 +434,13 @@ object OnlineInstaller {
     }
 
     fun extractVerifiedZip(zipFile: File, destDir: File, cancelled: AtomicBoolean) {
-        extractZipSafe(zipFile, destDir) {
-            if (cancelled.get()) throw InstallCancelledException()
-        }
+        extractZipSafe(
+            zipFile = zipFile,
+            destDir = destDir,
+            checkAbort = {
+                if (cancelled.get()) throw InstallCancelledException()
+            }
+        )
     }
 
     fun formatSize(bytes: Long): String {
@@ -763,9 +771,10 @@ object OnlineInstaller {
             }
         }
 
-        // Phase 1: Download & SHA-256 verify all entries concurrently.
+        // Phase 1: Download & SHA-256 verify all entries concurrently (largest files first for optimal overlap).
         try {
-            val futures = baseFiles.mapIndexed { entryIdx, entry ->
+            val downloadOrder = baseFiles.withIndex().sortedByDescending { it.value.size }
+            val futures = downloadOrder.map { (entryIdx, entry) ->
                 val started = AtomicBoolean(false)
                 taskStartedFlags.add(started)
                 lease.addHolder()
@@ -878,6 +887,7 @@ object OnlineInstaller {
 
         // Phase 2: Extract verified zip bundles sequentially in manifest order.
         try {
+            AppStorage.ensureNoMedia(staging)
             for ((entryIdx, entry) in baseFiles.withIndex()) {
                 if (!entry.extract) continue
                 checkAbort()
@@ -887,12 +897,76 @@ object OnlineInstaller {
                 if (!pendingZip.isFile) {
                     throw IOException("Missing verified archive for extraction: ${entry.path}")
                 }
-                reportProgress(entry.path, "extract", force = true)
-                extractZipSafe(pendingZip, staging, ::checkAbort)
+                val extStartMs = SystemClock.elapsedRealtime()
+                var extWindowStartMs = extStartMs
+                var extWindowLastBytes = 0L
+                var extLastReportMs = 0L
+                var extSpeedBps = 0L
+                var lastExtDoneBytes = 0L
+                var lastExtTotalBytes = 0L
+                var lastExtDoneFiles = 0
+                var lastExtTotalFiles = 0
+
+                fun emitExtractProgress(
+                    extDoneBytes: Long,
+                    extTotalBytes: Long,
+                    extDoneFiles: Int,
+                    extTotalFiles: Int,
+                    force: Boolean
+                ) {
+                    lastExtDoneBytes = extDoneBytes
+                    lastExtTotalBytes = extTotalBytes
+                    lastExtDoneFiles = extDoneFiles
+                    lastExtTotalFiles = extTotalFiles
+                    val now = SystemClock.elapsedRealtime()
+                    if (!force && now - extLastReportMs < 200L) return
+                    extLastReportMs = now
+                    val dt = now - extWindowStartMs
+                    if (dt >= 500L) {
+                        val delta = (extDoneBytes - extWindowLastBytes).coerceAtLeast(0L)
+                        extSpeedBps = (delta * 1000L) / dt.coerceAtLeast(1L)
+                        extWindowLastBytes = extDoneBytes
+                        extWindowStartMs = now
+                    } else if (extDoneBytes > 0L && now > extStartMs) {
+                        extSpeedBps = (extDoneBytes * 1000L) / (now - extStartMs).coerceAtLeast(1L)
+                    }
+                    val idx = completedFiles.get().coerceIn(0, fileCount).let { if (it < fileCount) it + 1 else fileCount }
+                    onProgress(
+                        OnlineInstallProgress(
+                            currentFile = entry.path,
+                            fileIndex = idx,
+                            fileCount = fileCount,
+                            doneBytes = totalDoneBytes.get().coerceIn(0L, baseTotalBytes),
+                            totalBytes = baseTotalBytes,
+                            speedBps = extSpeedBps,
+                            phase = "extract",
+                            extractDoneBytes = extDoneBytes,
+                            extractTotalBytes = extTotalBytes,
+                            extractDoneFiles = extDoneFiles,
+                            extractTotalFiles = extTotalFiles
+                        )
+                    )
+                }
+
+                emitExtractProgress(0L, 0L, 0, 0, force = true)
+                extractZipSafe(
+                    zipFile = pendingZip,
+                    destDir = staging,
+                    checkAbort = ::checkAbort,
+                    onProgress = { extDoneBytes, extTotalBytes, extDoneFiles, extTotalFiles ->
+                        emitExtractProgress(extDoneBytes, extTotalBytes, extDoneFiles, extTotalFiles, force = false)
+                    }
+                )
                 pendingZip.delete()
                 extractMarker.writeText("ok\n")
                 completedFiles.incrementAndGet()
-                reportProgress(entry.path, "extract", force = true)
+                emitExtractProgress(
+                    extDoneBytes = if (lastExtTotalBytes > 0L) lastExtTotalBytes else lastExtDoneBytes,
+                    extTotalBytes = lastExtTotalBytes,
+                    extDoneFiles = if (lastExtTotalFiles > 0) lastExtTotalFiles else lastExtDoneFiles,
+                    extTotalFiles = lastExtTotalFiles,
+                    force = true
+                )
             }
             checkAbort()
         } catch (e: InstallCancelledException) {
@@ -1148,7 +1222,12 @@ object OnlineInstaller {
         throw IOException("Download failed for $url: ${lastErr?.message}", lastErr)
     }
 
-    private fun extractZipSafe(zipFile: File, destDir: File, checkAbort: () -> Unit) {
+    private fun extractZipSafe(
+        zipFile: File,
+        destDir: File,
+        checkAbort: () -> Unit,
+        onProgress: ((doneBytes: Long, totalBytes: Long, doneFiles: Int, totalFiles: Int) -> Unit)? = null
+    ) {
         destDir.mkdirs()
         var capturedAbort: Throwable? = null
         val extractedByNative = try {
@@ -1163,7 +1242,8 @@ object OnlineInstaller {
                         capturedAbort = t
                         true
                     }
-                }
+                },
+                onDetailedProgress = onProgress
             )
             capturedAbort?.let { throw it }
             if (res.passwordProtected) {
@@ -1196,7 +1276,9 @@ object OnlineInstaller {
             val attemptCanonRoot = attemptDir.canonicalPath + File.separator
             val resolver = ArchiveExtractor.CaseInsensitivePathResolver(attemptDir)
             var writtenTotal = 0L
+            var filesExtracted = 0
             var lastSpaceCheck = 0L
+            var lastProgressBytes = 0L
             var attemptSucceeded = false
             try {
                 ZipInputStream(BufferedInputStream(FileInputStream(zipFile), 256 * 1024), cs).use { zis ->
@@ -1235,6 +1317,10 @@ object OnlineInstaller {
                                     if (n < 0) break
                                     fos.write(buf, 0, n)
                                     writtenTotal += n
+                                    if (writtenTotal - lastProgressBytes >= 2L * 1024L * 1024L) {
+                                        lastProgressBytes = writtenTotal
+                                        onProgress?.invoke(writtenTotal, -1L, filesExtracted, -1)
+                                    }
                                     if (writtenTotal - lastSpaceCheck >= 8L * 1024L * 1024L) {
                                         lastSpaceCheck = writtenTotal
                                         if (StatFs(destDir.absolutePath).availableBytes < 16L * 1024L * 1024L) {
@@ -1242,6 +1328,10 @@ object OnlineInstaller {
                                         }
                                     }
                                 }
+                            }
+                            filesExtracted++
+                            if ((filesExtracted and 127) == 0) {
+                                onProgress?.invoke(writtenTotal, -1L, filesExtracted, -1)
                             }
                         }
                         zis.closeEntry()

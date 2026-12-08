@@ -179,22 +179,67 @@ object InstallManager {
         executor.execute {
             try {
                 OnlineInstaller.installGame(appCtx, gameId, paused, cancelled) { p ->
-                    val permille = if (p.totalBytes > 0L) {
-                        ((p.doneBytes * 1000L) / p.totalBytes).toInt().coerceIn(0, 1000)
-                    } else 0
-                    val doneMb = (p.doneBytes / (1024L * 1024L)).toInt()
-                    val totalMb = (p.totalBytes / (1024L * 1024L)).toInt().coerceAtLeast(1)
-                    val phaseLabel = when (p.phase) {
-                        "verify" -> GamepadBridge.tr(lctx, "校验中", "検証中", "Verifying")
-                        "extract" -> GamepadBridge.tr(lctx, "解压中", "展開中", "Extracting")
-                        "skip" -> GamepadBridge.tr(lctx, "已校验", "検証済", "Verified")
-                        else -> OnlineInstaller.formatSpeed(p.speedBps)
+                    val permille: Int?
+                    val msg: String
+                    if (p.phase == "extract") {
+                        if (p.extractTotalBytes > 0L || p.extractTotalFiles > 0) {
+                            val bytePermille = if (p.extractTotalBytes > 0L) {
+                                ((p.extractDoneBytes * 1000L) / p.extractTotalBytes).toInt().coerceIn(0, 1000)
+                            } else -1
+                            val filePermille = if (p.extractTotalFiles > 0) {
+                                ((p.extractDoneFiles.toLong() * 1000L) / p.extractTotalFiles).toInt().coerceIn(0, 1000)
+                            } else -1
+                            val blended = when {
+                                bytePermille >= 0 && filePermille >= 0 -> (bytePermille + filePermille) / 2
+                                bytePermille >= 0 -> bytePermille
+                                else -> filePermille.coerceAtLeast(0)
+                            }
+                            permille = blended
+                            val pct = blended / 10
+                            val doneMb = (p.extractDoneBytes / (1024L * 1024L)).toInt()
+                            val totalMb = (p.extractTotalBytes / (1024L * 1024L)).toInt().coerceAtLeast(1)
+                            val speedLabel = if (p.speedBps > 0L) {
+                                OnlineInstaller.formatSpeed(p.speedBps)
+                            } else {
+                                GamepadBridge.tr(lctx, "高速解压", "高速展開", "Fast")
+                            }
+                            msg = lctx.getString(
+                                R.string.online_extract_progress,
+                                p.extractDoneFiles,
+                                p.extractTotalFiles.coerceAtLeast(p.extractDoneFiles),
+                                pct,
+                                speedLabel,
+                                doneMb,
+                                totalMb,
+                                p.currentFile
+                            )
+                        } else if (p.extractDoneBytes > 0L || p.extractDoneFiles > 0) {
+                            permille = null
+                            val doneMb = (p.extractDoneBytes / (1024L * 1024L)).toInt()
+                            val base = lctx.getString(R.string.import_extract_progress, doneMb, p.extractDoneFiles)
+                            msg = "$base\n${p.currentFile}"
+                        } else {
+                            permille = null
+                            msg = "${GamepadBridge.tr(lctx, "正在准备解压…", "展開を準備中…", "Preparing extraction…")}\n${p.currentFile}"
+                        }
+                    } else {
+                        val dlPermille = if (p.totalBytes > 0L) {
+                            ((p.doneBytes * 1000L) / p.totalBytes).toInt().coerceIn(0, 1000)
+                        } else 0
+                        permille = dlPermille
+                        val doneMb = (p.doneBytes / (1024L * 1024L)).toInt()
+                        val totalMb = (p.totalBytes / (1024L * 1024L)).toInt().coerceAtLeast(1)
+                        val phaseLabel = when (p.phase) {
+                            "verify" -> GamepadBridge.tr(lctx, "校验中", "検証中", "Verifying")
+                            "skip" -> GamepadBridge.tr(lctx, "已校验", "検証済", "Verified")
+                            else -> OnlineInstaller.formatSpeed(p.speedBps)
+                        }
+                        val pct = dlPermille / 10
+                        msg = lctx.getString(
+                            R.string.online_base_download_progress,
+                            p.fileIndex, p.fileCount, pct, phaseLabel, doneMb, totalMb, p.currentFile
+                        )
                     }
-                    val pct = permille / 10
-                    val msg = lctx.getString(
-                        R.string.online_base_download_progress,
-                        p.fileIndex, p.fileCount, pct, phaseLabel, doneMb, totalMb, p.currentFile
-                    )
                     InstallForegroundService.updateProgress(
                         context = appCtx,
                         text = msg,
@@ -307,28 +352,53 @@ object InstallManager {
             val gamesDir = AppStorage.gamesDir(appCtx)
             val staging = File(gamesDir, ".import_${System.currentTimeMillis()}")
             try {
-                val emitExtractProgress: (Long, Int) -> Unit = { bytes, files ->
-                    val mb = (bytes / (1024L * 1024L)).toInt()
-                    val msg = lctx.getString(R.string.import_extract_progress, mb, files)
-                    InstallForegroundService.updateProgress(
-                        context = appCtx,
-                        text = msg,
-                        newPermille = null,
-                        isCancellable = true,
-                        isResumable = false
-                    )
-                    val bg = (state as? InstallState.Installing)?.backgrounded == true
-                    publish(
-                        InstallState.Installing(
-                            targetGameId = targetGameId,
-                            title = title,
+                staging.mkdirs()
+                AppStorage.ensureNoMedia(staging)
+                var lastLocalUiReportMs = 0L
+                val emitExtractDetailed: (Long, Long, Int, Int) -> Unit = { bytes, totalBytes, files, totalFiles ->
+                    val now = SystemClock.elapsedRealtime()
+                    val finished = totalFiles > 0 && files >= totalFiles
+                    if (finished || now - lastLocalUiReportMs >= PROGRESS_THROTTLE_MS) {
+                        lastLocalUiReportMs = now
+                        val doneMb = (bytes / (1024L * 1024L)).toInt()
+                        val detPermille: Int?
+                        val msg: String
+                        if (totalBytes > 0L && totalFiles > 0) {
+                            val bP = ((bytes * 1000L) / totalBytes).toInt().coerceIn(0, 1000)
+                            val fP = ((files.toLong() * 1000L) / totalFiles).toInt().coerceIn(0, 1000)
+                            detPermille = (bP + fP) / 2
+                            val totalMb = (totalBytes / (1024L * 1024L)).toInt().coerceAtLeast(1)
+                            msg = lctx.getString(
+                                R.string.import_extract_progress_detailed,
+                                doneMb, totalMb, files, totalFiles
+                            )
+                        } else {
+                            detPermille = null
+                            msg = lctx.getString(R.string.import_extract_progress, doneMb, files)
+                        }
+                        InstallForegroundService.updateProgress(
+                            context = appCtx,
                             text = msg,
-                            permille = null,
-                            cancellable = true,
-                            resumable = false,
-                            backgrounded = bg
+                            newPermille = detPermille,
+                            isCancellable = true,
+                            isResumable = false
                         )
-                    )
+                        val bg = (state as? InstallState.Installing)?.backgrounded == true
+                        publish(
+                            InstallState.Installing(
+                                targetGameId = targetGameId,
+                                title = title,
+                                text = msg,
+                                permille = detPermille,
+                                cancellable = true,
+                                resumable = false,
+                                backgrounded = bg
+                            )
+                        )
+                    }
+                }
+                val emitExtractProgress: (Long, Int) -> Unit = { bytes, files ->
+                    emitExtractDetailed(bytes, -1L, files, -1)
                 }
 
                 val displayName = ArchiveExtractor.querySafDisplayName(appCtx, uri)
@@ -359,8 +429,9 @@ object InstallManager {
                         context = appCtx,
                         uri = uri,
                         destDir = staging,
-                        onProgress = emitExtractProgress,
-                        isCancelled = { cancelled.get() }
+                        onProgress = null,
+                        isCancelled = { cancelled.get() },
+                        onDetailedProgress = emitExtractDetailed
                     )
                     if (cancelled.get()) throw InstallCancelledException()
                     if (res.passwordProtected) {

@@ -37,11 +37,26 @@ object ArchiveExtractor {
         fun onProgress(totalBytesWritten: Long)
     }
 
+    interface ZipFastCallback {
+        fun decodeNonUtf8Names(rawNames: Array<ByteArray>): Array<String?>
+        fun onZipProgress(doneBytes: Long, totalBytes: Long, doneFiles: Int, totalFiles: Int): Boolean
+    }
+
+    private const val ZIP_FAST_FALLBACK = -2
+
     @JvmStatic
     private external fun nativeIsFdSeekable(fd: Int): Boolean
 
     @JvmStatic
     private external fun nativeExtractFd(fd: Int, callback: NativeCallback): Int
+
+    @JvmStatic
+    private external fun nativeExtractZipParallel(
+        fd: Int,
+        destDir: String,
+        threadCount: Int,
+        callback: ZipFastCallback
+    ): Int
 
     data class ExtractResult(
         val filesExtracted: Int,
@@ -156,7 +171,12 @@ object ArchiveExtractor {
     }
 
     class CaseInsensitivePathResolver(rootDir: File) {
-        private data class IndexedEntry(val file: File, val isDir: Boolean)
+        private data class IndexedEntry(
+            val file: File,
+            val isDir: Boolean,
+            var verifiedSafeDir: Boolean = false,
+            var createdByUs: Boolean = false
+        )
         private class DirBucket(
             val preferred: MutableMap<String, IndexedEntry> = HashMap(),
             val allByLower: MutableMap<String, MutableList<IndexedEntry>> = HashMap()
@@ -167,14 +187,14 @@ object ArchiveExtractor {
         private val dirIndex = HashMap<String, DirBucket>()
 
         private fun indexBucket(dir: File): DirBucket {
-            val key = dir.canonicalPath
+            val key = dir.path
             return dirIndex.getOrPut(key) {
                 val bucket = DirBucket()
                 if (dir.isDirectory) {
                     dir.listFiles()?.forEach { child ->
                         val low = child.name.lowercase(Locale.ROOT)
                         val childIsDir = child.isDirectory
-                        val entry = IndexedEntry(child, childIsDir)
+                        val entry = IndexedEntry(child, childIsDir, verifiedSafeDir = false, createdByUs = false)
                         bucket.allByLower.getOrPut(low) { ArrayList(1) }.add(entry)
                         val prev = bucket.preferred[low]
                         val preferChild = when {
@@ -204,25 +224,36 @@ object ArchiveExtractor {
                 val match = map[low]
                 cur = when {
                     match != null && match.isDir -> {
-                        if (match.file.exists() && !match.file.isDirectory) return null
-                        if (createDirs && !match.file.isDirectory && !match.file.mkdirs() && !match.file.isDirectory) {
-                            return null
+                        if (!match.verifiedSafeDir) {
+                            if (match.file.exists() && !match.file.isDirectory) return null
+                            if (createDirs && !match.file.isDirectory && !match.file.mkdirs() && !match.file.isDirectory) {
+                                return null
+                            }
+                            val canonChild = match.file.canonicalFile
+                            if (canonChild != canonRoot && !canonChild.path.startsWith(canonPrefix)) return null
+                            match.verifiedSafeDir = true
                         }
                         match.file
                     }
                     match != null -> return null
                     else -> {
                         val next = File(cur, seg)
-                        if (createDirs && !next.isDirectory && !next.mkdirs() && !next.isDirectory) {
-                            return null
+                        if (createDirs) {
+                            if (!next.mkdirs() && !next.isDirectory) {
+                                return null
+                            }
+                            val entry = IndexedEntry(next, isDir = true, verifiedSafeDir = true, createdByUs = true)
+                            map[low] = entry
+                            // Newly created directory is empty; pre-populate empty bucket to avoid FUSE listFiles()!
+                            dirIndex[next.path] = DirBucket()
+                        } else {
+                            val entry = IndexedEntry(next, isDir = true, verifiedSafeDir = false, createdByUs = false)
+                            map[low] = entry
                         }
-                        map[low] = IndexedEntry(next, isDir = true)
                         next
                     }
                 }
             }
-            val canonCur = cur.canonicalFile
-            if (canonCur != canonRoot && !canonCur.path.startsWith(canonPrefix)) return null
             return cur
         }
 
@@ -242,23 +273,29 @@ object ArchiveExtractor {
             val parts = sanitized.split('/')
             val parent = resolveDirSegments(parts.dropLast(1), createParentDirs) ?: return null
             val leaf = parts.last()
+            if (leaf.isEmpty() || leaf == "." || leaf == ".." || '/' in leaf || '\\' in leaf || '\u0000' in leaf) {
+                return null
+            }
             val lowLeaf = leaf.lowercase(Locale.ROOT)
             val map = indexDir(parent)
             val existing = map[lowLeaf]
 
-            val target = when {
-                existing != null && (existing.isDir || existing.file.isDirectory) -> return null
-                existing != null -> existing.file
+            return when {
+                existing != null && existing.isDir -> null
+                existing != null -> {
+                    if (!existing.createdByUs) {
+                        if (existing.file.isDirectory) return null
+                        val canonTarget = existing.file.canonicalFile
+                        if (!canonTarget.path.startsWith(canonPrefix)) return null
+                    }
+                    existing.file
+                }
                 else -> {
                     val created = File(parent, leaf)
-                    map[lowLeaf] = IndexedEntry(created, isDir = false)
+                    map[lowLeaf] = IndexedEntry(created, isDir = false, verifiedSafeDir = false, createdByUs = true)
                     created
                 }
             }
-
-            val canonTarget = target.canonicalFile
-            if (!canonTarget.path.startsWith(canonPrefix)) return null
-            return target
         }
 
         fun findCaseVariants(rawRelPath: String): List<File> {
@@ -366,7 +403,8 @@ object ArchiveExtractor {
         uri: Uri,
         destDir: File,
         onProgress: ((Long, Int) -> Unit)? = null,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        onDetailedProgress: ((doneBytes: Long, totalBytes: Long, doneFiles: Int, totalFiles: Int) -> Unit)? = null
     ): ExtractResult {
         ensureLoaded()
         if (isCancelled()) throw InstallCancelledException()
@@ -436,7 +474,7 @@ object ArchiveExtractor {
             }
             try {
                 if (isCancelled()) throw InstallCancelledException()
-                return extractSeekableFd(lctx, useFd, destDir, onProgress, isCancelled)
+                return extractSeekableFd(lctx, useFd, destDir, onProgress, isCancelled, onDetailedProgress)
             } finally {
                 stagedPfd?.close()
             }
@@ -450,7 +488,8 @@ object ArchiveExtractor {
         archiveFile: File,
         destDir: File,
         onProgress: ((Long, Int) -> Unit)? = null,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        onDetailedProgress: ((doneBytes: Long, totalBytes: Long, doneFiles: Int, totalFiles: Int) -> Unit)? = null
     ): ExtractResult {
         ensureLoaded()
         if (isCancelled()) throw InstallCancelledException()
@@ -465,7 +504,7 @@ object ArchiveExtractor {
             android.os.ParcelFileDescriptor.MODE_READ_ONLY
         )
         return try {
-            extractSeekableFd(null, pfd.fd, destDir, onProgress, isCancelled)
+            extractSeekableFd(null, pfd.fd, destDir, onProgress, isCancelled, onDetailedProgress)
         } finally {
             pfd.close()
         }
@@ -476,13 +515,81 @@ object ArchiveExtractor {
         fd: Int,
         destDir: File,
         onProgress: ((Long, Int) -> Unit)?,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        onDetailedProgress: ((doneBytes: Long, totalBytes: Long, doneFiles: Int, totalFiles: Int) -> Unit)?
     ): ExtractResult {
+        val noSpaceMsg = lctx?.getString(R.string.import_no_space) ?: "Insufficient storage space"
+        val canonDest = destDir.canonicalPath
+
+        // Fast path: multi-threaded native Central-Directory ZIP extractor (zero per-entry JNI / FUSE realpath overhead).
+        var fastWritten = 0L
+        var fastPreflightChecked = false
+        var fastLastSpaceCheck = 0L
+        val fastStartMs = android.os.SystemClock.elapsedRealtime()
+        val fastRc = try {
+            nativeExtractZipParallel(fd, canonDest, 0, object : ZipFastCallback {
+                override fun decodeNonUtf8Names(rawNames: Array<ByteArray>): Array<String?> {
+                    if (isCancelled()) throw InstallCancelledException()
+                    var stickyPreferGbk: Boolean? = null
+                    for (raw in rawNames) {
+                        when (detectStrongCjkHint(raw)) {
+                            false -> stickyPreferGbk = false
+                            true -> if (stickyPreferGbk == null) stickyPreferGbk = true
+                            null -> Unit
+                        }
+                    }
+                    val preferGbk = stickyPreferGbk ?: true
+                    return Array(rawNames.size) { i ->
+                        if ((i and 255) == 0 && isCancelled()) throw InstallCancelledException()
+                        sanitizeRelPath(decodePath(rawNames[i], preferGbkOnTie = preferGbk))
+                    }
+                }
+
+                override fun onZipProgress(
+                    doneBytes: Long,
+                    totalBytes: Long,
+                    doneFiles: Int,
+                    totalFiles: Int
+                ): Boolean {
+                    if (isCancelled()) throw InstallCancelledException()
+                    fastWritten = doneBytes
+                    if (!fastPreflightChecked) {
+                        fastPreflightChecked = true
+                        if (totalBytes > 0L) {
+                            val needed = saturatingAddBytes(totalBytes, STAGE_SPACE_MARGIN_BYTES)
+                            if (StatFs(canonDest).availableBytes < needed) {
+                                throw IOException(noSpaceMsg)
+                            }
+                        }
+                    } else if (doneBytes - fastLastSpaceCheck >= 64L * 1024L * 1024L) {
+                        fastLastSpaceCheck = doneBytes
+                        if (StatFs(canonDest).availableBytes < STAGE_SPACE_MARGIN_BYTES) {
+                            throw IOException(noSpaceMsg)
+                        }
+                    }
+                    onDetailedProgress?.invoke(doneBytes, totalBytes, doneFiles, totalFiles)
+                    onProgress?.invoke(doneBytes, doneFiles)
+                    return true
+                }
+            })
+        } catch (e: UnsatisfiedLinkError) {
+            Log.w(TAG, "nativeExtractZipParallel unavailable; falling back to libarchive", e)
+            ZIP_FAST_FALLBACK
+        }
+        if (fastRc >= 0) {
+            val elapsedMs = (android.os.SystemClock.elapsedRealtime() - fastStartMs).coerceAtLeast(1L)
+            Log.i(TAG, "nativeExtractZipParallel files=$fastRc bytes=$fastWritten elapsed=${elapsedMs}ms")
+            return ExtractResult(fastRc, fastWritten, passwordProtected = false)
+        }
+        if (fastRc != ZIP_FAST_FALLBACK) {
+            throw IOException("Parallel ZIP extraction failed ($fastRc)")
+        }
+
+        // Fallback path: libarchive (RAR, 7z, TAR, encrypted ZIP, exotic ZIP codecs/symlinks).
         var count = 0
         var written = 0L
         var lastSpaceCheck = 0L
         var stickyPreferGbk: Boolean? = null
-        val noSpaceMsg = lctx?.getString(R.string.import_no_space) ?: "Insufficient storage space"
         val resolver = CaseInsensitivePathResolver(destDir)
         val rc = try {
             nativeExtractFd(fd, object : NativeCallback {
@@ -520,6 +627,7 @@ object ArchiveExtractor {
                             throw IOException(noSpaceMsg)
                         }
                     }
+                    onDetailedProgress?.invoke(totalBytesWritten, -1L, count, -1)
                     onProgress?.invoke(totalBytesWritten, count)
                 }
             })
