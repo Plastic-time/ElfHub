@@ -44,7 +44,8 @@ object GameList {
     class InstallFailureException(val messageRes: Int) : IOException("Install failure ($messageRes)")
 
     private val NON_ROOT_SUBDIRS = setOf(
-        "save", "savedata", "save52", "save53", "save54", "directx", "redist", "__macosx",
+        "save", "savedata", "save52", "save53", "save54", "savedatsui3",
+        "directx", "directx9c", "htmlhelp", "redist", "__macosx",
         "movie", "bgm", "se", "voice", "rmt", "menu", "ie501", "delenv",
         ".elfhub_backup", ".git", "patch", "crack", "nodvd", "omake", "bonus", "extras", "manual"
     )
@@ -581,11 +582,16 @@ object GameList {
         detectedEngine: ElfEngine?,
         entryEngine: ElfEngine,
         knownEntry: ElfCatalogEntry? = null,
-        snapshot: DirSnapshot? = null
+        snapshot: DirSnapshot? = null,
+        hasExplicitDetectedEngine: Boolean? = null
     ): String? {
         if (root == null) return null
         val override = ElfEngine.fromId(AppSettings.getGameEngineOverride(context, gameId))
-        val effective = override ?: detectedEngine ?: entryEngine
+        val effective = override ?: if (knownEntry != null && detectedEngine != entryEngine && hasExplicitDetectedEngine != true) {
+            entryEngine
+        } else {
+            detectedEngine ?: entryEngine
+        }
         if (effective != ElfEngine.AI5WIN) return null
         return if (snapshot != null) {
             GameCatalog.detectAi5GameId(snapshot, knownEntry, alreadyResolved = true)
@@ -682,7 +688,7 @@ object GameList {
                     accentColor = if (cand.detectedEngine == ElfEngine.AI6WIN) 0xFFD84374.toInt() else 0xFF00897B.toInt()
                 )
                 val hasCn = GameCatalog.hasChinesePatch(cand.snapshot, alreadyResolved = true)
-                val ai5Id = resolveAi5IdIfNeeded(context, effectiveId, cand.root, cand.detectedEngine, cand.detectedEngine, null, cand.snapshot)
+                val ai5Id = resolveAi5IdIfNeeded(context, effectiveId, cand.root, cand.detectedEngine, cand.detectedEngine, null, cand.snapshot, cand.hasExplicit)
                 customEntries += InstalledGame(customEntry, cand.root, cand.detectedEngine, hasCn, ai5Id, cand.hasExplicit)
             }
         }
@@ -692,7 +698,7 @@ object GameList {
             val root = found?.root
             val eng = found?.engine
             val hasCn = found?.snapshot?.let { GameCatalog.hasChinesePatch(it, alreadyResolved = true) } ?: false
-            val ai5Id = resolveAi5IdIfNeeded(context, entry.id, root, eng, entry.engine, entry, found?.snapshot)
+            val ai5Id = resolveAi5IdIfNeeded(context, entry.id, root, eng, entry.engine, entry, found?.snapshot, found?.hasExplicit)
             InstalledGame(
                 entry = entry,
                 gameRoot = root,
@@ -747,7 +753,7 @@ object GameList {
                     if (found != null) {
                         val root = found.root
                         val eng = found.engine
-                        val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine, builtInEntry, found.snapshot)
+                        val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine, builtInEntry, found.snapshot, found.hasExplicit)
                         val hasCn = GameCatalog.hasChinesePatch(found.snapshot, alreadyResolved = true)
                         return InstalledGame(builtInEntry, root, eng, hasCn, ai5Id, found.hasExplicit)
                     }
@@ -769,7 +775,7 @@ object GameList {
                     val matched = GameCatalog.matchDirectory(found.snapshot, ancestorHints, detectedEngine = eng, alreadyResolved = true)
                         ?: if (folder != root) GameCatalog.matchDirectory(folder) else null
                     if (matched?.id == id) {
-                        val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine, builtInEntry, found.snapshot)
+                        val ai5Id = resolveAi5IdIfNeeded(context, id, root, eng, builtInEntry.engine, builtInEntry, found.snapshot, found.hasExplicit)
                         val hasCn = GameCatalog.hasChinesePatch(found.snapshot, alreadyResolved = true)
                         return InstalledGame(builtInEntry, root, eng, hasCn, ai5Id, found.hasExplicit)
                     }

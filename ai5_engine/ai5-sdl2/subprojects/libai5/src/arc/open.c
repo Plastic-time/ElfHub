@@ -301,6 +301,49 @@ next: ;
 				break;
 			}
 		}
+		// XOR-encrypted 1-file archive fallback (e.g. datsuijan3 ha_voice.arc)
+		if (!meta.name_length && (uint64_t)meta.arc_size <= UINT32_MAX) {
+			for (int i = ARRAY_SIZE(name_lengths) - 1; i >= 0; i--) {
+				const unsigned len = name_lengths[i];
+				const unsigned esz = len + 8;
+				if (avail < esz || (uint64_t)4 + esz > (uint64_t)meta.arc_size)
+					continue;
+				uint8_t name_key = entry[len - 1];
+				if (name_key == 0 || entry[0] == name_key)
+					continue;
+				bool valid = true;
+				bool has_dot = false;
+				bool in_pad = false;
+				for (unsigned j = 0; j < len; j++) {
+					uint8_t c = entry[j] ^ name_key;
+					if (!in_pad) {
+						if (c == 0) {
+							in_pad = true;
+						} else if (c < 0x20 || c == 0x7f) {
+							valid = false;
+							break;
+						} else if (c == '.') {
+							has_dot = true;
+						}
+					} else if (c != 0) {
+						valid = false;
+						break;
+					}
+				}
+				if (!valid || !in_pad || !has_dot)
+					continue;
+				uint32_t expected_off = 4 + esz;
+				uint32_t expected_sz = (uint32_t)((uint64_t)meta.arc_size - expected_off);
+				meta.name_length = len;
+				meta.name_key = name_key;
+				meta.size_off = len;
+				meta.offset_off = len + 4;
+				meta.size_key = le_get32(entry, len) ^ expected_sz;
+				meta.offset_key = le_get32(entry, len + 4) ^ expected_off;
+				meta.name_off = 0;
+				break;
+			}
+		}
 	}
 	if (!meta.name_length)
 		return false;

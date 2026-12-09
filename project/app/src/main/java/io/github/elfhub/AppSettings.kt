@@ -61,6 +61,8 @@ object AppSettings {
     private const val KEY_DEFAULT_ENCODING = "default_encoding"
     private const val KEY_GAME_ENCODING_PREFIX = "game_encoding_"
     private const val KEY_GAME_ENGINE_PREFIX = "game_engine_"
+    private const val KEY_ENGINE_OVERRIDE_MIGRATION_V1 = "engine_override_migration_v1"
+    private const val ENGINE_OVERRIDE_MIGRATION_V1_FILE_NAME = ".engine_override_migrated_v1"
     private const val KEY_FLOATING_MENU = "floating_menu_enabled"
     private const val KEY_SPEED_MULT_PREFIX = "game_speed_mult_"
     private const val KEY_RUNNING_GAME_ID = "running_game_id"
@@ -796,6 +798,51 @@ object AppSettings {
 
     // --- Per-Game Engine Override (auto / ai6win / ai5win) ---
 
+    @Volatile
+    private var engineOverrideMigrationV1Done = false
+    private val engineOverrideMigrationV1Lock = Any()
+
+    // One-time cleanup of stale overrides left over from pre-v1.1.11 catalog engine mistakes
+    // (e.g., datsuijan3/kakyuusei2/hanatohebi/raimuiro_ryuukitan_x previously tagged AI6WIN,
+    // and words_worth previously tagged AI5WIN). Runs once per install; user changes afterward stay intact.
+    private val STALE_ENGINE_OVERRIDES_V1 = mapOf(
+        "datsuijan3" to ENGINE_AI6WIN,
+        "kakyuusei2" to ENGINE_AI6WIN,
+        "hanatohebi" to ENGINE_AI6WIN,
+        "raimuiro_ryuukitan_x" to ENGINE_AI6WIN,
+        "words_worth" to ENGINE_AI5WIN
+    )
+
+    private fun migrateStaleEngineOverridesIfNeeded(context: Context) {
+        if (engineOverrideMigrationV1Done) return
+        synchronized(engineOverrideMigrationV1Lock) {
+            if (engineOverrideMigrationV1Done) return
+            val marker = File(appFilesDir(context), ENGINE_OVERRIDE_MIGRATION_V1_FILE_NAME)
+            val p = prefs(context)
+            if (marker.isFile || p.getBoolean(KEY_ENGINE_OVERRIDE_MIGRATION_V1, false)) {
+                if (!marker.isFile) {
+                    runCatching { writeFileAtomically(marker, "1") }
+                }
+                engineOverrideMigrationV1Done = true
+                return
+            }
+            val editor = p.edit()
+            for ((gameId, staleEngine) in STALE_ENGINE_OVERRIDES_V1) {
+                val key = KEY_GAME_ENGINE_PREFIX + gameId
+                val fromFile = readGamePrefFile(context, key)
+                val fromPrefs = p.getString(key, null)
+                val stored = normalizeEngineOverride(fromFile ?: fromPrefs)
+                if (stored == staleEngine) {
+                    deleteGamePrefFile(context, key)
+                    editor.remove(key)
+                }
+            }
+            editor.putBoolean(KEY_ENGINE_OVERRIDE_MIGRATION_V1, true).apply()
+            runCatching { writeFileAtomically(marker, "1") }
+            engineOverrideMigrationV1Done = true
+        }
+    }
+
     fun normalizeEngineOverride(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
         ENGINE_AI6WIN -> ENGINE_AI6WIN
         ENGINE_AI5WIN -> ENGINE_AI5WIN
@@ -803,6 +850,7 @@ object AppSettings {
     }
 
     fun getGameEngineOverride(context: Context, gameId: String): String {
+        migrateStaleEngineOverridesIfNeeded(context)
         val key = KEY_GAME_ENGINE_PREFIX + gameId
         val fromFile = readGamePrefFile(context, key)
         if (fromFile != null) return normalizeEngineOverride(fromFile)
@@ -810,6 +858,7 @@ object AppSettings {
     }
 
     fun setGameEngineOverride(context: Context, gameId: String, engineMode: String) {
+        migrateStaleEngineOverridesIfNeeded(context)
         val valid = normalizeEngineOverride(engineMode)
         val key = KEY_GAME_ENGINE_PREFIX + gameId
         writeGamePrefFile(context, key, valid)

@@ -597,10 +597,18 @@ object GameCatalog {
                 "elf allstar's 脱衣雀3",
                 "datsuijan 3",
                 "datsuijan3",
+                "datsui jan 3",
+                "datsui-jan-3",
+                "datuijan 3",
+                "datuijan3",
                 "エルフオールスターズ脱衣雀3",
                 "エルフオールスターズ脱衣雀 3",
                 "脱衣雀3",
-                "脱衣雀 3"
+                "脱衣雀 3",
+                "脱衣麻将3",
+                "脱衣麻将 3",
+                "脱衣麻雀3",
+                "脱衣麻雀 3"
             ),
             accentColor = 0xFFBC8042.toInt()
         ),
@@ -1037,9 +1045,14 @@ object GameCatalog {
                 "elf allstar's 脱衣雀",
                 "elf all stars datsuijan",
                 "datsuijan",
+                "datsui jan",
+                "datsui-jan",
+                "datuijan",
                 "allstars",
                 "エルフオールスターズ脱衣雀",
-                "脱衣雀"
+                "脱衣雀",
+                "脱衣麻将",
+                "脱衣麻雀"
             ),
             accentColor = 0xFFC15F4F.toInt()
         ),
@@ -1062,10 +1075,18 @@ object GameCatalog {
                 "elf allstar's 脱衣雀2",
                 "datsuijan 2",
                 "datsuijan2",
+                "datsui jan 2",
+                "datsui-jan-2",
+                "datuijan 2",
+                "datuijan2",
                 "エルフオールスターズ脱衣雀2",
                 "エルフオールスターズ脱衣雀 2",
                 "脱衣雀2",
-                "脱衣雀 2"
+                "脱衣雀 2",
+                "脱衣麻将2",
+                "脱衣麻将 2",
+                "脱衣麻雀2",
+                "脱衣麻雀 2"
             ),
             accentColor = 0xFFBF4B5A.toInt()
         ),
@@ -1957,6 +1978,12 @@ object GameCatalog {
         val matched = matchDirectoryInternal(gameDir, scanSnap, detectEngine(scanSnap), emptyList())
         if (matched == null) {
             if (hasDoukyuusei2DlArchive(scanSnap.arcFiles)) return "doukyuusei2-dl"
+            if (scanSnap.subdirsMatching { it == "savedatsui3" }.isNotEmpty() ||
+                scanSnap.hasFile("aa_mj_voice.arc") ||
+                (scanSnap.hasFile("ha_voice.arc") && scanSnap.hasFile("gcc.arc"))
+            ) {
+                return "datsuijan3"
+            }
             if (dirNamesNorm.contains("shangrlia2") || dirNamesNorm.contains("shangrlia 2") ||
                 scanSnap.anyFileMatching { it.contains("shangrlia2") }
             ) {
@@ -2227,6 +2254,12 @@ object GameCatalog {
                 (scanSnap.hasFile("voice1.arc") && scanSnap.hasFile("voice2.arc") && scanSnap.hasFile("voice3.arc"))
             ) {
                 return byId["refrain_blue"]
+            }
+            if (scanSnap.subdirsMatching { it == "savedatsui3" }.isNotEmpty() ||
+                scanSnap.hasFile("aa_mj_voice.arc") ||
+                (scanSnap.hasFile("ha_voice.arc") && scanSnap.hasFile("gcc.arc"))
+            ) {
+                return byId["datsuijan3"]
             }
             if (!gaidenIndicated && (
                     (scanSnap.hasFile("ev98a_l.vsd") && scanSnap.hasFile("ev98a_r.vsd")) ||

@@ -601,7 +601,9 @@ static int cfg_handler(void *user, const char *section, const char *name, const 
 			|| !strcasecmp(section, "DirectSound") || !strcasecmp(section, "Font")
 			|| !strcasecmp(section, "CONFIG") || !strcasecmp(section, "VOLUME")
 			|| !strcasecmp(section, "Battle") || !strcasecmp(section, "SYSTEMWND")
-			|| !strcasecmp(section, "Map") || !strncasecmp(section, "FACEWINDOW", 10)) {
+			|| !strcasecmp(section, "Map") || !strcasecmp(section, "NETWORK")
+			|| !strcasecmp(section, "MAHJONGG") || !strcasecmp(section, "Reaction")
+			|| !strcasecmp(section, "MONITOR") || !strncasecmp(section, "FACEWINDOW", 10)) {
 		// Silently ignore harmless game-specific Windows INI settings
 	} else {
 		WARNING("Unknown INI value: %s.%s", section, name);
@@ -1645,12 +1647,19 @@ static const char *match_game_from_title_str(const char *t)
 	if (strstr(t, "雪之丞") || str_contains_icase(t, "YUKINO"))
 		return "yukinojou";
 	if (strstr(t, "脱衣雀3") || strstr(t, "脱衣雀３") || strstr(t, "脫衣雀3") || strstr(t, "脫衣雀３")
-			|| str_contains_icase(t, "DATSUIJAN3") || str_contains_icase(t, "DATSUIJAN 3"))
+			|| strstr(t, "脱衣麻将3") || strstr(t, "脱衣麻将３") || strstr(t, "脱衣麻将 3")
+			|| strstr(t, "脱衣麻雀3") || strstr(t, "脱衣麻雀３")
+			|| str_contains_icase(t, "DATSUIJAN3") || str_contains_icase(t, "DATSUIJAN 3")
+			|| str_contains_icase(t, "DATSUI-JAN-3") || str_contains_icase(t, "DATSUI JAN 3")
+			|| str_contains_icase(t, "DATUIJAN3") || str_contains_icase(t, "DATUIJAN 3"))
 		return "datsuijan3";
 	if (strstr(t, "脱衣雀2") || strstr(t, "脱衣雀２") || strstr(t, "脫衣雀2") || strstr(t, "脫衣雀２")
-			|| str_contains_icase(t, "DATSUIJAN2") || str_contains_icase(t, "DATSUIJAN 2"))
+			|| strstr(t, "脱衣麻将2") || strstr(t, "脱衣麻将２") || strstr(t, "脱衣麻雀2")
+			|| str_contains_icase(t, "DATSUIJAN2") || str_contains_icase(t, "DATSUIJAN 2")
+			|| str_contains_icase(t, "DATUIJAN2"))
 		return "datsuijan2";
 	if (strstr(t, "オールスターズ") || strstr(t, "脱衣雀") || strstr(t, "脫衣雀")
+			|| strstr(t, "脱衣麻将") || strstr(t, "脱衣麻雀")
 			|| str_contains_icase(t, "ALLSTARS") || str_contains_icase(t, "DATSUIJAN"))
 		return "allstars";
 	if (str_contains_word_icase(t, "ELLE"))
@@ -1696,11 +1705,175 @@ static const char *match_game_from_keyword(const char *s)
 	if (str_contains_icase(s, "yukino")) return "yukinojou";
 	if (str_contains_icase(s, "shangrlia2")) return "shangrlia2";
 	if (str_contains_icase(s, "shangrlia")) return "shangrlia";
-	if (str_contains_icase(s, "datsuijan3")) return "datsuijan3";
-	if (str_contains_icase(s, "datsuijan2") || str_contains_icase(s, "allstars2")) return "datsuijan2";
+	if (str_contains_icase(s, "datsuijan3") || str_contains_icase(s, "datsui-jan-3")
+			|| str_contains_icase(s, "datuijan3") || strstr(s, "脱衣雀3") || strstr(s, "脱衣雀３")
+			|| strstr(s, "脱衣麻将3") || strstr(s, "脱衣麻将３") || strstr(s, "脱衣麻雀3"))
+		return "datsuijan3";
+	if (str_contains_icase(s, "datsuijan2") || str_contains_icase(s, "allstars2")
+			|| str_contains_icase(s, "datuijan2") || strstr(s, "脱衣雀2") || strstr(s, "脱衣麻将2"))
+		return "datsuijan2";
 	if (str_contains_icase(s, "allstars") || str_contains_icase(s, "datsuijan")) return "allstars";
 	if (stem_equals_icase(s, "elle")) return "elle";
 	return NULL;
+}
+
+static const char *match_game_from_encoded_line(const char *raw)
+{
+	if (!raw || !*raw)
+		return NULL;
+	const char *hit = match_game_from_title_str(raw);
+	if (hit)
+		return hit;
+	string t932 = ai5_cstring_to_utf8_enc(raw, strlen(raw), AI5_ENC_CP932);
+	if (t932) {
+		hit = match_game_from_title_str(t932);
+		string_free(t932);
+		if (hit)
+			return hit;
+	}
+	string t936 = ai5_cstring_to_utf8_enc(raw, strlen(raw), AI5_ENC_CP936);
+	if (t936) {
+		hit = match_game_from_title_str(t936);
+		string_free(t936);
+		if (hit)
+			return hit;
+	}
+	return NULL;
+}
+
+static const char *match_game_from_id_ini(void)
+{
+	char *p = path_get_icase("ID.ini");
+	if (!p)
+		return NULL;
+	FILE *fp = fopen(p, "rb");
+	free(p);
+	if (!fp)
+		return NULL;
+	char buf[1024];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+	fclose(fp);
+	buf[n] = '\0';
+
+	const char *hit = NULL;
+	char *line = buf;
+	while (line && *line) {
+		char *nl = strpbrk(line, "\r\n");
+		if (nl)
+			*nl++ = '\0';
+		while (*line && isspace((unsigned char)*line))
+			line++;
+		char *eq = strchr(line, '=');
+		if (eq) {
+			*eq = '\0';
+			char *val = eq + 1;
+			while (*val && isspace((unsigned char)*val))
+				val++;
+			if (!strcasecmp(line, "NAME") || !strcasecmp(line, "TITLE")) {
+				hit = match_game_from_encoded_line(val);
+				if (hit)
+					break;
+			}
+		}
+		line = nl;
+	}
+	return hit;
+}
+
+static size_t append_utf8_cp(char *dst, size_t pos, size_t cap, uint16_t cp)
+{
+	if (cp < 0x80) {
+		if (pos + 1 < cap)
+			dst[pos++] = (char)cp;
+	} else if (cp < 0x800) {
+		if (pos + 2 < cap) {
+			dst[pos++] = (char)(0xC0 | (cp >> 6));
+			dst[pos++] = (char)(0x80 | (cp & 0x3F));
+		}
+	} else {
+		if (pos + 3 < cap) {
+			dst[pos++] = (char)(0xE0 | (cp >> 12));
+			dst[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+			dst[pos++] = (char)(0x80 | (cp & 0x3F));
+		}
+	}
+	return pos;
+}
+
+/* Scan AI5WIN.exe .rsrc UTF-16LE window near "Software\\elf" for embedded title strings. */
+static const char *match_game_from_exe_title(const char *exe_path)
+{
+	if (!exe_path || !*exe_path)
+		return NULL;
+	FILE *fp = fopen(exe_path, "rb");
+	if (!fp)
+		return NULL;
+	if (fseek(fp, 0, SEEK_END) != 0) {
+		fclose(fp);
+		return NULL;
+	}
+	long fsz = ftell(fp);
+	if (fsz <= 0 || fsz > 8 * 1024 * 1024) {
+		fclose(fp);
+		return NULL;
+	}
+	rewind(fp);
+	uint8_t *buf = malloc((size_t)fsz);
+	if (!buf) {
+		fclose(fp);
+		return NULL;
+	}
+	size_t nr = fread(buf, 1, (size_t)fsz, fp);
+	fclose(fp);
+
+	static const char needle[] = "Software\\elf";
+	const size_t nlen = sizeof(needle) - 1;
+	const size_t nbytes = nlen * 2;
+	const char *hit = NULL;
+
+	for (size_t i = 0; i + nbytes <= nr; i++) {
+		bool ok = true;
+		for (size_t j = 0; j < nlen; j++) {
+			uint8_t lo = buf[i + j * 2];
+			uint8_t hi = buf[i + j * 2 + 1];
+			if (hi != 0 || tolower(lo) != tolower((unsigned char)needle[j])) {
+				ok = false;
+				break;
+			}
+		}
+		if (!ok)
+			continue;
+
+		size_t start = (i > 256) ? (i - 256) : 0;
+		if (((i - start) & 1) != 0)
+			start++;
+		size_t end = (i + 256 < nr) ? (i + 256) : nr;
+
+		char utf8[512];
+		size_t ulen = 0;
+		for (size_t p = start; p + 1 < end; p += 2) {
+			uint16_t ch = (uint16_t)buf[p] | ((uint16_t)buf[p + 1] << 8);
+			bool printable = (ch >= 0x20 && ch != 0x7f)
+				&& (ch < 0x80 || (ch >= 0x3000 && ch <= 0x9FFF) || (ch >= 0xFF00 && ch <= 0xFFEF));
+			if (printable) {
+				ulen = append_utf8_cp(utf8, ulen, sizeof(utf8), ch);
+			} else if (ulen > 0) {
+				utf8[ulen] = '\0';
+				hit = match_game_from_title_str(utf8);
+				if (hit)
+					break;
+				ulen = 0;
+			}
+		}
+		if (!hit && ulen > 0) {
+			utf8[ulen] = '\0';
+			hit = match_game_from_title_str(utf8);
+		}
+		if (hit)
+			break;
+	}
+	free(buf);
+	return hit;
 }
 
 static bool filename_is_ignored_for_detect(const char *fname)
@@ -1751,12 +1924,21 @@ static bool set_game_from_config(const char *ini_name, const char *game_dir_hint
 		else if (dir_has_icase("VOICEMEN.ARC") || dir_has_icase("VOICEGIRLS.ARC")
 				|| (dir_has_icase("VOICE1.ARC") && dir_has_icase("VOICE2.ARC") && dir_has_icase("VOICE3.ARC")))
 			name = "refrain_blue";
+		else if (dir_has_icase("savedatsui3") || dir_has_icase("aa_mj_voice.arc")
+				|| (dir_has_icase("ha_voice.arc") && dir_has_icase("gcc.arc")))
+			name = "datsuijan3";
 		else if (ini_name) {
 			char base_buf[PATH_MAX];
 			snprintf(base_buf, sizeof(base_buf), "%s", path_basename(ini_name));
 			name = match_game_from_keyword(base_buf);
 		}
 	}
+
+	/* 2b. Check ID.ini [CDINFO] NAME= and AI5WIN.exe embedded UTF-16LE title strings */
+	if (!name)
+		name = match_game_from_id_ini();
+	if (!name && config.exe_path)
+		name = match_game_from_exe_title(config.exe_path);
 
 	/* 3. Scan directory filenames prioritizing .ini > .exe > .arc/.dat > other */
 	if (!name) {
@@ -1795,7 +1977,9 @@ static bool set_game_from_config(const char *ini_name, const char *game_dir_hint
 	if (!name && game_dir_hint) {
 		char base_buf[PATH_MAX];
 		snprintf(base_buf, sizeof(base_buf), "%s", path_basename(game_dir_hint));
-		name = match_game_from_keyword(base_buf);
+		name = match_game_from_title_str(base_buf);
+		if (!name)
+			name = match_game_from_keyword(base_buf);
 	}
 
 	/* 4. Structural fallback inspecting both loose files and archive contents */

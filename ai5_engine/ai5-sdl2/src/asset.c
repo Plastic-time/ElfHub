@@ -33,6 +33,14 @@
 
 static struct archive *arc[NR_ASSET_TYPES] = {0};
 
+#define DYN_VOICE_ARC_MAX 96
+static struct {
+	char name[32];
+	struct archive *ar;
+	bool tried;
+} dyn_voice_arcs[DYN_VOICE_ARC_MAX];
+static unsigned dyn_voice_arc_count = 0;
+
 char *asset_mes_name = NULL;
 char *asset_cg_name = NULL;
 char *asset_bgm_name = NULL;
@@ -142,7 +150,13 @@ void asset_init(void)
 		}
 	}
 	ARC_OPEN(ASSET_BGM,      bgm,      typ_flags,  WARNING);
-	ARC_OPEN(ASSET_VOICE,    voice,    typ_flags,  WARNING);
+	if (config.file.voice.arc && ai5_target_game == GAME_DATSUIJAN3
+			&& config.file.voice.name && !strcasecmp(config.file.voice.name, "Voice.Arc")) {
+		/* datsuijan3 stores voices per character in <2char>_voice.arc / <2char>_mj_voice.arc */
+		arc[ASSET_VOICE] = open_arc(config.file.voice.name, typ_flags);
+	} else {
+		ARC_OPEN(ASSET_VOICE,    voice,    typ_flags,  WARNING);
+	}
 	ARC_OPEN(ASSET_VOICE2,   voice2,   typ_flags,  WARNING);
 	ARC_OPEN(ASSET_VOICE3,   voice3,   typ_flags,  WARNING);
 	ARC_OPEN(ASSET_VOICE4,   voice4,   typ_flags,  WARNING);
@@ -181,6 +195,15 @@ void asset_init(void)
 void asset_fini(void)
 {
 	cg_cache_fini();
+	for (unsigned i = 0; i < dyn_voice_arc_count; i++) {
+		if (dyn_voice_arcs[i].ar) {
+			archive_close(dyn_voice_arcs[i].ar);
+			dyn_voice_arcs[i].ar = NULL;
+		}
+		dyn_voice_arcs[i].tried = false;
+		dyn_voice_arcs[i].name[0] = '\0';
+	}
+	dyn_voice_arc_count = 0;
 	for (unsigned i = 0; i < ARRAY_SIZE(arc); i++) {
 		if (arc[i]) {
 			archive_close(arc[i]);
@@ -681,11 +704,54 @@ struct archive_data *asset_effect_load(const char *name)
 	return file;
 }
 
+static struct archive *asset_get_dyn_voice_arc(const char *arcname)
+{
+	if (!arcname || !arcname[0])
+		return NULL;
+	for (unsigned i = 0; i < dyn_voice_arc_count; i++) {
+		if (!strcasecmp(dyn_voice_arcs[i].name, arcname))
+			return dyn_voice_arcs[i].ar;
+	}
+	if (dyn_voice_arc_count >= DYN_VOICE_ARC_MAX)
+		return NULL;
+	unsigned idx = dyn_voice_arc_count++;
+	snprintf(dyn_voice_arcs[idx].name, sizeof(dyn_voice_arcs[idx].name), "%s", arcname);
+	dyn_voice_arcs[idx].ar = open_arc(arcname, ARCHIVE_RAW);
+	dyn_voice_arcs[idx].tried = true;
+	return dyn_voice_arcs[idx].ar;
+}
+
 struct archive_data *asset_voice_load(const char *name)
 {
 	struct archive_data *file;
 	for (int v = ASSET_VOICE; v <= ASSET_VOICE8; v++) {
 		if (arc[v] && (file = archive_get_audio(arc[v], name)))
+			goto found;
+	}
+	if (ai5_target_game == GAME_DATSUIJAN3 && name
+			&& isalpha((unsigned char)name[0]) && isalpha((unsigned char)name[1])) {
+		char p0 = (char)tolower((unsigned char)name[0]);
+		char p1 = (char)tolower((unsigned char)name[1]);
+		bool is_mj = false;
+		for (const char *q = name; q[0] && q[1]; q++) {
+			if (tolower((unsigned char)q[0]) == 'm' && tolower((unsigned char)q[1]) == 'j') {
+				is_mj = true;
+				break;
+			}
+		}
+		char first_arc[32], second_arc[32];
+		if (is_mj) {
+			snprintf(first_arc, sizeof(first_arc), "%c%c_mj_voice.arc", p0, p1);
+			snprintf(second_arc, sizeof(second_arc), "%c%c_voice.arc", p0, p1);
+		} else {
+			snprintf(first_arc, sizeof(first_arc), "%c%c_voice.arc", p0, p1);
+			snprintf(second_arc, sizeof(second_arc), "%c%c_mj_voice.arc", p0, p1);
+		}
+		struct archive *ar = asset_get_dyn_voice_arc(first_arc);
+		if (ar && (file = archive_get_audio(ar, name)))
+			goto found;
+		ar = asset_get_dyn_voice_arc(second_arc);
+		if (ar && (file = archive_get_audio(ar, name)))
 			goto found;
 	}
 	return asset_fs_load(name);

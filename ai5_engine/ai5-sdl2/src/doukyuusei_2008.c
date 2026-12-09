@@ -89,7 +89,10 @@ static inline uint32_t cai5_sv16_off(void)     { return cai5_var16_off() + 26u *
 static inline uint32_t cai5_var32_off(void)    { return cai5_sv16_off() + 26u * 2u; }
 static inline uint32_t cai5_sv32_off(void)     { return cai5_var32_off() + 26u * 4u; }
 static inline uint32_t cai5_extra_off(void)    { return cai5_sv32_off() + 11u * 4u; }
-static inline uint32_t cai5_heap_off(void)     { return cai5_extra_off() + 0xc8u; }
+static inline uint32_t cai5_extra_size(void)   { return (game && game->id == GAME_DATSUIJAN3) ? 0x190u : 0xc8u; }
+static inline uint32_t cai5_heap_off(void)     { return cai5_extra_off() + cai5_extra_size(); }
+static inline unsigned cai5_staging_surf(void) { return (game && game->id == GAME_DATSUIJAN3) ? 13u : 10u; }
+static inline unsigned cai5_backup_surf(void)  { return (game && game->id == GAME_DATSUIJAN3) ? 14u : 11u; }
 static inline unsigned cai5_view_w(void)       { return (gfx_view.w > 0) ? gfx_view.w : ((game && game->view.w) ? game->view.w : 640u); }
 static inline unsigned cai5_view_h(void)       { return (gfx_view.h > 0) ? gfx_view.h : ((game && game->view.h) ? game->view.h : 480u); }
 
@@ -232,11 +235,17 @@ static struct {
 	int prev_status_y;
 } d2008_meswnd = {0};
 
+/* Datsuijan 3 staged voice slots (SYS[7] sub=2 stages, sub=3 plays, sub=4 checks playing) */
+static char dj3_staged_voice[2][64];
+static bool dj3_voice_pending[2];
+static uint32_t cai5_name_buf_off = 0;
+
 /* Forward declarations */
 static void d2008_meswnd_refresh_overlay(void);
 static void d2008_meswnd_update_statusbar(void);
 static void d2008_anim_halt_all(void);
 static void d2008_anim_tick(void);
+static uint16_t d2008_saveload_dialog_run(bool is_load);
 
 /* ======================== Helpers ======================== */
 
@@ -265,6 +274,13 @@ static char *d2008_save_file_path(const char *filename, bool for_write)
 		char *p = path_get_icase(filename);
 		if (p)
 			return p;
+		if (game && game->id == GAME_DATSUIJAN3 && !strchr(filename, '/') && !strchr(filename, '\\')) {
+			char sub[128];
+			snprintf(sub, sizeof(sub), "savedatsui3/%s", filename);
+			p = path_get_icase(sub);
+			if (p)
+				return p;
+		}
 	}
 	return xstrdup(filename);
 }
@@ -325,7 +341,7 @@ static void d2008_mem_restore(void)
 {
 	mem_set_sysvar16_ptr(cai5_sv16_off());
 	mem_set_sysvar16(0, (uint16_t)cai5_heap_off());
-	mem_set_sysvar16(23, 10); /* staging surface index */
+	mem_set_sysvar16(23, (uint16_t)cai5_staging_surf()); /* staging surface index */
 
 	mem_set_sysvar32(0, 0);
 	mem_set_sysvar32(1, D2008_CG_RAW_OFF);
@@ -386,6 +402,14 @@ static void d2008_init(void)
 	d2008_anim_last_tick = SDL_GetTicks();
 	memset(d2008_ini_kv, 0, sizeof(d2008_ini_kv));
 	d2008_ini_kv_count = 0;
+	memset(dj3_staged_voice, 0, sizeof(dj3_staged_voice));
+	memset(dj3_voice_pending, 0, sizeof(dj3_voice_pending));
+	cai5_name_buf_off = 0;
+	if (game && game->id == GAME_DATSUIJAN3 && cai5_var4_size() > 4500) {
+		/* AI5WIN.exe 0x402825..0x4028dc: CONFIG.Sex -> var4[4000], MAHJONGG.CpuPower -> var4[4500] */
+		mem_set_var4(4000, 1);
+		mem_set_var4(4500, 1);
+	}
 
 	if (d2008_meswnd.status_surf) {
 		SDL_FreeSurface(d2008_meswnd.status_surf);
@@ -1429,6 +1453,15 @@ static void d2008_sys_savedata(struct param_list *params)
 			break;
 		}
 		memcpy(memory_raw, buf, msz);
+		if (game && game->id == GAME_DATSUIJAN3 && slot != 0 && v4sz >= 0x2000) {
+			/* AI5WIN.exe 0x402f5d: preserve global unlock flags var4[5000..8191] from FLAG00 */
+			uint8_t *f0 = xcalloc(1, msz);
+			if (d2008_read_flag_file(0, f0)) {
+				memcpy(memory_raw + D2008_VAR4_OFF + 5000,
+						f0 + D2008_VAR4_OFF + 5000, v4sz - 5000);
+			}
+			free(f0);
+		}
 		free(buf);
 		buf = NULL;
 		d2008_mem_restore();
@@ -1461,7 +1494,7 @@ static void d2008_sys_savedata(struct param_list *params)
 	}
 	case 4: { // Clear var4, extra_vars, and HEAP
 		memset(memory_raw + D2008_VAR4_OFF, 0, v4sz);
-		memset(memory_raw + xoff, 0, 0xc8);
+		memset(memory_raw + xoff, 0, cai5_extra_size());
 		if (msz > hoff)
 			memset(memory_raw + hoff, 0, msz - hoff);
 		break;
@@ -1520,6 +1553,21 @@ static void d2008_sys_savedata(struct param_list *params)
 		d2008_write_flag_file(slot, buf);
 		break;
 	}
+	case 10: // Save dialog (datsuijan3 SYS[4](10) -> var16[18]=3, var32[18]=slot-1)
+	case 11: { // Load dialog (datsuijan3 SYS[4](11) -> var16[18]=3, var32[18]=slot-1)
+		uint16_t chosen = d2008_saveload_dialog_run(sub == 11);
+		if (chosen > 0) {
+			mem_set_var16(18, 3);
+			mem_set_var32(18, (uint32_t)(chosen - 1));
+		} else {
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
+		}
+		break;
+	}
+	case 12:
+		/* datsuijan3 SYS[4](12) (AI5WIN.exe 0x495460): reset save thumbnail / overlay rect */
+		break;
 	default:
 		WARNING("d2008 SYS[4](%u) not implemented", sub);
 		break;
@@ -1584,7 +1632,61 @@ static void d2008_sys_se(struct param_list *params)
 
 static void d2008_sys_voice(struct param_list *params)
 {
-	switch (vm_expr_param(params, 0)) {
+	uint32_t sub = vm_expr_param(params, 0);
+	if (game && game->id == GAME_DATSUIJAN3) {
+		switch (sub) {
+		case 0: {
+			const char *name = vm_string_param(params, 1);
+			unsigned ch = params->nr_params > 2 ? vm_expr_param(params, 2) : 0;
+			if (ch >= 2) ch = 0;
+			dj3_voice_pending[ch] = false;
+			audio_voice_play(name, ch);
+			break;
+		}
+		case 1: {
+			unsigned ch = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+			if (ch >= 2) ch = 0;
+			dj3_voice_pending[ch] = false;
+			audio_voice_stop(ch);
+			break;
+		}
+		case 2: {
+			const char *name = vm_string_param(params, 1);
+			unsigned ch = params->nr_params > 2 ? vm_expr_param(params, 2) : 0;
+			if (ch >= 2) ch = 0;
+			if (name && name[0]) {
+				snprintf(dj3_staged_voice[ch], sizeof(dj3_staged_voice[ch]), "%s", name);
+				dj3_voice_pending[ch] = true;
+			}
+			break;
+		}
+		case 3: {
+			unsigned ch = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+			if (ch >= 2) ch = 0;
+			if (dj3_voice_pending[ch] && dj3_staged_voice[ch][0]) {
+				dj3_voice_pending[ch] = false;
+				audio_voice_play(dj3_staged_voice[ch], ch);
+			}
+			break;
+		}
+		case 4: {
+			unsigned ch = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+			if (ch >= 2) ch = 0;
+			mem_set_var32(18, audio_is_playing(AUDIO_CH_VOICE(ch)) ? 1 : 0);
+			break;
+		}
+		case 5: {
+			unsigned ch = params->nr_params > 1 ? vm_expr_param(params, 1) : 0;
+			if (ch >= 2) ch = 0;
+			mem_set_var32(18, dj3_voice_pending[ch] ? 1 : 0);
+			break;
+		}
+		default:
+			break;
+		}
+		return;
+	}
+	switch (sub) {
 	case 0: {
 		const char *name = vm_string_param(params, 1);
 		unsigned ch = params->nr_params > 2 ? vm_expr_param(params, 2) : 0;
@@ -1728,9 +1830,10 @@ static void d2008_run_crossfade(unsigned step_val)
 	int vh = (int)cai5_view_h();
 	unsigned staging = mem_get_sysvar16(23);
 	if (staging == 0 || staging >= GFX_NR_SURFACES)
-		staging = 10;
-	// Snapshot surface 0 -> surface 11, then blend surface 11 -> staging onto surface 0
-	gfx_copy(0, 0, vw, vh, 0, 0, 0, 11);
+		staging = cai5_staging_surf();
+	unsigned backup = cai5_backup_surf();
+	// Snapshot surface 0 -> backup, then blend backup -> staging onto surface 0
+	gfx_copy(0, 0, vw, vh, 0, 0, 0, backup);
 	if (!d2008_disp_effect_enabled() || step_val == 0 || step_val >= 256) {
 		gfx_copy(0, 0, vw, vh, staging, 0, 0, 0);
 		gfx_update();
@@ -1738,7 +1841,7 @@ static void d2008_run_crossfade(unsigned step_val)
 	}
 	vm_timer_t timer = vm_timer_create();
 	for (unsigned a = step_val; a < 256; a += step_val) {
-		gfx_direct_crossfade(11, staging, 0, (uint8_t)a);
+		gfx_direct_crossfade(backup, staging, 0, (uint8_t)a);
 		vm_peek();
 		if (input_down(INPUT_CTRL) || vm_restart_requested())
 			break;
@@ -1754,7 +1857,8 @@ static void d2008_sys_display(struct param_list *params)
 	int vh = (int)cai5_view_h();
 	unsigned staging = mem_get_sysvar16(23);
 	if (staging == 0 || staging >= GFX_NR_SURFACES)
-		staging = 10;
+		staging = cai5_staging_surf();
+	unsigned backup = cai5_backup_surf();
 
 	uint16_t saved_flags = mem_get_sysvar16(mes_sysvar16_flags);
 	mem_set_sysvar16(mes_sysvar16_flags, saved_flags & ~D2008_FLAG_ANIM_ENABLE);
@@ -1766,7 +1870,7 @@ static void d2008_sys_display(struct param_list *params)
 
 	switch (sub) {
 	case 0:
-		gfx_copy(0, 0, vw, vh, 0, 0, 0, 11);
+		gfx_copy(0, 0, vw, vh, 0, 0, 0, backup);
 		if (has_color) {
 			gfx_fill(0, 0, vw, vh, 0, color);
 		} else {
@@ -2409,18 +2513,19 @@ static void d2008_util_shake(struct param_list *params)
 	if (count > 30) count = 30;
 	if (amp <= 0) amp = 6;
 	if (amp >= vh) amp = 8;
-	gfx_copy(0, 0, vw, vh, 0, 0, 0, 11);
+	unsigned backup = cai5_backup_surf();
+	gfx_copy(0, 0, vw, vh, 0, 0, 0, backup);
 	for (int i = 0; i < count && !vm_restart_requested(); i++) {
 		int dy = (i & 1) ? amp : -amp;
 		gfx_fill(0, 0, vw, vh, 0, 0);
 		if (dy > 0)
-			gfx_copy(0, 0, vw, vh - dy, 11, 0, dy, 0);
+			gfx_copy(0, 0, vw, vh - dy, backup, 0, dy, 0);
 		else
-			gfx_copy(0, -dy, vw, vh + dy, 11, 0, 0, 0);
+			gfx_copy(0, -dy, vw, vh + dy, backup, 0, 0, 0);
 		vm_peek();
 		vm_delay(30);
 	}
-	gfx_copy(0, 0, vw, vh, 11, 0, 0, 0);
+	gfx_copy(0, 0, vw, vh, backup, 0, 0, 0);
 	gfx_update();
 }
 
@@ -2480,7 +2585,7 @@ static void d2008_util_pattern_wipe(struct param_list *params)
 	int vh = (int)cai5_view_h();
 	unsigned staging = mem_get_sysvar16(23);
 	if (staging == 0 || staging >= GFX_NR_SURFACES)
-		staging = 10;
+		staging = cai5_staging_surf();
 	if (!d2008_disp_effect_enabled()) {
 		gfx_copy(0, 0, vw, vh, staging, 0, 0, 0);
 		gfx_update();
@@ -3347,10 +3452,11 @@ static void d2008_util_input_name(struct param_list *params)
 }
 
 /* UTIL[10] (Save) & UTIL[11] (Load) modal diary dialog */
-static void d2008_saveload_dialog(bool is_load)
+static uint16_t d2008_saveload_dialog_run(bool is_load)
 {
-	struct cg *bg_cg = asset_cg_load(is_load ? "saveload02_b.mmo" : "saveload01_b.mmo");
-	struct cg *parts_cg = asset_cg_load("saveload_p.mmo");
+	bool is_d2008 = (!game || game->id == GAME_DOUKYUUSEI_2008);
+	struct cg *bg_cg = is_d2008 ? asset_cg_load(is_load ? "saveload02_b.mmo" : "saveload01_b.mmo") : NULL;
+	struct cg *parts_cg = is_d2008 ? asset_cg_load("saveload_p.mmo") : NULL;
 
 	// Read slot headers from FLAG01..FLAG08
 	struct {
@@ -3381,12 +3487,16 @@ static void d2008_saveload_dialog(bool is_load)
 	gfx_overlay_disable(0);
 	SDL_Surface *ov = gfx_get_overlay(1);
 
-	// 8 slot rects (matching SAVELOAD.A6: x=92..548, y=22+i*52..70+i*52) + EXIT (264..376, 448..476)
+	int ox = ((int)cai5_view_w() - 640) / 2;
+	int oy = ((int)cai5_view_h() - 480) / 2;
+	if (ox < 0) ox = 0;
+	if (oy < 0) oy = 0;
+	// 8 slot rects (matching SAVELOAD.A6: x=92..548, y=22+i*52..70+i*52, centered on wider views) + EXIT
 	SDL_Rect slot_r[8];
 	for (int i = 0; i < 8; i++) {
-		slot_r[i] = (SDL_Rect){ 92, 22 + i * 52, 456, 48 };
+		slot_r[i] = (SDL_Rect){ ox + 92, oy + 22 + i * 52, 456, 48 };
 	}
-	SDL_Rect exit_r = { 264, 448, 112, 28 };
+	SDL_Rect exit_r = { ox + 264, oy + 448, 112, 28 };
 
 	_input_wait_until_up(INPUT_ACTIVATE);
 	_input_wait_until_up(INPUT_CANCEL);
@@ -3443,16 +3553,21 @@ static void d2008_saveload_dialog(bool is_load)
 						hi ? 255 : 100, hi ? 225 : 185, hi ? 130 : 235, 255);
 				char line[128];
 				if (slots[i].exists) {
-					int m = slots[i].date / 100;
-					int d = slots[i].date % 100;
-					int hh = slots[i].hhmm / 100;
-					int mm = slots[i].hhmm % 100;
-					snprintf(line, sizeof(line), "Diary %d :  %d/%02d  %02d:%02d   ¥%u00",
-							i + 1, m ? m : 8, d, hh, mm, (unsigned)slots[i].money);
+					if (is_d2008) {
+						int m = slots[i].date / 100;
+						int d = slots[i].date % 100;
+						int hh = slots[i].hhmm / 100;
+						int mm = slots[i].hhmm % 100;
+						snprintf(line, sizeof(line), "Diary %d :  %d/%02d  %02d:%02d   ¥%u00",
+								i + 1, m ? m : 8, d, hh, mm, (unsigned)slots[i].money);
+					} else {
+						snprintf(line, sizeof(line), "Save %02d :  Saved Data", i + 1);
+					}
 					draw_utf8_on_rgba32(ov, slot_r[i].x + 20, slot_r[i].y + 15, line,
 							hi ? yellow : white, black);
 				} else {
-					snprintf(line, sizeof(line), "Diary %d :  ---- Empty ----", i + 1);
+					snprintf(line, sizeof(line), "%s %d :  ---- Empty ----",
+							is_d2008 ? "Diary" : "Save", i + 1);
 					draw_utf8_on_rgba32(ov, slot_r[i].x + 20, slot_r[i].y + 15, line,
 							hi ? yellow : gray, black);
 				}
@@ -3507,6 +3622,12 @@ static void d2008_saveload_dialog(bool is_load)
 	if (prev_ov0)
 		gfx_overlay_enable(0);
 	gfx_screen_dirty();
+	return chosen;
+}
+
+static void d2008_saveload_dialog(bool is_load)
+{
+	uint16_t chosen = d2008_saveload_dialog_run(is_load);
 	mem_set_var16(13, chosen);
 }
 
@@ -3768,42 +3889,78 @@ static void cai5_stmt_util(void)
 			}
 		}
 		break;
+	case 1000:
+	case 1500:
+		if (game && game->id == GAME_DATSUIJAN3) {
+			/* datsuijan3 CMahjonggCore / network / stats hooks */
+			mem_set_var16(18, 0);
+			mem_set_var32(18, 0);
+			break;
+		}
+		WARNING("Cai5(%d) UTIL[%u] not implemented (nr_params=%u)",
+				game->id, no, params.nr_params);
+		mem_set_var16(18, 0);
+		mem_set_var32(18, 0);
+		break;
 	case 1100: {
-		/* kakyuusei2 UTIL[1100]: protagonist name input (0=init, 1=modal wait, 2=close, 3=copy out) */
+		/* kakyuusei2 & datsuijan3 UTIL[1100]: protagonist name input (0=init, 1=modal wait, 2=close, 3=copy out) */
 		uint32_t sub = params.nr_params > 1 ? vm_expr_param(&params, 1) : 0;
 		if (sub == 0) {
-			unsigned src = params.nr_params > 2 ? vm_expr_param(&params, 2) : 10;
+			unsigned src = params.nr_params > 2 ? vm_expr_param(&params, 2) : cai5_staging_surf();
+			if (params.nr_params > 3)
+				cai5_name_buf_off = vm_expr_param(&params, 3);
 			if (src > 0 && src < GFX_NR_SURFACES) {
 				gfx_copy(0, 0, (int)cai5_view_w(), (int)cai5_view_h(), src, 0, 0, 0);
 				gfx_update();
 			}
 		} else if (sub == 1) {
-			/* Display default protagonist name ("织屋 隆行" in GBK) on namebase.gcc and wait for confirm */
+			/* Wait for confirm (INPUT_ACTIVATE -> v32[18]=1) or cancel (INPUT_CANCEL -> v32[18]=0).
+			 * Confirmed in datsuijan3 AI5WIN.exe 0x40beaa: DoModal() return value -> var32[18]. */
+			bool confirmed = true;
 			gfx_update();
 			_input_wait_until_up(INPUT_ACTIVATE);
+			_input_wait_until_up(INPUT_CANCEL);
 			while (!vm_restart_requested()) {
 				vm_peek();
-				if (input_down(INPUT_ACTIVATE) || input_down(INPUT_CANCEL) || input_down(INPUT_CTRL)) {
+				if (input_down(INPUT_ACTIVATE) || input_down(INPUT_CTRL)) {
 					_input_wait_until_up(INPUT_ACTIVATE);
+					confirmed = true;
+					break;
+				}
+				if (input_down(INPUT_CANCEL)) {
+					_input_wait_until_up(INPUT_CANCEL);
+					confirmed = false;
 					break;
 				}
 				vm_delay(16);
 			}
+			mem_set_var32(18, confirmed ? 1u : 0u);
 		} else if (sub == 3) {
-			/* Write default protagonist surname & given name (GBK: 织屋 / 隆行) into heap targets */
-			static const uint8_t def_sei[] = { 0xd6, 0xaf, 0xce, 0xdd, 0x00 }; /* 织屋 */
-			static const uint8_t def_mei[] = { 0xc2, 0xa1, 0xd0, 0xd0, 0x00 }; /* 隆行 */
-			if (params.nr_params >= 3) {
-				uint32_t off1 = vm_expr_param(&params, 2);
-				uint8_t *p1 = d2008_raw_ptr(off1, 14);
-				if (p1 && p1[0] == 0)
-					memcpy(p1, def_sei, sizeof(def_sei));
-			}
-			if (params.nr_params >= 4) {
-				uint32_t off2 = vm_expr_param(&params, 3);
-				uint8_t *p2 = d2008_raw_ptr(off2, 14);
-				if (p2 && p2[0] == 0)
-					memcpy(p2, def_mei, sizeof(def_mei));
+			if (game && game->id == GAME_DATSUIJAN3) {
+				/* Shift-JIS default "主人公" if caller didn't pre-fill */
+				static const uint8_t def_dj3[] = { 0x8e, 0xe5, 0x90, 0x6c, 0x8c, 0xf6, 0x00 };
+				if (params.nr_params >= 3) {
+					uint32_t off1 = vm_expr_param(&params, 2);
+					uint8_t *p1 = d2008_raw_ptr(off1, 20);
+					if (p1 && p1[0] == 0)
+						memcpy(p1, def_dj3, sizeof(def_dj3));
+				}
+			} else {
+				/* Write default protagonist surname & given name (GBK: 织屋 / 隆行) into heap targets */
+				static const uint8_t def_sei[] = { 0xd6, 0xaf, 0xce, 0xdd, 0x00 }; /* 织屋 */
+				static const uint8_t def_mei[] = { 0xc2, 0xa1, 0xd0, 0xd0, 0x00 }; /* 隆行 */
+				if (params.nr_params >= 3) {
+					uint32_t off1 = vm_expr_param(&params, 2);
+					uint8_t *p1 = d2008_raw_ptr(off1, 14);
+					if (p1 && p1[0] == 0)
+						memcpy(p1, def_sei, sizeof(def_sei));
+				}
+				if (params.nr_params >= 4) {
+					uint32_t off2 = vm_expr_param(&params, 3);
+					uint8_t *p2 = d2008_raw_ptr(off2, 14);
+					if (p2 && p2[0] == 0)
+						memcpy(p2, def_mei, sizeof(def_mei));
+				}
 			}
 		}
 		break;
@@ -4040,18 +4197,36 @@ struct game *cai5_get_game(enum ai5_game_id id)
 		cai5_variant_game.var4_size = 0x2000;
 		cai5_variant_game.mem16_size = 0x4000;
 		break;
-	case GAME_DATSUIJAN3:
+	case GAME_DATSUIJAN3: {
+		/* Exact AI5WIN.exe (0x527090..0x5270c4 & 0x402274..0x4023bb) surface table + 0x6400 mem16 */
+		static const struct { uint16_t w, h; } dj3_surfs[16] = {
+			[0]  = {  800,  600 },
+			[1]  = { 1600, 1440 },
+			[2]  = {  800,  600 },
+			[3]  = {  800, 1200 },
+			[4]  = {  800, 1200 },
+			[5]  = { 1600, 1200 },
+			[6]  = { 1600, 1200 },
+			[7]  = {  800, 1200 },
+			[8]  = {  800,  600 },
+			[9]  = {  800, 1200 },
+			[10] = {  800, 1200 },
+			[11] = { 1600, 1960 },
+			[12] = {  800,  600 },
+			[13] = {  800,  600 }, /* staging (sv16[23]) */
+			[14] = {  800,  600 }, /* crossfade backup */
+			[15] = {  800,  600 },
+		};
 		cai5_variant_game.view.w = 800;
 		cai5_variant_game.view.h = 600;
 		cai5_variant_game.var4_size = 0x2000;
-		cai5_variant_game.mem16_size = 0x4000;
+		cai5_variant_game.mem16_size = 0x6400;
 		for (int i = 0; i < 16; i++) {
-			if (cai5_variant_game.surface_sizes[i].w < 800)
-				cai5_variant_game.surface_sizes[i].w = 800;
-			if (cai5_variant_game.surface_sizes[i].h < 600)
-				cai5_variant_game.surface_sizes[i].h = 600;
+			cai5_variant_game.surface_sizes[i].w = dj3_surfs[i].w;
+			cai5_variant_game.surface_sizes[i].h = dj3_surfs[i].h;
 		}
 		break;
+	}
 	case GAME_RAIMUIRO_SENKITAN:
 		cai5_variant_game.var4_size = 0x1000;
 		cai5_variant_game.mem16_size = 0x2000;
