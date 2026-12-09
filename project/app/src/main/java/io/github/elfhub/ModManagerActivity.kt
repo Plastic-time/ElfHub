@@ -425,6 +425,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         val cancelBtn = dlg.findViewById<Button>(R.id.btn_cancel_install)
         val appCtx = applicationContext
         val noSpaceMsg = getString(R.string.import_no_space)
+        val readOnlyMsg = getString(R.string.linked_path_read_only_error)
         var lastUiUpdateMs = 0L
 
         try {
@@ -432,6 +433,9 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             val cacheDir = AppStorage.cacheDir(appCtx)
             val stage = File(cacheDir, "online_patch_${System.currentTimeMillis()}")
             try {
+                if (LinkedGameStorage.isLinkedPath(appCtx, root) && !LinkedGameStorage.isDirectoryWritable(root)) {
+                    throw IOException(readOnlyMsg)
+                }
                 val manifest = OnlineInstaller.fetchManifest(
                     cdnBaseUrl = cdnBase,
                     checkAbort = { if (cancelled.get()) throw InstallCancelledException() },
@@ -602,6 +606,7 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         val cancelBtn = progress.findViewById<Button>(R.id.btn_cancel_install)
         val appCtx = applicationContext
         val noSpaceMsg = getString(R.string.import_no_space)
+        val readOnlyMsg = getString(R.string.linked_path_read_only_error)
         activeProgressDialog = progress
         if (!isFinishing && !isDestroyed) progress.show()
 
@@ -610,6 +615,9 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
             val cacheDir = AppStorage.cacheDir(appCtx)
             val stage = File(cacheDir, "patch_${System.currentTimeMillis()}")
             try {
+                if (LinkedGameStorage.isLinkedPath(appCtx, root) && !LinkedGameStorage.isDirectoryWritable(root)) {
+                    throw IOException(readOnlyMsg)
+                }
                 val archiveSize = ArchiveExtractor.querySafSizeBytes(appCtx, uri).coerceAtLeast(0L)
                 val preflightNeeded = if (archiveSize > 0L) {
                     ArchiveExtractor.saturatingAddBytes(
@@ -1042,6 +1050,8 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         }
         if (blockIfGameRunning() || !globalModTxInProgress.compareAndSet(false, true)) return
         val noSpaceMsg = getString(R.string.import_no_space)
+        val readOnlyMsg = getString(R.string.linked_path_read_only_error)
+        val appCtx = applicationContext
         val dlg = InstallManager.showIndefiniteDialog(
             this,
             getString(R.string.action_uninstall_mod),
@@ -1052,6 +1062,9 @@ class ModManagerActivity : ThemedActivity(), GameAccentHost {
         try {
             ioExecutor.execute {
             try {
+                if (LinkedGameStorage.isLinkedPath(appCtx, root) && !LinkedGameStorage.isDirectoryWritable(root)) {
+                    throw IOException(readOnlyMsg)
+                }
                 val bdir = File(root, BACKUP_DIR_NAME)
                 val canonRoot = root.canonicalFile
                 val canonPrefix = canonRoot.path + File.separator

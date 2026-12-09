@@ -23,6 +23,7 @@ import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -33,11 +34,13 @@ class LauncherActivity : ThemedActivity() {
         private const val REQ_IMPORT_ARCHIVE = 1001
         private const val REQ_ONBOARDING = 1002
         private const val REQ_IMPORT_FOLDER = 1003
+        private const val REQ_LINK_FOLDER = 1004
         private const val STATE_SEARCH_VISIBLE = "STATE_SEARCH_VISIBLE"
         private const val STATE_SEARCH_QUERY = "STATE_SEARCH_QUERY"
         private const val STATE_ENGINE_FILTER = "STATE_ENGINE_FILTER"
         private const val STATE_ONBOARDING_LAUNCHED = "STATE_ONBOARDING_LAUNCHED"
         private const val STATE_AVAILABLE_RELEASE = "STATE_AVAILABLE_RELEASE"
+        private const val STATE_PENDING_LINK_PERMISSION = "STATE_PENDING_LINK_PERMISSION"
 
         private const val FILTER_ALL = 0
         private const val FILTER_INSTALLED = 1
@@ -70,6 +73,8 @@ class LauncherActivity : ThemedActivity() {
     private var availableRelease: String? = null
     private var backgroundUpdateCheckStarted = false
     private var storagePermissionPrompted = false
+    private var pendingLinkAfterStoragePermission = false
+    private var pendingPostResumeAction: (() -> Unit)? = null
     private var searchBackCallback: Any? = null
     private var cachedRunningGameId: String? = null
     private var lastInstallingStateKey: String? = null
@@ -109,6 +114,7 @@ class LauncherActivity : ThemedActivity() {
         title = getString(R.string.select_game_title)
 
         onboardingLaunched = savedInstanceState?.getBoolean(STATE_ONBOARDING_LAUNCHED) == true
+        pendingLinkAfterStoragePermission = savedInstanceState?.getBoolean(STATE_PENDING_LINK_PERMISSION) == true
         availableRelease = savedInstanceState?.getString(STATE_AVAILABLE_RELEASE)
             ?: AppUpdater.getAvailableRelease()?.tag
         activeFilter = savedInstanceState?.getInt(STATE_ENGINE_FILTER, FILTER_ALL) ?: FILTER_ALL
@@ -254,6 +260,7 @@ class LauncherActivity : ThemedActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_ONBOARDING_LAUNCHED, onboardingLaunched)
+        outState.putBoolean(STATE_PENDING_LINK_PERMISSION, pendingLinkAfterStoragePermission)
         outState.putString(STATE_AVAILABLE_RELEASE, availableRelease)
         outState.putInt(STATE_ENGINE_FILTER, activeFilter)
         outState.putBoolean(STATE_SEARCH_VISIBLE, ::searchBar.isInitialized && searchBar.visibility == View.VISIBLE)
@@ -279,6 +286,22 @@ class LauncherActivity : ThemedActivity() {
         checkPublicStorageState()
         ErrorReportKit.checkAndShowPendingCrash(this)
         AppUpdater.resumePendingInstall(this)
+        pendingPostResumeAction?.let { action ->
+            pendingPostResumeAction = null
+            action()
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == InstallForegroundService.REQ_POST_NOTIFICATIONS) {
+            InstallForegroundService.flushLatestNotification(this)
+        } else if (requestCode == STORAGE_PERMISSION_REQUEST && pendingLinkAfterStoragePermission) {
+            pendingLinkAfterStoragePermission = false
+            if (AppStorage.hasPermission(this)) {
+                pendingPostResumeAction = { startDirectPathLinkFlow() }
+            }
+        }
     }
 
     private fun checkPublicStorageState() {
@@ -624,9 +647,37 @@ class LauncherActivity : ThemedActivity() {
                 titleRes = R.string.import_dialog_title,
                 archiveReqCode = REQ_IMPORT_ARCHIVE,
                 dirReqCode = REQ_IMPORT_FOLDER,
-                accentColor = UiKit.primaryColor(this)
+                accentColor = UiKit.primaryColor(this),
+                onLinkDirectPath = { startDirectPathLinkFlow() }
             )
         )
+    }
+
+    private fun startDirectPathLinkFlow() {
+        LinkedPathUi.showLinkPathChooser(
+            activity = this,
+            treePickerReqCode = REQ_LINK_FOLDER,
+            accentColor = UiKit.primaryColor(this),
+            onPermissionRequested = { pendingLinkAfterStoragePermission = true },
+            onManualPathSelected = { dir -> linkExternalDirectory(dir) },
+            onTrackDialog = { trackDialog(it) }
+        )
+    }
+
+    private fun linkExternalDirectory(dir: File) {
+        GameList.linkDirectoryAsync(this, dir, targetGameId = null) { result ->
+            if (isFinishing || isDestroyed) return@linkDirectoryAsync
+            if (result.error == null) {
+                reloadGames()
+            }
+            LinkedPathUi.showLinkResultFeedback(
+                activity = this,
+                result = result,
+                accentColor = UiKit.primaryColor(this),
+                onPermissionRequested = { pendingLinkAfterStoragePermission = true },
+                onTrackDialog = { trackDialog(it) }
+            )
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -635,6 +686,15 @@ class LauncherActivity : ThemedActivity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_ONBOARDING) {
             reloadGames()
+            return
+        }
+        if (requestCode == STORAGE_PERMISSION_REQUEST) {
+            if (pendingLinkAfterStoragePermission) {
+                pendingLinkAfterStoragePermission = false
+                if (AppStorage.hasPermission(this)) {
+                    pendingPostResumeAction = { startDirectPathLinkFlow() }
+                }
+            }
             return
         }
         if (resultCode == RESULT_OK) {
@@ -651,6 +711,17 @@ class LauncherActivity : ThemedActivity() {
                 REQ_IMPORT_FOLDER -> {
                     InstallForegroundService.requestNotificationPermissionIfNeeded(this)
                     InstallManager.startLocalFolderImport(this, uri, targetGameId = null)
+                }
+                REQ_LINK_FOLDER -> {
+                    pendingPostResumeAction = {
+                        LinkedPathUi.handlePickedTreeUri(
+                            activity = this,
+                            uri = uri,
+                            accentColor = UiKit.primaryColor(this),
+                            onResolvedDir = { dir -> linkExternalDirectory(dir) },
+                            onTrackDialog = { trackDialog(it) }
+                        )
+                    }
                 }
             }
         }

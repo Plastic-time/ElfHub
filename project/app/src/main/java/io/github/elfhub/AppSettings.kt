@@ -1230,12 +1230,14 @@ object AppStorage {
     }
 
     fun hasPermission(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= 30) {
-            Environment.isExternalStorageManager()
-        } else {
-            context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
-                PackageManager.PERMISSION_GRANTED
-        }
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Environment.isExternalStorageManager()
+            } else {
+                context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                    PackageManager.PERMISSION_GRANTED
+            }
+        }.getOrDefault(false)
     }
 
     fun sharedStorageDirectory(): File = File(Environment.getExternalStorageDirectory(), "ElfHub")

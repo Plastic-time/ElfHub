@@ -25,8 +25,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     companion object {
         const val EXTRA_GAME_ID = "GAME_ID"
         private const val STATE_HUB_GAME_ID = "STATE_HUB_GAME_ID"
+        private const val STATE_PENDING_LINK_PERMISSION = "STATE_PENDING_LINK_PERMISSION"
         private const val REQ_IMPORT_ARCHIVE = 2001
         private const val REQ_IMPORT_FOLDER = 2002
+        private const val REQ_LINK_FOLDER = 2003
     }
 
     private var gameId: String = ""
@@ -41,6 +43,8 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     private val refreshGeneration = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingLaunchRunnable: Runnable? = null
+    private var pendingPostResumeAction: (() -> Unit)? = null
+    private var pendingLinkAfterStoragePermission = false
     private var skipNextResumeRefresh = false
     private var lastInstallingHere = false
     private var lastStyledChromeKey: String? = null
@@ -85,7 +89,13 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
         gameId = savedInstanceState?.getString(STATE_HUB_GAME_ID)?.takeIf { it.isNotBlank() }
             ?: intent.getStringExtra(EXTRA_GAME_ID)?.takeIf { it.isNotBlank() }
             ?: GameCatalog.entries.firstOrNull()?.id.orEmpty()
+        pendingLinkAfterStoragePermission = savedInstanceState?.getBoolean(STATE_PENDING_LINK_PERMISSION) == true
 
+        findViewById<View>(R.id.hub_linked_path_row).setOnClickListener {
+            val g = currentGame?.takeIf { it.isInstalled && it.isLinked } ?: return@setOnClickListener
+            val displayPath = g.linkedEntryPath ?: g.gameRoot?.absolutePath ?: return@setOnClickListener
+            LinkedPathUi.showLinkedPathDetailDialog(this, displayPath, entry.accentColor) { trackDialog(it) }
+        }
         findViewById<View>(R.id.btn_hub_switch_encoding).setOnClickListener { showEncodingPicker() }
         findViewById<View>(R.id.btn_hub_switch_engine).setOnClickListener { showEnginePicker() }
         findViewById<View>(R.id.btn_hub_play).setOnClickListener { onPrimaryPlayClicked() }
@@ -104,6 +114,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_HUB_GAME_ID, gameId)
+        outState.putBoolean(STATE_PENDING_LINK_PERMISSION, pendingLinkAfterStoragePermission)
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -133,6 +144,11 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == InstallForegroundService.REQ_POST_NOTIFICATIONS) {
             InstallForegroundService.flushLatestNotification(this)
+        } else if (requestCode == STORAGE_PERMISSION_REQUEST && pendingLinkAfterStoragePermission) {
+            pendingLinkAfterStoragePermission = false
+            if (AppStorage.hasPermission(this)) {
+                pendingPostResumeAction = { startDirectPathLinkFlow() }
+            }
         }
     }
 
@@ -156,6 +172,10 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
         }
         renderInstallState(InstallManager.state)
         ErrorReportKit.checkAndShowPendingCrash(this)
+        pendingPostResumeAction?.let { action ->
+            pendingPostResumeAction = null
+            action()
+        }
     }
 
     override fun onPause() {
@@ -228,10 +248,14 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
             }
         }
         val installed = currentGame?.isInstalled == true
+        val isLinked = currentGame?.isLinked == true
         val deleteMenu = menu.findItem(R.id.menu_delete)
         deleteMenu?.isVisible = installed
         deleteMenu?.subMenu?.clearHeader()
-        menu.findItem(R.id.uninstall_game)?.isVisible = installed
+        menu.findItem(R.id.uninstall_game)?.apply {
+            isVisible = installed
+            setTitle(if (isLinked) R.string.action_unlink_game else R.string.action_delete_base_game)
+        }
         menu.findItem(R.id.uninstall_mod)?.isVisible = installed
         return super.onPrepareOptionsMenu(menu)
     }
@@ -369,6 +393,7 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
         UiKit.styleChip(engineView, if (item.engine == ElfEngine.AI6WIN) UiKit.Tone.PRIMARY else UiKit.Tone.INFO)
 
         findViewById<View>(R.id.hub_translation_badge).visibility = View.GONE
+        findViewById<View>(R.id.hub_linked_path_row).visibility = View.GONE
         findViewById<View>(R.id.hub_encoding_row).visibility = View.GONE
         findViewById<View>(R.id.hub_engine_row).visibility = View.GONE
 
@@ -410,6 +435,18 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
             transView.visibility = View.VISIBLE
         } else {
             transView.visibility = View.GONE
+        }
+
+        val linkedPathRow = findViewById<View>(R.id.hub_linked_path_row)
+        val linkedPathValue = findViewById<TextView>(R.id.hub_linked_path_value)
+        val linkedPathChip = findViewById<TextView>(R.id.hub_linked_path_chip)
+        if (g.isInstalled && g.isLinked) {
+            linkedPathRow.visibility = View.VISIBLE
+            linkedPathValue.text = g.linkedEntryPath ?: g.gameRoot?.absolutePath.orEmpty()
+            UiKit.styleChip(linkedPathChip, UiKit.Tone.INFO, dot = false)
+        } else {
+            linkedPathRow.visibility = View.GONE
+            linkedPathValue.text = ""
         }
 
         val encodingRow = findViewById<View>(R.id.hub_encoding_row)
@@ -596,6 +633,11 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
         }
         if (GameList.isDeletingGame(g.entry.id)) return
         val root = g.gameRoot ?: return
+        if (!root.isDirectory || root.list() == null) {
+            Toast.makeText(this, R.string.link_error_not_readable, Toast.LENGTH_LONG).show()
+            refreshState()
+            return
+        }
         val runningId = AppSettings.getRunningGameId(this)
         if (ElfRuntimeUtils.isGameProcessRunning(this) && runningId != null && runningId != g.entry.id) {
             showOtherGameRunningDialog(runningId, g, root)
@@ -900,6 +942,36 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
         }
         val g = currentGame ?: return
         if (!g.isInstalled || GameList.isDeletingGame(g.entry.id)) return
+        if (g.isLinked) {
+            if (blockIfThisGameRunning("移除路径链接", "パス連携を解除する", "removing this linked path")) return
+            val displayPath = g.linkedEntryPath ?: g.gameRoot?.absolutePath.orEmpty()
+            trackDialog(
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.action_unlink_game)
+                    .setMessage(getString(R.string.unlink_game_message, g.entry.localizedTitle(this), displayPath))
+                    .setPositiveButton(R.string.confirm) { _, _ ->
+                        if (GameList.isDeletingGame(g.entry.id)) return@setPositiveButton
+                        if (blockIfThisGameRunning("移除路径链接", "パス連携を解除する", "removing this linked path")) return@setPositiveButton
+                        GameList.startDeleteGame(this, g) { unlinked ->
+                            if (isFinishing || isDestroyed) return@startDeleteGame
+                            if (unlinked) {
+                                Toast.makeText(this, R.string.unlink_game_done_toast, Toast.LENGTH_SHORT).show()
+                            }
+                            if (!ElfRuntimeUtils.isBuiltInGameId(g.entry.id)) {
+                                finish()
+                            } else {
+                                if (gameId == g.entry.id) {
+                                    currentGame = InstalledGame(g.entry, null, null, false)
+                                }
+                                refreshState()
+                            }
+                        }
+                    }
+                    .setNegativeButton(R.string.cancel, null)
+                    .show()
+            )
+            return
+        }
         if (blockIfThisGameRunning("删除游戏", "ゲームを削除する", "deleting this game")) return
         trackDialog(
             AlertDialog.Builder(this)
@@ -953,22 +1025,87 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
                 titleRes = R.string.action_local_install,
                 archiveReqCode = REQ_IMPORT_ARCHIVE,
                 dirReqCode = REQ_IMPORT_FOLDER,
-                accentColor = entry.accentColor
+                accentColor = entry.accentColor,
+                onLinkDirectPath = { startDirectPathLinkFlow() }
             )
         )
+    }
+
+    private fun startDirectPathLinkFlow() {
+        LinkedPathUi.showLinkPathChooser(
+            activity = this,
+            treePickerReqCode = REQ_LINK_FOLDER,
+            accentColor = entry.accentColor,
+            onPermissionRequested = { pendingLinkAfterStoragePermission = true },
+            onManualPathSelected = { dir -> linkExternalDirectory(dir) },
+            onTrackDialog = { trackDialog(it) }
+        )
+    }
+
+    private fun linkExternalDirectory(dir: File) {
+        val targetId = if (ElfRuntimeUtils.isBuiltInGameId(gameId)) gameId else null
+        GameList.linkDirectoryAsync(this, dir, targetGameId = targetId) { result ->
+            if (isFinishing || isDestroyed) return@linkDirectoryAsync
+            if (result.error == null) {
+                if (targetId == null && result.addedGames.size == 1) {
+                    val linkedNorm = LinkedGameStorage.normalizePath(result.addedGames[0])
+                    val appCtx = applicationContext
+                    try {
+                        ioExecutor.execute {
+                            val lctx = AppSettings.wrapThemeContext(appCtx)
+                            val scanned = runCatching { GameList.scanAll(lctx, GameSortMode.CATALOG) }.getOrDefault(emptyList())
+                            val matched = scanned.firstOrNull { g ->
+                                val ep = g.linkedEntryPath?.let { LinkedGameStorage.normalizePathString(it) }
+                                val rp = g.gameRoot?.let { LinkedGameStorage.normalizePath(it) }
+                                ep == linkedNorm || rp == linkedNorm
+                            }
+                            mainHandler.post {
+                                if (isFinishing || isDestroyed) return@post
+                                if (matched != null && matched.entry.id != gameId) {
+                                    gameId = matched.entry.id
+                                    currentGame = null
+                                    lastStyledChromeKey = null
+                                }
+                                refreshState()
+                            }
+                        }
+                    } catch (_: RejectedExecutionException) {
+                        refreshState()
+                    }
+                } else {
+                    refreshState()
+                }
+            }
+            LinkedPathUi.showLinkResultFeedback(
+                activity = this,
+                result = result,
+                accentColor = entry.accentColor,
+                onPermissionRequested = { pendingLinkAfterStoragePermission = true },
+                onTrackDialog = { trackDialog(it) }
+            )
+        }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == STORAGE_PERMISSION_REQUEST) {
+            if (pendingLinkAfterStoragePermission) {
+                pendingLinkAfterStoragePermission = false
+                if (AppStorage.hasPermission(this)) {
+                    pendingPostResumeAction = { startDirectPathLinkFlow() }
+                }
+            }
+            return
+        }
         if (resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             if (AppStorage.isMigrationInProgress()) {
                 AppStorage.notifyMigrationInProgress(this)
                 return
             }
-            if ((requestCode == REQ_IMPORT_ARCHIVE || requestCode == REQ_IMPORT_FOLDER) &&
+            if ((requestCode == REQ_IMPORT_ARCHIVE || requestCode == REQ_IMPORT_FOLDER || requestCode == REQ_LINK_FOLDER) &&
                 currentGame?.isInstalled == true &&
                 blockIfThisGameRunning("重新导入游戏", "ゲームを再インポートする", "re-importing this game")
             ) return
@@ -980,6 +1117,17 @@ class GameHubActivity : ThemedActivity(), GameAccentHost {
                 REQ_IMPORT_FOLDER -> {
                     InstallForegroundService.requestNotificationPermissionIfNeeded(this)
                     InstallManager.startLocalFolderImport(this, uri, targetGameId = gameId)
+                }
+                REQ_LINK_FOLDER -> {
+                    pendingPostResumeAction = {
+                        LinkedPathUi.handlePickedTreeUri(
+                            activity = this,
+                            uri = uri,
+                            accentColor = entry.accentColor,
+                            onResolvedDir = { dir -> linkExternalDirectory(dir) },
+                            onTrackDialog = { trackDialog(it) }
+                        )
+                    }
                 }
             }
         }

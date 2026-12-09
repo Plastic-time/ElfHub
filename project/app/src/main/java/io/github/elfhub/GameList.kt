@@ -18,7 +18,9 @@ data class InstalledGame(
     val detectedEngine: ElfEngine?,
     val hasChinesePatch: Boolean,
     val ai5GameId: String? = null,
-    val hasExplicitDetectedEngine: Boolean? = null
+    val hasExplicitDetectedEngine: Boolean? = null,
+    val isLinked: Boolean = false,
+    val linkedEntryPath: String? = null
 ) {
     val isInstalled: Boolean get() = gameRoot != null && detectedEngine != null
 
@@ -54,7 +56,10 @@ object GameList {
         "arc", "dat", "mes", "awd", "awf", "bin", "vsd", "gpx", "gp8", "gcc", "g24", "akb"
     )
 
-    private data class RootCandidate(
+    internal fun isNonRootSubdir(name: String): Boolean =
+        name.lowercase(Locale.ROOT) in NON_ROOT_SUBDIRS
+
+    internal data class RootCandidate(
         val root: File,
         val engine: ElfEngine,
         val hasGameAssets: Boolean,
@@ -175,7 +180,7 @@ object GameList {
         }
     }
 
-    private fun findElfGameRootDetailed(dir: File, maxDepth: Int = 3): RootCandidate? {
+    internal fun findElfGameRootDetailed(dir: File, maxDepth: Int = 3): RootCandidate? {
         if (!dir.isDirectory) return null
         val candidates = ArrayList<RootCandidate>()
         collectElfGameRoots(dir, maxDepth, candidates)
@@ -282,6 +287,15 @@ object GameList {
                 append(String.format(Locale.ROOT, "%02x", digest[i]))
             }
         }
+        return if (slug.isNotEmpty()) "custom_${slug}_$hash8" else "custom_$hash8"
+    }
+
+    internal fun buildLinkedCustomGameId(folderName: String, canonicalPath: String): String {
+        val slug = folderName.lowercase(Locale.ROOT)
+            .replace(CUSTOM_SLUG_REGEX, "_")
+            .trim('_')
+            .take(24)
+        val hash8 = LinkedGameStorage.shortPathHash(canonicalPath)
         return if (slug.isNotEmpty()) "custom_${slug}_$hash8" else "custom_$hash8"
     }
 
@@ -491,7 +505,9 @@ object GameList {
                     detectedEngine = eng,
                     hasChinesePatch = obj.optBoolean("c", false),
                     ai5GameId = obj.optString("a", "").takeIf { it.isNotEmpty() },
-                    hasExplicitDetectedEngine = if (obj.has("x")) obj.optBoolean("x") else null
+                    hasExplicitDetectedEngine = if (obj.has("x")) obj.optBoolean("x") else null,
+                    isLinked = obj.optBoolean("l", false),
+                    linkedEntryPath = obj.optString("lp", "").takeIf { it.isNotEmpty() }
                 )
             } else {
                 InstalledGame(entry = entry, gameRoot = null, detectedEngine = null, hasChinesePatch = false)
@@ -523,7 +539,9 @@ object GameList {
                     detectedEngine = eng,
                     hasChinesePatch = obj.optBoolean("c", false),
                     ai5GameId = obj.optString("a", "").takeIf { it.isNotEmpty() },
-                    hasExplicitDetectedEngine = if (obj.has("x")) obj.optBoolean("x") else null
+                    hasExplicitDetectedEngine = if (obj.has("x")) obj.optBoolean("x") else null,
+                    isLinked = obj.optBoolean("l", false),
+                    linkedEntryPath = obj.optString("lp", "").takeIf { it.isNotEmpty() }
                 )
             }
         }
@@ -547,6 +565,8 @@ object GameList {
                         if (g.hasChinesePatch) put("c", true)
                         if (!g.ai5GameId.isNullOrEmpty()) put("a", g.ai5GameId)
                         g.hasExplicitDetectedEngine?.let { put("x", it) }
+                        if (g.isLinked) put("l", true)
+                        if (!g.linkedEntryPath.isNullOrEmpty()) put("lp", g.linkedEntryPath)
                     })
                 } else {
                     customArr.put(JSONObject().apply {
@@ -557,6 +577,8 @@ object GameList {
                         if (g.hasChinesePatch) put("c", true)
                         if (!g.ai5GameId.isNullOrEmpty()) put("a", g.ai5GameId)
                         g.hasExplicitDetectedEngine?.let { put("x", it) }
+                        if (g.isLinked) put("l", true)
+                        if (!g.linkedEntryPath.isNullOrEmpty()) put("lp", g.linkedEntryPath)
                     })
                 }
             }
@@ -610,12 +632,82 @@ object GameList {
         val legacyId: String
     )
 
+    fun invalidateScanCache(context: Context) {
+        memoryCachedGames = null
+        lastSavedSnapshotJson = null
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(SCAN_CACHE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_SCAN_SNAPSHOT)
+                .apply()
+        }
+    }
+
+    private val linkExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ElfHubLinkDir").apply { isDaemon = true }
+    }
+
+    fun linkDirectoryAsync(
+        context: Context,
+        dir: File,
+        targetGameId: String? = null,
+        onComplete: (LinkApplyResult) -> Unit
+    ) {
+        val appCtx = context.applicationContext
+        linkExecutor.execute {
+            val result = try {
+                LinkedGameStorage.linkDirectory(appCtx, dir, targetGameId)
+            } catch (_: Throwable) {
+                LinkApplyResult(emptyList(), libraryAdded = false, alreadyLinked = false, error = LinkError.NOT_READABLE)
+            }
+            if (result.error == null) {
+                invalidateScanCache(appCtx)
+            }
+            deleteMainHandler.post { onComplete(result) }
+        }
+    }
+
+    fun removeLinkedEntryAsync(
+        context: Context,
+        path: String,
+        type: LinkedEntryType? = null,
+        onComplete: (Boolean) -> Unit
+    ) {
+        val appCtx = context.applicationContext
+        linkExecutor.execute {
+            val removed = runCatching { LinkedGameStorage.removeEntry(appCtx, path, type) }.getOrDefault(false)
+            if (removed) {
+                invalidateScanCache(appCtx)
+            }
+            deleteMainHandler.post { onComplete(removed) }
+        }
+    }
+
+    private fun matchLinkedCatalogEntry(lg: LinkedGameStorage.ResolvedLinkedGame): ElfCatalogEntry? {
+        lg.explicitTargetGameId?.let { id ->
+            GameCatalog.findById(id)?.let { return it }
+        }
+        GameCatalog.findById(lg.entryDir.name)?.let { return it }
+        val hints = collectAncestorFolderHints(lg.entryDir, lg.candidate.root)
+        return GameCatalog.matchDirectory(
+            lg.candidate.snapshot,
+            hints,
+            detectedEngine = lg.candidate.engine,
+            alreadyResolved = true
+        ) ?: if (lg.entryDir != lg.candidate.root) {
+            GameCatalog.matchDirectory(lg.entryDir)
+        } else null
+    }
+
     fun scanAll(
         context: Context,
         sortMode: GameSortMode = AppSettings.getGameSortMode(context)
     ): List<InstalledGame> {
         val detectedById = mutableMapOf<String, RootCandidate>()
+        val linkedById = mutableMapOf<String, LinkedGameStorage.ResolvedLinkedGame>()
         val customCandidates = mutableListOf<ScannedCustomCandidate>()
+        val linkedCustomEntries = mutableListOf<InstalledGame>()
         val seenNewCustomIds = HashSet<String>()
 
         for (gamesDir in AppStorage.gameRoots(context)) {
@@ -648,6 +740,45 @@ object GameList {
                             legacyId = buildLegacyCustomGameId(folder.name)
                         )
                     }
+                }
+            }
+        }
+
+        val resolvedLinked = LinkedGameStorage.resolveLinkedGames(context)
+        for (lg in resolvedLinked) {
+            val catalogMatch = matchLinkedCatalogEntry(lg)
+            if (catalogMatch != null) {
+                if (catalogMatch.id !in detectedById) {
+                    linkedById.putIfAbsent(catalogMatch.id, lg)
+                }
+            } else {
+                val normEntry = LinkedGameStorage.normalizePath(lg.entryDir)
+                val linkedId = buildLinkedCustomGameId(lg.entryDir.name, normEntry)
+                if (seenNewCustomIds.add(linkedId)) {
+                    val customEntry = ElfCatalogEntry(
+                        id = linkedId,
+                        titleJa = lg.entryDir.name,
+                        titleZh = lg.entryDir.name,
+                        titleEn = lg.entryDir.name,
+                        year = 0,
+                        engine = lg.candidate.engine,
+                        accentColor = if (lg.candidate.engine == ElfEngine.AI6WIN) 0xFFD84374.toInt() else 0xFF00897B.toInt()
+                    )
+                    val hasCn = GameCatalog.hasChinesePatch(lg.candidate.snapshot, alreadyResolved = true)
+                    val ai5Id = resolveAi5IdIfNeeded(
+                        context, linkedId, lg.candidate.root, lg.candidate.engine,
+                        lg.candidate.engine, null, lg.candidate.snapshot, lg.candidate.hasExplicit
+                    )
+                    linkedCustomEntries += InstalledGame(
+                        entry = customEntry,
+                        gameRoot = lg.candidate.root,
+                        detectedEngine = lg.candidate.engine,
+                        hasChinesePatch = hasCn,
+                        ai5GameId = ai5Id,
+                        hasExplicitDetectedEngine = lg.candidate.hasExplicit,
+                        isLinked = true,
+                        linkedEntryPath = lg.entryDir.path
+                    )
                 }
             }
         }
@@ -692,21 +823,45 @@ object GameList {
                 customEntries += InstalledGame(customEntry, cand.root, cand.detectedEngine, hasCn, ai5Id, cand.hasExplicit)
             }
         }
+        for (linkedCustom in linkedCustomEntries) {
+            if (seenEffectiveCustomIds.add(linkedCustom.entry.id)) {
+                customEntries += linkedCustom
+            }
+        }
 
         val builtIn = GameCatalog.entries.map { entry ->
             val found = detectedById[entry.id]
-            val root = found?.root
-            val eng = found?.engine
-            val hasCn = found?.snapshot?.let { GameCatalog.hasChinesePatch(it, alreadyResolved = true) } ?: false
-            val ai5Id = resolveAi5IdIfNeeded(context, entry.id, root, eng, entry.engine, entry, found?.snapshot, found?.hasExplicit)
-            InstalledGame(
-                entry = entry,
-                gameRoot = root,
-                detectedEngine = eng,
-                hasChinesePatch = hasCn,
-                ai5GameId = ai5Id,
-                hasExplicitDetectedEngine = found?.hasExplicit
-            )
+            if (found != null) {
+                val root = found.root
+                val eng = found.engine
+                val hasCn = GameCatalog.hasChinesePatch(found.snapshot, alreadyResolved = true)
+                val ai5Id = resolveAi5IdIfNeeded(context, entry.id, root, eng, entry.engine, entry, found.snapshot, found.hasExplicit)
+                InstalledGame(
+                    entry = entry,
+                    gameRoot = root,
+                    detectedEngine = eng,
+                    hasChinesePatch = hasCn,
+                    ai5GameId = ai5Id,
+                    hasExplicitDetectedEngine = found.hasExplicit
+                )
+            } else {
+                val lg = linkedById[entry.id]
+                val cand = lg?.candidate
+                val root = cand?.root
+                val eng = cand?.engine
+                val hasCn = cand?.snapshot?.let { GameCatalog.hasChinesePatch(it, alreadyResolved = true) } ?: false
+                val ai5Id = resolveAi5IdIfNeeded(context, entry.id, root, eng, entry.engine, entry, cand?.snapshot, cand?.hasExplicit)
+                InstalledGame(
+                    entry = entry,
+                    gameRoot = root,
+                    detectedEngine = eng,
+                    hasChinesePatch = hasCn,
+                    ai5GameId = ai5Id,
+                    hasExplicitDetectedEngine = cand?.hasExplicit,
+                    isLinked = lg != null,
+                    linkedEntryPath = lg?.entryDir?.path
+                )
+            }
         }
 
         val all = builtIn + customEntries
@@ -714,7 +869,7 @@ object GameList {
         return sortGames(context, all, sortMode)
     }
 
-    private fun collectAncestorFolderHints(outerFolder: File, resolvedRoot: File): List<String> {
+    internal fun collectAncestorFolderHints(outerFolder: File, resolvedRoot: File): List<String> {
         val hints = ArrayList<String>()
         var cur: File? = resolvedRoot.parentFile
         val outerPath = runCatching { outerFolder.canonicalPath }.getOrDefault(outerFolder.absolutePath)
@@ -779,6 +934,24 @@ object GameList {
                         val hasCn = GameCatalog.hasChinesePatch(found.snapshot, alreadyResolved = true)
                         return InstalledGame(builtInEntry, root, eng, hasCn, ai5Id, found.hasExplicit)
                     }
+                }
+            }
+            for (lg in LinkedGameStorage.resolveLinkedGames(context)) {
+                val matched = matchLinkedCatalogEntry(lg)
+                if (matched?.id == id) {
+                    val cand = lg.candidate
+                    val ai5Id = resolveAi5IdIfNeeded(context, id, cand.root, cand.engine, builtInEntry.engine, builtInEntry, cand.snapshot, cand.hasExplicit)
+                    val hasCn = GameCatalog.hasChinesePatch(cand.snapshot, alreadyResolved = true)
+                    return InstalledGame(
+                        entry = builtInEntry,
+                        gameRoot = cand.root,
+                        detectedEngine = cand.engine,
+                        hasChinesePatch = hasCn,
+                        ai5GameId = ai5Id,
+                        hasExplicitDetectedEngine = cand.hasExplicit,
+                        isLinked = true,
+                        linkedEntryPath = lg.entryDir.path
+                    )
                 }
             }
             return InstalledGame(builtInEntry, null, null, false)
@@ -852,6 +1025,16 @@ object GameList {
 
     fun deleteGame(context: Context, game: InstalledGame): Boolean {
         val root = game.gameRoot ?: return false
+        // Safety invariant: NEVER delete user-owned externally linked directories on disk.
+        if (game.isLinked || LinkedGameStorage.isLinkedPath(context, root)) {
+            val target = game.linkedEntryPath?.let { File(it) } ?: root
+            val unlinked = LinkedGameStorage.unlinkGamePath(context, target) ||
+                (target != root && LinkedGameStorage.unlinkGamePath(context, root))
+            if (unlinked) {
+                removeGameFromScanCache(context, game.entry.id)
+            }
+            return unlinked
+        }
         var deleted = false
         for (gamesDir in AppStorage.gameRoots(context)) {
             val canonGames = runCatching { gamesDir.canonicalFile }.getOrNull() ?: continue
@@ -864,7 +1047,7 @@ object GameList {
                 break
             }
         }
-        if (!deleted && root.exists()) {
+        if (!deleted && root.exists() && LinkedGameStorage.isInsideManagedRoots(context, root)) {
             deleted = AppStorage.trashDirectoryAsync(root)
         }
         if (deleted) {
