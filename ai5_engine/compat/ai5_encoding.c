@@ -25,6 +25,7 @@
 static atomic_int g_user_enc = AI5_ENC_AUTO;
 static atomic_int g_auto_enc = AI5_ENC_CP932;
 static atomic_bool g_auto_locked = false;
+static atomic_int g_override_enc = -1;
 
 /* Optional BMP Unicode -> Unicode remap table (used by Yukinojou Ai5win_CHS.cpk) */
 static uint16_t *g_cp932_remap = NULL;
@@ -194,10 +195,24 @@ enum ai5_encoding ai5_encoding_get(void)
 
 enum ai5_encoding ai5_encoding_effective(void)
 {
+	int ov = atomic_load(&g_override_enc);
+	if (ov >= AI5_ENC_CP936 && ov <= AI5_ENC_UTF8)
+		return (enum ai5_encoding)ov;
 	int enc = atomic_load(&g_user_enc);
 	if (enc == AI5_ENC_AUTO)
 		return (enum ai5_encoding)atomic_load(&g_auto_enc);
 	return (enum ai5_encoding)enc;
+}
+
+int ai5_encoding_push_override(enum ai5_encoding enc)
+{
+	int val = (enc >= AI5_ENC_CP936 && enc <= AI5_ENC_UTF8) ? (int)enc : -1;
+	return atomic_exchange(&g_override_enc, val);
+}
+
+void ai5_encoding_pop_override(int prev)
+{
+	atomic_store(&g_override_enc, prev);
 }
 
 enum ai5_encoding ai5_encoding_parse(const char *str)
@@ -230,6 +245,7 @@ void ai5_encoding_reset_auto(void)
 {
 	atomic_store(&g_auto_enc, AI5_ENC_CP932);
 	atomic_store(&g_auto_locked, false);
+	atomic_store(&g_override_enc, -1);
 	ai5_encoding_clear_remap();
 }
 

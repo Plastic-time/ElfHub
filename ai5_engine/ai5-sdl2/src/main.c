@@ -39,6 +39,7 @@
 
 #include "ai5_android.h"
 #include "ai5_encoding.h"
+#include "ai5_secdic.h"
 #include "anim.h"
 #include "asset.h"
 #include "audio.h"
@@ -2121,6 +2122,7 @@ static void ai5_android_cleanup(void)
 	gfx_unregister_event_watch();
 	if (game && game->fini)
 		game->fini();
+	ai5_secdic_fini();
 	audio_fini();
 	asset_fini();
 	gfx_text_fini();
@@ -2135,6 +2137,7 @@ SDLMAIN_DECLSPEC int main(int argc, char *argv[])
 {
 	ai5_android_reset_state();
 	ai5_encoding_reset_auto();
+	ai5_secdic_fini();
 	ai5_reset_config();
 	ai5_reset_subsystems();
 	optind = 1;
@@ -2369,6 +2372,13 @@ SDLMAIN_DECLSPEC int main(int argc, char *argv[])
 	// initialize subsystems
 	srand((unsigned)time(NULL));
 	asset_init();
+	if (ai5_encoding_get() != AI5_ENC_CP932) {
+		char *secdic_path = path_get_icase("mes_chs.bin");
+		if (secdic_path) {
+			ai5_secdic_load(secdic_path);
+			free(secdic_path);
+		}
+	}
 	if (!ini_start_mes_set && !asset_mes_exists(config.start_mes)) {
 		static const char *const start_candidates[] = {
 			"STARTUP.MES", "START.MES", "MAIN.MES", "TITLE.MES", "OPENING.MES", "OP.MES", "SYS.MES", "INIT.MES"
@@ -2408,6 +2418,8 @@ SDLMAIN_DECLSPEC int main(int argc, char *argv[])
 #ifdef __ANDROID__
 	g_ai5_exit_jmp_active = false;
 	ai5_android_cleanup();
+#else
+	ai5_secdic_fini();
 #endif
 	return 0;
 }

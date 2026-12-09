@@ -21,10 +21,14 @@
 
 #include "nulib.h"
 #include "nulib/file.h"
+#include "nulib/little_endian.h"
 #include "nulib/utfsjis.h"
 #include "ai5.h"
 #include "ai5/arc.h"
 #include "ai5/cg.h"
+
+#include "ai5_encoding.h"
+#include "ai5_secdic.h"
 
 #include "anim.h"
 #include "asset.h"
@@ -593,14 +597,50 @@ static uint32_t yume_text_loc_eng[] = {
 	0x60e00,
 };
 
-static int read_yume_text(char **dst)
+static int read_yume_text(char **dst, enum ai5_encoding *enc_out)
 {
+	if (enc_out)
+		*enc_out = AI5_ENC_AUTO;
 	if (!config.exe_path || !config.exe_path[0])
 		return -1;
 	size_t size = 0;
 	uint8_t *exe = file_read(config.exe_path, &size);
 	if (!exe)
 		return -1;
+
+	/* Classics / AI5CHS.EXE stores a 15-entry NULL-terminated VA pointer table at 0x603a8. */
+	if (!yuno_eng && (yume_text_loc[0] >= size || exe[yume_text_loc[0]] == '\0')) {
+		const size_t tbl_off = 0x603a8u;
+		const int classics_lines = 15;
+		if (tbl_off + (size_t)(classics_lines + 1) * 4u <= size
+				&& le_get32(exe, tbl_off + (size_t)classics_lines * 4u) == 0) {
+			bool valid = true;
+			for (int i = 0; i < classics_lines; i++) {
+				uint32_t va = le_get32(exe, tbl_off + (size_t)i * 4u);
+				if (va < 0x400000u || (size_t)(va - 0x400000u) >= size
+						|| exe[va - 0x400000u] == '\0') {
+					valid = false;
+					break;
+				}
+			}
+			if (valid) {
+				for (int i = 0; i < classics_lines; i++) {
+					size_t raw = (size_t)(le_get32(exe, tbl_off + (size_t)i * 4u) - 0x400000u);
+					size_t max_len = size - raw;
+					if (max_len > 127)
+						max_len = 127;
+					size_t len = strnlen((const char *)(exe + raw), max_len);
+					dst[i] = xmalloc(len + 1);
+					memcpy(dst[i], exe + raw, len);
+					dst[i][len] = '\0';
+				}
+				if (enc_out && ai5_secdic_is_active())
+					*enc_out = AI5_ENC_CP936;
+				free(exe);
+				return classics_lines;
+			}
+		}
+	}
 
 	uint32_t *addrs = yume_text_loc;
 	int nr_lines = ARRAY_SIZE(yume_text_loc);
@@ -631,7 +671,8 @@ static void yuno_draw_text(const char *text);
 static void util_yume(struct param_list *params)
 {
 	char *text[17];
-	int nr_lines = read_yume_text(text);
+	enum ai5_encoding yume_enc = AI5_ENC_AUTO;
+	int nr_lines = read_yume_text(text, &yume_enc);
 	if (nr_lines <= 0) {
 		WARNING("Failed to read yume text from executable");
 		return;
@@ -651,7 +692,11 @@ static void util_yume(struct param_list *params)
 		// draw text
 		mem_set_sysvar16(mes_sysvar16_text_cursor_x, start_x);
 		mem_set_sysvar16(mes_sysvar16_text_cursor_y, start_y);
+		int prev_enc = (yume_enc != AI5_ENC_AUTO)
+			? ai5_encoding_push_override(yume_enc) : -1;
 		yuno_draw_text(text[i]);
+		if (yume_enc != AI5_ENC_AUTO)
+			ai5_encoding_pop_override(prev_enc);
 		gfx_display_fade_in(1000);
 
 		// wait for input

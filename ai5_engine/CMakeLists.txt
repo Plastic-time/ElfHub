@@ -110,6 +110,7 @@ set(AI5_SDL2_SOURCES
 
 set(COMPAT_SOURCES
     "${COMPAT_DIR}/ai5_encoding.c"
+    "${COMPAT_DIR}/ai5_secdic.c"
     "${COMPAT_DIR}/ai5_android_jni.c"
     "${COMPAT_DIR}/sdl_ttf_ft.c"
     "${COMPAT_DIR}/sndfile_shim.c"

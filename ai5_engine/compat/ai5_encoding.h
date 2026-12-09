@@ -33,4 +33,8 @@ char *ai5_cstring_to_utf8_enc(const char *src, size_t len, enum ai5_encoding enc
 bool ai5_encoding_load_cpk_remap(const char *path);
 void ai5_encoding_clear_remap(void);
 
+/* Scoped per-draw encoding override (e.g. UTF-8 output from mes_chs.bin). */
+int ai5_encoding_push_override(enum ai5_encoding enc);
+void ai5_encoding_pop_override(int prev);
+
 #endif /* AI5_COMPAT_ENCODING_H */

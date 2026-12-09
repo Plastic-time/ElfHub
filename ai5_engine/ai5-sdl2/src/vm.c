@@ -31,6 +31,7 @@
 #include "ai5.h"
 #include "ai5_android.h"
 #include "ai5_encoding.h"
+#include "ai5_secdic.h"
 #include "anim.h"
 #include "asset.h"
 #include "audio.h"
@@ -977,13 +978,27 @@ void vm_read_text_aiw(char *str, uint8_t term)
 	str[str_i] = '\0';
 }
 
-/*
- * Zenkaku text without logging.
- */
-void vm_stmt_txt_no_log(void)
+static inline bool is_cp932_zen_lead(uint8_t b)
 {
-	char str[VM_TXT_BUF_SIZE];
-	read_zenkaku(str);
+	return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xEF) || (b >= 0xFA && b <= 0xFC);
+}
+
+static size_t vm_ip_code_limit(void)
+{
+	if (!vm.ip.code)
+		return 0;
+	if (vm.ip.code == memory.file_data)
+		return vm_mes_loaded ? vm_mes_size : MEMORY_FILE_DATA_SIZE;
+	if (vm.ip.code >= memory_raw && vm.ip.code <= memory_end)
+		return (size_t)(memory_end - vm.ip.code);
+	return 0;
+}
+
+static void vm_emit_zen_text(const char *str, enum ai5_encoding enc_override)
+{
+	int prev_enc = (enc_override != AI5_ENC_AUTO)
+		? ai5_encoding_push_override(enc_override) : -1;
+
 	texthook_push(str);
 
 	if (mes_sysvar16_font_weight != MES_CODE_INVALID)
@@ -992,6 +1007,84 @@ void vm_stmt_txt_no_log(void)
 		game->draw_text_zen(str);
 	else
 		vm_draw_text(str, 1);
+
+	if (enc_override != AI5_ENC_AUTO)
+		ai5_encoding_pop_override(prev_enc);
+}
+
+/*
+ * Zenkaku text without logging.
+ */
+void vm_stmt_txt_no_log(void)
+{
+	char str[VM_TXT_BUF_SIZE];
+
+	if (ai5_secdic_is_active()) {
+		const uint8_t *code_base = vm.ip.code;
+		size_t code_limit = vm_ip_code_limit();
+		size_t str_start = vm.ip.ptr;
+
+		/* Peek ahead for a NUL-terminated CP932 string (including mixed ASCII
+		 * inside 0x01 strings such as YU-NO Z54_05.MES's "】(セーレス‥‥。)"). */
+		size_t p = str_start;
+		bool has_non_zen = false;
+		bool found_nul = false;
+		while (p < code_limit && (p - str_start) < VM_TXT_BUF_SIZE - 1) {
+			uint8_t b0 = code_base[p];
+			if (b0 == 0) {
+				found_nul = true;
+				break;
+			}
+			if (is_cp932_zen_lead(b0)) {
+				if (p + 1 >= code_limit || (p - str_start) + 2 >= VM_TXT_BUF_SIZE
+						|| code_base[p + 1] == 0)
+					break;
+				p += 2;
+			} else if ((b0 >= 0x20 && b0 <= 0x7E) || (b0 >= 0xA1 && b0 <= 0xDF)) {
+				has_non_zen = true;
+				p += 1;
+			} else {
+				break;
+			}
+		}
+
+		size_t scan_len = p - str_start;
+		if (found_nul && scan_len > 0) {
+			if (ai5_secdic_translate_sjis(code_base, code_limit, str_start, scan_len,
+					str, sizeof(str))) {
+				for (size_t i = 0; i <= scan_len; i++)
+					vm_read_byte();
+				vm_emit_zen_text(str, AI5_ENC_UTF8);
+				return;
+			}
+			if (!has_non_zen) {
+				for (size_t i = 0; i < scan_len; i++)
+					str[i] = (char)vm_read_byte();
+				str[scan_len] = '\0';
+				vm_read_byte(); /* consume NUL */
+				vm_emit_zen_text(str, AI5_ENC_CP932);
+				return;
+			}
+		}
+
+		/* Fallback for unterminated or mixed-ASCII miss: read standard CP932 zenkaku. */
+		int prev_enc = ai5_encoding_push_override(AI5_ENC_CP932);
+		read_zenkaku(str);
+		ai5_encoding_pop_override(prev_enc);
+
+		size_t raw_len = strlen(str);
+		char trans[VM_TXT_BUF_SIZE];
+		if (raw_len > 0 && ai5_secdic_translate_sjis(code_base, code_limit, str_start,
+				raw_len, trans, sizeof(trans))) {
+			vm_emit_zen_text(trans, AI5_ENC_UTF8);
+		} else {
+			vm_emit_zen_text(str, AI5_ENC_CP932);
+		}
+		return;
+	}
+
+	read_zenkaku(str);
+	vm_emit_zen_text(str, AI5_ENC_AUTO);
 }
 
 /*
