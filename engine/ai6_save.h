@@ -110,6 +110,8 @@ int ai6_save_slot_exists(const char *save_dir, int slot);
 int ai6_save_load_global(const char *save_dir, Ai6Vm *vm);
 int ai6_save_write_global(const char *save_dir, const Ai6Vm *vm);
 int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm);
+/* Like ai6_save_merge_global, but leaves a missing or unreadable FLAG000 untouched. */
+int ai6_save_merge_existing_global(const char *save_dir, const Ai6Vm *vm);
 int ai6_save_remerge_global_into_vm(const char *save_dir, Ai6Vm *vm);
 int ai6_save_remerge_global_into_vm_ex(const char *save_dir, Ai6Vm *vm,
                                        int merge_bytes_from, int merge_bytes_to,

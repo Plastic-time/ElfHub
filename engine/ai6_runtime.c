@@ -5150,7 +5150,18 @@ static void dispatch_syscall(Ai6Runtime *rt) {
             ai6_save_write_range(rt->save_dir, slot, v, sub, start, cnt);
             break;
         }
-        case 11: { int slot = pop_i(v); ai6_save_read_flag(rt->save_dir, slot, v, NULL, 0, 1); break; }
+        case 11: {
+            int slot = pop_i(v);
+            /* AI6WIN.exe raises the FLAG file's bytes to the VM's (max) and writes it back
+             * (Biniku Gaiden 0x446af0 -> 0x446b30, Elf Wonderland 0x46b310 -> 0x46b700).
+             * main.mes runs this right before SC 14 sub 3 restores bytes[0..4095] from
+             * FLAG000, so flags an ending sets just before SC 22 "main.mes" survive.
+             * Only merge into an existing FLAG000: creating one here would make the later
+             * SC 14 sub 4 read zeros over the fresh-start Dresser defaults. */
+            if (slot == 0) ai6_save_merge_existing_global(rt->save_dir, v);
+            ai6_save_read_flag(rt->save_dir, slot, v, NULL, 0, 1);
+            break;
+        }
         case 12: { (void)pop_i(v); ai6_save_merge_global(rt->save_dir, v); break; }
         case 13: { /* clear game variables (preserving g0; otto preserves sub-game flag bytes[4095]) */
             uint8_t saved_otto_sg = v->bytes[4095];
