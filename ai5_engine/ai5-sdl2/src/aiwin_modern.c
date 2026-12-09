@@ -76,6 +76,81 @@ static uint32_t aiwm_mask_color(void)
 	return (game && game->bpp == 24) ? 0x0000ff00u : 0x03e0u;
 }
 
+/*
+ * HAGESAKU.EXE gives each surface a mask buffer of its own size, zeroed
+ * (opaque) when the surface is created. Loading a masked (R15m) GPR writes all
+ * of its pixels into the surface, writes its mask into the same rectangle of
+ * the buffer and marks the surface as masked. The masked copy blends through
+ * the buffer while that mark is set and otherwise skips the 0x03e0 key colour.
+ * Copies, fills and blends into a surface clear its mark but leave the buffer.
+ * Here the buffer holds alpha (255 = opaque) and is kept until the game ends.
+ */
+static uint8_t *aiwm_mask_plane[GFX_NR_SURFACES];
+static bool aiwm_mask_active[GFX_NR_SURFACES];
+
+// gfx draws into surface 0 when given an index it has no surface for.
+static unsigned aiwm_surface(unsigned i)
+{
+	if (i >= GFX_NR_SURFACES || !game->surface_sizes[i].w || !game->surface_sizes[i].h)
+		return 0;
+	return i;
+}
+
+static void aiwm_drop_mask(unsigned i)
+{
+	aiwm_mask_active[aiwm_surface(i)] = false;
+}
+
+static const uint8_t *aiwm_active_mask(unsigned i)
+{
+	i = aiwm_surface(i);
+	return aiwm_mask_active[i] ? aiwm_mask_plane[i] : NULL;
+}
+
+static void aiwm_free_masks(void)
+{
+	for (unsigned i = 0; i < GFX_NR_SURFACES; i++) {
+		free(aiwm_mask_plane[i]);
+		aiwm_mask_plane[i] = NULL;
+		aiwm_mask_active[i] = false;
+	}
+}
+
+static bool aiwm_keeps_mask(struct cg *cg)
+{
+	return game && game->bpp == 16 && cg->metrics.has_alpha && !cg->palette;
+}
+
+static void aiwm_draw_masked_cg(unsigned i, struct cg *cg, int dx, int dy)
+{
+	int sw = (int)game->surface_sizes[i].w;
+	int sh = (int)game->surface_sizes[i].h;
+	uint8_t *mask = aiwm_mask_plane[i];
+	if (!mask) {
+		mask = aiwm_mask_plane[i] = xmalloc((size_t)sw * sh);
+		memset(mask, 0xff, (size_t)sw * sh);
+	}
+	aiwm_mask_active[i] = true;
+
+	// The decoded CG is shared through the CG cache, so draw an opaque copy.
+	struct cg opaque = *cg;
+	size_t n = (size_t)cg->metrics.w * cg->metrics.h;
+	opaque.pixels = xmalloc(n * 4);
+	opaque.metrics.has_alpha = false;
+	for (int y = 0; y < (int)cg->metrics.h; y++) {
+		for (int x = 0; x < (int)cg->metrics.w; x++) {
+			size_t k = ((size_t)y * cg->metrics.w + x) * 4;
+			memcpy(opaque.pixels + k, cg->pixels + k, 3);
+			opaque.pixels[k + 3] = 0xff;
+			int sx = dx + x, sy = dy + y;
+			if (sx >= 0 && sy >= 0 && sx < sw && sy < sh)
+				mask[(size_t)sy * sw + sx] = cg->pixels[k + 3];
+		}
+	}
+	gfx_draw_cg_at(i, &opaque, dx, dy);
+	free(opaque.pixels);
+}
+
 /* ======================== Memory & Lifecycle ======================== */
 
 static void aiwm_mem_restore(void)
@@ -134,6 +209,7 @@ static void aiwm_fini(void)
 	aiwm_se_file[0] = '\0';
 	aiwm_capture_text = false;
 	aiwm_captured_len = 0;
+	aiwm_free_masks();
 }
 
 /* ======================== Expression Evaluator ======================== */
@@ -679,7 +755,12 @@ static void aiwm_stmt_load_image(void)
 	}
 	int dx = (params.nr_params >= 3) ? (int)vm_expr_param(&params, 1) : (int)cg->metrics.x;
 	int dy = (params.nr_params >= 3) ? (int)vm_expr_param(&params, 2) : (int)cg->metrics.y;
-	gfx_draw_cg_at(dst, cg, dx, dy);
+	if (aiwm_keeps_mask(cg)) {
+		aiwm_draw_masked_cg(aiwm_surface(dst), cg, dx, dy);
+	} else {
+		aiwm_drop_mask(dst);
+		gfx_draw_cg_at(dst, cg, dx, dy);
+	}
 	mem_set_sysvar16(mes_sysvar16_cg_x, (uint16_t)dx);
 	mem_set_sysvar16(mes_sysvar16_cg_y, (uint16_t)dy);
 	mem_set_sysvar16(mes_sysvar16_cg_w, (uint16_t)cg->metrics.w);
@@ -701,6 +782,7 @@ static void aiwm_stmt_surface_copy(void)
 	int dy = (int)vm_expr_param(&params, 6);
 	unsigned dst_i = vm_expr_param(&params, 7);
 	gfx_copy(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src_i, dx, dy, dst_i);
+	aiwm_drop_mask(dst_i);
 }
 
 static void aiwm_stmt_surface_copy_masked(void)
@@ -716,8 +798,14 @@ static void aiwm_stmt_surface_copy_masked(void)
 	int dx = (int)vm_expr_param(&params, 5);
 	int dy = (int)vm_expr_param(&params, 6);
 	unsigned dst_i = vm_expr_param(&params, 7);
-	gfx_copy_masked(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src_i, dx, dy, dst_i,
-			aiwm_mask_color());
+	const uint8_t *mask = aiwm_active_mask(src_i);
+	if (mask)
+		gfx_copy_alpha_plane(x1, y1, x2 - x1 + 1, y2 - y1 + 1, aiwm_surface(src_i),
+				mask, dx, dy, aiwm_surface(dst_i));
+	else
+		gfx_copy_masked(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src_i, dx, dy, dst_i,
+				aiwm_mask_color());
+	aiwm_drop_mask(dst_i);
 }
 
 static void aiwm_stmt_surface_swap(void)
@@ -734,6 +822,8 @@ static void aiwm_stmt_surface_swap(void)
 	int dy = (int)vm_expr_param(&params, 6);
 	unsigned dst_i = vm_expr_param(&params, 7);
 	gfx_copy_swap(x1, y1, x2 - x1 + 1, y2 - y1 + 1, src_i, dx, dy, dst_i);
+	aiwm_drop_mask(src_i);
+	aiwm_drop_mask(dst_i);
 }
 
 static void aiwm_stmt_surface_fill(void)
@@ -747,6 +837,7 @@ static void aiwm_stmt_surface_fill(void)
 	int y2 = (int)vm_expr_param(&params, 3);
 	unsigned dst = mem_get_sysvar16(mes_sysvar16_dst_surface);
 	gfx_fill(x1, y1, x2 - x1 + 1, y2 - y1 + 1, dst, aiwm_text_bg);
+	aiwm_drop_mask(dst);
 }
 
 static void aiwm_stmt_surface_invert(void)
@@ -789,6 +880,7 @@ static void aiwm_stmt_surface_blend(void)
 	} else {
 		gfx_copy(x1, y1, w, h, src1, dx, dy, dst);
 	}
+	aiwm_drop_mask(dst);
 }
 
 static void aiwm_stmt_fade(void)
