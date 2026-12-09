@@ -606,7 +606,7 @@ static void aiwm_stmt_menuexec(void)
 	unsigned no = vm_expr_param(&params, 0);
 	if (no >= AIW_MAX_MENUS) {
 		WARNING("AIWM invalid menu index: %u", no);
-		mem_set_var32(21, 0);
+		mem_set_var32(18, 0);
 		return;
 	}
 	uint32_t saved_ip = vm.ip.ptr;
@@ -626,8 +626,9 @@ static void aiwm_stmt_menuexec(void)
 		aiwm_captured_len = 0;
 		aiwm_captured_text[0] = '\0';
 		vm.ip.ptr = aiw_menu_entries[no][i].body_addr;
-		/* Execute statements of the menu label body until 0xff */
-		while (vm_peek_byte() != 0xff && vm_peek_byte() != 0x00) {
+		/* Execute statements of the menu label body until 0xff. A body
+		 * usually starts with 0x00, the text statement that holds the label. */
+		while (vm_peek_byte() != game->vm.end_code) {
 			if (!vm_exec_statement())
 				break;
 		}
@@ -642,7 +643,9 @@ static void aiwm_stmt_menuexec(void)
 
 	unsigned pick = aiwm_run_choice_overlay(label_ptrs, nr_entries, true);
 	unsigned selected = (pick > 0 && pick <= nr_entries) ? entry_indices[pick - 1] : 0;
-	mem_set_var32(21, selected);
+	/* kisakudvd.exe 0x408ebc, HAGESAKU.EXE 0x40898f and kawarazakike AI.exe
+	 * 0x4115c0 all return the picked entry in var32[18]. */
+	mem_set_var32(18, selected);
 	vm.ip.ptr = saved_ip;
 }
 
@@ -1129,6 +1132,12 @@ static void aiwm_stmt_util_16(void)
 	case 0:
 		/* kisaku/hagesaku UTIL(0, x1, y1, x2, y2) or crossfade */
 		gfx_update();
+		break;
+	case 1:
+	case 2:
+		/* Open/close the message window (kisakudvd.exe 0x4474d3/0x44768a,
+		 * HAGESAKU.EXE 0x446700/0x4468b7). No window is drawn here. They don't
+		 * set var32[18], so a menu pick tested after them stays intact. */
 		break;
 	case 10:
 		/* Screen/window update or config helper */
