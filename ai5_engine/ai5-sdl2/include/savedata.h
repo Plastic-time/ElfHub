@@ -35,6 +35,15 @@ bool savedata_read(const char *save_name, uint8_t *buf, uint32_t off, size_t siz
  */
 void savedata_write(const char *save_name, const uint8_t *buf, uint32_t off, size_t size);
 
+/*
+ * Replace the whole save file with `size` bytes from `buf`, dropping anything
+ * that was past them.
+ */
+void savedata_replace(const char *save_name, const uint8_t *buf, size_t size);
+
+/* Size of the save file in bytes, or -1 when there is none. */
+long savedata_size(const char *save_name);
+
 bool savedata_exists(const char *save_name);
 bool savedata_resume_load(const char *save_name);
 void savedata_resume_save(const char *save_name);

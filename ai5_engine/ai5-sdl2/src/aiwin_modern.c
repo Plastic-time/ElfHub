@@ -421,6 +421,105 @@ static const char *aiwm_save_name(struct param_list *params)
 	return buf;
 }
 
+/*
+ * Save files (FLAG0000 etc.) use the executables' layout: kisakudvd.exe,
+ * HAGESAKU.EXE and kawarazakike's AI.exe all read and write 0x10f0 bytes.
+ *   0x000..0x537 : mes_name, var32[26], var16[600] (same offsets as memory)
+ *   0x538..0xefb : var4[2500]
+ *   0xefc..0x10ef: first 500 bytes of the heap
+ * The games ship blank saves in this layout. Older ElfHub builds wrote the
+ * memory image instead, so a longer file is read with the memory offsets.
+ */
+#define AIWM_SAVE_SIZE        0x10f0
+#define AIWM_SAVE_VAR16_COUNT 600
+#define AIWM_SAVE_VAR4_OFF    (AIWM_VAR16_OFF + AIWM_SAVE_VAR16_COUNT * 2)
+#define AIWM_SAVE_HEAP_OFF    (AIWM_SAVE_VAR4_OFF + AIWM_VAR4_SIZE)
+#define AIWM_SAVE_HEAP_SIZE   (AIWM_SAVE_SIZE - AIWM_SAVE_HEAP_OFF)
+
+/* Where each part of a save file lives in memory */
+static const struct {
+	uint32_t save_off;
+	uint32_t mem_off;
+	uint32_t size;
+} aiwm_save_regions[] = {
+	{ 0, 0, AIWM_SAVE_VAR4_OFF },
+	{ AIWM_SAVE_VAR4_OFF, AIWM_VAR4_OFF, AIWM_VAR4_SIZE },
+	{ AIWM_SAVE_HEAP_OFF, AIWM_HEAP_OFF, AIWM_SAVE_HEAP_SIZE },
+};
+
+static void aiwm_save_from_mem(uint8_t *save, const uint8_t *mem)
+{
+	for (unsigned i = 0; i < ARRAY_SIZE(aiwm_save_regions); i++)
+		memcpy(save + aiwm_save_regions[i].save_off,
+				mem + aiwm_save_regions[i].mem_off,
+				aiwm_save_regions[i].size);
+}
+
+static void aiwm_save_to_mem(uint8_t *mem, const uint8_t *save)
+{
+	for (unsigned i = 0; i < ARRAY_SIZE(aiwm_save_regions); i++)
+		memcpy(mem + aiwm_save_regions[i].mem_off,
+				save + aiwm_save_regions[i].save_off,
+				aiwm_save_regions[i].size);
+}
+
+enum aiwm_save_read {
+	AIWM_SAVE_READ_OK,
+	/* Missing or short file: zeros where it has no data */
+	AIWM_SAVE_READ_PARTIAL,
+	/* The file is there but could not be read; don't write over it */
+	AIWM_SAVE_READ_FAILED,
+};
+
+/* Reads a save into the executables' layout. */
+static enum aiwm_save_read aiwm_read_save(const char *save_name, uint8_t save[AIWM_SAVE_SIZE])
+{
+	memset(save, 0, AIWM_SAVE_SIZE);
+	long size = savedata_size(save_name);
+	if (size < 0)
+		return AIWM_SAVE_READ_PARTIAL;
+	if (size >= AIWM_MEM16_SIZE) {
+		/* Memory image written by an older ElfHub */
+		uint8_t *mem = xcalloc(1, AIWM_MEM16_SIZE);
+		bool ok = savedata_read(save_name, mem, 0, AIWM_MEM16_SIZE);
+		if (ok)
+			aiwm_save_from_mem(save, mem);
+		free(mem);
+		return ok ? AIWM_SAVE_READ_OK : AIWM_SAVE_READ_FAILED;
+	}
+	if (!savedata_read(save_name, save, 0, AIWM_SAVE_SIZE))
+		return size < AIWM_SAVE_SIZE ? AIWM_SAVE_READ_PARTIAL : AIWM_SAVE_READ_FAILED;
+	if (size > AIWM_SAVE_SIZE) {
+		/* A shipped save that an older ElfHub wrote var4 into at the
+		 * memory offset. That copy is the one it played with. */
+		uint8_t *mem = xcalloc(1, AIWM_MEM16_SIZE);
+		size_t n = (size_t)size - AIWM_VAR4_OFF;
+		if (n > AIWM_VAR4_SIZE)
+			n = AIWM_VAR4_SIZE;
+		bool ok = savedata_read(save_name, mem, AIWM_VAR4_OFF, n);
+		if (ok)
+			memcpy(save + AIWM_SAVE_VAR4_OFF, mem + AIWM_VAR4_OFF, n);
+		free(mem);
+		if (!ok)
+			return AIWM_SAVE_READ_FAILED;
+	}
+	return AIWM_SAVE_READ_OK;
+}
+
+/* For a partial save: read, patch, write back (as the executables do). */
+static bool aiwm_read_save_for_update(const char *save_name, uint8_t save[AIWM_SAVE_SIZE])
+{
+	if (aiwm_read_save(save_name, save) != AIWM_SAVE_READ_FAILED)
+		return true;
+	WARNING("AIWM Save: could not read \"%s\", leaving it as it is", save_name);
+	return false;
+}
+
+static void aiwm_write_save(const char *save_name, const uint8_t save[AIWM_SAVE_SIZE])
+{
+	savedata_replace(save_name, save, AIWM_SAVE_SIZE);
+}
+
 static void aiwm_stmt_load(void)
 {
 	PARAMS(params);
@@ -428,31 +527,33 @@ static void aiwm_stmt_load(void)
 		return;
 	uint32_t sub = vm_expr_param(&params, 0);
 	const char *save_name = aiwm_save_name(&params);
+	uint8_t save[AIWM_SAVE_SIZE];
 	switch (sub) {
-	case 0: {
-		if (!savedata_exists(save_name))
+	case 0:
+		if (aiwm_read_save(save_name, save) != AIWM_SAVE_READ_OK)
 			return;
-		uint8_t *tmp = xcalloc(1, AIWM_MEM16_SIZE);
-		if (savedata_read(save_name, tmp, 0, AIWM_MEM16_SIZE)) {
-			tmp[AIWM_MES_NAME_SIZE - 1] = '\0';
-			if (tmp[0] && asset_mes_exists((const char *)tmp)) {
-				memcpy(memory_raw, tmp, AIWM_MEM16_SIZE);
-				vm_mesjmp_aiw(mem_mes_name());
-			}
+		save[AIWM_MES_NAME_SIZE - 1] = '\0';
+		if (save[0] && asset_mes_exists((const char *)save)) {
+			aiwm_save_to_mem(memory_raw, save);
+			vm_mesjmp_aiw(mem_mes_name());
 		}
-		free(tmp);
 		break;
-	}
 	case 2:
-		savedata_read(save_name, memory_raw, AIWM_VAR4_OFF, AIWM_VAR4_SIZE);
+		aiwm_read_save(save_name, save);
+		memcpy(memory_raw + AIWM_VAR4_OFF, save + AIWM_SAVE_VAR4_OFF, AIWM_VAR4_SIZE);
 		break;
 	case 3:
-		savedata_read(save_name, memory_raw, AIWM_VAR32_OFF, 26 * 4);
+		aiwm_read_save(save_name, save);
+		memcpy(memory_raw + AIWM_VAR32_OFF, save + AIWM_VAR32_OFF, 26 * 4);
 		break;
 	case 4: {
 		unsigned idx = vm_expr_param(&params, 2);
-		if (idx < AIWM_VAR16_COUNT)
-			savedata_read(save_name, memory_raw, AIWM_VAR16_OFF + idx * 2, 2);
+		if (idx >= AIWM_SAVE_VAR16_COUNT) {
+			WARNING("AIWM Load: var16[%u] is not in save files", idx);
+			break;
+		}
+		aiwm_read_save(save_name, save);
+		memcpy(memory_raw + AIWM_VAR16_OFF + idx * 2, save + AIWM_VAR16_OFF + idx * 2, 2);
 		break;
 	}
 	default:
@@ -466,32 +567,41 @@ static void aiwm_stmt_save(void)
 	PARAMS(params);
 	if (params.nr_params < 2)
 		return;
+	uint8_t save[AIWM_SAVE_SIZE];
 	uint32_t sub = vm_expr_param(&params, 0);
 	const char *save_name = aiwm_save_name(&params);
 	if (sub == 0)
 		aiwm_stamp_save_time();
 	switch (sub) {
 	case 0:
-		savedata_write(save_name, memory_raw, 0, AIWM_MEM16_SIZE);
+		memset(save, 0, sizeof(save));
+		aiwm_save_from_mem(save, memory_raw);
+		aiwm_write_save(save_name, save);
 		break;
 	case 3: {
-		uint8_t *tmp = xcalloc(1, AIWM_MEM16_SIZE);
-		savedata_read(save_name, tmp, AIWM_VAR4_OFF, AIWM_VAR4_SIZE);
+		if (!aiwm_read_save_for_update(save_name, save))
+			break;
+		uint8_t *v4 = save + AIWM_SAVE_VAR4_OFF;
 		for (unsigned i = 0; i < AIWM_VAR4_SIZE; i++) {
 			uint8_t cur = mem_get_var4(i);
-			if ((tmp[AIWM_VAR4_OFF + i] & 0xf0) < (cur & 0xf0))
-				tmp[AIWM_VAR4_OFF + i] = (tmp[AIWM_VAR4_OFF + i] & 0x0f) | (cur & 0xf0);
-			if ((tmp[AIWM_VAR4_OFF + i] & 0x0f) < (cur & 0x0f))
-				tmp[AIWM_VAR4_OFF + i] = (tmp[AIWM_VAR4_OFF + i] & 0xf0) | (cur & 0x0f);
+			if ((v4[i] & 0xf0) < (cur & 0xf0))
+				v4[i] = (v4[i] & 0x0f) | (cur & 0xf0);
+			if ((v4[i] & 0x0f) < (cur & 0x0f))
+				v4[i] = (v4[i] & 0xf0) | (cur & 0x0f);
 		}
-		savedata_write(save_name, tmp, AIWM_VAR4_OFF, AIWM_VAR4_SIZE);
-		free(tmp);
+		aiwm_write_save(save_name, save);
 		break;
 	}
 	case 4: {
 		unsigned idx = vm_expr_param(&params, 2);
-		if (idx < AIWM_VAR16_COUNT)
-			savedata_write(save_name, memory_raw, AIWM_VAR16_OFF + idx * 2, 2);
+		if (idx >= AIWM_SAVE_VAR16_COUNT) {
+			WARNING("AIWM Save: var16[%u] is not in save files", idx);
+			break;
+		}
+		if (!aiwm_read_save_for_update(save_name, save))
+			break;
+		memcpy(save + AIWM_VAR16_OFF + idx * 2, memory_raw + AIWM_VAR16_OFF + idx * 2, 2);
+		aiwm_write_save(save_name, save);
 		break;
 	}
 	default:

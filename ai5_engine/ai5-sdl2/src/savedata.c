@@ -270,6 +270,31 @@ void savedata_write(const char *save_name, const uint8_t *buf, uint32_t off, siz
 	close_save(f);
 }
 
+void savedata_replace(const char *save_name, const uint8_t *buf, size_t size)
+{
+	if (!buf || size == 0)
+		return;
+	FILE *f = open_save(save_name, "wb");
+	if (!f) {
+		WARNING("Failed to open save file \"%s\": %s", save_name, strerror(errno));
+		return;
+	}
+	if (fwrite(buf, size, 1, f) != 1)
+		WARNING("fwrite: %s", strerror(errno));
+	close_save(f);
+}
+
+long savedata_size(const char *raw_save_name)
+{
+	char *path = find_existing_save_path(raw_save_name);
+	if (!path)
+		return -1;
+	ustat st;
+	long size = (stat_utf8(path, &st) == 0 && S_ISREG(st.st_mode)) ? (long)st.st_size : -1;
+	free(path);
+	return size;
+}
+
 bool savedata_resume_load(const char *save_name)
 {
 	if (!savedata_exists(save_name)) {
