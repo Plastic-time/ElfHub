@@ -131,6 +131,8 @@ static bool aiwm_keeps_mask(struct cg *cg)
 
 static void aiwm_draw_masked_cg(unsigned i, struct cg *cg, int dx, int dy)
 {
+	if (!cg->metrics.w || !cg->metrics.h)
+		return;
 	int sw = (int)game->surface_sizes[i].w;
 	int sh = (int)game->surface_sizes[i].h;
 	uint8_t *mask = aiwm_mask_plane[i];
@@ -659,12 +661,16 @@ static unsigned aiwm_run_choice_overlay(const char *const *labels, unsigned coun
 		cols = 1;
 
 	SDL_Surface *ov = gfx_get_overlay(1);
+	if (!ov)
+		return 0;
 	int rows = (int)((count + cols - 1) / cols);
 	int col_w = cols == 1 ? 480 : 300;
 	int box_w = col_w * (int)cols;
 	int item_h = 38;
 	if (rows * item_h + 48 > (int)gfx_view.h)
 		item_h = ((int)gfx_view.h - 48) / rows;
+	if (item_h < 20)
+		item_h = 20;
 	int total_h = rows * item_h + 16;
 	int box_x = ((int)gfx_view.w - box_w) / 2;
 	int box_y = ((int)gfx_view.h - total_h) / 2;
@@ -881,8 +887,10 @@ static void aiwm_stmt_text_clear(void)
 	unsigned w = (ex >= x) ? (ex - x + 1) : 0;
 	unsigned h = (ey >= y) ? (ey - y + 1) : 0;
 	unsigned dst = mem_get_sysvar16(mes_sysvar16_dst_surface);
-	if (w > 0 && h > 0)
+	if (w > 0 && h > 0) {
 		gfx_fill((int)x, (int)y, (int)w, (int)h, dst, aiwm_text_bg);
+		aiwm_drop_mask(dst);
+	}
 	mem_set_sysvar16(mes_sysvar16_text_cursor_x, (uint16_t)x);
 	mem_set_sysvar16(mes_sysvar16_text_cursor_y, (uint16_t)y);
 }
@@ -1306,10 +1314,10 @@ static void aiwm_read_slot(unsigned slot, struct aiwm_slot_info *info)
 	memset(info, 0, sizeof(*info));
 	char name[16];
 	snprintf(name, sizeof(name), "FLAG%04u", slot);
-	/* savedata_read creates missing files, so look first */
-	if (!savedata_exists(name))
-		return;
+	/* savedata_read creates missing files and warns on short files, so check size first */
 	enum { SIZE = (AIWM_SLOT_TIME_VAR + 5) * 2 };
+	if (savedata_size(name) < (long)(AIWM_VAR16_OFF + SIZE))
+		return;
 	uint8_t buf[AIWM_VAR16_OFF + SIZE];
 	if (!savedata_read(name, buf, AIWM_VAR16_OFF, SIZE))
 		return;
@@ -1438,14 +1446,14 @@ static void aiwm_stmt_util_16(void)
 	case 35: {
 		/* Delete all saves: blank data with var16[541] = 1 goes to every slot
 		 * and FLAG0100 (kisakudvd.exe 0x442c95, HAGESAKU.EXE 0x441e61). */
-		uint8_t *blank = xcalloc(1, AIWM_MEM16_SIZE);
+		uint8_t blank[AIWM_SAVE_SIZE];
+		memset(blank, 0, sizeof(blank));
 		le_put16(blank, AIWM_VAR16_OFF + 541 * 2, 1);
 		char name[16];
 		for (unsigned i = 0; i <= AIWM_NR_SAVE_SLOTS; i++) {
 			snprintf(name, sizeof(name), "FLAG%04u", i < AIWM_NR_SAVE_SLOTS ? i : 100);
-			savedata_write(name, blank, 0, AIWM_MEM16_SIZE);
+			aiwm_write_save(name, blank);
 		}
-		free(blank);
 		break;
 	}
 	case 40:

@@ -2152,6 +2152,8 @@ static void gfx_copy_alpha_blend(int src_x, int src_y, int w, int h, unsigned sr
 {
 	struct gfx_surface *ss = &gfx.surface[src_i];
 	struct gfx_surface *ds = &gfx.surface[dst_i];
+	if (unlikely(ss->s->format->BytesPerPixel != 3 || ds->s->format->BytesPerPixel != 3))
+		return;
 	SDL_Rect src_r = { src_x, src_y, w, h };
 	SDL_Point dst_p = { dst_x, dst_y };
 	if (!gfx_copy_begin(ss->s, &src_r, ds->s, &dst_p))
