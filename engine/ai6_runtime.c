@@ -2424,6 +2424,10 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
         char dir_list[384];
         int dir_err = 0;
         format_dir_listing_diag(rt->game_dir, dir_list, sizeof(dir_list), &dir_err);
+        if (rt->mes_arc.count == 0 && rt->data_arc.count == 0 && rt->layer_arc.count == 0 &&
+            rt->extra_arc_count == 0 && failed_arcs_diag[0] != '\0') {
+            log_crash_diag_rt("All .arc archives failed header validation (likely Softdenchi/DMM DRM encrypted; DRM-free/decrypted PC game files are required)");
+        }
         log_crash_diag_rt("Missing/invalid startup script (%s) in %s [mes_arc=%u data_arc=%u layer_arc=%u patch=%d extra=%d zip=%u encode=%d ini_mes=%s dir_err=%d vm_err=%s files=[%s] failed_arcs=[%s]]",
                           rt->startup_script, rt->game_dir,
                           rt->mes_arc.count, rt->data_arc.count, rt->layer_arc.count,

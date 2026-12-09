@@ -314,11 +314,17 @@ bool file_write(const char *path, const uint8_t *data, size_t data_size)
 		return false;
 	}
 	bool ok = data_size == 0 || fwrite(data, data_size, 1, fp) == 1;
-	ok = fclose(fp) == 0 && ok;
-	if (ok)
-		ok = replace_file(tmp_path, path);
+	int err = ok ? 0 : errno;
+	if (fclose(fp) != 0) {
+		if (ok)
+			err = errno;
+		ok = false;
+	}
+	if (ok && !replace_file(tmp_path, path)) {
+		err = errno;
+		ok = false;
+	}
 	if (!ok) {
-		int err = errno;
 		remove_file(tmp_path);
 		errno = err;
 	}
