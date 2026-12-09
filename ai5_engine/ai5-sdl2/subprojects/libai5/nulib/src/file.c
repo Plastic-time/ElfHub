@@ -269,16 +269,61 @@ error:
 	return NULL;
 }
 
-bool file_write(const char *path, uint8_t *data, size_t data_size)
+/* Move src over dst, replacing dst if it exists. */
+static bool replace_file(const char *src, const char *dst)
 {
-	FILE *fp = file_open_utf8(path, "wb");
-	if (!fp)
+#ifdef _WIN32
+	wchar_t *wsrc = utf8_to_wchar(src);
+	wchar_t *wdst = utf8_to_wchar(dst);
+	bool ok = MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+	free(wsrc);
+	free(wdst);
+	if (!ok)
+		errno = EACCES;
+	return ok;
+#else
+	return rename(src, dst) == 0;
+#endif
+}
+
+static void remove_file(const char *path)
+{
+#ifdef _WIN32
+	wchar_t *wpath = utf8_to_wchar(path);
+	_wremove(wpath);
+	free(wpath);
+#else
+	remove(path);
+#endif
+}
+
+/*
+ * Write to a file next to `path` and move it over `path` only once the whole
+ * write has succeeded, so a failed write leaves the old file as it was.
+ */
+bool file_write(const char *path, const uint8_t *data, size_t data_size)
+{
+	size_t len = strlen(path);
+	char *tmp_path = xmalloc(len + sizeof(".tmp"));
+	memcpy(tmp_path, path, len);
+	memcpy(tmp_path + len, ".tmp", sizeof(".tmp"));
+
+	FILE *fp = file_open_utf8(tmp_path, "wb");
+	if (!fp) {
+		free(tmp_path);
 		return false;
-	int r = fwrite(data, data_size, 1, fp);
-	int tmp = errno;
-	fclose(fp);
-	errno = tmp;
-	return r == 1;
+	}
+	bool ok = data_size == 0 || fwrite(data, data_size, 1, fp) == 1;
+	ok = fclose(fp) == 0 && ok;
+	if (ok)
+		ok = replace_file(tmp_path, path);
+	if (!ok) {
+		int err = errno;
+		remove_file(tmp_path);
+		errno = err;
+	}
+	free(tmp_path);
+	return ok;
 }
 
 bool file_copy(const char *src, const char *dst)

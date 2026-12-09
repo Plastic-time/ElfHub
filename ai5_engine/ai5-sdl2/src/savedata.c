@@ -114,7 +114,8 @@ static char *find_game_dir_save(const char *save_name)
 	return p;
 }
 
-static FILE *open_save(const char *raw_save_name, const char *mode)
+/* Path of the save file, created (or seeded from the game) if missing */
+static char *save_path(const char *raw_save_name)
 {
 	char *save_name = normalize_save_name(raw_save_name);
 	if (!save_name[0]) {
@@ -135,10 +136,11 @@ static FILE *open_save(const char *raw_save_name, const char *mode)
 						WARNING("mkdir_p(\"%s\"): %s", dir, strerror(errno));
 				}
 			}
-			/* Seed from game directory (or save/ subdir) if initial save file exists there */
+			/* Seed from game directory (or save/ subdir) if initial save file exists there.
+			 * An empty one gets a blank save, as before. */
 			char *game_save = find_game_dir_save(save_name);
 			if (game_save) {
-				if (!file_copy(game_save, joined))
+				if (file_size(game_save) <= 0 || !file_copy(game_save, joined))
 					create_save(joined);
 				free(game_save);
 			} else {
@@ -157,6 +159,14 @@ static FILE *open_save(const char *raw_save_name, const char *mode)
 		}
 	}
 	free(save_name);
+	return path;
+}
+
+static FILE *open_save(const char *raw_save_name, const char *mode)
+{
+	char *path = save_path(raw_save_name);
+	if (!path)
+		return NULL;
 	FILE *f = file_open_utf8(path, mode);
 	free(path);
 	return f;
@@ -274,14 +284,14 @@ void savedata_replace(const char *save_name, const uint8_t *buf, size_t size)
 {
 	if (!buf || size == 0)
 		return;
-	FILE *f = open_save(save_name, "wb");
-	if (!f) {
-		WARNING("Failed to open save file \"%s\": %s", save_name, strerror(errno));
+	char *path = save_path(save_name);
+	if (!path) {
+		WARNING("Invalid save file name \"%s\"", save_name);
 		return;
 	}
-	if (fwrite(buf, size, 1, f) != 1)
-		WARNING("fwrite: %s", strerror(errno));
-	close_save(f);
+	if (!file_write(path, buf, size))
+		WARNING("Failed to write save file \"%s\": %s", save_name, strerror(errno));
+	free(path);
 }
 
 long savedata_size(const char *raw_save_name)

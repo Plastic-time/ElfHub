@@ -63,7 +63,7 @@ void *file_read(const char *path, size_t *len_out)
 	attr_malloc
 	attr_nonnull_arg(1);
 
-bool file_write(const char *path, uint8_t *data, size_t data_size)
+bool file_write(const char *path, const uint8_t *data, size_t data_size)
 	attr_warn_unused_result
 	attr_nonnull;
 

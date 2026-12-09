@@ -1420,14 +1420,10 @@ static bool d2008_write_flag_file(unsigned slot, const uint8_t *buf)
 	char fname[32];
 	snprintf(fname, sizeof(fname), "FLAG%02u", slot);
 	char *path = d2008_save_file_path(fname, true);
-	FILE *f = file_open_utf8(path, "wb");
-	free(path);
-	if (!f) {
+	bool ok = file_write(path, buf, msz);
+	if (!ok)
 		WARNING("Failed to write %s: %s", fname, strerror(errno));
-		return false;
-	}
-	bool ok = (fwrite(buf, 1, msz, f) == msz);
-	fclose(f);
+	free(path);
 	return ok;
 }
 
@@ -1780,12 +1776,9 @@ static void d2008_sys_file(struct param_list *params)
 		if (!src)
 			return;
 		char *path = d2008_save_file_path(name, true);
-		FILE *f = file_open_utf8(path, "wb");
+		if (!file_write(path, src, sz))
+			WARNING("d2008 SYS[8](1): failed to write \"%s\": %s", name, strerror(errno));
 		free(path);
-		if (f) {
-			fwrite(src, 1, sz, f);
-			fclose(f);
-		}
 		break;
 	}
 	case 2: // Persistent library (LIBLARY.LIB) at sv32[5]
@@ -2377,12 +2370,9 @@ static void d2008_sys_messkip(struct param_list *params)
 	}
 	case 1: { // save MesSkip.dat
 		char *p = d2008_save_file_path("MesSkip.dat", true);
-		FILE *f = file_open_utf8(p, "wb");
+		if (!file_write(p, d2008_messkip, D2008_MESSKIP_SIZE))
+			WARNING("Failed to write MesSkip.dat: %s", strerror(errno));
 		free(p);
-		if (f) {
-			fwrite(d2008_messkip, 1, D2008_MESSKIP_SIZE, f);
-			fclose(f);
-		}
 		break;
 	}
 	case 2: // clear
