@@ -843,7 +843,7 @@ int ai6_save_write_global(const char *save_dir, const Ai6Vm *vm) {
     return ai6_save_write_flag(save_dir, 0, vm, "flagini.mes", 0);
 }
 
-int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm) {
+static int merge_global(const char *save_dir, const Ai6Vm *vm, int create_missing) {
     if (!save_dir || !save_dir[0] || !vm) return -1;
     Ai6Vm *tmp = ai6_vm_create();
     if (!tmp) return -1;
@@ -882,6 +882,9 @@ int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm) {
         for (uint32_t i = 0; i < gdwc; i++) {
             if (vm->gdwords[i] != 0) tmp->gdwords[i] = vm->gdwords[i];
         }
+    } else if (!create_missing) {
+        ai6_vm_destroy(tmp);
+        return 0;
     } else {
         /* Avoid creating a brand-new all-zero FLAG000 if the VM has no initialized state yet
          * (e.g., exiting during start.mes logo before main.mes sets dresser identity defaults). */
@@ -912,6 +915,14 @@ int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm) {
     int rc = ai6_save_write_flag(save_dir, 0, tmp, "flagini.mes", 0);
     ai6_vm_destroy(tmp);
     return rc;
+}
+
+int ai6_save_merge_global(const char *save_dir, const Ai6Vm *vm) {
+    return merge_global(save_dir, vm, 1);
+}
+
+int ai6_save_merge_existing_global(const char *save_dir, const Ai6Vm *vm) {
+    return merge_global(save_dir, vm, 0);
 }
 
 int ai6_save_remerge_global_into_vm_ex(const char *save_dir, Ai6Vm *vm,
