@@ -136,6 +136,9 @@ int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
 int ai6_save_is_valid_script_name(const char *sname);
 int ai6_save_peek_slot(const char *save_dir, int slot,
                        char *out_script, size_t script_cap, uint32_t *out_ckpt);
+int ai6_save_peek_slot_ex(const char *save_dir, int slot,
+                          char *out_script, size_t script_cap,
+                          uint32_t *out_ckpt, int64_t *out_mtime);
 int ai6_save_slot_exists(const char *save_dir, int slot);
 
 /* Global persistent bytes (FLAG000) & ranged read/write (SC 14 sub 3..12) */

@@ -1682,6 +1682,20 @@ void ai6_runtime_load_config(Ai6Runtime *rt) {
         } else if (strcasecmp(k, "msg_alpha") == 0) {
             if (iv < 25) iv = 25; else if (iv > 255) iv = 255;
             rt->msg_box_alpha = iv;
+        } else if (strcasecmp(k, "msg_r") == 0) {
+            if (iv < 0) iv = 0; else if (iv > 255) iv = 255;
+            rt->msg_box_r = (uint8_t)iv;
+        } else if (strcasecmp(k, "msg_g") == 0) {
+            if (iv < 0) iv = 0; else if (iv > 255) iv = 255;
+            rt->msg_box_g = (uint8_t)iv;
+        } else if (strcasecmp(k, "msg_b") == 0) {
+            if (iv < 0) iv = 0; else if (iv > 255) iv = 255;
+            rt->msg_box_b = (uint8_t)iv;
+        } else if (strcasecmp(k, "auto_speed") == 0) {
+            if (iv < 0) iv = 0; else if (iv > 100) iv = 100;
+            rt->auto_speed = iv;
+        } else if (strcasecmp(k, "skip_unread") == 0) {
+            rt->skip_unread = iv ? 1 : 0;
         } else if (strcasecmp(k, "speed_mult") == 0) {
             if (iv < 1) iv = 1; else if (iv > 4) iv = 4;
             rt->speed_mult = iv;
@@ -1716,6 +1730,11 @@ void ai6_runtime_save_config(const Ai6Runtime *rt) {
     if (!fp) return;
     fprintf(fp, "text_speed=%d\n", rt->msg_speed);
     fprintf(fp, "msg_alpha=%d\n", rt->msg_box_alpha);
+    fprintf(fp, "msg_r=%u\n", (unsigned)rt->msg_box_r);
+    fprintf(fp, "msg_g=%u\n", (unsigned)rt->msg_box_g);
+    fprintf(fp, "msg_b=%u\n", (unsigned)rt->msg_box_b);
+    fprintf(fp, "auto_speed=%d\n", rt->auto_speed);
+    fprintf(fp, "skip_unread=%d\n", rt->skip_unread ? 1 : 0);
     fprintf(fp, "speed_mult=%d\n", rt->speed_mult);
     fprintf(fp, "bgm_vol=%d\n", rt->bgm_vol_pct);
     fprintf(fp, "se_vol=%d\n", rt->se_vol_pct);
@@ -2014,14 +2033,22 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     }
     rt->headless = headless;
     rt->speed_mult = 1;
-    rt->msg_box_alpha = 185;
+    rt->msg_box_r = 0;
+    rt->msg_box_g = 0;
+    rt->msg_box_b = 0;
+    rt->msg_box_alpha = 168;
     rt->msg_speed = 80;
+    rt->auto_speed = 50;
     rt->bgm_vol_pct = 85;
     rt->se_vol_pct = 90;
     rt->voice_vol_pct = 95;
     rt->bgm_on = 1;
     rt->se_on = 1;
     rt->voice_on = 1;
+    rt->ui_tag_open = 1;
+    rt->ui_cfg_drag_id = -1;
+    rt->sl_thumb_page = -1;
+    rt->sl_preview_slot = -1;
     rt->title_hover = -1;
     rt->choice_hover = -1;
     rt->area_hover = -1;
@@ -2489,6 +2516,7 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
     for (int i = 0; i < 4; i++) ai6_image_free(&rt->gatenkei_title_bg[i]);
     ai6_image_free(&rt->gatenkei_title_icon);
     rt_free_gallery_and_dresser_textures(rt);
+    ai6_ui_free_native_skin(rt);
     ai6_area_free(&rt->cg_area);
     ai6_area_free(&rt->cg_area_gaiden[0]);
     ai6_area_free(&rt->cg_area_gaiden[1]);
@@ -2758,9 +2786,11 @@ int ai6_runtime_save_slot(Ai6Runtime *rt, int slot) {
         if (slot >= 1 && slot <= 100) {
             rt->sl_slot_exists[slot] = 1;
             rt->sl_cache_valid = 0;
+            ai6_ui_invalidate_sl_thumbs(rt);
         } else if (slot == AI6_SAVE_QUICKSAVE_SLOT || slot == 101) {
             rt->sl_slot_exists[0] = 1;
             rt->sl_cache_valid = 0;
+            ai6_ui_invalidate_sl_thumbs(rt);
         }
     }
     if (rc == 0 && slot != 0 && rt->vm && (rt->is_biniku || rt->is_biniku_gaiden) && AI6_VM_GLOBALS_CAP > 53u) {
@@ -2999,6 +3029,7 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     rt->dr_reset_modal = 0;
     rt->dr_sel_slot = -1;
     rt_free_gallery_and_dresser_textures(rt);
+    ai6_ui_free_native_skin(rt);
 
     int bg_restored = 0;
     int bgm_restored = 0;
@@ -6715,6 +6746,7 @@ void ai6_runtime_open_save(Ai6Runtime *rt, int is_save) {
     rt->sl_from_title = 0;
     rt->sl_hover = 0;
     rt->sl_cache_valid = 0;
+    ai6_ui_invalidate_sl_thumbs(rt);
     rt->mode = AI6_MODE_SAVE_LOAD;
     rt->frame_dirty = 1;
 }
@@ -6777,6 +6809,7 @@ void ai6_runtime_return_title(Ai6Runtime *rt) {
         rt->area_names[i][0] = 0;
     }
     rt_free_gallery_and_dresser_textures(rt);
+    ai6_ui_free_native_skin(rt);
     rt->last_bg_rmt[0] = 0;
     rt->last_bgm[0] = 0;
     rt->fade_visible = 0;

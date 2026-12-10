@@ -363,14 +363,17 @@ static int is_boot_script_name(const char *sname) {
     return sname && (strcasecmp(sname, "main.mes") == 0 || strcasecmp(sname, "start.mes") == 0);
 }
 
-int ai6_save_peek_slot(const char *save_dir, int slot,
-                       char *out_script, size_t script_cap, uint32_t *out_ckpt) {
+int ai6_save_peek_slot_ex(const char *save_dir, int slot,
+                          char *out_script, size_t script_cap,
+                          uint32_t *out_ckpt, int64_t *out_mtime) {
     if (out_script && script_cap > 0) out_script[0] = 0;
     if (out_ckpt) *out_ckpt = 0xFFFFFFFFu;
+    if (out_mtime) *out_mtime = 0;
     char p[768];
     if (format_flag_path_read(save_dir, slot, p, sizeof(p)) != 0) return 0;
     struct stat st;
     if (stat(p, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 264) return 0;
+    if (out_mtime) *out_mtime = (int64_t)st.st_mtime;
     FILE *fp = fopen(p, "rb");
     if (!fp) return 0;
     char name_buf[260];
@@ -396,6 +399,11 @@ int ai6_save_peek_slot(const char *save_dir, int slot,
     if (out_script && script_cap > 0) snprintf(out_script, script_cap, "%s", name_buf);
     if (out_ckpt) *out_ckpt = ckpt;
     return 1;
+}
+
+int ai6_save_peek_slot(const char *save_dir, int slot,
+                       char *out_script, size_t script_cap, uint32_t *out_ckpt) {
+    return ai6_save_peek_slot_ex(save_dir, slot, out_script, script_cap, out_ckpt, NULL);
 }
 
 int ai6_save_slot_exists(const char *save_dir, int slot) {

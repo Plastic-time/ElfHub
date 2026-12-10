@@ -199,8 +199,12 @@ typedef struct {
     /* Message window & text */
     int msg_visible;
     int msg_hide_ui;
+    uint8_t msg_box_r;
+    uint8_t msg_box_g;
+    uint8_t msg_box_b;
     int msg_box_alpha; /* 0..255 */
-    int msg_speed;     /* 0..100 */
+    int msg_speed;     /* 10..100 */
+    int auto_speed;    /* 0..100 */
     int bgm_vol_pct;   /* 0..100 */
     int se_vol_pct;    /* 0..100 */
     int voice_vol_pct; /* 0..100 */
@@ -290,7 +294,34 @@ typedef struct {
     int sl_from_title;
     uint8_t sl_slot_exists[101];
     char    sl_slot_label[101][48];
-    int sl_cache_valid;
+    char    sl_slot_date[101][24];
+    int     sl_latest_slot;
+    int     sl_cache_valid;
+    int      sl_thumb_page;
+    Ai6Image sl_row_thumbs[10];
+    int      sl_preview_slot;
+    Ai6Image sl_preview_img;
+
+    /* Native PC In-Game UI Skin (tag / s-menu / saveload_p / config_p / backlog_p / dialog03..04) */
+    int      ui_skin_probed;
+    int      ui_skin_gen;      /* 0=fallback, 1=Gen1 RMT 800x600, 2=Gen2 AKB 800x600, 3=Gen3 AKB 1024x768 */
+    int      ui_tag_open;      /* 1=expanded bottom bar */
+    int      ui_config_tab;    /* 0=Text, 1=Sound, 2=Display */
+    int      ui_cfg_drag_id;   /* active slider being dragged, or -1 */
+    int      ui_backlog_drag;  /* 1 when dragging backlog scrollbar thumb */
+    int      ui_confirm_kind;  /* 0=Exit Game (dialog04), 1=Return to Title (dialog03) */
+    int      ui_confirm_hover; /* 0=Yes, 1=No */
+    Ai6Image ui_tag;
+    Ai6Area  ui_mes_open;
+    Ai6Image ui_smenu;
+    Ai6Image ui_saveload;
+    Ai6Area  ui_sl_area;
+    Ai6Image ui_config;
+    Ai6Area  ui_cfg_area[3];
+    Ai6Image ui_backlog;
+    Ai6Area  ui_backlog_area;
+    Ai6Image ui_dlg_title;
+    Ai6Image ui_dlg_exit;
     int gallery_page;
     int gallery_view_group;
     int gallery_view_var;
@@ -460,7 +491,7 @@ void        ai6_runtime_set_speed(Ai6Runtime *rt, int mult);
 void        ai6_runtime_return_title(Ai6Runtime *rt);
 int         ai6_runtime_save_bmp(const Ai6Runtime *rt, const char *path);
 
-/* Internal UI mode renderers/handlers (in ai6_ui_modes.c) */
+/* Internal UI mode renderers/handlers (in ai6_ui_modes.c & ai6_native_ui.c) */
 void        ai6_ui_draw_rect(Ai6Image *dst, int x, int y, int w, int h,
                              uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 void        ai6_ui_draw_border(Ai6Image *dst, int x, int y, int w, int h,
@@ -469,6 +500,16 @@ void        ai6_ui_composite_scene(Ai6Runtime *rt, Ai6Image *dst, int for_thumbn
 void        ai6_ui_update_and_draw(Ai6Runtime *rt, float dt_sec);
 void        ai6_ui_enter_dresser_char(Ai6Runtime *rt);
 void        ai6_ui_enter_dresser(Ai6Runtime *rt, int ch);
+void        ai6_ui_free_native_skin(Ai6Runtime *rt);
+void        ai6_ui_invalidate_sl_thumbs(Ai6Runtime *rt);
+void        ai6_ui_draw_message_box_native(Ai6Runtime *rt, Ai6Encoding text_enc, size_t total_cps);
+int         ai6_ui_handle_message_toolbar_native(Ai6Runtime *rt);
+void        ai6_ui_update_draw_save_load_native(Ai6Runtime *rt);
+void        ai6_ui_update_draw_backlog_native(Ai6Runtime *rt);
+void        ai6_ui_update_draw_config_native(Ai6Runtime *rt);
+void        ai6_ui_update_draw_confirm_native(Ai6Runtime *rt);
+void        ai6_ui_finish_extra_mode(Ai6Runtime *rt);
+void        ai6_ui_refresh_save_slot_cache(Ai6Runtime *rt);
 int         ai6_runtime_load_slot(Ai6Runtime *rt, int slot);
 int         ai6_runtime_save_slot(Ai6Runtime *rt, int slot);
 int         ai6_runtime_load_script(Ai6Runtime *rt, const char *name);

@@ -21,6 +21,7 @@ set(CORE_SOURCES
     ai6_3dmap.c
     ai6_runtime.c
     ai6_ui_modes.c
+    ai6_native_ui.c
 )
 
 if(ANDROID)
