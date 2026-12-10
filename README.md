@@ -19,11 +19,11 @@
 
 ## 下载
 
-前往 [最新 Release](https://github.com/TomorrowX6/ElfHub/releases/latest) 获取安装包（开发构建见 [Actions → Build ElfHub Android APK](https://github.com/TomorrowX6/ElfHub/actions/workflows/build.yml)）。[v1.1.18](https://github.com/TomorrowX6/ElfHub/releases/tag/v1.1.18) 安装包如下：
+前往 [最新 Release](https://github.com/TomorrowX6/ElfHub/releases/latest) 获取安装包（开发构建见 [Actions → Build ElfHub Android APK](https://github.com/TomorrowX6/ElfHub/actions/workflows/build.yml)）。[v1.1.19](https://github.com/TomorrowX6/ElfHub/releases/tag/v1.1.19) 安装包如下：
 
 | 平台 | 系统要求 | 安装包 |
 | :--- | :--- | :--- |
-| **Android** | Android 8.0+ · `arm64-v8a` | [ElfHub-v1.1.18-arm64-v8a.apk](https://github.com/TomorrowX6/ElfHub/releases/download/v1.1.18/ElfHub-v1.1.18-arm64-v8a.apk) |
+| **Android** | Android 8.0+ · `arm64-v8a` | [ElfHub-v1.1.19-arm64-v8a.apk](https://github.com/TomorrowX6/ElfHub/releases/download/v1.1.19/ElfHub-v1.1.19-arm64-v8a.apk) |
 
 ## 核心特性
 
@@ -34,7 +34,7 @@
     - 完整字节码 VM、FreeType2 中文渲染（CP936 / CP932 / UTF-8 自动检测）与 WAV / Ogg 混音
     - 内置 **DirectX MSZIP `.x` 模型 + `.3dm` 贴图 3D 洋馆漫游** 软光栅渲染器与小地图 HUD
     - 内置 **VSD MPEG-1 视频播放器**（`pl_mpeg`），兼容文本与二进制 `.mov` 索引
-    - PC 兼容存档格式（`FLAG000..100`、`Thm001..100`、`onemes.dat`）
+    - PC 兼容存档格式（`FLAG000..101`、`SaveData001..101.dat`、`Thm001..101`、`onemes.dat`）
   - **AI5WIN / AIWIN 引擎 (`libai5_engine.so`)** — 基于 `nunuhara/ai5-sdl2` + `libai5` 移植至 Android `arm64-v8a`，覆盖 27 款经典 AI5WIN / AIWIN 作品（1991–2002：*YU-NO*、《同级生 1/2》《下级生》《遗作》《臭作》《鬼作》《爱姐妹》《河原崎家的一族》《野野村病院的人们》等）：
     - 零外部 `iconv` / `libpng` / `SDL2_ttf` / `libsndfile` 动态库依赖
     - 内置 CP932 / CP936 / UTF-8 编码自动探测、FreeType2 描边字体层与 WAV / Ogg / MP3 (`dr_mp3`) 音频混音
