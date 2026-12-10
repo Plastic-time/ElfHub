@@ -17,7 +17,11 @@ struct param_list;
 /* Lifecycle */
 void dj3_init(void);
 void dj3_fini(void);
+void dj3_on_save_load(void);
 void dj3_on_surface2_text_dirty(void);
+
+/* Hook provided by doukyuusei_2008.c to reset transient scene state on load/title jump */
+void d2008_reset_scene_state_for_jump(void);
 
 /* Shared UI dialogs used across datsuijan3.c and datsuijan3_mj.c */
 bool dj3_yesno_dialog(const char *gcc_name);

@@ -583,14 +583,152 @@ void dj3_sys_load_cg_cached(struct param_list *params)
 	cg_free(cg);
 }
 
+static uint16_t dj3_system_menu_dialog(void)
+{
+	static const char *const labels[6] = {
+		"SAVE",
+		"LOAD",
+		"CONFIG",
+		"BACKLOG",
+		"HIDE WINDOW",
+		"CANCEL",
+	};
+	static const uint16_t ret_vals[6] = { 1, 2, 3, 4, 5, 0 };
+
+	bool prev_ov0 = gfx.overlay[0].enabled;
+	SDL_Surface *ov = gfx_get_overlay(1);
+	uint32_t clear = SDL_MapRGBA(ov->format, 0, 0, 0, 0);
+	SDL_FillRect(ov, NULL, clear);
+
+	const int panel_w = 280;
+	const int item_h = 44;
+	const int pad = 16;
+	const int panel_h = pad * 2 + 6 * item_h;
+	const int panel_x = (DJ3_VIEW_W - panel_w) / 2;
+	const int panel_y = (DJ3_VIEW_H - panel_h) / 2;
+
+	SDL_Rect item_r[6];
+	for (int i = 0; i < 6; i++) {
+		item_r[i] = (SDL_Rect){ panel_x + pad, panel_y + pad + i * item_h,
+				panel_w - pad * 2, item_h - 6 };
+	}
+
+	_input_wait_until_up(INPUT_ACTIVATE);
+	_input_wait_until_up(INPUT_CANCEL);
+
+	int sel = 0;
+	int prev_sel = -1;
+	int pressed = -1;
+	bool dirty = true;
+	bool prev_lmb = false, prev_rmb = false;
+	bool prev_up = false, prev_down = false;
+	uint16_t result = 0;
+
+	while (!vm_restart_requested()) {
+		vm_peek();
+		unsigned ux = 0, uy = 0;
+		cursor_get_pos(&ux, &uy);
+		int mx = (int)ux, my = (int)uy;
+
+		int hit = -1;
+		for (int i = 0; i < 6; i++) {
+			if (mx >= item_r[i].x && mx < item_r[i].x + item_r[i].w &&
+			    my >= item_r[i].y && my < item_r[i].y + item_r[i].h) {
+				hit = i;
+				sel = i;
+				break;
+			}
+		}
+
+		bool up = input_down(INPUT_UP);
+		bool down = input_down(INPUT_DOWN);
+		if (up && !prev_up) {
+			sel = (sel + 5) % 6;
+			dirty = true;
+		} else if (down && !prev_down) {
+			sel = (sel + 1) % 6;
+			dirty = true;
+		}
+		prev_up = up;
+		prev_down = down;
+
+		bool lmb = input_down(INPUT_ACTIVATE);
+		bool rmb = input_down(INPUT_CANCEL);
+		if (rmb && !prev_rmb) {
+			_input_wait_until_up(INPUT_CANCEL);
+			result = 0;
+			break;
+		}
+		if (lmb && !prev_lmb) {
+			if (hit >= 0) {
+				pressed = hit;
+				dirty = true;
+			} else if (mx < panel_x || mx >= panel_x + panel_w ||
+			           my < panel_y || my >= panel_y + panel_h) {
+				_input_wait_until_up(INPUT_ACTIVATE);
+				result = 0;
+				break;
+			} else {
+				/* Keyboard ENTER (cursor stationary inside panel) */
+				_input_wait_until_up(INPUT_ACTIVATE);
+				result = ret_vals[sel];
+				break;
+			}
+		} else if (!lmb && prev_lmb) {
+			if (pressed >= 0 && pressed == hit) {
+				result = ret_vals[pressed];
+				break;
+			}
+			if (pressed != -1) {
+				pressed = -1;
+				dirty = true;
+			}
+		}
+		prev_lmb = lmb;
+		prev_rmb = rmb;
+
+		if (dirty || sel != prev_sel) {
+			SDL_FillRect(ov, NULL, clear);
+			SDL_Rect bg_r = { panel_x, panel_y, panel_w, panel_h };
+			SDL_FillRect(ov, &bg_r, SDL_MapRGBA(ov->format, 22, 28, 44, 238));
+			SDL_Color white = { 255, 255, 255, 255 };
+			SDL_Color yellow = { 255, 240, 120, 255 };
+			for (int i = 0; i < 6; i++) {
+				bool hi = (sel == i);
+				uint8_t cr = hi ? 185 : (i == 5 ? 72 : 48);
+				uint8_t cg = hi ? 105 : (i == 5 ? 52 : 76);
+				uint8_t cb = hi ? 135 : (i == 5 ? 64 : 114);
+				SDL_FillRect(ov, &item_r[i], SDL_MapRGBA(ov->format, cr, cg, cb, 235));
+				int tw = ui_measure_text(labels[i]);
+				int tx = item_r[i].x + (item_r[i].w - tw) / 2;
+				int ty = item_r[i].y + (item_r[i].h - 16) / 2;
+				ui_draw_text(ov, tx, ty, labels[i], hi ? yellow : white);
+			}
+			gfx_overlay_enable(1);
+			gfx_screen_dirty();
+			gfx_update();
+			prev_sel = sel;
+			dirty = false;
+		}
+		vm_delay(16);
+	}
+
+	SDL_FillRect(ov, NULL, clear);
+	gfx_overlay_disable(1);
+	if (prev_ov0)
+		gfx_overlay_enable(0);
+	gfx_screen_dirty();
+	gfx_update();
+	return result;
+}
+
 void dj3_sys_exit_state(struct param_list *params)
 {
 	uint32_t mode = params->nr_params > 0 ? vm_expr_param(params, 0) : 3;
 	if (mode == 0) {
 		/* Return to Title */
 		if (dj3_yesno_dialog("yesno_03.gcc")) {
-			dj3_meswnd.visible = false;
-			dj3_meswnd_render();
+			d2008_reset_scene_state_for_jump();
 			vm_load_mes("main.mes");
 			vm_flag_on(FLAG_RETURN);
 		}
@@ -603,6 +741,9 @@ void dj3_sys_exit_state(struct param_list *params)
 		/* Config toggle: cycle DispEffect or no-op safely */
 		int cur = d2008_ini_get_public("DispEffect", "IsPlay", 1);
 		d2008_ini_set_public("DispEffect", "IsPlay", (cur + 1) % 3);
+	} else if (mode == 3) {
+		/* LIBLARY.LIB DEFSUB(4) right-click in-game menu -> var16[18] = 0..5 */
+		mem_set_var16(18, dj3_system_menu_dialog());
 	}
 }
 
@@ -2685,6 +2826,26 @@ bool dj3_handle_util(uint32_t no, struct param_list *params)
 	default:
 		return false;
 	}
+}
+
+void dj3_on_save_load(void)
+{
+	dj3_tm_free();
+	memset(dj3_cg_cache, 0, sizeof(dj3_cg_cache));
+	dj3_cs.parlour_id = 0;
+	dj3_cs.forced_match = false;
+	dj3_cs.a6_sz = 0;
+	for (int i = 0; i < 3; i++)
+		dj3_cs.top_slot[i] = -1;
+	for (int i = 0; i < 6; i++)
+		dj3_cs.bottom_slot[i] = -1;
+	dj3_meswnd.visible = false;
+	dj3_meswnd.btn_state = 0;
+	dj3_meswnd_render();
+	for (unsigned ch = 0; ch < 3; ch++)
+		audio_se_stop(ch);
+	audio_voice_stop(0);
+	audio_voice_stop(1);
 }
 
 void dj3_init(void)

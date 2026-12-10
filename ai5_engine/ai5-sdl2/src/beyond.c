@@ -243,6 +243,7 @@ static void beyond_resume_load(const char *save_name)
 	}
 	mem_var4[2015] = 1;
 
+	vm_reset_transient_state_for_load();
 	beyond_mem_restore();
 	vm_load_mes(mem_mes_name());
 	vm_flag_on(FLAG_RETURN);

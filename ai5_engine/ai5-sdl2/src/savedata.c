@@ -342,6 +342,7 @@ bool savedata_resume_load(const char *save_name)
 	}
 	memcpy(memory_raw, tmp, sz);
 	free(tmp);
+	vm_reset_transient_state_for_load();
 	if (game->mem_restore)
 		game->mem_restore();
 	vm_load_mes(mem_mes_name());

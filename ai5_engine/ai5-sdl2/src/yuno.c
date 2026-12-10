@@ -175,6 +175,7 @@ static void yuno_savedata_load_jewel_save(const char *save_name)
 	for (int i = 150; i < 2000; i++) {
 		cur_var4[i] = load_var4[i];
 	}
+	vm_reset_transient_state_for_load();
 	game->mem_restore();
 	vm_load_mes(mem_mes_name());
 	vm_flag_on(FLAG_RETURN);

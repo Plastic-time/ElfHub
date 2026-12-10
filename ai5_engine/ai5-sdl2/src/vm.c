@@ -170,6 +170,19 @@ bool vm_restart_requested(void)
 	return vm_restart_pending;
 }
 
+void vm_reset_transient_state_for_load(void)
+{
+	if (!game_is_cai5(ai5_target_game))
+		anim_halt_all();
+	vm.stack_ptr = 0;
+	for (unsigned i = 0; i < VM_MAX_PROCEDURES; i++) {
+		if (vm.procedures[i].code == memory.file_data) {
+			vm.procedures[i].code = NULL;
+			vm.procedures[i].ptr = 0;
+		}
+	}
+}
+
 void vm_reset_for_restart(void)
 {
 	memset(vm.procedures, 0, sizeof(vm.procedures));
@@ -1630,6 +1643,10 @@ void vm_call_procedure(unsigned no)
 {
 	if (unlikely(no >= VM_MAX_PROCEDURES))
 		VM_ERROR("Invalid procedure number: %u", no);
+	if (unlikely(!vm.procedures[no].code)) {
+		WARNING("Undefined procedure: %u", no);
+		return;
+	}
 
 	struct vm_pointer saved_ip = vm.ip;
 	vm.ip = vm.procedures[no];
@@ -1915,11 +1932,13 @@ void vm_stmt_mescall_aiw(void)
 		VM_ERROR("MES call stack underflow");
 	frame = &vm.mes_call_stack[--vm.mes_call_stack_ptr];
 	vm.ip.code = frame->ip.code;
-	vm.ip.ptr = frame->ip.ptr;
-	vm_load_mes(frame->mes_name);
-	frame->ip.ptr = 0;
-	frame->ip.code = NULL;
-	frame->mes_name[0] = '\0';
+	if (!load_next_mes) {
+		vm.ip.ptr = frame->ip.ptr;
+		vm_load_mes(frame->mes_name);
+		frame->ip.ptr = 0;
+		frame->ip.code = NULL;
+		frame->mes_name[0] = '\0';
+	}
 }
 
 void vm_exec_aiw(void)
@@ -1932,6 +1951,15 @@ void vm_exec_aiw(void)
 			vm_perform_restart();
 			continue;
 		}
+		if (load_next_mes) {
+			if (vm.scope_counter != 1)
+				break;
+			vm_load_mes(next_mes);
+			vm.ip.code = memory.file_data;
+			vm.ip.ptr = 0;
+			load_next_mes = false;
+			next_mes[0] = '\0';
+		}
 		if (!vm_exec_statement())
 			break;
 		if (vm_restart_pending) {
@@ -1941,7 +1969,10 @@ void vm_exec_aiw(void)
 			continue;
 		}
 		if (load_next_mes) {
+			if (vm.scope_counter != 1)
+				break;
 			vm_load_mes(next_mes);
+			vm.ip.code = memory.file_data;
 			vm.ip.ptr = 0;
 			load_next_mes = false;
 			next_mes[0] = '\0';

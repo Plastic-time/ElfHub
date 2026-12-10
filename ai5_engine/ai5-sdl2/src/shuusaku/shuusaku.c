@@ -216,6 +216,7 @@ static void stmt_load(void)
 			break;
 		}
 		memcpy(memory_raw, tmp, MEM16_SIZE);
+		vm_reset_transient_state_for_load();
 		msg_window_shown = false;
 		vm_mesjmp_aiw(mem_mes_name());
 		break;

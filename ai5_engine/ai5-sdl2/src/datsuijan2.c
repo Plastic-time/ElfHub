@@ -500,7 +500,8 @@ static void d2_sys_savedata(struct param_list *params)
 
 	switch (sub) {
 	case 0:
-		savedata_resume_load(save_name);
+		if (savedata_resume_load(save_name))
+			d2_anim_halt_all();
 		break;
 	case 1:
 		savedata_save_union_var4(save_name);

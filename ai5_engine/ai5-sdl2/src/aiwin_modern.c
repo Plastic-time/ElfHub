@@ -537,6 +537,7 @@ static void aiwm_stmt_load(void)
 		save[AIWM_MES_NAME_SIZE - 1] = '\0';
 		if (save[0] && asset_mes_exists((const char *)save)) {
 			aiwm_save_to_mem(memory_raw, save);
+			vm_reset_transient_state_for_load();
 			vm_mesjmp_aiw(mem_mes_name());
 		}
 		break;

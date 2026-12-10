@@ -2837,7 +2837,12 @@ static void savedata_restore_caller_stack(Ai6Runtime *rt, const Ai6SaveData *sd)
         if (e->val_count >= 3u && !e->vals[2].str && e->vals[2].number != 0) break;
         if (e->val_count < 2u || !e->vals[0].str || !e->vals[0].str[0]) break;
         int cmod = ai6_runtime_load_script(rt, e->vals[0].str);
-        if (cmod < 0) break;
+        if (cmod < 0) {
+            /* Do not leave VM poisoned with AI6_VM_ERROR if an optional caller script failed to load */
+            rt->vm->status = AI6_VM_READY;
+            rt->vm->error[0] = 0;
+            break;
+        }
         const Ai6Module *cm = &rt->vm->modules[cmod];
         uint32_t ret_ip = (uint32_t)e->vals[1].number;
         if (ret_ip > cm->code_size || !cm->boundaries[ret_ip]) break;
@@ -3095,7 +3100,12 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
         for (unsigned i = 0; i < saved_stack_cnt && restored < AI6_VM_MAX_SCRIPTS; i++) {
             if (!saved_stack[i].name[0]) break;
             int cmod = ai6_runtime_load_script(rt, saved_stack[i].name);
-            if (cmod < 0) break;
+            if (cmod < 0) {
+                /* Do not leave VM poisoned with AI6_VM_ERROR if an optional caller script failed to load */
+                rt->vm->status = AI6_VM_READY;
+                rt->vm->error[0] = 0;
+                break;
+            }
             const Ai6Module *cm = &rt->vm->modules[cmod];
             if (saved_stack[i].ip > cm->code_size || !cm->boundaries[saved_stack[i].ip]) break;
             rt->vm->scripts[restored].module = cmod;
@@ -3246,6 +3256,7 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
         const Ai6SavedSpriteState *ss = &ext.sprites[i];
         if (ss->slot_idx < 0 || ss->slot_idx >= AI6_MAX_SPRITES || !ss->name[0]) continue;
         Ai6Image dec;
+        memset(&dec, 0, sizeof(dec));
         if (ai6_runtime_load_image(rt, ss->name, &dec) == 0) {
             Ai6Sprite *ds = &rt->sprites[ss->slot_idx];
             ai6_image_free(&ds->img);
@@ -3300,9 +3311,11 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     /* Restore AI6E v4 standing character portrait directly BEFORE legacy Biniku g1[0] fallback */
     if (ext.ch.base_name[0]) {
         Ai6Image dec;
+        memset(&dec, 0, sizeof(dec));
         if (load_rmt_decoded(rt, ext.ch.base_name, &dec) == 0) {
             rt->char_base = dec;
             snprintf(rt->char_base_name, sizeof(rt->char_base_name), "%.127s", ext.ch.base_name);
+            memset(&dec, 0, sizeof(dec));
             if (ext.ch.anim_name[0] && load_rmt_decoded(rt, ext.ch.anim_name, &dec) == 0) {
                 rt->char_anim = dec;
                 snprintf(rt->char_anim_name, sizeof(rt->char_anim_name), "%.127s", ext.ch.anim_name);
@@ -3355,10 +3368,12 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
                     }
                 }
                 Ai6Image dec;
+                memset(&dec, 0, sizeof(dec));
                 if (load_rmt_decoded(rt, load_base, &dec) == 0) {
                     rt->char_base = dec;
                     snprintf(rt->char_base_name, sizeof(rt->char_base_name), "%.127s", load_base);
                     if (!skip_anim) {
+                        memset(&dec, 0, sizeof(dec));
                         if (load_rmt_decoded(rt, load_anim, &dec) == 0) {
                             rt->char_anim = dec;
                             snprintf(rt->char_anim_name, sizeof(rt->char_anim_name), "%.127s", load_anim);
@@ -3443,8 +3458,13 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
     rt->key_enter = 0;
     rt->key_cancel = 0;
     rt->sl_from_title = 0;
+    rt->sl_cache_valid = 0;
     rt->config_from_script = 0;
+    rt->ui_cfg_drag_id = -1;
+    rt->ui_backlog_drag = 0;
     rt->vm_err_streak = 0;
+    rt->vm->status = AI6_VM_READY;
+    rt->vm->error[0] = 0;
     rt->mode = AI6_MODE_RUNNING;
     rt->frame_dirty = 1;
     return 0;

@@ -74,6 +74,7 @@ extern unsigned aiw_menu_nr_entries[AIW_MAX_MENUS];
 void vm_init(void);
 void vm_reset(void);
 void vm_reset_for_restart(void);
+void vm_reset_transient_state_for_load(void);
 void vm_request_restart(void);
 bool vm_restart_requested(void);
 void vm_install_nonomura_ops(struct game *g);

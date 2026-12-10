@@ -1326,6 +1326,7 @@ static void rb_resume_load(struct param_list *params)
 	for (unsigned i = 1100; i <= 1180; i++)
 		dst_v4[i] |= src_v4[i];
 
+	vm_reset_transient_state_for_load();
 	mem_set_var4(1798, 1);
 	vm_load_mes(mem_mes_name());
 	rb_mem_restore();

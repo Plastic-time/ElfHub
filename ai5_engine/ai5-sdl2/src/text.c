@@ -490,8 +490,10 @@ static unsigned gfx_text_draw_glyph_direct(SDL_Surface *dst, uint8_t *dst_alpha,
 		glyph_blit_direct_alpha(outline, x-1, y-1, dst, dst_alpha, gfx.text.bg_color);
 		glyph_blit_direct_alpha(glyph, x, y, dst, dst_alpha, gfx.text.fg_color);
 	} else {
-		SDL_CALL(SDL_BlitSurface, outline, NULL, dst, &outline_r);
-		SDL_CALL(SDL_BlitSurface, glyph, NULL, dst, &glyph_r);
+		if (SDL_BlitSurface(outline, NULL, dst, &outline_r) < 0)
+			WARNING("SDL_BlitSurface(outline) failed: %s", SDL_GetError());
+		if (SDL_BlitSurface(glyph, NULL, dst, &glyph_r) < 0)
+			WARNING("SDL_BlitSurface(glyph) failed: %s", SDL_GetError());
 	}
 	*damage_out = (SDL_Rect) { x-1, y-1, outline->w, outline->h };
 	SDL_FreeSurface(glyph);

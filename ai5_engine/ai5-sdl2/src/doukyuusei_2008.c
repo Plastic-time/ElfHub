@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <SDL.h>
 
 #include "nulib.h"
@@ -1447,6 +1449,102 @@ static bool d2008_write_flag_file(unsigned slot, const uint8_t *buf)
 	return ok;
 }
 
+static bool d2008_save_slot_valid(const uint8_t *buf, uint32_t msz, uint32_t v4sz,
+		char mes_out[129])
+{
+	if (!buf || msz < D2008_MES_NAME_SIZE || buf[0] == '\0')
+		return false;
+	char mes[129];
+	memcpy(mes, buf, D2008_MES_NAME_SIZE);
+	mes[128] = '\0';
+	/* Reject control bytes or boot/library placeholder scripts (FLAGINI.MES wipes all saves & exits!) */
+	size_t len = strlen(mes);
+	if (len == 0)
+		return false;
+	for (size_t i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)mes[i];
+		if (c < 0x20 || c == 0x7f)
+			return false;
+	}
+	if (!strcasecmp(mes, "FLAGINI.MES") || !strcasecmp(mes, "LIBLARY.LIB") ||
+	    !strcasecmp(mes, "LIBRARY.LIB") ||
+	    (len >= 4 && !strcasecmp(mes + len - 4, ".LIB")))
+		return false;
+	/* In datsuijan3, real saves (LIBLARY.LIB DEFSUB(9)) always set var4[5000] = 1,
+	 * whereas FLAGINI.MES pre-initialized empty slots have var4[5000] == 0. */
+	if (game && game->id == GAME_DATSUIJAN3 && v4sz > 5000 &&
+	    D2008_VAR4_OFF + 5000u < msz && buf[D2008_VAR4_OFF + 5000u] == 0)
+		return false;
+
+	if (!asset_mes_exists(mes)) {
+		/* Recover legacy v1.1.22 saves whose >31-char datsuijan3 MES name lost ".MES" */
+		if (len <= 124 && (len < 4 || strcasecmp(mes + len - 4, ".MES") != 0)) {
+			char with_ext[129];
+			snprintf(with_ext, sizeof(with_ext), "%s.MES", mes);
+			if (asset_mes_exists(with_ext)) {
+				snprintf(mes, sizeof(mes), "%s", with_ext);
+			} else {
+				return false;
+			}
+		} else {
+			return false;
+		}
+	}
+	if (mes_out)
+		snprintf(mes_out, 129, "%s", mes);
+	return true;
+}
+
+static time_t d2008_flag_file_mtime(unsigned slot)
+{
+	char fname[32];
+	snprintf(fname, sizeof(fname), "FLAG%02u", slot);
+	char *path = d2008_save_file_path(fname, false);
+	ustat st;
+	time_t mt = 0;
+	if (stat_utf8(path, &st) == 0 && S_ISREG(st.st_mode))
+		mt = st.st_mtime;
+	free(path);
+	return mt;
+}
+
+void d2008_reset_scene_state_for_jump(void)
+{
+	d2008_anim_halt_all();
+	vm_reset_transient_state_for_load();
+	/* Clear script-local subs/menus pointing into memory.file_data while preserving resident LIBLARY.LIB */
+	for (unsigned i = 0; i < D2008_MAX_SUBS; i++) {
+		if (d2008_subs[i].code == memory.file_data) {
+			d2008_subs[i].code = NULL;
+			d2008_subs[i].ptr = 0;
+		}
+	}
+	for (unsigned g = 0; g < D2008_MAX_MENUGROUPS; g++) {
+		if (d2008_menu_groups[g].count > 0 &&
+		    d2008_menu_groups[g].items[0].code == memory.file_data) {
+			d2008_menu_groups[g].count = 0;
+		}
+	}
+	memset(&d2008_active_menu, 0, sizeof(d2008_active_menu));
+	d2008_proc_stack_ptr = 0;
+	d2008_capture_text = false;
+	d2008_captured_len = 0;
+	memset(dj3_voice_pending, 0, sizeof(dj3_voice_pending));
+	memset(dj3_staged_voice, 0, sizeof(dj3_staged_voice));
+	if (game && game->id == GAME_DATSUIJAN3) {
+		dj3_on_save_load();
+	} else {
+		d2008_meswnd.mes_visible = false;
+		d2008_meswnd.status_visible = false;
+		d2008_meswnd.overlay_dirty = false;
+		gfx_overlay_disable(0);
+		for (unsigned ch = 0; ch < 3; ch++)
+			audio_se_stop(ch);
+		audio_voice_stop(0);
+		audio_voice_stop(1);
+	}
+}
+
 static void d2008_sys_savedata(struct param_list *params)
 {
 	uint32_t sub = vm_expr_param(params, 0);
@@ -1459,27 +1557,32 @@ static void d2008_sys_savedata(struct param_list *params)
 	switch (sub) {
 	case 0: { // Load full save & resume mes
 		unsigned slot = vm_expr_param(params, 1);
-		if (!d2008_read_flag_file(slot, buf))
-			break;
-		char mes[129];
-		memcpy(mes, buf, 128);
-		mes[128] = '\0';
-		if (mes[0] == '\0' || !asset_mes_exists(mes)) {
-			WARNING("d2008 SYS[4](0): save slot %u has invalid MES \"%s\"; ignoring", slot, mes);
+		char mes[129] = {0};
+		if (!d2008_read_flag_file(slot, buf) ||
+		    !d2008_save_slot_valid(buf, msz, v4sz, mes)) {
+			WARNING("d2008 SYS[4](0): save slot %u is empty or invalid (\"%.32s\"); ignoring",
+					slot, (const char *)buf);
+			/* Clear v16[18] so LIBLARY.LIB DEFSUB(6) exits its load loop instead of spinning */
+			mem_set_var16(18, 0);
 			break;
 		}
 		memcpy(memory_raw, buf, msz);
 		if (game && game->id == GAME_DATSUIJAN3 && slot != 0 && v4sz >= 0x2000) {
-			/* AI5WIN.exe 0x402f5d: preserve global unlock flags var4[5000..8191] from FLAG00 */
+			/* AI5WIN.exe 0x402f1c..0x40302b: preserve var4[44..46] & var4[5000..8191] from FLAG00,
+			 * and clear transient Title-Load flag var4[5001]. */
 			uint8_t *f0 = xcalloc(1, msz);
 			if (d2008_read_flag_file(0, f0)) {
+				memcpy(memory_raw + D2008_VAR4_OFF + 44,
+						f0 + D2008_VAR4_OFF + 44, 3);
 				memcpy(memory_raw + D2008_VAR4_OFF + 5000,
 						f0 + D2008_VAR4_OFF + 5000, v4sz - 5000);
 			}
 			free(f0);
+			memory_raw[D2008_VAR4_OFF + 5001] = 0;
 		}
 		free(buf);
 		buf = NULL;
+		d2008_reset_scene_state_for_jump();
 		d2008_mem_restore();
 		vm_load_mes(mes);
 		vm_flag_on(FLAG_RETURN);
@@ -1501,6 +1604,10 @@ static void d2008_sys_savedata(struct param_list *params)
 		unsigned slot = vm_expr_param(params, 1);
 		d2008_read_flag_file(slot, buf);
 		for (unsigned i = 0; i < v4sz; i++) {
+			if (game && game->id == GAME_DATSUIJAN3 && slot == 0 && i == 5001) {
+				buf[D2008_VAR4_OFF + i] = 0;
+				continue;
+			}
 			uint8_t cur = memory_raw[D2008_VAR4_OFF + i];
 			if (cur > buf[D2008_VAR4_OFF + i])
 				buf[D2008_VAR4_OFF + i] = cur;
@@ -3629,33 +3736,53 @@ static void d2008_util_input_name(struct param_list *params)
 	free(flag00);
 }
 
-/* UTIL[10] (Save) & UTIL[11] (Load) modal diary dialog */
+/* UTIL[10] (Save) & UTIL[11] (Load) modal diary dialog (8 slots for d2008, 24 slots / 3 pages for datsuijan3) */
 static uint16_t d2008_saveload_dialog_run(bool is_load)
 {
 	bool is_d2008 = (!game || game->id == GAME_DOUKYUUSEI_2008);
+	bool is_dj3 = (game && game->id == GAME_DATSUIJAN3);
+	unsigned total_slots = is_dj3 ? 24u : 8u;
+	unsigned nr_pages = (total_slots + 7u) / 8u;
+
 	struct cg *bg_cg = is_d2008 ? asset_cg_load(is_load ? "saveload02_b.mmo" : "saveload01_b.mmo") : NULL;
 	struct cg *parts_cg = is_d2008 ? asset_cg_load("saveload_p.mmo") : NULL;
 
-	// Read slot headers from FLAG01..FLAG08
 	struct {
 		bool exists;
 		uint16_t date;
 		uint16_t hhmm;
 		uint16_t wd;
 		uint16_t money;
-	} slots[8];
+		char scene[36];
+		char mtime_str[24];
+	} slots[24];
 	memset(slots, 0, sizeof(slots));
-	uint8_t *buf = xcalloc(1, cai5_mem16_size());
+	uint32_t msz = cai5_mem16_size();
+	uint32_t v4sz = cai5_var4_size();
 	uint32_t v16off = cai5_var16_off();
-	for (unsigned i = 0; i < 8; i++) {
-		if (d2008_read_flag_file(i + 1, buf)) {
-			// A valid save has non-empty mes_name at offset 0
-			if (buf[0] != 0) {
-				slots[i].exists = true;
-				slots[i].date  = le_get16(buf, v16off + 7 * 2);
-				slots[i].hhmm  = le_get16(buf, v16off + 19 * 2);
-				slots[i].wd    = le_get16(buf, v16off + 4 * 2);
-				slots[i].money = le_get16(buf, v16off + 12 * 2);
+	uint8_t *buf = xcalloc(1, msz);
+	for (unsigned i = 0; i < total_slots; i++) {
+		char mes[129] = {0};
+		if (d2008_read_flag_file(i + 1, buf) &&
+		    d2008_save_slot_valid(buf, msz, v4sz, mes)) {
+			slots[i].exists = true;
+			slots[i].date  = le_get16(buf, v16off + 7 * 2);
+			slots[i].hhmm  = le_get16(buf, v16off + 19 * 2);
+			slots[i].wd    = le_get16(buf, v16off + 4 * 2);
+			slots[i].money = le_get16(buf, v16off + 12 * 2);
+			char *dot = strrchr(mes, '.');
+			if (dot && !strcasecmp(dot, ".mes"))
+				*dot = '\0';
+			snprintf(slots[i].scene, sizeof(slots[i].scene), "%.20s", mes);
+			time_t mt = d2008_flag_file_mtime(i + 1);
+			if (mt > 0) {
+				struct tm tmv;
+				if (localtime_r(&mt, &tmv) != NULL) {
+					snprintf(slots[i].mtime_str, sizeof(slots[i].mtime_str),
+							"%02d/%02d %02d:%02d",
+							tmv.tm_mon + 1, tmv.tm_mday,
+							tmv.tm_hour, tmv.tm_min);
+				}
 			}
 		}
 	}
@@ -3669,40 +3796,63 @@ static uint16_t d2008_saveload_dialog_run(bool is_load)
 	int oy = ((int)cai5_view_h() - 480) / 2;
 	if (ox < 0) ox = 0;
 	if (oy < 0) oy = 0;
-	// 8 slot rects (matching SAVELOAD.A6: x=92..548, y=22+i*52..70+i*52, centered on wider views) + EXIT
 	SDL_Rect slot_r[8];
 	for (int i = 0; i < 8; i++) {
 		slot_r[i] = (SDL_Rect){ ox + 92, oy + 22 + i * 52, 456, 48 };
 	}
+	SDL_Rect prev_r = { ox + 92,  oy + 448, 120, 28 };
 	SDL_Rect exit_r = { ox + 264, oy + 448, 112, 28 };
+	SDL_Rect next_r = { ox + 428, oy + 448, 120, 28 };
 
 	_input_wait_until_up(INPUT_ACTIVATE);
 	_input_wait_until_up(INPUT_CANCEL);
 
-	int sel = 0; // 0..7 = slot, 8 = EXIT
+	unsigned page = 0;
+	unsigned prev_page = ~0u;
+	int sel = 0; // 0..7 = slot on page, 8 = EXIT, 9 = PREV, 10 = NEXT
 	int prev_sel = -1;
 	bool needs_redraw = true;
 	uint16_t chosen = 0;
-	bool prev_up = false, prev_down = false;
+	bool prev_up = false, prev_down = false, prev_left = false, prev_right = false;
+	bool prev_lmb = false, prev_rmb = false;
+	bool kb_active = false;
+	unsigned prev_mx = ~0u, prev_my = ~0u;
 
 	while (!vm_restart_requested()) {
 		vm_peek();
 		unsigned mx = 0, my = 0;
 		cursor_get_pos(&mx, &my);
+		int ptr_hit = -1;
 		for (int i = 0; i < 8; i++) {
 			if ((int)mx >= slot_r[i].x && (int)mx < slot_r[i].x + slot_r[i].w
 					&& (int)my >= slot_r[i].y && (int)my < slot_r[i].y + slot_r[i].h) {
-				sel = i;
+				ptr_hit = i;
 				break;
 			}
 		}
-		if ((int)mx >= exit_r.x && (int)mx < exit_r.x + exit_r.w
+		if (ptr_hit < 0 && (int)mx >= exit_r.x && (int)mx < exit_r.x + exit_r.w
 				&& (int)my >= exit_r.y && (int)my < exit_r.y + exit_r.h) {
-			sel = 8;
+			ptr_hit = 8;
+		} else if (ptr_hit < 0 && nr_pages > 1 && page > 0 &&
+				(int)mx >= prev_r.x && (int)mx < prev_r.x + prev_r.w &&
+				(int)my >= prev_r.y && (int)my < prev_r.y + prev_r.h) {
+			ptr_hit = 9;
+		} else if (ptr_hit < 0 && nr_pages > 1 && page + 1 < nr_pages &&
+				(int)mx >= next_r.x && (int)mx < next_r.x + next_r.w &&
+				(int)my >= next_r.y && (int)my < next_r.y + next_r.h) {
+			ptr_hit = 10;
 		}
+		if (mx != prev_mx || my != prev_my) {
+			kb_active = false;
+			if (ptr_hit >= 0)
+				sel = ptr_hit;
+		} else if (ptr_hit >= 0 && input_down(INPUT_ACTIVATE)) {
+			sel = ptr_hit;
+		}
+		prev_mx = mx;
+		prev_my = my;
 
-		if (needs_redraw || sel != prev_sel) {
-			// Draw background
+		if (needs_redraw || sel != prev_sel || page != prev_page) {
 			if (bg_cg && bg_cg->pixels) {
 				SDL_Surface *bgs = SDL_CreateRGBSurfaceWithFormatFrom(bg_cg->pixels,
 						bg_cg->metrics.w, bg_cg->metrics.h, 32, bg_cg->metrics.w * 4,
@@ -3721,34 +3871,69 @@ static uint16_t d2008_saveload_dialog_run(bool is_load)
 			SDL_Color gray = { 180, 190, 205, 255 };
 			SDL_Color black = { 0, 0, 0, 255 };
 
+			if (!is_d2008) {
+				char hdr[64];
+				if (nr_pages > 1) {
+					snprintf(hdr, sizeof(hdr), "%s  (Page %u / %u)",
+							is_load ? "LOAD DATA" : "SAVE DATA", page + 1, nr_pages);
+				} else {
+					snprintf(hdr, sizeof(hdr), "%s", is_load ? "LOAD DATA" : "SAVE DATA");
+				}
+				draw_utf8_on_rgba32(ov, ox + 92, oy + 2, hdr, yellow, black);
+			}
+
 			for (int i = 0; i < 8; i++) {
+				unsigned sidx = page * 8u + (unsigned)i;
 				bool hi = (sel == i);
 				fill_rgba32_rect(ov, slot_r[i].x, slot_r[i].y, slot_r[i].w, slot_r[i].h,
-						hi ? 190 : (slots[i].exists ? 55 : 42),
-						hi ? 110 : (slots[i].exists ? 90 : 48),
-						hi ? 140 : (slots[i].exists ? 135 : 62), 220);
+						hi ? 190 : (slots[sidx].exists ? 55 : 42),
+						hi ? 110 : (slots[sidx].exists ? 90 : 48),
+						hi ? 140 : (slots[sidx].exists ? 135 : 62), 220);
 				stroke_rgba32_rect(ov, slot_r[i].x, slot_r[i].y, slot_r[i].w, slot_r[i].h,
 						hi ? 255 : 100, hi ? 225 : 185, hi ? 130 : 235, 255);
 				char line[128];
-				if (slots[i].exists) {
+				if (slots[sidx].exists) {
 					if (is_d2008) {
-						int m = slots[i].date / 100;
-						int d = slots[i].date % 100;
-						int hh = slots[i].hhmm / 100;
-						int mm = slots[i].hhmm % 100;
-						snprintf(line, sizeof(line), "Diary %d :  %d/%02d  %02d:%02d   ¥%u00",
-								i + 1, m ? m : 8, d, hh, mm, (unsigned)slots[i].money);
+						int m = slots[sidx].date / 100;
+						int d = slots[sidx].date % 100;
+						int hh = slots[sidx].hhmm / 100;
+						int mm = slots[sidx].hhmm % 100;
+						snprintf(line, sizeof(line), "Diary %u :  %d/%02d  %02d:%02d   ¥%u00",
+								sidx + 1, m ? m : 8, d, hh, mm, (unsigned)slots[sidx].money);
+					} else if (slots[sidx].mtime_str[0]) {
+						snprintf(line, sizeof(line), "Save %02u :  %s  %s",
+								sidx + 1, slots[sidx].mtime_str, slots[sidx].scene);
 					} else {
-						snprintf(line, sizeof(line), "Save %02d :  Saved Data", i + 1);
+						snprintf(line, sizeof(line), "Save %02u :  %s",
+								sidx + 1, slots[sidx].scene[0] ? slots[sidx].scene : "Saved Data");
 					}
 					draw_utf8_on_rgba32(ov, slot_r[i].x + 20, slot_r[i].y + 15, line,
 							hi ? yellow : white, black);
 				} else {
-					snprintf(line, sizeof(line), "%s %d :  ---- Empty ----",
-							is_d2008 ? "Diary" : "Save", i + 1);
+					snprintf(line, sizeof(line), "%s %02u :  ---- Empty ----",
+							is_d2008 ? "Diary" : "Save", sidx + 1);
 					draw_utf8_on_rgba32(ov, slot_r[i].x + 20, slot_r[i].y + 15, line,
 							hi ? yellow : gray, black);
 				}
+			}
+
+			if (nr_pages > 1 && page > 0) {
+				bool hi = (sel == 9);
+				fill_rgba32_rect(ov, prev_r.x, prev_r.y, prev_r.w, prev_r.h,
+						hi ? 185 : 50, hi ? 110 : 72, hi ? 140 : 108, 240);
+				stroke_rgba32_rect(ov, prev_r.x, prev_r.y, prev_r.w, prev_r.h,
+						hi ? 255 : 120, hi ? 220 : 190, hi ? 130 : 240, 255);
+				draw_utf8_on_rgba32(ov, prev_r.x + 24, prev_r.y + 6, "< PREV",
+						hi ? yellow : white, black);
+			}
+			if (nr_pages > 1 && page + 1 < nr_pages) {
+				bool hi = (sel == 10);
+				fill_rgba32_rect(ov, next_r.x, next_r.y, next_r.w, next_r.h,
+						hi ? 185 : 50, hi ? 110 : 72, hi ? 140 : 108, 240);
+				stroke_rgba32_rect(ov, next_r.x, next_r.y, next_r.w, next_r.h,
+						hi ? 255 : 120, hi ? 220 : 190, hi ? 130 : 240, 255);
+				draw_utf8_on_rgba32(ov, next_r.x + 24, next_r.y + 6, "NEXT >",
+						hi ? yellow : white, black);
 			}
 
 			// EXIT button
@@ -3764,33 +3949,63 @@ static uint16_t d2008_saveload_dialog_run(bool is_load)
 			gfx_screen_dirty();
 			vm_peek();
 			prev_sel = sel;
+			prev_page = page;
 			needs_redraw = false;
 		}
 
 		bool up = input_down(INPUT_UP);
 		bool down = input_down(INPUT_DOWN);
-		if (up && !prev_up)
-			sel = (sel + 8) % 9;
-		else if (down && !prev_down)
-			sel = (sel + 1) % 9;
+		bool left = input_down(INPUT_LEFT);
+		bool right = input_down(INPUT_RIGHT);
+		if (up && !prev_up) {
+			kb_active = true;
+			sel = (sel > 0 && sel <= 8) ? (sel - 1) : 8;
+		} else if (down && !prev_down) {
+			kb_active = true;
+			sel = (sel < 8) ? (sel + 1) : 0;
+		} else if (left && !prev_left && nr_pages > 1 && page > 0) {
+			kb_active = true;
+			page--;
+			sel = 0;
+		} else if (right && !prev_right && nr_pages > 1 && page + 1 < nr_pages) {
+			kb_active = true;
+			page++;
+			sel = 0;
+		}
 		prev_up = up;
 		prev_down = down;
+		prev_left = left;
+		prev_right = right;
 
-		if (input_down(INPUT_ACTIVATE)) {
+		bool lmb = input_down(INPUT_ACTIVATE);
+		bool rmb = input_down(INPUT_CANCEL);
+		if (lmb && !prev_lmb) {
 			_input_wait_until_up(INPUT_ACTIVATE);
-			if (sel == 8) {
+			lmb = false;
+			int act = (ptr_hit >= 0) ? ptr_hit : (kb_active ? sel : -1);
+			if (act == 8) {
 				chosen = 0;
 				break;
+			} else if (act == 9 && page > 0) {
+				page--;
+				sel = 0;
+			} else if (act == 10 && page + 1 < nr_pages) {
+				page++;
+				sel = 0;
+			} else if (act >= 0 && act < 8) {
+				unsigned sidx = page * 8u + (unsigned)act;
+				if (!is_load || slots[sidx].exists) {
+					chosen = (uint16_t)(sidx + 1);
+					break;
+				}
 			}
-			if (!is_load || slots[sel].exists) {
-				chosen = (uint16_t)(sel + 1);
-				break;
-			}
-		} else if (input_down(INPUT_CANCEL)) {
+		} else if (rmb && !prev_rmb) {
 			_input_wait_until_up(INPUT_CANCEL);
 			chosen = 0;
 			break;
 		}
+		prev_lmb = lmb;
+		prev_rmb = rmb;
 		vm_delay(16);
 	}
 
