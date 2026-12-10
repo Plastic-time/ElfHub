@@ -75,6 +75,8 @@ set(AI5_SDL2_SOURCES
     "${AI5_SRC_DIR}/src/cmdline.c"
     "${AI5_SRC_DIR}/src/cursor.c"
     "${AI5_SRC_DIR}/src/datsuijan2.c"
+    "${AI5_SRC_DIR}/src/datsuijan3.c"
+    "${AI5_SRC_DIR}/src/datsuijan3_mj.c"
     "${AI5_SRC_DIR}/src/debug.c"
     "${AI5_SRC_DIR}/src/doukyuusei.c"
     "${AI5_SRC_DIR}/src/doukyuusei_2008.c"

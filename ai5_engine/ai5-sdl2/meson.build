@@ -41,6 +41,8 @@ sources = [
   'src/classics.c',
   'src/cmdline.c',
   'src/cursor.c',
+  'src/datsuijan3.c',
+  'src/datsuijan3_mj.c',
   'src/debug.c',
   'src/doukyuusei.c',
   'src/doukyuusei_2008.c',

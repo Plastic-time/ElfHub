@@ -451,19 +451,29 @@ struct cg *gcc_decode(uint8_t *data, size_t size)
 	}
 
 	if (alpha) {
-		// XXX: mask is full size (including x/y offsets)
-		if (cg->metrics.x + cg->metrics.w > alpha_w) {
-			WARNING("alpha width is too small");
-		} else if (cg->metrics.y + cg->metrics.h > alpha_h) {
-			WARNING("alpha height is too small");
-		} else {
-			for (int row = 0; row < cg->metrics.h; row++) {
-				int dst_row = cg->metrics.h - (row + 1);
-				uint8_t *src = alpha + cg->metrics.x + row * alpha_w;
-				uint8_t *dst = cg->pixels + dst_row * cg->metrics.w * 4;
-				for (int col = 0; col < cg->metrics.w; col++, src++, dst += 4) {
-					dst[3] = *src;
-				}
+		// Alpha plane has its own (alpha_x, alpha_y, alpha_w, alpha_h) rect stored bottom-up
+		// (confirmed in datsuijan3 AI5WIN.exe 0x41d290 / 0x41d486).
+		int alpha_x = (int)le_get16(data, 0x14);
+		int alpha_y = (int)le_get16(data, 0x16);
+		int cg_x = (int)cg->metrics.x;
+		int cg_y = (int)cg->metrics.y;
+		int cg_w = (int)cg->metrics.w;
+		int cg_h = (int)cg->metrics.h;
+		int aw = (int)alpha_w;
+		int ah = (int)alpha_h;
+		for (int dst_row = 0; dst_row < cg_h; dst_row++) {
+			int screen_y = cg_y + dst_row;
+			int a_row = (alpha_y + ah - 1) - screen_y;
+			uint8_t *dst = cg->pixels + (size_t)dst_row * (size_t)cg_w * 4;
+			if (a_row < 0 || a_row >= ah) {
+				for (int col = 0; col < cg_w; col++, dst += 4)
+					dst[3] = 0;
+				continue;
+			}
+			const uint8_t *asrc_row = alpha + (size_t)a_row * (size_t)aw;
+			for (int col = 0; col < cg_w; col++, dst += 4) {
+				int a_col = (cg_x + col) - alpha_x;
+				dst[3] = (a_col >= 0 && a_col < aw) ? asrc_row[a_col] : 0;
 			}
 		}
 	}

@@ -38,6 +38,7 @@
 #include "asset.h"
 #include "audio.h"
 #include "cursor.h"
+#include "datsuijan3.h"
 #include "game.h"
 #include "gfx_private.h"
 #include "input.h"
@@ -326,6 +327,16 @@ static void d2008_ini_set(const char *section, const char *key, int val)
 	}
 }
 
+int d2008_ini_get_public(const char *section, const char *key, int defval)
+{
+	return d2008_ini_get(section, key, defval);
+}
+
+void d2008_ini_set_public(const char *section, const char *key, int val)
+{
+	d2008_ini_set(section, key, val);
+}
+
 static bool d2008_disp_effect_enabled(void)
 {
 	if (config.transition_speed <= 0.0)
@@ -426,10 +437,17 @@ static void d2008_init(void)
 	gfx_text_set_size(16, 0);
 	gfx_alpha_fill(0, 0, (int)cai5_view_w(), (int)cai5_view_h(), 1, 0x00);
 	gfx_overlay_disable(0);
+	if (game && game->id == GAME_DATSUIJAN3) {
+		gfx_alpha_fill(0, 0, (int)cai5_view_w(), (int)cai5_view_h(), 2, 0x00);
+		dj3_init();
+	}
 }
 
 static void d2008_fini(void)
 {
+	if (game && game->id == GAME_DATSUIJAN3) {
+		dj3_fini();
+	}
 	d2008_anim_halt_all();
 	if (d2008_meswnd.status_surf) {
 		SDL_FreeSurface(d2008_meswnd.status_surf);
@@ -531,6 +549,8 @@ static void d2008_draw_text_common(const char *text)
 		d2008_meswnd.mes_dirty = true;
 		d2008_meswnd.overlay_dirty = true;
 		d2008_meswnd_refresh_overlay();
+	} else if (surface == 2 && game && game->id == GAME_DATSUIJAN3) {
+		dj3_on_surface2_text_dirty();
 	}
 }
 
@@ -1809,6 +1829,13 @@ static void d2008_sys_load_image(struct param_list *params)
 	int dx = (params->nr_params >= 3) ? (int)vm_expr_param(params, 1) : (int)cg->metrics.x;
 	int dy = (params->nr_params >= 3) ? (int)vm_expr_param(params, 2) : (int)cg->metrics.y;
 
+	if (game && game->id == GAME_DATSUIJAN3 && params->nr_params == 1
+			&& cg->metrics.has_alpha && dst_i != 0 && dst_i < GFX_NR_SURFACES
+			&& gfx.surface[dst_i].alpha && gfx.surface[dst_i].s) {
+		memset(gfx.surface[dst_i].alpha, 0,
+				(size_t)gfx.surface[dst_i].s->w * (size_t)gfx.surface[dst_i].s->h);
+	}
+
 	gfx_draw_cg_at(dst_i, cg, dx, dy);
 	mem_set_sysvar16(mes_sysvar16_cg_x, (uint16_t)dx);
 	mem_set_sysvar16(mes_sysvar16_cg_y, (uint16_t)dy);
@@ -2424,6 +2451,10 @@ static void cai5_sys_display_number(struct param_list *params)
 static void cai5_sys_msgbox(struct param_list *params)
 {
 	/* Shared Cai5* SYS[21]: overlay / message-window rect setup & show/hide */
+	if (game && game->id == GAME_DATSUIJAN3) {
+		dj3_sys_msgbox(params);
+		return;
+	}
 	(void)params;
 }
 
@@ -2443,6 +2474,10 @@ static void cai5_sys_ime_cursor(struct param_list *params)
 static void cai5_sys_load_cg_ext(struct param_list *params)
 {
 	/* SYS[25]: nonomura / Cai5* CG loader wrapper: (mode, "name.gcc" [, x, y, ...]) or ("name.gcc" [, x, y]) */
+	if (game && game->id == GAME_DATSUIJAN3) {
+		dj3_sys_load_cg_cached(params);
+		return;
+	}
 	if (params->nr_params == 0)
 		return;
 	const char *name = NULL;
@@ -2489,6 +2524,159 @@ static void cai5_sys_noop(struct param_list *params)
 	(void)params;
 	mem_set_var16(18, 0);
 	mem_set_var32(18, 0);
+}
+
+static void cai5_sys_28(struct param_list *params)
+{
+	if (game && game->id == GAME_DATSUIJAN3) {
+		dj3_sys_exit_state(params);
+		return;
+	}
+	cai5_sys_noop(params);
+}
+
+static void cai5_sys_40(struct param_list *params)
+{
+	if (game && game->id == GAME_DATSUIJAN3) {
+		dj3_sys_mj_char(params);
+		return;
+	}
+	cai5_sys_noop(params);
+}
+
+static void cai5_sys_41(struct param_list *params)
+{
+	if (game && game->id == GAME_DATSUIJAN3) {
+		dj3_sys_ranking(params);
+		return;
+	}
+	cai5_sys_noop(params);
+}
+
+static void cai5_sys_42(struct param_list *params)
+{
+	if (game && game->id == GAME_DATSUIJAN3) {
+		dj3_sys_town_map(params);
+		return;
+	}
+	cai5_sys_noop(params);
+}
+
+void d2008_run_normal_select_group(unsigned group)
+{
+	if (group >= D2008_MAX_MENUGROUPS) {
+		mem_set_var16(18, 1);
+		return;
+	}
+	struct d2008_menu_group *g = &d2008_menu_groups[group];
+	if (g->count == 0) {
+		mem_set_var16(18, 1);
+		return;
+	}
+
+	char labels[D2008_MAX_MENU_ITEMS][256];
+	uint32_t msz = cai5_mem16_size();
+	uint8_t *saved_mem = xmalloc(msz);
+	memcpy(saved_mem, memory_raw, msz);
+	uint16_t saved_flags = mem_get_sysvar16(mes_sysvar16_flags);
+
+	for (unsigned i = 0; i < g->count; i++) {
+		d2008_capture_text = true;
+		d2008_captured_len = 0;
+		d2008_captured_text[0] = '\0';
+		struct vm_pointer saved_ip = vm.ip;
+		vm.ip.code = g->items[i].code;
+		vm.ip.ptr = g->items[i].ptr;
+		game->vm.exec();
+		vm.ip = saved_ip;
+		d2008_capture_text = false;
+		snprintf(labels[i], sizeof(labels[i]), "%s", d2008_captured_text);
+	}
+	memcpy(memory_raw, saved_mem, msz);
+	free(saved_mem);
+	mem_set_sysvar16(mes_sysvar16_flags, saved_flags);
+
+	bool prev_ov0 = gfx.overlay[0].enabled;
+	SDL_Surface *ov = gfx_get_overlay(1);
+	int vw = (int)cai5_view_w();
+	int box_w = 520;
+	int box_h = 46;
+	int box_x = (vw - box_w) / 2;
+	int total = (int)g->count;
+	int total_h = total * (box_h + 6);
+	int y0 = (420 - total_h) / 2;
+	if (y0 < 20) y0 = 20;
+
+	int hovered = -1, sel = 0, prev_h = -999, prev_s = -1;
+	bool dirty = true;
+	bool prev_up = false, prev_down = false;
+	uint16_t chosen = 1;
+
+	_input_wait_until_up(INPUT_ACTIVATE);
+	_input_wait_until_up(INPUT_CANCEL);
+
+	while (!vm_restart_requested()) {
+		vm_peek();
+		unsigned mx = 0, my = 0;
+		cursor_get_pos(&mx, &my);
+		hovered = -1;
+		for (int i = 0; i < total; i++) {
+			int ry = y0 + i * (box_h + 6);
+			if ((int)mx >= box_x && (int)mx < box_x + box_w
+					&& (int)my >= ry && (int)my < ry + box_h) {
+				hovered = i;
+				sel = i;
+				break;
+			}
+		}
+
+		bool up = input_down(INPUT_UP);
+		bool dn = input_down(INPUT_DOWN);
+		if (up && !prev_up) sel = (sel + total - 1) % total;
+		if (dn && !prev_down) sel = (sel + 1) % total;
+		prev_up = up;
+		prev_down = dn;
+
+		if (dirty || hovered != prev_h || sel != prev_s) {
+			SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+			SDL_Color white = { 245, 245, 245, 255 };
+			SDL_Color yellow = { 255, 240, 120, 255 };
+			SDL_Color black = { 0, 0, 0, 255 };
+			for (int i = 0; i < total; i++) {
+				int ry = y0 + i * (box_h + 6);
+				bool hi = (hovered == i) || (hovered == -1 && sel == i);
+				fill_rgba32_rect(ov, box_x, ry, box_w, box_h,
+						hi ? 64 : 18, hi ? 44 : 26, hi ? 84 : 44, 230);
+				stroke_rgba32_rect(ov, box_x, ry, box_w, box_h,
+						hi ? 255 : 100, hi ? 210 : 150, hi ? 120 : 210, 255);
+				draw_encoded_on_rgba32(ov, box_x + 24, ry + 14,
+						labels[i], hi ? yellow : white, black);
+			}
+			gfx_overlay_enable(1);
+			gfx_screen_dirty();
+			gfx_update();
+			prev_h = hovered;
+			prev_s = sel;
+			dirty = false;
+		}
+
+		if (input_down(INPUT_ACTIVATE)) {
+			int pick = (hovered >= 0) ? hovered : sel;
+			_input_wait_until_up(INPUT_ACTIVATE);
+			uint32_t p0 = g->items[pick].param0;
+			chosen = (p0 != 0) ? (uint16_t)p0 : (uint16_t)(pick + 1);
+			break;
+		}
+		vm_delay(16);
+	}
+
+	SDL_FillRect(ov, NULL, SDL_MapRGBA(ov->format, 0, 0, 0, 0));
+	gfx_overlay_disable(1);
+	if (prev_ov0)
+		gfx_overlay_enable(0);
+	gfx_screen_dirty();
+	gfx_update();
+	mem_set_var16(18, chosen);
 }
 
 /* ======================== UTIL[0..15] Handlers ======================== */
@@ -3841,6 +4029,10 @@ static void cai5_stmt_util(void)
 		}
 	}
 
+	/* Dedicated datsuijan3 UTIL dispatcher */
+	if (game && game->id == GAME_DATSUIJAN3 && dj3_handle_util(no, &params))
+		return;
+
 	/* Shared Cai5* (kakyuusei2, hanatohebi, datsuijan3, raimuiro_senkitan, raimuiro_ryuukitan_x) */
 	switch (no) {
 	case 0:
@@ -4089,15 +4281,15 @@ struct game game_doukyuusei_2008 = {
 		[25] = cai5_sys_load_cg_ext,
 		[26] = d2008_sys_messkip,
 		[27] = d2008_sys_ini,
-		[28] = cai5_sys_noop,
+		[28] = cai5_sys_28,
 		[29] = d2008_sys_time,
 		[30] = cai5_sys_noop,
 		[31] = cai5_sys_noop,
 		[32] = cai5_sys_noop,
 		[33] = cai5_sys_speaker,
-		[40] = cai5_sys_noop,
-		[41] = cai5_sys_noop,
-		[42] = cai5_sys_noop,
+		[40] = cai5_sys_40,
+		[41] = cai5_sys_41,
+		[42] = cai5_sys_42,
 	},
 	.util = {
 		[0]   = d2008_util_shake,
