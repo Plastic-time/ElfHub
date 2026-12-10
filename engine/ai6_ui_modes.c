@@ -768,9 +768,10 @@ static void update_draw_title_kawa2(Ai6Runtime *rt) {
 
 /* ---- Native ningen_debris CTitle (title00/01.area + title_p.akb 1008x512, 800x600) ---- */
 static int debris_flag_set(const Ai6Runtime *rt, int flag_idx) {
+    /* Binary-verified AI6WIN.exe (0x4683b0): CTitle/CCGMode/CScMode/CMusicMode/CMovieMode read
+     * ONLY CFlag::bytes[idx]. NEVER OR gbytes[idx], which stores PC save-slot metadata (54 bytes x 101 slots)! */
     if (!rt || !rt->vm || flag_idx < 0) return 0;
     if ((unsigned)flag_idx < AI6_VM_BYTES_CAP && rt->vm->bytes[flag_idx] != 0) return 1;
-    if ((unsigned)flag_idx < AI6_VM_GBYTES_CAP && rt->vm->gbytes[flag_idx] != 0) return 1;
     return 0;
 }
 
@@ -2044,9 +2045,27 @@ static void update_draw_save_load(Ai6Runtime *rt) {
     draw_str_utf8(rt, margin, 16, W - margin * 2 - 90, title_sz,
                   rt->sl_is_save ? "存档管理 (SAVE)" : "读取存档 (LOAD)", 250, 225, 240);
 
-    /* Close button */
+    /* Close button (plus QuickLoad button when loading and QFLAG/FLAG101 exists) */
     int cw = 72, ch = 30;
     int cx = W - margin - cw, cy = 14;
+    int show_qload = (!rt->sl_is_save && rt->sl_slot_exists[0]) ? 1 : 0;
+    int qw = 96, qx = cx - qw - 10;
+    int qhov = show_qload && pt_in(rt->mouse_x, rt->mouse_y, qx, cy, qw, ch);
+    if (show_qload) {
+        ai6_ui_draw_rect(&rt->screen, qx, cy, qw, ch, qhov ? 210 : 62, qhov ? 75 : 46, qhov ? 130 : 88, 240);
+        ai6_ui_draw_border(&rt->screen, qx, cy, qw, ch, 235, 165, 205, 210);
+        draw_str_utf8(rt, qx + 12, cy + 6, qw - 16, 15, "快速读档", 255, 250, 252);
+        if (rt->mouse_clicked && qhov) {
+            rt->mouse_clicked = 0;
+            if (ai6_runtime_load_slot(rt, AI6_SAVE_QUICKSAVE_SLOT) == 0) {
+                snprintf(rt->status_msg, sizeof(rt->status_msg), "已读取快速存档");
+                rt->status_timer = 2.4f;
+                return;
+            }
+            snprintf(rt->status_msg, sizeof(rt->status_msg), "读取快速存档失败");
+            rt->status_timer = 2.6f;
+        }
+    }
     int chov = pt_in(rt->mouse_x, rt->mouse_y, cx, cy, cw, ch);
     ai6_ui_draw_rect(&rt->screen, cx, cy, cw, ch, chov ? 200 : 50, chov ? 55 : 42, chov ? 95 : 64, 240);
     draw_str_utf8(rt, cx + 18, cy + 5, 50, 16, "返回", 255, 255, 255);
@@ -2393,8 +2412,8 @@ static int cg_item_unlocked(const Ai6Runtime *rt, int item_idx) {
     if (!rt || !rt->vm || item_idx < 0 || item_idx >= AI6_CG_ITEM_COUNT) return 0;
     int fl = k_ai6_cg_items[item_idx].flag;
     if (fl < 0) return 0;
+    /* Match AI6WIN.exe CCGMode: read ONLY CFlag::bytes[fl] (gbytes[0..5453] is PC save-slot metadata) */
     if ((unsigned)fl < AI6_VM_BYTES_CAP && rt->vm->bytes[fl] != 0) return 1;
-    if ((unsigned)fl < AI6_VM_GBYTES_CAP && rt->vm->gbytes[fl] != 0) return 1;
     return 0;
 }
 
@@ -3626,7 +3645,33 @@ static void update_draw_cg_gallery_debris(Ai6Runtime *rt, float dt_sec) {
     }
 }
 
+static void debris_sc_ensure_branch_flags(Ai6Runtime *rt, int ret_val) {
+    /* Four ningen_debris scenes (scene_07/16/24/31) present an initial sub-branch choice gated by
+     * extra flags bytes[3310..3327]. If a player unlocks via hex-edited PC FLAG000 (which only sets
+     * 3200..3304) or all_unlocked, all branch choices would be hidden and the scene would immediately
+     * bounce back to SCENE_MODE. Enable that scene's branch flags in memory if all of them are 0. */
+    if (!rt || !rt->vm || ret_val < 0) return;
+    int page = (ret_val >> 8) & 0xFF;
+    int slot = ret_val & 0xFF;
+    int sidx = page * 13 + slot; /* 0-based: scene_(sidx+1).mes */
+    int lo = -1, hi = -1;
+    if (sidx == 6)       { lo = 3320; hi = 3323; } /* scene_07.mes */
+    else if (sidx == 15) { lo = 3324; hi = 3325; } /* scene_16.mes */
+    else if (sidx == 23) { lo = 3326; hi = 3327; } /* scene_24.mes */
+    else if (sidx == 30) { lo = 3310; hi = 3311; } /* scene_31.mes */
+    if (lo < 0) return;
+    int any = 0;
+    for (int f = lo; f <= hi; f++) {
+        if (rt->vm->bytes[f] != 0) { any = 1; break; }
+    }
+    if (!any) {
+        for (int f = lo; f <= hi; f++) rt->vm->bytes[f] = 1;
+        if (rt->vm->byte_count <= (unsigned)hi) rt->vm->byte_count = (unsigned)hi + 1u;
+    }
+}
+
 static void debris_sc_close(Ai6Runtime *rt, int ret_val) {
+    debris_sc_ensure_branch_flags(rt, ret_val);
     ai6_image_free(&rt->debris_sc_parts);
     for (int i = 0; i < 13; i++) ai6_image_free(&rt->debris_sc_thumbs[i]);
     rt->debris_sc_thumb_page = -1;
@@ -4936,8 +4981,8 @@ static int ng_item_unlocked(const Ai6Runtime *rt, int idx) {
     if (!rt || !rt->vm || idx < 0 || idx >= AI6_NG_COUNT) return 0;
     int fl = k_ai6_ngs[idx].flag;
     if (fl < 0) return 0;
+    /* Match AI6WIN.exe CNGMode: read ONLY CFlag::bytes[fl] (gbytes[0..5453] is PC save-slot metadata) */
     if ((unsigned)fl < AI6_VM_BYTES_CAP && rt->vm->bytes[fl] != 0) return 1;
-    if ((unsigned)fl < AI6_VM_GBYTES_CAP && rt->vm->gbytes[fl] != 0) return 1;
     return 0;
 }
 
@@ -5449,8 +5494,8 @@ static void update_draw_movie_view(Ai6Runtime *rt, float dt_sec) {
     draw_str_utf8(rt, rx + 18, ry + 5, rw - 16, 15, "返回", 255, 255, 255);
 
     /* shosai.mes returns: 256 -> ngmode.mes (bytes[805]==1), 512 -> omake.mes (bytes[806]==1) */
-    int ng_open = (rt->vm && (rt->vm->bytes[805] != 0 || rt->vm->gbytes[805] != 0));
-    int om_open = (rt->vm && (rt->vm->bytes[806] != 0 || rt->vm->gbytes[806] != 0));
+    int ng_open = (rt->vm && rt->vm->bytes[805] != 0);
+    int om_open = (rt->vm && rt->vm->bytes[806] != 0);
     int om_w = 104, ng_w = 92;
     int om_x = rx - om_w - 8;
     int ng_x = om_x - ng_w - 8;
@@ -5493,7 +5538,7 @@ static void update_draw_movie_view(Ai6Runtime *rt, float dt_sec) {
         int y = grid_top + row * (ch + gap_y);
         int hov = pt_in(rt->mouse_x, rt->mouse_y, x, y, cw, ch);
         int fl = k_ai6_movies[i].flag;
-        int unlocked = !any_mov_flag || (rt->vm && (rt->vm->bytes[fl] != 0 || rt->vm->gbytes[fl] != 0));
+        int unlocked = !any_mov_flag || (rt->vm && (unsigned)fl < AI6_VM_BYTES_CAP && rt->vm->bytes[fl] != 0);
         ai6_ui_draw_rect(&rt->screen, x, y, cw, ch,
                          (unlocked && hov) ? 86 : unlocked ? 28 : 18,
                          (unlocked && hov) ? 44 : unlocked ? 24 : 18,
@@ -5511,7 +5556,7 @@ static void update_draw_movie_view(Ai6Runtime *rt, float dt_sec) {
             rt->mouse_clicked = 0;
             /* If unlocked via real script flag, return slot index 0..27 to shosai.mes so it plays
              * the full native movie scene; otherwise play raw .mov directly as preview fallback. */
-            if (rt->vm && (rt->vm->bytes[fl] != 0 || rt->vm->gbytes[fl] != 0)) {
+            if (rt->vm && (unsigned)fl < AI6_VM_BYTES_CAP && rt->vm->bytes[fl] != 0) {
                 ai6_vm_push_int(rt->vm, i);
                 rt->mode = AI6_MODE_RUNNING;
                 return;
@@ -5544,8 +5589,8 @@ static void update_draw_movie_view(Ai6Runtime *rt, float dt_sec) {
 
 static int sc_item_unlocked(const Ai6Runtime *rt, int flag_idx) {
     if (!rt || !rt->vm || flag_idx < 0) return 0;
+    /* Match AI6WIN.exe CScMode: read ONLY CFlag::bytes[flag_idx] (gbytes[0..5453] is PC save-slot metadata) */
     if ((unsigned)flag_idx < AI6_VM_BYTES_CAP && rt->vm->bytes[flag_idx] != 0) return 1;
-    if ((unsigned)flag_idx < AI6_VM_GBYTES_CAP && rt->vm->gbytes[flag_idx] != 0) return 1;
     return 0;
 }
 

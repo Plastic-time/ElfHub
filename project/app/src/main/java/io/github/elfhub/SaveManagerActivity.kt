@@ -48,9 +48,177 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         private const val SAVE_SPACE_MARGIN_BYTES = 16L * 1024L * 1024L
         private val FLAG_SLOT_REGEX = Regex("^flag(\\d{2,3})(?:\\.dat)?$", RegexOption.IGNORE_CASE)
         private val QFLAG_REGEX = Regex("^qflag(?:\\.dat)?$", RegexOption.IGNORE_CASE)
+        private val SAVEDATA_SLOT_REGEX = Regex("^savedata(\\d{2,3})\\.dat$", RegexOption.IGNORE_CASE)
+        private val QSAVEDATA_REGEX = Regex("^qsavedata\\.dat$", RegexOption.IGNORE_CASE)
         private val THUMB_SLOT_REGEX = Regex("^thm(\\d{2,3})(?:\\.(?:bmp|png|dat))?$", RegexOption.IGNORE_CASE)
         private val QTHM_REGEX = Regex("^qthm(?:\\.(?:bmp|png|dat))?$", RegexOption.IGNORE_CASE)
         private val DAT_SLOT_REGEX = Regex("^(?:save|data|slot)?(\\d{1,3})\\.dat$", RegexOption.IGNORE_CASE)
+        private val ARCHIVE_EXTS = setOf("zip", "rar", "7z", "tar", "tgz", "gz", "bz2", "xz", "cbz", "cbr")
+        private val NON_SAVE_EXTS = setOf(
+            "txt", "md", "rtf", "url", "lnk", "exe", "dll", "bat", "cmd", "sh",
+            "html", "htm", "pdf", "jpg", "jpeg", "gif", "webp", "mp3", "mp4", "avi",
+            "zip", "rar", "7z", "tar", "tgz", "gz", "bz2", "xz", "cbz", "cbr"
+        )
+
+        @JvmStatic
+        fun canonicalizeAi6SaveFileName(fileName: String): String {
+            val flagMatch = FLAG_SLOT_REGEX.matchEntire(fileName)
+            if (flagMatch != null && !fileName.contains('.') && flagMatch.groupValues[1].length == 3) {
+                return "FLAG${flagMatch.groupValues[1]}"
+            }
+            if (QFLAG_REGEX.matches(fileName) && !fileName.contains('.')) {
+                return "QFLAG"
+            }
+            val sdMatch = SAVEDATA_SLOT_REGEX.matchEntire(fileName)
+            if (sdMatch != null && sdMatch.groupValues[1].length == 3) {
+                return "SaveData${sdMatch.groupValues[1]}.dat"
+            }
+            if (QSAVEDATA_REGEX.matches(fileName)) {
+                return "QSaveData.dat"
+            }
+            val thmMatch = THUMB_SLOT_REGEX.matchEntire(fileName)
+            if (thmMatch != null && !fileName.contains('.') && thmMatch.groupValues[1].length == 3) {
+                return "Thm${thmMatch.groupValues[1]}"
+            }
+            if (QTHM_REGEX.matches(fileName) && !fileName.contains('.')) {
+                return "QThm"
+            }
+            if (fileName.equals("onemes.dat", ignoreCase = true)) {
+                return "onemes.dat"
+            }
+            return fileName
+        }
+
+        @JvmStatic
+        fun isAi6SaveFileName(fileName: String): Boolean {
+            if (QFLAG_REGEX.matches(fileName) ||
+                QSAVEDATA_REGEX.matches(fileName) ||
+                SAVEDATA_SLOT_REGEX.matches(fileName) ||
+                QTHM_REGEX.matches(fileName) ||
+                THUMB_SLOT_REGEX.matches(fileName) ||
+                fileName.equals("onemes.dat", ignoreCase = true)
+            ) {
+                return true
+            }
+            val flagMatch = FLAG_SLOT_REGEX.matchEntire(fileName)
+            return flagMatch != null && flagMatch.groupValues[1].length == 3 && !fileName.contains('.')
+        }
+
+        @JvmStatic
+        fun isRecognizedSaveFileName(fileName: String): Boolean {
+            if (fileName.isBlank() || fileName.startsWith(".")) return false
+            if (isAi6SaveFileName(fileName) ||
+                FLAG_SLOT_REGEX.matches(fileName) ||
+                DAT_SLOT_REGEX.matches(fileName) ||
+                fileName.equals("ai6_user.ini", ignoreCase = true) ||
+                fileName.equals("ai6_ini_store.ini", ignoreCase = true)
+            ) {
+                return true
+            }
+            val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            if (ext.isEmpty() || ext in NON_SAVE_EXTS) return false
+            return ext == "sav" || ext == "dat" || ext == "asd" || ext == "save" ||
+                (ext.length == 3 && ext[0] == 's' && ext[1].isDigit() && ext[2].isDigit())
+        }
+
+        @JvmStatic
+        fun isLikelyArchiveFile(displayName: String?, header: ByteArray, headerLen: Int): Boolean {
+            if (headerLen >= 4) {
+                val b0 = header[0].toInt() and 0xFF
+                val b1 = header[1].toInt() and 0xFF
+                val b2 = header[2].toInt() and 0xFF
+                val b3 = header[3].toInt() and 0xFF
+                // ZIP (local header, empty archive, spanned)
+                if (b0 == 0x50 && b1 == 0x4B && ((b2 == 0x03 && b3 == 0x04) || (b2 == 0x05 && b3 == 0x06) || (b2 == 0x07 && b3 == 0x08))) {
+                    return true
+                }
+                // RAR4 / RAR5 ("Rar!")
+                if (b0 == 0x52 && b1 == 0x61 && b2 == 0x72 && b3 == 0x21) return true
+                // 7-Zip
+                if (headerLen >= 6 && b0 == 0x37 && b1 == 0x7A && b2 == 0xBC && b3 == 0xAF &&
+                    (header[4].toInt() and 0xFF) == 0x27 && (header[5].toInt() and 0xFF) == 0x1C
+                ) {
+                    return true
+                }
+                // GZIP / BZIP2 / XZ / ZSTD
+                if (b0 == 0x1F && b1 == 0x8B) return true
+                if (b0 == 0x42 && b1 == 0x5A && b2 == 0x68) return true
+                if (headerLen >= 6 && b0 == 0xFD && b1 == 0x37 && b2 == 0x7A && b3 == 0x58 &&
+                    (header[4].toInt() and 0xFF) == 0x5A && (header[5].toInt() and 0xFF) == 0x00
+                ) {
+                    return true
+                }
+                if (b0 == 0x28 && b1 == 0xB5 && b2 == 0x2F && b3 == 0xFD) return true
+            }
+            val ext = displayName?.substringAfterLast('.', "")?.lowercase(Locale.ROOT).orEmpty()
+            return ext.isNotEmpty() && ext in ARCHIVE_EXTS
+        }
+
+        private fun isIgnoredStageEntry(f: File): Boolean {
+            val low = f.name.lowercase(Locale.ROOT)
+            return low.startsWith(".") || low == "__macosx" || low == "thumbs.db" || low == "desktop.ini"
+        }
+
+        @JvmStatic
+        fun unwrapSaveStageDir(stageDir: File): File {
+            var cur = stageDir
+            for (depth in 0 until 4) {
+                val entries = cur.listFiles()?.filterNot { isIgnoredStageEntry(it) } ?: break
+                if (entries.size == 1 && entries[0].isDirectory) {
+                    cur = entries[0]
+                } else {
+                    break
+                }
+            }
+            val directSaves = cur.listFiles()?.count { it.isFile && isRecognizedSaveFileName(it.name) } ?: 0
+            if (directSaves > 0) return cur
+
+            // PC save archives often place readme.txt / 说明.txt / AI6Win.ini next to save/FLAG000.
+            // Scan child directories up to depth 4 and select the directory containing the save files.
+            var bestDir: File? = null
+            var bestScore = 0
+            var bestNamedSave = false
+            var bestDepth = Int.MAX_VALUE
+            fun scan(dir: File, depth: Int) {
+                if (depth > 4) return
+                val children = dir.listFiles()?.filterNot { isIgnoredStageEntry(it) } ?: return
+                if (depth > 0) {
+                    val saveCount = children.count { it.isFile && isRecognizedSaveFileName(it.name) }
+                    if (saveCount > 0) {
+                        val namedSave = dir.name.equals("save", ignoreCase = true) ||
+                            dir.name.equals("saves", ignoreCase = true)
+                        val better = (saveCount > bestScore) ||
+                            (saveCount == bestScore && namedSave && !bestNamedSave) ||
+                            (saveCount == bestScore && namedSave == bestNamedSave && depth < bestDepth)
+                        if (better) {
+                            bestDir = dir
+                            bestScore = saveCount
+                            bestNamedSave = namedSave
+                            bestDepth = depth
+                        }
+                    }
+                }
+                for (child in children) {
+                    if (child.isDirectory) scan(child, depth + 1)
+                }
+            }
+            scan(cur, 0)
+            return bestDir ?: cur
+        }
+
+        @JvmStatic
+        fun normalizeImportRelPath(rawRel: String, ai6Context: Boolean): String? {
+            val sanitized = ArchiveExtractor.sanitizeRelPath(rawRel) ?: return null
+            val slash = sanitized.lastIndexOf('/')
+            val parent = if (slash >= 0) sanitized.substring(0, slash + 1) else ""
+            val leaf = if (slash >= 0) sanitized.substring(slash + 1) else sanitized
+            val canonLeaf = if (ai6Context || isAi6SaveFileName(leaf)) {
+                canonicalizeAi6SaveFileName(leaf)
+            } else {
+                leaf
+            }
+            return parent + canonLeaf
+        }
 
         // Application-scoped single-thread executor and global lock for ALL save reads/writes so
         // Activity recreation never races with an in-progress clear/export/import/delete transaction.
@@ -130,6 +298,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             try {
@@ -310,6 +479,8 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         for (f in collectedFiles) {
             val name = f.name
             if (QFLAG_REGEX.matches(name) ||
+                QSAVEDATA_REGEX.matches(name) ||
+                SAVEDATA_SLOT_REGEX.matches(name) ||
                 QTHM_REGEX.matches(name) ||
                 THUMB_SLOT_REGEX.matches(name) ||
                 name.equals("onemes.dat", ignoreCase = true)
@@ -423,6 +594,14 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
             if (slot == 0) {
                 return SaveClassification("GLOBAL", UiKit.Tone.INFO, sortPriority = 1)
             }
+            if (slot == 101 && digits.length == 3 && !name.contains('.')) {
+                val scenario = inspectAi6SaveSlot(file)
+                return if (scenario != null) {
+                    SaveClassification("QUICKSAVE", UiKit.Tone.PRIMARY, sortPriority = 2, scenarioName = scenario)
+                } else {
+                    SaveClassification("EMPTY", UiKit.Tone.NEUTRAL, sortPriority = 0)
+                }
+            }
             val label = if (digits.length == 2) {
                 String.format(Locale.US, "SLOT #%02d", slot)
             } else {
@@ -438,9 +617,24 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
             }
             return SaveClassification(label, UiKit.Tone.PRIMARY, sortPriority = 2)
         }
+        if (QSAVEDATA_REGEX.matches(name)) {
+            return SaveClassification("QDATA", UiKit.Tone.NEUTRAL, sortPriority = 1)
+        }
+        val sdMatch = SAVEDATA_SLOT_REGEX.matchEntire(name)
+        if (sdMatch != null) {
+            val slot = sdMatch.groupValues[1].toIntOrNull() ?: 0
+            val label = when (slot) {
+                0 -> "GLOBAL"
+                101 -> "QDATA"
+                else -> String.format(Locale.US, "DATA #%03d", slot)
+            }
+            return SaveClassification(label, UiKit.Tone.NEUTRAL, sortPriority = 1)
+        }
         val thumbMatch = THUMB_SLOT_REGEX.matchEntire(name)
         if (thumbMatch != null) {
-            return SaveClassification("THUMB #${thumbMatch.groupValues[1]}", UiKit.Tone.NEUTRAL, sortPriority = 1)
+            val slot = thumbMatch.groupValues[1].toIntOrNull() ?: 0
+            val label = if (slot == 101) "QTHUMB" else "THUMB #${thumbMatch.groupValues[1]}"
+            return SaveClassification(label, UiKit.Tone.NEUTRAL, sortPriority = 1)
         }
         if (name.equals("onemes.dat", ignoreCase = true)) {
             return SaveClassification("READ", UiKit.Tone.INFO, sortPriority = 1)
@@ -599,31 +793,28 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         return out.sortedByDescending { it.lastModified() }
     }
 
-    private fun unwrapSaveStageDir(stageDir: File): File {
-        var cur = stageDir
-        for (depth in 0 until 4) {
-            val entries = cur.listFiles()?.filterNot { f ->
-                val low = f.name.lowercase(Locale.ROOT)
-                low.startsWith(".") || low == "__macosx" || low == "thumbs.db" || low == "desktop.ini"
-            } ?: break
-            if (entries.size == 1 && entries[0].isDirectory) {
-                cur = entries[0]
-            } else {
-                break
-            }
-        }
-        return cur
-    }
-
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
-        val uri = data?.data ?: return
-        if (resultCode != RESULT_OK) return
+        if (resultCode != RESULT_OK || data == null) return
         when (requestCode) {
-            REQ_EXPORT_ZIP -> exportZip(uri)
-            REQ_IMPORT_ZIP -> importZip(uri)
+            REQ_EXPORT_ZIP -> {
+                val uri = data.data ?: return
+                exportZip(uri)
+            }
+            REQ_IMPORT_ZIP -> {
+                val uris = ArrayList<Uri>()
+                val clip = data.clipData
+                if (clip != null && clip.itemCount > 0) {
+                    for (i in 0 until clip.itemCount) {
+                        clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                    }
+                } else {
+                    data.data?.let { uris.add(it) }
+                }
+                if (uris.isNotEmpty()) importUris(uris)
+            }
         }
     }
 
@@ -699,7 +890,138 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         }
     }
 
-    private fun importZip(uri: Uri) {
+    private fun stageSingleRawUri(
+        appCtx: android.content.Context,
+        uri: Uri,
+        displayName: String?,
+        stageDir: File,
+        workParent: File,
+        noSpaceMsg: String
+    ): Int {
+        val rawName = displayName?.substringAfterLast('/')?.substringAfterLast('\\')?.trim().orEmpty()
+        val safeRel = ArchiveExtractor.sanitizeRelPath(rawName)
+            ?.substringAfterLast('/')
+            ?.takeIf { it.isNotBlank() }
+            ?: throw IOException("Unsupported save file name")
+        val outFile = File(stageDir, safeRel)
+        val buf = ByteArray(256 * 1024)
+        var copied = 0L
+        var lastSpaceCheck = 0L
+        val ins = appCtx.contentResolver.openInputStream(uri)
+            ?: throw IOException("Cannot open selected save file")
+        ins.use { rawIn ->
+            BufferedOutputStream(FileOutputStream(outFile), 256 * 1024).use { fos ->
+                while (true) {
+                    val n = rawIn.read(buf)
+                    if (n < 0) break
+                    fos.write(buf, 0, n)
+                    copied += n
+                    if (copied - lastSpaceCheck >= 4L * 1024L * 1024L) {
+                        lastSpaceCheck = copied
+                        if (StatFs(workParent.absolutePath).availableBytes < SAVE_SPACE_MARGIN_BYTES) {
+                            throw IOException(noSpaceMsg)
+                        }
+                    }
+                }
+            }
+        }
+        return if (copied > 0L) 1 else 0
+    }
+
+    private fun extractSingleArchiveUri(
+        appCtx: android.content.Context,
+        uri: Uri,
+        stageDir: File,
+        workParent: File,
+        encryptedHint: String,
+        noSpaceMsg: String
+    ): Int {
+        var stagedCount = 0
+        val extractedByLibarchive = try {
+            val res = ArchiveExtractor.extractUriToDirectory(
+                context = appCtx,
+                uri = uri,
+                destDir = stageDir
+            )
+            if (res.passwordProtected) {
+                throw IOException(encryptedHint)
+            }
+            stagedCount = res.filesExtracted
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
+        if (!extractedByLibarchive) {
+            val buf = ByteArray(256 * 1024)
+            val charsets = listOf(
+                Charsets.UTF_8,
+                runCatching { java.nio.charset.Charset.forName("Shift_JIS") }.getOrNull(),
+                runCatching { java.nio.charset.Charset.forName("GBK") }.getOrNull()
+            ).filterNotNull()
+            var lastZipErr: Exception? = null
+            var decodedOk = false
+            for (cs in charsets) {
+                runCatching { stageDir.listFiles()?.forEach { it.deleteRecursively() } }
+                val stageResolver = ArchiveExtractor.CaseInsensitivePathResolver(stageDir)
+                stagedCount = 0
+                var stagedBytes = 0L
+                var lastSpaceCheck = 0L
+                try {
+                    val ins = appCtx.contentResolver.openInputStream(uri)
+                        ?: throw IOException("Cannot open selected archive")
+                    ins.use { rawIn ->
+                        ZipInputStream(BufferedInputStream(rawIn, 256 * 1024), cs).use { zis ->
+                            while (true) {
+                                val ze = zis.nextEntry ?: break
+                                if (ze.isDirectory) {
+                                    zis.closeEntry()
+                                    continue
+                                }
+                                val rel = ArchiveExtractor.sanitizeRelPath(ze.name)
+                                if (rel == null ||
+                                    rel.startsWith("__MACOSX/", ignoreCase = true) ||
+                                    rel.substringAfterLast('/').equals(".DS_Store", ignoreCase = true)
+                                ) {
+                                    zis.closeEntry()
+                                    continue
+                                }
+                                val stagedOut = stageResolver.resolveFile(rel, createParentDirs = true)
+                                    ?: throw IOException("Unsafe zip entry: ${ze.name}")
+                                stagedOut.parentFile?.mkdirs()
+                                BufferedOutputStream(FileOutputStream(stagedOut), 256 * 1024).use { fos ->
+                                    while (true) {
+                                        val n = zis.read(buf)
+                                        if (n < 0) break
+                                        fos.write(buf, 0, n)
+                                        stagedBytes += n
+                                        if (stagedBytes - lastSpaceCheck >= 4L * 1024L * 1024L) {
+                                            lastSpaceCheck = stagedBytes
+                                            if (StatFs(workParent.absolutePath).availableBytes < SAVE_SPACE_MARGIN_BYTES) {
+                                                throw IOException(noSpaceMsg)
+                                            }
+                                        }
+                                    }
+                                }
+                                zis.closeEntry()
+                                stagedCount++
+                            }
+                        }
+                    }
+                    decodedOk = true
+                    break
+                } catch (e: IllegalArgumentException) {
+                    lastZipErr = e
+                }
+            }
+            if (!decodedOk) {
+                throw lastZipErr ?: IOException("Unable to decode archive entries")
+            }
+        }
+        return stagedCount
+    }
+
+    private fun importUris(uris: List<Uri>) {
         if (AppStorage.isMigrationInProgress()) {
             AppStorage.notifyMigrationInProgress(this)
             return
@@ -732,85 +1054,21 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                 try {
                     stageDir.mkdirs()
                     var stagedCount = 0
-                    val extractedByLibarchive = try {
-                        val res = ArchiveExtractor.extractUriToDirectory(
-                            context = appCtx,
-                            uri = uri,
-                            destDir = stageDir
-                        )
-                        if (res.passwordProtected) {
-                            throw IOException(encryptedHint)
-                        }
-                        stagedCount = res.filesExtracted
-                        true
-                    } catch (_: UnsatisfiedLinkError) {
-                        false
-                    }
-
-                    if (!extractedByLibarchive) {
-                        val buf = ByteArray(256 * 1024)
-                        val charsets = listOf(
-                            Charsets.UTF_8,
-                            runCatching { java.nio.charset.Charset.forName("Shift_JIS") }.getOrNull(),
-                            runCatching { java.nio.charset.Charset.forName("GBK") }.getOrNull()
-                        ).filterNotNull()
-                        var lastZipErr: Exception? = null
-                        var decodedOk = false
-                        for (cs in charsets) {
-                            runCatching { stageDir.listFiles()?.forEach { it.deleteRecursively() } }
-                            val stageResolver = ArchiveExtractor.CaseInsensitivePathResolver(stageDir)
-                            stagedCount = 0
-                            var stagedBytes = 0L
-                            var lastSpaceCheck = 0L
-                            try {
-                                val ins = appCtx.contentResolver.openInputStream(uri)
-                                    ?: throw IOException("Cannot open selected archive")
-                                ins.use { rawIn ->
-                                    ZipInputStream(BufferedInputStream(rawIn, 256 * 1024), cs).use { zis ->
-                                        while (true) {
-                                            val ze = zis.nextEntry ?: break
-                                            if (ze.isDirectory) {
-                                                zis.closeEntry()
-                                                continue
-                                            }
-                                            val rel = ArchiveExtractor.sanitizeRelPath(ze.name)
-                                            if (rel == null ||
-                                                rel.startsWith("__MACOSX/", ignoreCase = true) ||
-                                                rel.substringAfterLast('/').equals(".DS_Store", ignoreCase = true)
-                                            ) {
-                                                zis.closeEntry()
-                                                continue
-                                            }
-                                            val stagedOut = stageResolver.resolveFile(rel, createParentDirs = true)
-                                                ?: throw IOException("Unsafe zip entry: ${ze.name}")
-                                            stagedOut.parentFile?.mkdirs()
-                                            BufferedOutputStream(FileOutputStream(stagedOut), 256 * 1024).use { fos ->
-                                                while (true) {
-                                                    val n = zis.read(buf)
-                                                    if (n < 0) break
-                                                    fos.write(buf, 0, n)
-                                                    stagedBytes += n
-                                                    if (stagedBytes - lastSpaceCheck >= 4L * 1024L * 1024L) {
-                                                        lastSpaceCheck = stagedBytes
-                                                        if (StatFs(workParent.absolutePath).availableBytes < SAVE_SPACE_MARGIN_BYTES) {
-                                                            throw IOException(noSpaceMsg)
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            zis.closeEntry()
-                                            stagedCount++
-                                        }
-                                    }
-                                }
-                                decodedOk = true
-                                break
-                            } catch (e: IllegalArgumentException) {
-                                lastZipErr = e
-                            }
-                        }
-                        if (!decodedOk) {
-                            throw lastZipErr ?: IOException("Unable to decode archive entries")
+                    for (uri in uris) {
+                        val displayName = ArchiveExtractor.querySafDisplayName(appCtx, uri)
+                            ?: uri.lastPathSegment?.substringAfterLast('/')
+                        val header = ByteArray(16)
+                        val headerLen = runCatching {
+                            appCtx.contentResolver.openInputStream(uri)?.use { it.read(header) } ?: 0
+                        }.getOrDefault(0).coerceAtLeast(0)
+                        if (isLikelyArchiveFile(displayName, header, headerLen)) {
+                            stagedCount += extractSingleArchiveUri(
+                                appCtx, uri, stageDir, workParent, encryptedHint, noSpaceMsg
+                            )
+                        } else {
+                            stagedCount += stageSingleRawUri(
+                                appCtx, uri, displayName, stageDir, workParent, noSpaceMsg
+                            )
                         }
                     }
                     if (stagedCount <= 0) throw IOException("Archive contains no valid save files")
@@ -830,11 +1088,19 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                                 !f.name.startsWith("._")
                         }
                         .toList()
+                    val ai6Context = resolveIsAi6Game(appCtx, stagedFiles)
                     val planned = ArrayList<Triple<File, File, List<File>>>(stagedFiles.size)
+                    val plannedTargetsLower = HashSet<String>(stagedFiles.size)
                     for (src in stagedFiles) {
-                        val rel = ArchiveExtractor.sanitizeRelPath(src.relativeTo(payloadRoot).path) ?: continue
+                        val rel = normalizeImportRelPath(src.relativeTo(payloadRoot).path, ai6Context) ?: continue
+                        val relLower = rel.lowercase(Locale.ROOT)
+                        if (!plannedTargetsLower.add(relLower)) continue
                         val variants = liveResolver.findCaseVariants(rel)
-                        val dst = if (variants.isNotEmpty()) variants[0] else {
+                        val dst = if (ai6Context || isAi6SaveFileName(rel.substringAfterLast('/'))) {
+                            File(canonSave, rel).canonicalFile
+                        } else if (variants.isNotEmpty()) {
+                            variants[0]
+                        } else {
                             liveResolver.resolveFile(rel, createParentDirs = false)?.canonicalFile ?: continue
                         }
                         if (!dst.path.startsWith(canonSavePrefix)) continue

@@ -65,7 +65,39 @@ typedef struct {
     uint32_t            snap_h;
     uint32_t            snap_zlen;
     uint8_t            *snap_zbuf;
+    int                 has_ai6e_trailer; /* 1 if FLAG file carried an AI6E trailer, 0 for raw PC FLAG */
 } Ai6SaveExtV3;
+
+/* In-memory & on-disk PC SaveData%03u.dat (SC 28 CFuncSave) key-value store:
+ * key = ((uint32_t)cat << 16) | id, values = Ai6Value[val_count]. */
+typedef struct {
+    uint32_t  key;
+    uint32_t  val_count;
+    Ai6Value *vals;
+} Ai6SaveDataEntry;
+
+typedef struct {
+    Ai6SaveDataEntry *entries;
+    uint32_t          count;
+    uint32_t          cap;
+} Ai6SaveData;
+
+void ai6_savedata_init(Ai6SaveData *sd);
+void ai6_savedata_clear(Ai6SaveData *sd);
+void ai6_savedata_free(Ai6SaveData *sd);
+int  ai6_savedata_copy(Ai6SaveData *dst, const Ai6SaveData *src);
+int  ai6_savedata_set(Ai6SaveData *sd, uint16_t cat, uint16_t id, const Ai6Value *vals, uint32_t count);
+const Ai6SaveDataEntry *ai6_savedata_get(const Ai6SaveData *sd, uint16_t cat, uint16_t id);
+uint32_t ai6_savedata_list_ids(const Ai6SaveData *sd, uint16_t cat, uint16_t *out_ids, uint32_t max_ids);
+void ai6_savedata_delete(Ai6SaveData *sd, uint16_t cat, uint16_t id);
+void ai6_savedata_delete_cat(Ai6SaveData *sd, uint16_t cat);
+int  ai6_savedata_has_scene_records(const Ai6SaveData *sd);
+int  ai6_savedata_read(const char *save_dir, int slot, Ai6SaveData *sd);
+int  ai6_savedata_write(const char *save_dir, int slot, const Ai6SaveData *sd);
+
+/* One-time safe import of non-empty PC saves from <game_dir>/save/ when save_dir has no saves yet.
+ * Strictly ignores empty flagini.mes template files so fresh installs are never polluted. */
+int  ai6_save_import_pc_dir_if_empty(const char *game_dir, const char *save_dir);
 
 void ai6_save_ext_free(Ai6SaveExtV3 *ext);
 int  ai6_save_ext_capture_layer(Ai6SaveExtV3 *ext, const Ai6Image *img);

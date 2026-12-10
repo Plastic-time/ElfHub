@@ -2,10 +2,12 @@
 #define _GNU_SOURCE
 #endif
 #include "ai6_save.h"
+#include <dirent.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <zlib.h>
 
 void ai6_save_ext_free(Ai6SaveExtV3 *ext) {
@@ -118,22 +120,150 @@ static int r_u32(FILE *fp, uint32_t *out) {
     return 0;
 }
 
-static int format_flag_path(const char *save_dir, int slot, char *out, size_t cap) {
-    if (!save_dir || !save_dir[0] || !out || cap == 0) return -1;
-    if (slot == AI6_SAVE_QUICKSAVE_SLOT) {
-        return ((size_t)snprintf(out, cap, "%s/QFLAG", save_dir) < cap) ? 0 : -1;
+static int resolve_save_file_ci(const char *save_dir, const char *canon_name,
+                                char *out, size_t cap, int *out_found) {
+    if (out_found) *out_found = 0;
+    if (!save_dir || !save_dir[0] || !canon_name || !canon_name[0] || !out || cap == 0) return -1;
+    if ((size_t)snprintf(out, cap, "%s/%s", save_dir, canon_name) >= cap) return -1;
+    struct stat st;
+    if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (out_found) *out_found = 1;
+        return 0;
     }
-    if (slot < 0) return -1;
-    return ((size_t)snprintf(out, cap, "%s/FLAG%03d", save_dir, slot) < cap) ? 0 : -1;
+    DIR *d = opendir(save_dir);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcasecmp(de->d_name, canon_name) == 0) {
+            char cand[768];
+            if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", save_dir, de->d_name) < sizeof(cand) &&
+                stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+                if ((size_t)snprintf(out, cap, "%s", cand) < cap) {
+                    if (out_found) *out_found = 1;
+                    closedir(d);
+                    return 0;
+                }
+            }
+        }
+    }
+    closedir(d);
+    return 0;
 }
 
-static int format_thumb_path(const char *save_dir, int slot, char *out, size_t cap) {
-    if (!save_dir || !save_dir[0] || !out || cap == 0) return -1;
+static void remove_other_case_variants(const char *save_dir, const char *canon_name) {
+    if (!save_dir || !save_dir[0] || !canon_name || !canon_name[0]) return;
+    DIR *d = opendir(save_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, canon_name) != 0 && strcasecmp(de->d_name, canon_name) == 0) {
+            char dup_p[768];
+            if ((size_t)snprintf(dup_p, sizeof(dup_p), "%s/%s", save_dir, de->d_name) < sizeof(dup_p)) {
+                remove(dup_p);
+            }
+        }
+    }
+    closedir(d);
+}
+
+static int format_flag_name(int slot, char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
     if (slot == AI6_SAVE_QUICKSAVE_SLOT) {
-        return ((size_t)snprintf(out, cap, "%s/QThm", save_dir) < cap) ? 0 : -1;
+        return ((size_t)snprintf(out, cap, "QFLAG") < cap) ? 0 : -1;
     }
     if (slot < 0) return -1;
-    return ((size_t)snprintf(out, cap, "%s/Thm%03d", save_dir, slot) < cap) ? 0 : -1;
+    return ((size_t)snprintf(out, cap, "FLAG%03d", slot) < cap) ? 0 : -1;
+}
+
+static int format_flag_path_read(const char *save_dir, int slot, char *out, size_t cap) {
+    char name[32];
+    if (format_flag_name(slot, name, sizeof(name)) != 0) return -1;
+    int found = 0;
+    if (resolve_save_file_ci(save_dir, name, out, cap, &found) != 0) return -1;
+    if (!found && slot == AI6_SAVE_QUICKSAVE_SLOT) {
+        /* PC AI6WIN (ningen_debris / gatenkei / maro1..3) stores QuickSave in FLAG101 */
+        char fb[768];
+        int fb_found = 0;
+        if (resolve_save_file_ci(save_dir, "FLAG101", fb, sizeof(fb), &fb_found) == 0 && fb_found) {
+            if ((size_t)snprintf(out, cap, "%s", fb) < cap) return 0;
+        }
+    }
+    return 0;
+}
+
+static int format_flag_path_write(const char *save_dir, int slot, char *out, size_t cap, char *out_canon, size_t canon_cap) {
+    char name[32];
+    if (format_flag_name(slot, name, sizeof(name)) != 0) return -1;
+    if (out_canon && canon_cap > 0) snprintf(out_canon, canon_cap, "%s", name);
+    return ((size_t)snprintf(out, cap, "%s/%s", save_dir, name) < cap) ? 0 : -1;
+}
+
+static int format_thumb_name(int slot, char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    if (slot == AI6_SAVE_QUICKSAVE_SLOT) {
+        return ((size_t)snprintf(out, cap, "QThm") < cap) ? 0 : -1;
+    }
+    if (slot < 0) return -1;
+    return ((size_t)snprintf(out, cap, "Thm%03d", slot) < cap) ? 0 : -1;
+}
+
+static int format_thumb_path_read(const char *save_dir, int slot, char *out, size_t cap) {
+    char name[32];
+    if (format_thumb_name(slot, name, sizeof(name)) != 0) return -1;
+    int found = 0;
+    if (resolve_save_file_ci(save_dir, name, out, cap, &found) != 0) return -1;
+    if (!found && slot == AI6_SAVE_QUICKSAVE_SLOT) {
+        char fb[768];
+        int fb_found = 0;
+        if (resolve_save_file_ci(save_dir, "Thm101", fb, sizeof(fb), &fb_found) == 0 && fb_found) {
+            if ((size_t)snprintf(out, cap, "%s", fb) < cap) return 0;
+        }
+    }
+    return 0;
+}
+
+static int format_thumb_path_write(const char *save_dir, int slot, char *out, size_t cap, char *out_canon, size_t canon_cap) {
+    char name[32];
+    if (format_thumb_name(slot, name, sizeof(name)) != 0) return -1;
+    if (out_canon && canon_cap > 0) snprintf(out_canon, canon_cap, "%s", name);
+    return ((size_t)snprintf(out, cap, "%s/%s", save_dir, name) < cap) ? 0 : -1;
+}
+
+static int format_savedata_name(int slot, char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    if (slot == AI6_SAVE_QUICKSAVE_SLOT) {
+        return ((size_t)snprintf(out, cap, "QSaveData.dat") < cap) ? 0 : -1;
+    }
+    if (slot < 0) return -1;
+    return ((size_t)snprintf(out, cap, "SaveData%03d.dat", slot) < cap) ? 0 : -1;
+}
+
+static int format_savedata_path_read(const char *save_dir, int slot, char *out, size_t cap) {
+    char name[40];
+    if (format_savedata_name(slot, name, sizeof(name)) != 0) return -1;
+    int found = 0;
+    if (resolve_save_file_ci(save_dir, name, out, cap, &found) != 0) return -1;
+    if (!found && slot == AI6_SAVE_QUICKSAVE_SLOT) {
+        char fb[768];
+        int fb_found = 0;
+        if (resolve_save_file_ci(save_dir, "SaveData101.dat", fb, sizeof(fb), &fb_found) == 0 && fb_found) {
+            if ((size_t)snprintf(out, cap, "%s", fb) < cap) return 0;
+        }
+    }
+    return 0;
+}
+
+static void normalize_script_name(char *s) {
+    if (!s || !s[0]) return;
+    /* Strip leading "./" or ".\" and trim trailing whitespace, keeping subdirs like "waka/..." intact */
+    char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    while (p[0] == '.' && (p[1] == '/' || p[1] == '\\')) p += 2;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = 0;
+    }
 }
 
 static void ensure_dir(const char *path) {
@@ -238,7 +368,7 @@ int ai6_save_peek_slot(const char *save_dir, int slot,
     if (out_script && script_cap > 0) out_script[0] = 0;
     if (out_ckpt) *out_ckpt = 0xFFFFFFFFu;
     char p[768];
-    if (format_flag_path(save_dir, slot, p, sizeof(p)) != 0) return 0;
+    if (format_flag_path_read(save_dir, slot, p, sizeof(p)) != 0) return 0;
     struct stat st;
     if (stat(p, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 264) return 0;
     FILE *fp = fopen(p, "rb");
@@ -246,6 +376,7 @@ int ai6_save_peek_slot(const char *save_dir, int slot,
     char name_buf[260];
     if (fread(name_buf, 1, 260, fp) != 260) { fclose(fp); return 0; }
     name_buf[259] = 0;
+    normalize_script_name(name_buf);
     if (!ai6_save_is_valid_script_name(name_buf)) { fclose(fp); return 0; }
 
     uint32_t ckpt = 0xFFFFFFFFu;
@@ -277,8 +408,8 @@ static int write_flag_internal(const char *save_dir, int slot, const Ai6Vm *vm,
                                const Ai6SavedScriptFrame *override_stack, uint32_t override_stack_cnt,
                                const Ai6SaveExtV3 *ext) {
     if (!vm) return -1;
-    char p[768], tmp_p[800];
-    if (format_flag_path(save_dir, slot, p, sizeof(p)) != 0) return -1;
+    char p[768], tmp_p[800], canon_name[32];
+    if (format_flag_path_write(save_dir, slot, p, sizeof(p), canon_name, sizeof(canon_name)) != 0) return -1;
     ensure_dir(save_dir);
     snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", p);
     FILE *fp = fopen(tmp_p, "wb");
@@ -447,6 +578,7 @@ static int write_flag_internal(const char *save_dir, int slot, const Ai6Vm *vm,
         remove(tmp_p);
         return -1;
     }
+    remove_other_case_variants(save_dir, canon_name);
     return 0;
 }
 
@@ -488,7 +620,7 @@ int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
     }
     if (!vm) return -1;
     char p[768];
-    if (format_flag_path(save_dir, slot, p, sizeof(p)) != 0) return -1;
+    if (format_flag_path_read(save_dir, slot, p, sizeof(p)) != 0) return -1;
     FILE *fp = fopen(p, "rb");
     if (!fp) return -1;
 
@@ -498,6 +630,7 @@ int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
     char name_buf[260];
     if (fread(name_buf, 1, 260, fp) != 260) goto fail;
     name_buf[259] = 0;
+    normalize_script_name(name_buf);
 
     uint32_t g0_cnt = 0;
     if (read_globals(fp, tmp->globals[0], AI6_VM_GLOBALS_CAP, !load_global_only, &g0_cnt) != 0) goto fail;
@@ -791,9 +924,12 @@ int ai6_save_read_flag_v3(const char *save_dir, int slot, Ai6Vm *vm,
             memcpy(out_stack, tr_stack, (size_t)copy_cnt * sizeof(Ai6SavedScriptFrame));
             if (out_stack_count) *out_stack_count = copy_cnt;
         }
-        if (out_ext && tr_has_ext) {
-            *out_ext = tr_ext;
-            tr_ext.snap_zbuf = NULL;
+        if (out_ext) {
+            if (tr_has_ext) {
+                *out_ext = tr_ext;
+                tr_ext.snap_zbuf = NULL;
+            }
+            out_ext->has_ai6e_trailer = 1;
         }
     }
 
@@ -1137,8 +1273,8 @@ int ai6_save_write_range(const char *save_dir, int slot, const Ai6Vm *vm, int ki
 /* Thumbnail: 200x150 BGRA stored atomically as raw 12-byte header + BGRA */
 int ai6_save_write_thumb(const char *save_dir, int slot, const Ai6Image *screen) {
     if (!screen || !screen->bgra || screen->w <= 0 || screen->h <= 0) return -1;
-    char p[768], tmp_p[800];
-    if (format_thumb_path(save_dir, slot, p, sizeof(p)) != 0) return -1;
+    char p[768], tmp_p[800], canon_name[32];
+    if (format_thumb_path_write(save_dir, slot, p, sizeof(p), canon_name, sizeof(canon_name)) != 0) return -1;
     ensure_dir(save_dir);
     snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", p);
     FILE *fp = fopen(tmp_p, "wb");
@@ -1174,13 +1310,14 @@ int ai6_save_write_thumb(const char *save_dir, int slot, const Ai6Image *screen)
         remove(tmp_p);
         return -1;
     }
+    remove_other_case_variants(save_dir, canon_name);
     return 0;
 }
 
 int ai6_save_read_thumb(const char *save_dir, int slot, Ai6Image *out_img) {
     if (!out_img) return -1;
     char p[768];
-    if (format_thumb_path(save_dir, slot, p, sizeof(p)) != 0) return -1;
+    if (format_thumb_path_read(save_dir, slot, p, sizeof(p)) != 0) return -1;
     FILE *fp = fopen(p, "rb");
     if (!fp) return -1;
     uint8_t magic[4];
@@ -1197,10 +1334,10 @@ int ai6_save_read_thumb(const char *save_dir, int slot, Ai6Image *out_img) {
         fclose(fp);
         return 0;
     }
-    /* Arbitrary valid BMP thumbnail (le32 w/h, bfOffBits, 8/16/24/32-bit, up to 2048x2048) */
-    if (magic[0] == 'B' && magic[1] == 'M' && fseek(fp, 0, SEEK_END) == 0) {
+    if (fseek(fp, 0, SEEK_END) == 0) {
         long sz = ftell(fp);
-        if (sz >= 54 && sz <= 32 * 1024 * 1024 && fseek(fp, 0, SEEK_SET) == 0) {
+        /* Arbitrary valid BMP thumbnail (le32 w/h, bfOffBits, 8/16/24/32-bit, up to 2048x2048) */
+        if (magic[0] == 'B' && magic[1] == 'M' && sz >= 54 && sz <= 32 * 1024 * 1024 && fseek(fp, 0, SEEK_SET) == 0) {
             uint8_t *buf = (uint8_t *)malloc((size_t)sz);
             if (buf) {
                 int rc = -1;
@@ -1221,6 +1358,53 @@ int ai6_save_read_thumb(const char *save_dir, int slot, Ai6Image *out_img) {
                 return rc;
             }
         }
+        /* PC AI6WIN raw uncompressed BGRA/BGR thumbnails (e.g. biniku/debris/gatenkei 336x252x4 = 338688 bytes) */
+        static const struct { int w, h, bpp; } k_pc_thumbs[] = {
+            { 336, 252, 4 }, { 320, 240, 4 }, { 256, 192, 4 }, { 200, 150, 4 },
+            { 184, 138, 4 }, { 160, 120, 4 }, { 144, 108, 4 }, { 128,  96, 4 },
+            { 120,  90, 4 }, { 336, 252, 3 }, { 320, 240, 3 }, { 200, 150, 3 },
+            { 160, 120, 3 }
+        };
+        for (size_t i = 0; i < sizeof(k_pc_thumbs) / sizeof(k_pc_thumbs[0]); i++) {
+            long expect = (long)k_pc_thumbs[i].w * (long)k_pc_thumbs[i].h * (long)k_pc_thumbs[i].bpp;
+            if (sz == expect && fseek(fp, 0, SEEK_SET) == 0) {
+                int tw = k_pc_thumbs[i].w, th = k_pc_thumbs[i].h, bpp = k_pc_thumbs[i].bpp;
+                Ai6Image img;
+                memset(&img, 0, sizeof(img));
+                if (ai6_image_alloc(&img, tw, th) == 0) {
+                    int ok = 0;
+                    size_t npx = (size_t)tw * (size_t)th;
+                    if (bpp == 4) {
+                        if (fread(img.bgra, 1, npx * 4u, fp) == npx * 4u) {
+                            for (size_t k = 0; k < npx; k++) img.bgra[k * 4u + 3u] = 255;
+                            ok = 1;
+                        }
+                    } else {
+                        uint8_t *raw = (uint8_t *)malloc(npx * 3u);
+                        if (raw) {
+                            if (fread(raw, 1, npx * 3u, fp) == npx * 3u) {
+                                for (size_t k = 0; k < npx; k++) {
+                                    img.bgra[k * 4u + 0u] = raw[k * 3u + 0u];
+                                    img.bgra[k * 4u + 1u] = raw[k * 3u + 1u];
+                                    img.bgra[k * 4u + 2u] = raw[k * 3u + 2u];
+                                    img.bgra[k * 4u + 3u] = 255;
+                                }
+                                ok = 1;
+                            }
+                            free(raw);
+                        }
+                    }
+                    if (ok) {
+                        ai6_image_free(out_img);
+                        *out_img = img;
+                        fclose(fp);
+                        return 0;
+                    }
+                    ai6_image_free(&img);
+                }
+                break;
+            }
+        }
     }
     fclose(fp);
     return -1;
@@ -1229,7 +1413,8 @@ int ai6_save_read_thumb(const char *save_dir, int slot, Ai6Image *out_img) {
 int ai6_onemes_load(const char *save_dir, uint8_t *bits, size_t bit_bytes) {
     if (!save_dir || !save_dir[0] || !bits || bit_bytes == 0) return -1;
     char p[768];
-    snprintf(p, sizeof(p), "%s/onemes.dat", save_dir);
+    int found = 0;
+    if (resolve_save_file_ci(save_dir, "onemes.dat", p, sizeof(p), &found) != 0 || !found) return -1;
     FILE *fp = fopen(p, "rb");
     if (!fp) return -1;
     size_t n = fread(bits, 1, bit_bytes, fp);
@@ -1256,5 +1441,451 @@ int ai6_onemes_save(const char *save_dir, const uint8_t *bits, size_t bit_bytes)
         remove(tmp_p);
         return -1;
     }
+    remove_other_case_variants(save_dir, "onemes.dat");
     return 0;
+}
+
+/* ---- PC SaveData%03u.dat (SC 28 CFuncSave) key-value store ---- */
+
+void ai6_savedata_init(Ai6SaveData *sd) {
+    if (!sd) return;
+    sd->entries = NULL;
+    sd->count = 0;
+    sd->cap = 0;
+}
+
+void ai6_savedata_clear(Ai6SaveData *sd) {
+    if (!sd) return;
+    for (uint32_t i = 0; i < sd->count; i++) {
+        for (uint32_t j = 0; j < sd->entries[i].val_count; j++) {
+            ai6_val_free(&sd->entries[i].vals[j]);
+        }
+        free(sd->entries[i].vals);
+    }
+    sd->count = 0;
+}
+
+void ai6_savedata_free(Ai6SaveData *sd) {
+    if (!sd) return;
+    ai6_savedata_clear(sd);
+    free(sd->entries);
+    sd->entries = NULL;
+    sd->cap = 0;
+}
+
+int ai6_savedata_copy(Ai6SaveData *dst, const Ai6SaveData *src) {
+    if (!dst || !src) return -1;
+    if (dst == src) return 0;
+    ai6_savedata_clear(dst);
+    for (uint32_t i = 0; i < src->count; i++) {
+        uint16_t cat = (uint16_t)(src->entries[i].key >> 16);
+        uint16_t id  = (uint16_t)(src->entries[i].key & 0xFFFFu);
+        if (ai6_savedata_set(dst, cat, id, src->entries[i].vals, src->entries[i].val_count) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int ai6_savedata_set(Ai6SaveData *sd, uint16_t cat, uint16_t id, const Ai6Value *vals, uint32_t count) {
+    if (!sd || count > 256u) return -1;
+    uint32_t key = ((uint32_t)cat << 16) | (uint32_t)id;
+    Ai6Value *copy = NULL;
+    if (count > 0) {
+        if (!vals) return -1;
+        copy = (Ai6Value *)calloc(count, sizeof(Ai6Value));
+        if (!copy) return -1;
+        for (uint32_t i = 0; i < count; i++) {
+            copy[i] = ai6_val_dup(&vals[i]);
+        }
+    }
+    for (uint32_t i = 0; i < sd->count; i++) {
+        if (sd->entries[i].key == key) {
+            for (uint32_t j = 0; j < sd->entries[i].val_count; j++) {
+                ai6_val_free(&sd->entries[i].vals[j]);
+            }
+            free(sd->entries[i].vals);
+            sd->entries[i].vals = copy;
+            sd->entries[i].val_count = count;
+            return 0;
+        }
+    }
+    if (sd->count >= 4096u) {
+        for (uint32_t j = 0; j < count; j++) ai6_val_free(&copy[j]);
+        free(copy);
+        return -1;
+    }
+    if (sd->count == sd->cap) {
+        uint32_t ncap = sd->cap ? (sd->cap * 2u) : 32u;
+        if (ncap > 4096u) ncap = 4096u;
+        Ai6SaveDataEntry *ne = (Ai6SaveDataEntry *)realloc(sd->entries, (size_t)ncap * sizeof(Ai6SaveDataEntry));
+        if (!ne) {
+            for (uint32_t j = 0; j < count; j++) ai6_val_free(&copy[j]);
+            free(copy);
+            return -1;
+        }
+        sd->entries = ne;
+        sd->cap = ncap;
+    }
+    sd->entries[sd->count].key = key;
+    sd->entries[sd->count].val_count = count;
+    sd->entries[sd->count].vals = copy;
+    sd->count++;
+    return 0;
+}
+
+const Ai6SaveDataEntry *ai6_savedata_get(const Ai6SaveData *sd, uint16_t cat, uint16_t id) {
+    if (!sd) return NULL;
+    uint32_t key = ((uint32_t)cat << 16) | (uint32_t)id;
+    for (uint32_t i = 0; i < sd->count; i++) {
+        if (sd->entries[i].key == key) return &sd->entries[i];
+    }
+    return NULL;
+}
+
+uint32_t ai6_savedata_list_ids(const Ai6SaveData *sd, uint16_t cat, uint16_t *out_ids, uint32_t max_ids) {
+    if (!sd) return 0;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < sd->count; i++) {
+        if ((uint16_t)(sd->entries[i].key >> 16) == cat) {
+            if (out_ids && n < max_ids) {
+                out_ids[n] = (uint16_t)(sd->entries[i].key & 0xFFFFu);
+            }
+            n++;
+        }
+    }
+    return n;
+}
+
+void ai6_savedata_delete(Ai6SaveData *sd, uint16_t cat, uint16_t id) {
+    if (!sd) return;
+    uint32_t key = ((uint32_t)cat << 16) | (uint32_t)id;
+    for (uint32_t i = 0; i < sd->count; i++) {
+        if (sd->entries[i].key == key) {
+            for (uint32_t j = 0; j < sd->entries[i].val_count; j++) {
+                ai6_val_free(&sd->entries[i].vals[j]);
+            }
+            free(sd->entries[i].vals);
+            if (i + 1u < sd->count) {
+                memmove(&sd->entries[i], &sd->entries[i + 1u],
+                        (size_t)(sd->count - i - 1u) * sizeof(Ai6SaveDataEntry));
+            }
+            sd->count--;
+            return;
+        }
+    }
+}
+
+void ai6_savedata_delete_cat(Ai6SaveData *sd, uint16_t cat) {
+    if (!sd) return;
+    uint32_t dst = 0;
+    for (uint32_t i = 0; i < sd->count; i++) {
+        if ((uint16_t)(sd->entries[i].key >> 16) == cat) {
+            for (uint32_t j = 0; j < sd->entries[i].val_count; j++) {
+                ai6_val_free(&sd->entries[i].vals[j]);
+            }
+            free(sd->entries[i].vals);
+        } else {
+            if (dst != i) sd->entries[dst] = sd->entries[i];
+            dst++;
+        }
+    }
+    sd->count = dst;
+}
+
+int ai6_savedata_has_scene_records(const Ai6SaveData *sd) {
+    if (!sd) return 0;
+    for (uint32_t i = 0; i < sd->count; i++) {
+        if ((uint16_t)(sd->entries[i].key >> 16) != 0xFFFFu) return 1;
+    }
+    return 0;
+}
+
+int ai6_savedata_read(const char *save_dir, int slot, Ai6SaveData *sd) {
+    if (!save_dir || !save_dir[0] || !sd) return -1;
+    char p[768];
+    if (format_savedata_path_read(save_dir, slot, p, sizeof(p)) != 0) return -1;
+    FILE *fp = fopen(p, "rb");
+    if (!fp) return -1;
+
+    uint32_t rec_cnt = 0;
+    if (r_u32(fp, &rec_cnt) != 0 || rec_cnt > 4096u) {
+        fclose(fp);
+        return -1;
+    }
+    Ai6SaveData tmp;
+    ai6_savedata_init(&tmp);
+    int ok = 1;
+    for (uint32_t r = 0; ok && r < rec_cnt; r++) {
+        uint32_t key = 0, vc = 0;
+        if (r_u32(fp, &key) != 0 || r_u32(fp, &vc) != 0 || vc > 256u) {
+            ok = 0;
+            break;
+        }
+        Ai6Value *vals = NULL;
+        if (vc > 0) {
+            vals = (Ai6Value *)calloc(vc, sizeof(Ai6Value));
+            if (!vals) { ok = 0; break; }
+        }
+        for (uint32_t j = 0; ok && j < vc; j++) {
+            uint32_t type = 0, num = 0, sl = 0;
+            if (r_u32(fp, &type) != 0 || r_u32(fp, &num) != 0 || r_u32(fp, &sl) != 0 || sl > 65536u) {
+                ok = 0;
+                break;
+            }
+            char *s = NULL;
+            if (sl > 0) {
+                s = (char *)malloc((size_t)sl + 1u);
+                if (!s || fread(s, 1, sl, fp) != sl) {
+                    free(s);
+                    ok = 0;
+                    break;
+                }
+                s[sl] = 0;
+            }
+            if (type == 1) {
+                vals[j].str = s ? s : strdup("");
+                vals[j].number = 0;
+            } else {
+                free(s);
+                vals[j].str = NULL;
+                vals[j].number = (int32_t)num;
+            }
+        }
+        if (ok) {
+            uint16_t cat = (uint16_t)(key >> 16);
+            uint16_t id  = (uint16_t)(key & 0xFFFFu);
+            if (ai6_savedata_set(&tmp, cat, id, vals, vc) != 0) ok = 0;
+        }
+        if (vals) {
+            for (uint32_t j = 0; j < vc; j++) ai6_val_free(&vals[j]);
+            free(vals);
+        }
+    }
+    fclose(fp);
+    if (!ok) {
+        ai6_savedata_free(&tmp);
+        return -1;
+    }
+    ai6_savedata_free(sd);
+    *sd = tmp;
+    return 0;
+}
+
+int ai6_savedata_write(const char *save_dir, int slot, const Ai6SaveData *sd) {
+    if (!save_dir || !save_dir[0] || !sd) return -1;
+    char canon_name[40];
+    if (format_savedata_name(slot, canon_name, sizeof(canon_name)) != 0) return -1;
+    char p[768], tmp_p[800];
+    if ((size_t)snprintf(p, sizeof(p), "%s/%s", save_dir, canon_name) >= sizeof(p)) return -1;
+    ensure_dir(save_dir);
+    snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", p);
+    FILE *fp = fopen(tmp_p, "wb");
+    if (!fp) return -1;
+
+    int ok = (w_u32(fp, sd->count) == 0);
+    for (uint32_t i = 0; ok && i < sd->count; i++) {
+        const Ai6SaveDataEntry *e = &sd->entries[i];
+        if (w_u32(fp, e->key) != 0 || w_u32(fp, e->val_count) != 0) { ok = 0; break; }
+        for (uint32_t j = 0; ok && j < e->val_count; j++) {
+            if (e->vals[j].str) {
+                uint32_t sl = (uint32_t)strlen(e->vals[j].str);
+                if (w_u32(fp, 1u) != 0 || w_u32(fp, 0u) != 0 || w_u32(fp, sl) != 0) { ok = 0; break; }
+                if (sl > 0 && fwrite(e->vals[j].str, 1, sl, fp) != sl) { ok = 0; break; }
+            } else {
+                if (w_u32(fp, 0u) != 0 || w_u32(fp, (uint32_t)e->vals[j].number) != 0 || w_u32(fp, 0u) != 0) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+    if (ok && (fflush(fp) != 0 || ferror(fp))) ok = 0;
+    if (fclose(fp) != 0) ok = 0;
+    if (!ok) {
+        remove(tmp_p);
+        return -1;
+    }
+    if (rename(tmp_p, p) != 0) {
+        remove(tmp_p);
+        return -1;
+    }
+    remove_other_case_variants(save_dir, canon_name);
+    return 0;
+}
+
+/* ---- One-time safe import of PC <game_dir>/save/ into save_dir when save_dir has no saves yet ---- */
+
+static int parse_fixed_digits(const char *s, int len, int *out_val) {
+    int v = 0;
+    for (int i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        v = v * 10 + (s[i] - '0');
+    }
+    if (out_val) *out_val = v;
+    return 1;
+}
+
+static int canonicalize_pc_save_filename(const char *name, char *out, size_t cap) {
+    if (!name || !name[0] || !out || cap == 0) return 0;
+    size_t len = strlen(name);
+    int num = 0;
+    if (len == 7 && strncasecmp(name, "flag", 4) == 0 && parse_fixed_digits(name + 4, 3, &num) && num >= 0 && num <= 101) {
+        snprintf(out, cap, "FLAG%03d", num);
+        return 1;
+    }
+    if (strcasecmp(name, "qflag") == 0) {
+        snprintf(out, cap, "QFLAG");
+        return 1;
+    }
+    if (len == 15 && strncasecmp(name, "savedata", 8) == 0 &&
+        strcasecmp(name + 11, ".dat") == 0 && parse_fixed_digits(name + 8, 3, &num) && num >= 0 && num <= 101) {
+        snprintf(out, cap, "SaveData%03d.dat", num);
+        return 1;
+    }
+    if (strcasecmp(name, "qsavedata.dat") == 0) {
+        snprintf(out, cap, "QSaveData.dat");
+        return 1;
+    }
+    if (len == 6 && strncasecmp(name, "thm", 3) == 0 && parse_fixed_digits(name + 3, 3, &num) && num >= 0 && num <= 101) {
+        snprintf(out, cap, "Thm%03d", num);
+        return 1;
+    }
+    if (strcasecmp(name, "qthm") == 0) {
+        snprintf(out, cap, "QThm");
+        return 1;
+    }
+    if (strcasecmp(name, "onemes.dat") == 0) {
+        snprintf(out, cap, "onemes.dat");
+        return 1;
+    }
+    return 0;
+}
+
+static int flag000_has_nonzero_progress(const char *dir) {
+    Ai6Vm *tmp = ai6_vm_create();
+    if (!tmp) return 0;
+    int has = 0;
+    if (ai6_save_read_flag(dir, 0, tmp, NULL, 0, 0) == 0) {
+        for (unsigned i = 0; !has && i < tmp->byte_count && i < AI6_VM_BYTES_CAP; i++) {
+            if (tmp->bytes[i] != 0) has = 1;
+        }
+        /* Skip words[0..89] because fresh biniku FLAG000 contains default dresser identity mappings
+         * (words[11..82] = 1..6) even when zero routes/CGs/saves exist. */
+        for (unsigned i = 90u; !has && i < tmp->word_count && i < AI6_VM_WORDS_CAP; i++) {
+            if (tmp->words[i] != 0) has = 1;
+        }
+        for (unsigned i = 0; !has && i < tmp->gbyte_count && i < AI6_VM_GBYTES_CAP; i++) {
+            if (tmp->gbytes[i] != 0) has = 1;
+        }
+        if (!has && tmp->global_count[1] > 53u && !tmp->globals[1][53].str && tmp->globals[1][53].number != 0) {
+            has = 1;
+        }
+    }
+    ai6_vm_destroy(tmp);
+    return has;
+}
+
+static int dir_has_any_ai6_save_files(const char *dir) {
+    char p[768];
+    int found = 0;
+    if (resolve_save_file_ci(dir, "FLAG000", p, sizeof(p), &found) == 0 && found) return 1;
+    if (ai6_save_slot_exists(dir, AI6_SAVE_QUICKSAVE_SLOT)) return 1;
+    for (int s = 1; s <= 101; s++) {
+        if (ai6_save_slot_exists(dir, s)) return 1;
+    }
+    return 0;
+}
+
+static int copy_file_atomic(const char *src_path, const char *dst_path) {
+    char tmp_p[800];
+    if ((size_t)snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", dst_path) >= sizeof(tmp_p)) return -1;
+    FILE *in = fopen(src_path, "rb");
+    if (!in) return -1;
+    FILE *out = fopen(tmp_p, "wb");
+    if (!out) { fclose(in); return -1; }
+    uint8_t buf[32768];
+    int ok = 1;
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    }
+    if (ferror(in)) ok = 0;
+    if (ok && (fflush(out) != 0 || ferror(out))) ok = 0;
+    fclose(in);
+    if (fclose(out) != 0) ok = 0;
+    if (!ok || rename(tmp_p, dst_path) != 0) {
+        remove(tmp_p);
+        return -1;
+    }
+    return 0;
+}
+
+int ai6_save_import_pc_dir_if_empty(const char *game_dir, const char *save_dir) {
+    if (!game_dir || !game_dir[0] || !save_dir || !save_dir[0]) return 0;
+    /* Find <game_dir>/save (case-insensitive) */
+    char pc_dir[768] = "";
+    DIR *gd = opendir(game_dir);
+    if (!gd) return 0;
+    struct dirent *de;
+    while ((de = readdir(gd)) != NULL) {
+        if (strcasecmp(de->d_name, "save") == 0) {
+            char cand[768];
+            struct stat st;
+            if ((size_t)snprintf(cand, sizeof(cand), "%s/%s", game_dir, de->d_name) < sizeof(cand) &&
+                stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+                snprintf(pc_dir, sizeof(pc_dir), "%s", cand);
+                break;
+            }
+        }
+    }
+    closedir(gd);
+    if (!pc_dir[0]) return 0;
+    /* Skip if save_dir points to the same directory */
+    struct stat st_pc, st_dst;
+    if (stat(pc_dir, &st_pc) == 0 && stat(save_dir, &st_dst) == 0 &&
+        st_pc.st_dev == st_dst.st_dev && st_pc.st_ino == st_dst.st_ino) {
+        return 0;
+    }
+    /* Never overwrite an existing save_dir that already has saves or FLAG000 */
+    if (dir_has_any_ai6_save_files(save_dir)) return 0;
+
+    /* Check that <game_dir>/save/ actually has real non-empty PC progress (not just flagini.mes templates!) */
+    int has_progress = flag000_has_nonzero_progress(pc_dir);
+    if (!has_progress && ai6_save_slot_exists(pc_dir, AI6_SAVE_QUICKSAVE_SLOT)) has_progress = 1;
+    for (int s = 1; !has_progress && s <= 101; s++) {
+        if (ai6_save_slot_exists(pc_dir, s)) has_progress = 1;
+    }
+    if (!has_progress) return 0;
+
+    ensure_dir(save_dir);
+    DIR *sd = opendir(pc_dir);
+    if (!sd) return 0;
+    int copied = 0;
+    while ((de = readdir(sd)) != NULL) {
+        char canon[40];
+        if (!canonicalize_pc_save_filename(de->d_name, canon, sizeof(canon))) continue;
+        /* Skip empty flagini.mes slot placeholders so we don't bloat save_dir with 100 empty slots */
+        int slot_num = 0;
+        if (strlen(canon) == 7 && strncmp(canon, "FLAG", 4) == 0 &&
+            parse_fixed_digits(canon + 4, 3, &slot_num) && slot_num >= 1 && slot_num <= 101) {
+            if (!ai6_save_slot_exists(pc_dir, slot_num)) continue;
+        }
+        if (strlen(canon) == 15 && strncmp(canon, "SaveData", 8) == 0 &&
+            parse_fixed_digits(canon + 8, 3, &slot_num) && slot_num >= 1 && slot_num <= 101) {
+            if (!ai6_save_slot_exists(pc_dir, slot_num)) continue;
+        }
+        if (strlen(canon) == 6 && strncmp(canon, "Thm", 3) == 0 &&
+            parse_fixed_digits(canon + 3, 3, &slot_num) && slot_num >= 1 && slot_num <= 101) {
+            if (!ai6_save_slot_exists(pc_dir, slot_num)) continue;
+        }
+        char src_p[768], dst_p[768];
+        struct stat st;
+        if ((size_t)snprintf(src_p, sizeof(src_p), "%s/%s", pc_dir, de->d_name) >= sizeof(src_p)) continue;
+        if (stat(src_p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if ((size_t)snprintf(dst_p, sizeof(dst_p), "%s/%s", save_dir, canon) >= sizeof(dst_p)) continue;
+        if (copy_file_atomic(src_p, dst_p) == 0) copied++;
+    }
+    closedir(sd);
+    return copied;
 }

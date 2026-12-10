@@ -1919,8 +1919,10 @@ static void rt_remerge_global(Ai6Runtime *rt) {
         ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000, 7000, 0);
     } else if (rt->profile == AI6_PROFILE_DEBRIS) {
         ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000, 4096, 0);
-    } else if (rt->profile == AI6_PROFILE_GATENKEI ||
-               rt->profile == AI6_PROFILE_MARO1 || rt->profile == AI6_PROFILE_MARO2 ||
+    } else if (rt->profile == AI6_PROFILE_GATENKEI) {
+        /* gatenkei stores title1..4 chapter progression in bytes[500..520] and omake/gallery flags in bytes[2000..4095] */
+        ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 500, 4096, 0);
+    } else if (rt->profile == AI6_PROFILE_MARO1 || rt->profile == AI6_PROFILE_MARO2 ||
                rt->profile == AI6_PROFILE_MARO3 || rt->profile == AI6_PROFILE_OTTO) {
         ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 3000, 4095, 0);
     } else {
@@ -2313,6 +2315,8 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     ai6_movie_set_reader(&rt->movie, rt_movie_file_reader, rt);
     ai6_ax_init(&rt->ax);
     ai6_3dmap_init(&rt->map3d);
+    ai6_savedata_init(&rt->savedata);
+    ai6_savedata_init(&rt->ckpt_savedata);
 
     if (ai6_image_alloc(&rt->screen, rt->screen_w, rt->screen_h) != 0 ||
         ai6_image_alloc(&rt->trans_from, rt->screen_w, rt->screen_h) != 0 ||
@@ -2343,6 +2347,12 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     } else {
         ai6_runtime_load_image(rt, "title_p1.rmt", &rt->title_btn1);
         ai6_runtime_load_image(rt, "title_p2.rmt", &rt->title_btn2);
+    }
+
+    /* One-time import of non-empty PC saves from <game_dir>/save/ if save_dir has no saves yet */
+    int pc_imported = ai6_save_import_pc_dir_if_empty(rt->game_dir, rt->save_dir);
+    if (pc_imported > 0) {
+        log_msg("[ai6] Imported %d PC save file(s) from %s/save into %s", pc_imported, rt->game_dir, rt->save_dir);
     }
 
     /* Load existing global flags, read bitset, persistent SC 26 INI store & user config */
@@ -2452,6 +2462,8 @@ void ai6_runtime_destroy(Ai6Runtime *rt) {
         ai6_onemes_save(rt->save_dir, rt->onemes, sizeof(rt->onemes));
     }
     ai6_3dmap_unload(&rt->map3d);
+    ai6_savedata_free(&rt->savedata);
+    ai6_savedata_free(&rt->ckpt_savedata);
     ai6_ax_free(&rt->ax);
     ai6_movie_free(&rt->movie);
     ai6_audio_destroy(rt->audio);
@@ -2569,8 +2581,92 @@ static const char *resolve_save_script_name(const Ai6Runtime *rt, uint32_t *out_
     return NULL;
 }
 
+static int vm_has_any_libfunc(const Ai6Vm *v) {
+    if (!v) return 0;
+    for (unsigned i = 0; i < AI6_VM_MAX_FUNCS; i++) {
+        if (v->functions[i].valid) return 1;
+    }
+    return 0;
+}
+
+static int module_has_pc_restore_prologue(const Ai6Vm *v, int mod) {
+    if (!v || mod < 0 || (unsigned)mod >= v->module_count) return 0;
+    const Ai6Module *m = &v->modules[mod];
+    if (!m->code || !m->boundaries || m->code_size < 0x46) return 0;
+    int saw_mask_1000 = 0, saw_calllib = 0, saw_sc28_10 = 0;
+    int prev_push1 = -1, prev_push2 = -1;
+    size_t limit = m->code_size < 128 ? m->code_size : 128;
+    for (size_t ip = 0; ip < limit; ip++) {
+        if (!m->boundaries[ip]) continue;
+        uint8_t op = m->code[ip];
+        if (op == 0x32 && ip + 5 <= m->code_size) {
+            int32_t imm = (int32_t)(((uint32_t)m->code[ip + 1] << 24) |
+                                    ((uint32_t)m->code[ip + 2] << 16) |
+                                    ((uint32_t)m->code[ip + 3] << 8)  |
+                                    (uint32_t)m->code[ip + 4]);
+            if (imm == 0x1000) saw_mask_1000 = 1;
+            prev_push2 = prev_push1;
+            prev_push1 = imm;
+        } else {
+            if (op == 0x17) saw_calllib = 1;
+            else if (op == 0x18 && prev_push1 == 28 && prev_push2 == 10) saw_sc28_10 = 1;
+            prev_push2 = prev_push1;
+            prev_push1 = -1;
+        }
+    }
+    return saw_mask_1000 && saw_calllib && saw_sc28_10;
+}
+
+static void savedata_write_script_stack(const Ai6Runtime *rt, Ai6SaveData *sd,
+                                        const char *top_sname, uint32_t top_ckpt) {
+    if (!rt || !rt->vm || !sd) return;
+    const Ai6Vm *v = rt->vm;
+    ai6_savedata_delete_cat(sd, 0xFFFFu);
+    uint16_t next_id = 0;
+    for (unsigned i = 0; i < v->script_depth && i < AI6_VM_MAX_SCRIPTS; i++) {
+        int mid = v->scripts[i].module;
+        const char *mname = (mid >= 0 && (unsigned)mid < v->module_count) ? v->modules[mid].name : "";
+        if (!mname[0]) continue;
+        Ai6Value vals[3];
+        vals[0] = ai6_val_str(mname);
+        vals[1] = ai6_val_int((int32_t)v->scripts[i].ip);
+        vals[2] = ai6_val_int(0);
+        ai6_savedata_set(sd, 0xFFFFu, next_id++, vals, 3u);
+        ai6_val_free(&vals[0]);
+    }
+    if (top_sname && top_sname[0]) {
+        Ai6Value vals[3];
+        vals[0] = ai6_val_str(top_sname);
+        vals[1] = ai6_val_int((int32_t)top_ckpt);
+        vals[2] = ai6_val_int(1);
+        ai6_savedata_set(sd, 0xFFFFu, next_id++, vals, 3u);
+        ai6_val_free(&vals[0]);
+    }
+}
+
+static void savedata_restore_caller_stack(Ai6Runtime *rt, const Ai6SaveData *sd) {
+    if (!rt || !rt->vm || !sd) return;
+    unsigned restored = 0;
+    for (uint16_t id = 0; id < AI6_VM_MAX_SCRIPTS && restored < AI6_VM_MAX_SCRIPTS; id++) {
+        const Ai6SaveDataEntry *e = ai6_savedata_get(sd, 0xFFFFu, id);
+        if (!e) break;
+        if (e->val_count >= 3u && !e->vals[2].str && e->vals[2].number != 0) break;
+        if (e->val_count < 2u || !e->vals[0].str || !e->vals[0].str[0]) break;
+        int cmod = ai6_runtime_load_script(rt, e->vals[0].str);
+        if (cmod < 0) break;
+        const Ai6Module *cm = &rt->vm->modules[cmod];
+        uint32_t ret_ip = (uint32_t)e->vals[1].number;
+        if (ret_ip > cm->code_size || !cm->boundaries[ret_ip]) break;
+        rt->vm->scripts[restored].module = cmod;
+        rt->vm->scripts[restored].ip = ret_ip;
+        rt->vm->scripts[restored].depth = 0;
+        restored++;
+    }
+    rt->vm->script_depth = restored;
+}
+
 int ai6_runtime_save_slot(Ai6Runtime *rt, int slot) {
-    if (!rt || !rt->vm || (slot != AI6_SAVE_QUICKSAVE_SLOT && (slot < 0 || slot > 100))) return -1;
+    if (!rt || !rt->vm || (slot != AI6_SAVE_QUICKSAVE_SLOT && (slot < 0 || slot > 101))) return -1;
     const char *sname = NULL;
     uint32_t ckpt = 0;
     if (slot == 0) {
@@ -2639,6 +2735,16 @@ int ai6_runtime_save_slot(Ai6Runtime *rt, int slot) {
                                     (slot != 0) ? &ext : NULL);
     ai6_save_ext_free(&ext);
     if (rc == 0 && (slot > 0 || slot == AI6_SAVE_QUICKSAVE_SLOT)) {
+        /* Persist companion PC-compatible SaveData%03u.dat alongside FLAG%03u */
+        Ai6SaveData sd_out;
+        ai6_savedata_init(&sd_out);
+        const Ai6SaveData *src_sd = (rt->ckpt_savedata.count > 0) ? &rt->ckpt_savedata : &rt->savedata;
+        if (ai6_savedata_copy(&sd_out, src_sd) == 0) {
+            savedata_write_script_stack(rt, &sd_out, sname, ckpt);
+            ai6_savedata_write(rt->save_dir, slot, &sd_out);
+        }
+        ai6_savedata_free(&sd_out);
+
         /* Render clean game scene (without Save Menu overlay) for save thumbnail */
         Ai6Image thumb_src;
         memset(&thumb_src, 0, sizeof(thumb_src));
@@ -2652,7 +2758,7 @@ int ai6_runtime_save_slot(Ai6Runtime *rt, int slot) {
         if (slot >= 1 && slot <= 100) {
             rt->sl_slot_exists[slot] = 1;
             rt->sl_cache_valid = 0;
-        } else if (slot == AI6_SAVE_QUICKSAVE_SLOT) {
+        } else if (slot == AI6_SAVE_QUICKSAVE_SLOT || slot == 101) {
             rt->sl_slot_exists[0] = 1;
             rt->sl_cache_valid = 0;
         }
@@ -2668,7 +2774,7 @@ int ai6_runtime_save_slot(Ai6Runtime *rt, int slot) {
 }
 
 int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
-    if (!rt || !rt->vm || (slot != AI6_SAVE_QUICKSAVE_SLOT && (slot < 1 || slot > 100))) return -1;
+    if (!rt || !rt->vm || (slot != AI6_SAVE_QUICKSAVE_SLOT && (slot < 1 || slot > 101))) return -1;
     /* Peek first so empty / pre-created flagini.mes / liblary.lib slots never mutate live VM state */
     char peek_name[260] = "";
     if (!ai6_save_peek_slot(rt->save_dir, slot, peek_name, sizeof(peek_name), NULL)) {
@@ -2771,7 +2877,15 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
 
     ai6_vm_start(rt->vm, mod);
 
-    /* Restore SC 22 sub 1/2 caller script stack if present in AI6E v2/v3/v4 trailer */
+    /* Load companion PC SaveData%03u.dat (if present) into rt->savedata */
+    ai6_savedata_clear(&rt->savedata);
+    ai6_savedata_clear(&rt->ckpt_savedata);
+    int has_savedata = (ai6_savedata_read(rt->save_dir, slot, &rt->savedata) == 0);
+    if (has_savedata) {
+        ai6_savedata_copy(&rt->ckpt_savedata, &rt->savedata);
+    }
+
+    /* Restore SC 22 sub 1/2 caller script stack from AI6E trailer, or fallback to PC SaveData cat=0xFFFF */
     if (saved_stack_cnt > 0) {
         unsigned restored = 0;
         for (unsigned i = 0; i < saved_stack_cnt && restored < AI6_VM_MAX_SCRIPTS; i++) {
@@ -2786,16 +2900,58 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
             restored++;
         }
         rt->vm->script_depth = restored;
+    } else if (has_savedata) {
+        savedata_restore_caller_stack(rt, &rt->savedata);
     }
 
-    size_t ip = 0;
-    if (ai6_vm_checkpoint_offset(rt->vm, mod, ckpt, &ip) == 0) {
-        rt->vm->ip = ip;
+    /* For raw PC saves (no AI6E trailer) that ship with SaveData%03u.dat scene records:
+     * run the script from ip=0 with g0[50] |= 0x1000 so the game's own liblary.lib restore
+     * routine replays BG, standing portraits, 3D map, BGM, SE, areas & fade via SC 28 sub 2/3,
+     * and then SC 28 sub 10 jumps directly to checkpoint(ckpt). */
+    int use_pc_savedata_restore = 0;
+    size_t ckpt_ip = 0;
+    int has_ckpt_ip = (ai6_vm_checkpoint_offset(rt->vm, mod, ckpt, &ckpt_ip) == 0);
+    if (!ext.has_ai6e_trailer && has_savedata && ai6_savedata_has_scene_records(&rt->savedata) &&
+        has_ckpt_ip && vm_has_any_libfunc(rt->vm) && module_has_pc_restore_prologue(rt->vm, mod)) {
+        use_pc_savedata_restore = 1;
+        /* Ensure cat=0xFFFF has a top entry with val[2]=1 and val[1]=ckpt so SC 28 sub 10 always lands on ckpt */
+        int has_top = 0;
+        for (uint32_t i = 0; i < rt->savedata.count; i++) {
+            const Ai6SaveDataEntry *e = &rt->savedata.entries[i];
+            if ((uint16_t)(e->key >> 16) == 0xFFFFu && e->val_count >= 3u &&
+                !e->vals[2].str && e->vals[2].number != 0) {
+                has_top = 1;
+                break;
+            }
+        }
+        if (!has_top) {
+            Ai6Value top_vals[3];
+            top_vals[0] = ai6_val_str(sname);
+            top_vals[1] = ai6_val_int((int32_t)ckpt);
+            top_vals[2] = ai6_val_int(1);
+            ai6_savedata_set(&rt->savedata, 0xFFFFu, (uint16_t)rt->vm->script_depth, top_vals, 3u);
+            ai6_val_free(&top_vals[0]);
+        }
+        if (!rt->vm->globals[0][50].str) {
+            rt->vm->globals[0][50].number |= 0x1000;
+        }
+        if (rt->vm->global_count[0] <= 50u) rt->vm->global_count[0] = 51u;
+        rt->vm->ip = 0;
         rt->last_ckpt_id = ckpt;
         rt->last_ckpt_valid = 1;
     } else {
-        rt->last_ckpt_id = 0;
-        rt->last_ckpt_valid = 0;
+        /* Always clear PC restore bit 0x1000 on direct jump so subsequent script transitions never trigger restore */
+        if (!rt->vm->globals[0][50].str) {
+            rt->vm->globals[0][50].number &= ~0x1000;
+        }
+        if (has_ckpt_ip) {
+            rt->vm->ip = ckpt_ip;
+            rt->last_ckpt_id = ckpt;
+            rt->last_ckpt_valid = 1;
+        } else {
+            rt->last_ckpt_id = 0;
+            rt->last_ckpt_valid = 0;
+        }
     }
     snprintf(rt->last_ckpt_script, sizeof(rt->last_ckpt_script), "%.127s", sname);
 
@@ -2964,8 +3120,8 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
         }
     }
 
-    /* Legacy Biniku-specific g1[0]/g1[1]/g1[2]/g1[52] restore (char heuristic only when !ext.ch.base_name[0] && !map3d_visible) */
-    if (rt->is_biniku) {
+    /* Legacy Biniku-specific g1[0]/g1[1]/g1[2]/g1[52] restore (skip when native PC SaveData replay will run) */
+    if (!use_pc_savedata_restore && rt->is_biniku) {
         if (rt->vm->globals[1][0].str && rt->vm->globals[1][0].str[0]) {
             const char *g0s = rt->vm->globals[1][0].str;
             const char *g1s = (rt->vm->globals[1][1].str && rt->vm->globals[1][1].str[0])
@@ -3031,7 +3187,27 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
         }
     }
 
-    if (!bgm_restored && tr_bgm[0]) {
+    /* Fallback for PC FLAG-only saves (when SaveData%03u.dat was not copied alongside FLAG%03u) */
+    if (!use_pc_savedata_restore && !rt->is_biniku) {
+        if (!bg_restored && !want_3d && rt->vm->globals[1][61].str && rt->vm->globals[1][61].str[0]) {
+            const char *g61 = rt->vm->globals[1][61].str;
+            if (ai6_runtime_load_rmt_to_layer(rt, 2, g61) == 0) {
+                ai6_image_blit(&rt->layers[1], 0, 0, &rt->layers[2], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+                ai6_image_blit(&rt->layers[0], 0, 0, &rt->layers[1], 0, 0, rt->screen_w, rt->screen_h, 0, 255);
+                rt->layer_loaded[0] = 1;
+                rt->layer_loaded[1] = 1;
+                snprintf(rt->last_bg_rmt, sizeof(rt->last_bg_rmt), "%.127s", g61);
+                bg_restored = 1;
+            }
+        }
+        if (!bgm_restored && rt->vm->globals[1][52].str && rt->vm->globals[1][52].str[0]) {
+            snprintf(rt->last_bgm, sizeof(rt->last_bgm), "%.63s", rt->vm->globals[1][52].str);
+            ai6_audio_bgm_play(rt->audio, rt->vm->globals[1][52].str, 1);
+            bgm_restored = 1;
+        }
+    }
+
+    if (!use_pc_savedata_restore && !bgm_restored && tr_bgm[0]) {
         snprintf(rt->last_bgm, sizeof(rt->last_bgm), "%.63s", tr_bgm);
         ai6_audio_bgm_play(rt->audio, tr_bgm, 1);
     }
@@ -4395,14 +4571,10 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
             if (fl >= 0 && fl < AI6_VM_BYTES_CAP) {
                 v->bytes[fl] = 1;
                 if ((unsigned)fl >= v->byte_count) v->byte_count = (unsigned)fl + 1u;
-                if ((unsigned)fl < AI6_VM_GBYTES_CAP) {
-                    v->gbytes[fl] = 1;
-                    if ((unsigned)fl >= v->gbyte_count) v->gbyte_count = (unsigned)fl + 1u;
-                }
+                v->bytes[3002] = 1;
+                v->bytes[3100] = 1;
+                if (v->byte_count <= 3100u) v->byte_count = 3101u;
             }
-            v->bytes[3002] = 1;
-            v->bytes[3100] = 1;
-            if (v->byte_count <= 3100u) v->byte_count = 3101u;
         } else {
             pop_discard(v, 1);
             v->bytes[3002] = 1;
@@ -4417,13 +4589,10 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
             if (fl >= 0 && fl < AI6_VM_BYTES_CAP) {
                 v->bytes[fl] = 1;
                 if ((unsigned)fl >= v->byte_count) v->byte_count = (unsigned)fl + 1u;
-                if ((unsigned)fl < AI6_VM_GBYTES_CAP) {
-                    v->gbytes[fl] = 1;
-                    if ((unsigned)fl >= v->gbyte_count) v->gbyte_count = (unsigned)fl + 1u;
-                }
+                v->bytes[3002] = 1;
+                v->bytes[3103] = 1;
+                if (v->byte_count <= 3103u) v->byte_count = 3104u;
             }
-            v->bytes[3103] = 1;
-            if (v->byte_count <= 3103u) v->byte_count = 3104u;
         } else if (rt->profile == AI6_PROFILE_MARO2 || rt->profile == AI6_PROFILE_MARO3) {
             pop_discard(v, 2);
             v->bytes[3007] = 1;
@@ -5881,17 +6050,118 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         }
         break;
     }
-    case 28: { /* CFuncSave / Control snapshot */
+    case 28: { /* CFuncSave / PC SaveData%03u.dat (AI6WIN.exe 0x4d06e0, sub 0..11) */
         switch (sub) {
-        case 0: { int slot = pop_i(v); ai6_runtime_save_slot(rt, slot); break; }
-        case 1: { int slot = pop_i(v); ai6_runtime_load_slot(rt, slot); break; }
-        case 2: { (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); ai6_vm_push_int(v, 0); break; }
-        case 3: { (void)pop_i(v); (void)pop_i(v); ai6_vm_push_int(v, 0); break; }
-        case 4: { (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); (void)pop_i(v); break; }
-        case 5: { (void)pop_i(v); (void)pop_i(v); break; }
-        case 6: { (void)pop_i(v); break; }
-        case 10: break;
-        case 11: /* Opcode 0x19 checkpoint */
+        case 0: { /* Write SaveData%03u.dat (skip overwriting populated slots from flagini.mes) */
+            int slot = pop_i(v);
+            if (slot >= 0 && slot <= 101) {
+                if (v->module >= 0 && (unsigned)v->module < v->module_count &&
+                    strcasecmp(v->modules[v->module].name, "flagini.mes") == 0 &&
+                    ai6_save_slot_exists(rt->save_dir, slot)) {
+                    break;
+                }
+                ai6_savedata_write(rt->save_dir, slot, &rt->savedata);
+            }
+            break;
+        }
+        case 1: { /* Read SaveData%03u.dat */
+            int slot = pop_i(v);
+            if (slot >= 0 && slot <= 101) {
+                ai6_savedata_clear(&rt->savedata);
+                (void)ai6_savedata_read(rt->save_dir, slot, &rt->savedata);
+            }
+            break;
+        }
+        case 2: { /* Get(id, cat, g1_dst) -> pop g1_dst, cat, id; push 1 if found else 0 */
+            int g1_dst = pop_i(v);
+            uint16_t cat = (uint16_t)pop_i(v);
+            uint16_t id  = (uint16_t)pop_i(v);
+            const Ai6SaveDataEntry *e = ai6_savedata_get(&rt->savedata, cat, id);
+            if (e) {
+                for (uint32_t i = 0; i < e->val_count; i++) {
+                    if (g1_dst >= 0 && (unsigned)g1_dst + i < AI6_VM_GLOBALS_CAP) {
+                        unsigned idx = (unsigned)g1_dst + i;
+                        ai6_val_free(&v->globals[1][idx]);
+                        v->globals[1][idx] = ai6_val_dup(&e->vals[i]);
+                        if (idx + 1u > v->global_count[1]) v->global_count[1] = idx + 1u;
+                    }
+                }
+                ai6_vm_push_int(v, 1);
+            } else {
+                ai6_vm_push_int(v, 0);
+            }
+            break;
+        }
+        case 3: { /* ListIds(cat, g1_dst) -> pop g1_dst, cat; write ids into g1[g1_dst..], push count */
+            int g1_dst = pop_i(v);
+            uint16_t cat = (uint16_t)pop_i(v);
+            uint16_t ids[256];
+            uint32_t cnt = ai6_savedata_list_ids(&rt->savedata, cat, ids, 256u);
+            uint32_t wcnt = cnt < 256u ? cnt : 256u;
+            for (uint32_t i = 0; i < wcnt; i++) {
+                if (g1_dst >= 0 && (unsigned)g1_dst + i < AI6_VM_GLOBALS_CAP) {
+                    unsigned idx = (unsigned)g1_dst + i;
+                    ai6_val_free(&v->globals[1][idx]);
+                    v->globals[1][idx] = ai6_val_int((int32_t)ids[i]);
+                    if (idx + 1u > v->global_count[1]) v->global_count[1] = idx + 1u;
+                }
+            }
+            ai6_vm_push_int(v, (int32_t)wcnt);
+            break;
+        }
+        case 4: { /* Set(id, cat, count, g1_src) -> pop g1_src, count, cat, id */
+            int g1_src = pop_i(v);
+            int cnt    = pop_i(v);
+            uint16_t cat = (uint16_t)pop_i(v);
+            uint16_t id  = (uint16_t)pop_i(v);
+            if (cnt >= 0 && cnt <= 256 && g1_src >= 0 && (unsigned)(g1_src + cnt) <= AI6_VM_GLOBALS_CAP) {
+                ai6_savedata_set(&rt->savedata, cat, id, &v->globals[1][g1_src], (uint32_t)cnt);
+            }
+            break;
+        }
+        case 5: { /* Delete(id, cat) -> pop cat, id */
+            uint16_t cat = (uint16_t)pop_i(v);
+            uint16_t id  = (uint16_t)pop_i(v);
+            ai6_savedata_delete(&rt->savedata, cat, id);
+            break;
+        }
+        case 6: { /* DeleteCat(cat) -> pop cat */
+            uint16_t cat = (uint16_t)pop_i(v);
+            ai6_savedata_delete_cat(&rt->savedata, cat);
+            break;
+        }
+        case 7: /* ClearAll */
+            ai6_savedata_clear(&rt->savedata);
+            break;
+        case 8: { /* Save script call stack to cat=0xFFFF */
+            uint32_t ckpt = (uint32_t)v->globals[0][48].number;
+            const char *sname = (v->module >= 0 && (unsigned)v->module < v->module_count)
+                                ? v->modules[v->module].name : "";
+            savedata_write_script_stack(rt, &rt->savedata, sname, ckpt);
+            break;
+        }
+        case 9: /* Restore caller script call stack from cat=0xFFFF */
+            savedata_restore_caller_stack(rt, &rt->savedata);
+            break;
+        case 10: { /* Resume current script IP to checkpoint saved in cat=0xFFFF (or g0[48]) */
+            uint32_t ckpt = (uint32_t)v->globals[0][48].number;
+            for (uint32_t i = 0; i < rt->savedata.count; i++) {
+                const Ai6SaveDataEntry *e = &rt->savedata.entries[i];
+                if ((uint16_t)(e->key >> 16) == 0xFFFFu && e->val_count >= 3u &&
+                    !e->vals[2].str && e->vals[2].number != 0) {
+                    ckpt = (uint32_t)e->vals[1].number;
+                    break;
+                }
+            }
+            size_t target_ip = 0;
+            if (v->module >= 0 && ai6_vm_checkpoint_offset(v, v->module, ckpt, &target_ip) == 0) {
+                v->ip = target_ip;
+                rt->last_ckpt_id = ckpt;
+                rt->last_ckpt_valid = 1;
+            }
+            break;
+        }
+        case 11: /* Opcode 0x19 checkpoint: update checkpoint metadata & snapshot working savedata */
             rt->last_ckpt_id = (uint32_t)v->globals[0][48].number;
             if (v->module >= 0 && (unsigned)v->module < v->module_count &&
                 v->modules[v->module].checkpoint_count > 0 &&
@@ -5899,6 +6169,7 @@ static void dispatch_syscall(Ai6Runtime *rt) {
                 rt->last_ckpt_valid = 1;
                 snprintf(rt->last_ckpt_script, sizeof(rt->last_ckpt_script), "%.127s",
                          v->modules[v->module].name);
+                ai6_savedata_copy(&rt->ckpt_savedata, &rt->savedata);
             }
             break;
         default: break;

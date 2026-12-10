@@ -234,6 +234,10 @@ typedef struct {
     int      last_ckpt_valid;
     char     last_ckpt_script[128];
 
+    /* PC SaveData%03u.dat (SC 28 CFuncSave) live & last-checkpoint snapshots */
+    Ai6SaveData savedata;
+    Ai6SaveData ckpt_savedata;
+
     /* Backlog (circular) */
     Ai6BacklogItem backlog[AI6_MAX_BACKLOG];
     int backlog_count;
