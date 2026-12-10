@@ -37,7 +37,7 @@ struct vm_pointer {
 
 struct vm_mes_call {
 	struct vm_pointer ip;
-	char mes_name[32];
+	char mes_name[128];
 	struct vm_pointer procedures[VM_MAX_PROCEDURES];
 };
 

@@ -56,7 +56,7 @@ static bool vm_mes_loaded = false;
 static bool vm_restart_pending = false;
 static uint16_t nonomura_args[4096];
 static struct vm_pointer nonomura_subs[VM_MAX_PROCEDURES];
-static char next_mes[33] = {0};
+static char next_mes[128] = {0};
 static bool load_next_mes = false;
 static uint32_t vm_last_peek_ticks = 0;
 static bool vm_peek_initialized = false;

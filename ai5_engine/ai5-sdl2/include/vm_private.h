@@ -19,7 +19,7 @@
 
 #include "vm.h"
 
-#define STRING_PARAM_SIZE 64
+#define STRING_PARAM_SIZE 128
 
 struct param {
 	enum mes_parameter_type type;
