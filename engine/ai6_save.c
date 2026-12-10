@@ -4,6 +4,7 @@
 #include "ai6_save.h"
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1381,23 +1382,36 @@ int ai6_save_read_thumb(const char *save_dir, int slot, Ai6Image *out_img) {
                 memset(&img, 0, sizeof(img));
                 if (ai6_image_alloc(&img, tw, th) == 0) {
                     int ok = 0;
-                    size_t npx = (size_t)tw * (size_t)th;
+                    /* PC AI6WIN writes raw Thm%03u directly from a Windows bottom-up DIBSection
+                     * (row 0 in file = bottom of image), so flip rows vertically into top-down BGRA. */
                     if (bpp == 4) {
-                        if (fread(img.bgra, 1, npx * 4u, fp) == npx * 4u) {
-                            for (size_t k = 0; k < npx; k++) img.bgra[k * 4u + 3u] = 255;
-                            ok = 1;
+                        size_t row_bytes = (size_t)tw * 4u;
+                        ok = 1;
+                        for (int y = th - 1; y >= 0; y--) {
+                            uint8_t *dst = img.bgra + (size_t)y * row_bytes;
+                            if (fread(dst, 1, row_bytes, fp) != row_bytes) {
+                                ok = 0;
+                                break;
+                            }
+                            for (int x = 0; x < tw; x++) dst[x * 4 + 3] = 255;
                         }
                     } else {
-                        uint8_t *raw = (uint8_t *)malloc(npx * 3u);
+                        size_t row_bytes = (size_t)tw * 3u;
+                        uint8_t *raw = (uint8_t *)malloc(row_bytes);
                         if (raw) {
-                            if (fread(raw, 1, npx * 3u, fp) == npx * 3u) {
-                                for (size_t k = 0; k < npx; k++) {
-                                    img.bgra[k * 4u + 0u] = raw[k * 3u + 0u];
-                                    img.bgra[k * 4u + 1u] = raw[k * 3u + 1u];
-                                    img.bgra[k * 4u + 2u] = raw[k * 3u + 2u];
-                                    img.bgra[k * 4u + 3u] = 255;
+                            ok = 1;
+                            for (int y = th - 1; y >= 0; y--) {
+                                if (fread(raw, 1, row_bytes, fp) != row_bytes) {
+                                    ok = 0;
+                                    break;
                                 }
-                                ok = 1;
+                                uint8_t *dst = img.bgra + (size_t)y * (size_t)tw * 4u;
+                                for (int x = 0; x < tw; x++) {
+                                    dst[x * 4 + 0] = raw[x * 3 + 0];
+                                    dst[x * 4 + 1] = raw[x * 3 + 1];
+                                    dst[x * 4 + 2] = raw[x * 3 + 2];
+                                    dst[x * 4 + 3] = 255;
+                                }
                             }
                             free(raw);
                         }
@@ -1805,9 +1819,34 @@ static int dir_has_any_ai6_save_files(const char *dir) {
     return 0;
 }
 
+int ai6_save_flag000_is_biniku_signature(const char *dir) {
+    if (!dir || !dir[0]) return 0;
+    Ai6Vm *tmp = ai6_vm_create();
+    if (!tmp) return 0;
+    int is_biniku = 0;
+    if (ai6_save_read_flag(dir, 0, tmp, NULL, 0, 0) == 0 && tmp->word_count >= 83u) {
+        /* Biniku no Kaori FLAGINI.mes initializes words[11..82] (72 dresser outfit slots)
+         * to non-zero character/outfit indices 1..6. Other AI6WIN titles (gatenkei, debris,
+         * maro1..3, etc.) leave words[11..82] at 0 in FLAG000. */
+        int in_range = 0, out_range = 0;
+        for (unsigned i = 11u; i <= 82u; i++) {
+            uint16_t w = tmp->words[i];
+            if (w >= 1u && w <= 6u) in_range++;
+            else if (w != 0u) out_range++;
+        }
+        if (in_range >= 48 && out_range == 0) {
+            is_biniku = 1;
+        }
+    }
+    ai6_vm_destroy(tmp);
+    return is_biniku;
+}
+
 static int copy_file_atomic(const char *src_path, const char *dst_path) {
     char tmp_p[800];
     if ((size_t)snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", dst_path) >= sizeof(tmp_p)) return -1;
+    struct stat src_st;
+    int have_src_st = (stat(src_path, &src_st) == 0);
     FILE *in = fopen(src_path, "rb");
     if (!in) return -1;
     FILE *out = fopen(tmp_p, "wb");
@@ -1826,10 +1865,19 @@ static int copy_file_atomic(const char *src_path, const char *dst_path) {
         remove(tmp_p);
         return -1;
     }
+    if (have_src_st && src_st.st_mtime > 0) {
+        struct timeval tv[2];
+        tv[0].tv_sec = src_st.st_atime;
+        tv[0].tv_usec = 0;
+        tv[1].tv_sec = src_st.st_mtime;
+        tv[1].tv_usec = 0;
+        (void)utimes(dst_path, tv);
+    }
     return 0;
 }
 
-int ai6_save_import_pc_dir_if_empty(const char *game_dir, const char *save_dir) {
+int ai6_save_import_pc_dir_if_empty_ex(const char *game_dir, const char *save_dir,
+                                       Ai6SaveCompatCheckFn compat_fn, void *compat_ctx) {
     if (!game_dir || !game_dir[0] || !save_dir || !save_dir[0]) return 0;
     /* Find <game_dir>/save (case-insensitive) */
     char pc_dir[768] = "";
@@ -1866,6 +1914,9 @@ int ai6_save_import_pc_dir_if_empty(const char *game_dir, const char *save_dir) 
     }
     if (!has_progress) return 0;
 
+    /* Cross-game compatibility guard: never import saves from another AI6WIN title */
+    if (compat_fn && !compat_fn(pc_dir, compat_ctx)) return 0;
+
     ensure_dir(save_dir);
     DIR *sd = opendir(pc_dir);
     if (!sd) return 0;
@@ -1896,4 +1947,8 @@ int ai6_save_import_pc_dir_if_empty(const char *game_dir, const char *save_dir) 
     }
     closedir(sd);
     return copied;
+}
+
+int ai6_save_import_pc_dir_if_empty(const char *game_dir, const char *save_dir) {
+    return ai6_save_import_pc_dir_if_empty_ex(game_dir, save_dir, NULL, NULL);
 }

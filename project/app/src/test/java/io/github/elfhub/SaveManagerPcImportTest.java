@@ -95,6 +95,34 @@ public class SaveManagerPcImportTest {
     }
 
     @Test
+    public void unwrapSaveStageDir_prefersMatchingGameOverLargerOtherGameInMultiGamePack() throws Exception {
+        File stage = new File(tempRoot, "stage_multigame");
+        for (int i = 0; i < 10; i++) {
+            writeDummy(stage, String.format("媚肉之香/save/FLAG%03d", i), "biniku");
+        }
+        writeDummy(stage, "民工女友/save/FLAG000", "gatenkei0");
+        writeDummy(stage, "民工女友/save/FLAG001", "gatenkei1");
+
+        File unwrapped = SaveManagerActivity.unwrapSaveStageDir(stage, "gatenkei");
+        assertEquals(new File(stage, "民工女友/save").getCanonicalFile(), unwrapped.getCanonicalFile());
+    }
+
+    @Test
+    public void unwrapSaveStageDir_rejectsWrongGameArchive() throws Exception {
+        File stage = new File(tempRoot, "stage_wrong_game");
+        writeDummy(stage, "媚肉之香/save/FLAG000", "biniku0");
+        writeDummy(stage, "媚肉之香/save/FLAG001", "biniku1");
+
+        boolean threw = false;
+        try {
+            SaveManagerActivity.unwrapSaveStageDir(stage, "gatenkei");
+        } catch (java.io.IOException expected) {
+            threw = true;
+        }
+        assertTrue("Expected cross-game archive import into gatenkei to be rejected", threw);
+    }
+
+    @Test
     public void canonicalizeAi6SaveFileName_normalizesCaseVariants() {
         assertEquals("FLAG000", SaveManagerActivity.canonicalizeAi6SaveFileName("flag000"));
         assertEquals("FLAG001", SaveManagerActivity.canonicalizeAi6SaveFileName("Flag001"));

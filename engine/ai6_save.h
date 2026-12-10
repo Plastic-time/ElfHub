@@ -96,8 +96,12 @@ int  ai6_savedata_read(const char *save_dir, int slot, Ai6SaveData *sd);
 int  ai6_savedata_write(const char *save_dir, int slot, const Ai6SaveData *sd);
 
 /* One-time safe import of non-empty PC saves from <game_dir>/save/ when save_dir has no saves yet.
- * Strictly ignores empty flagini.mes template files so fresh installs are never polluted. */
+ * Strictly ignores empty flagini.mes template files and cross-game incompatible saves. */
+typedef int (*Ai6SaveCompatCheckFn)(const char *pc_dir, void *ctx);
+int  ai6_save_import_pc_dir_if_empty_ex(const char *game_dir, const char *save_dir,
+                                        Ai6SaveCompatCheckFn compat_fn, void *compat_ctx);
 int  ai6_save_import_pc_dir_if_empty(const char *game_dir, const char *save_dir);
+int  ai6_save_flag000_is_biniku_signature(const char *dir);
 
 void ai6_save_ext_free(Ai6SaveExtV3 *ext);
 int  ai6_save_ext_capture_layer(Ai6SaveExtV3 *ext, const Ai6Image *img);

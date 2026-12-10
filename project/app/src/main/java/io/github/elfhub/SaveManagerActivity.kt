@@ -160,7 +160,70 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         }
 
         @JvmStatic
-        fun unwrapSaveStageDir(stageDir: File): File {
+        @Throws(IOException::class)
+        fun unwrapSaveStageDir(stageDir: File): File = unwrapSaveStageDir(stageDir, null)
+
+        private fun matchPathToBuiltInGameId(stageRoot: File, dir: File, targetEngine: ElfEngine?): String? {
+            val rel = runCatching { dir.relativeTo(stageRoot).path.replace('\\', '/') }.getOrDefault("")
+            if (rel.isBlank() || rel == ".") return null
+            val segments = rel.split('/').filter {
+                it.isNotBlank() && !it.equals("save", ignoreCase = true) && !it.equals("saves", ignoreCase = true)
+            }
+            for (seg in segments.asReversed()) {
+                val matched = GameCatalog.matchHintName(seg, targetEngine)
+                if (matched != null) return matched.id
+            }
+            return null
+        }
+
+        private fun isBinikuFlag000File(file: File): Boolean {
+            if (!file.isFile || file.length() < 5000L) return false
+            return try {
+                RandomAccessFile(file, "r").use { raf ->
+                    val buf = ByteArray(4)
+                    fun readLe32(): Long? {
+                        if (raf.read(buf, 0, 4) != 4) return null
+                        return (buf[0].toLong() and 0xFFL) or
+                            ((buf[1].toLong() and 0xFFL) shl 8) or
+                            ((buf[2].toLong() and 0xFFL) shl 16) or
+                            ((buf[3].toLong() and 0xFFL) shl 24)
+                    }
+                    raf.seek(260L)
+                    val g0 = readLe32() ?: return false
+                    if (g0 > 4096L) return false
+                    for (i in 0 until g0.toInt()) {
+                        readLe32() ?: return false
+                        readLe32() ?: return false
+                        val sl = readLe32() ?: return false
+                        if (sl > 65536L) return false
+                        if (sl > 0L) raf.seek(raf.filePointer + sl)
+                    }
+                    val bc = readLe32() ?: return false
+                    if (bc > 65536L) return false
+                    if (bc > 0L) raf.seek(raf.filePointer + bc)
+                    val wc = readLe32() ?: return false
+                    if (wc < 83L || wc > 16384L) return false
+                    val wBytes = ByteArray(83 * 2)
+                    if (raf.read(wBytes, 0, wBytes.size) != wBytes.size) return false
+                    var inRange = 0
+                    var outRange = 0
+                    for (i in 11..82) {
+                        val w = (wBytes[i * 2].toInt() and 0xFF) or ((wBytes[i * 2 + 1].toInt() and 0xFF) shl 8)
+                        if (w in 1..6) inRange++ else if (w != 0) outRange++
+                    }
+                    inRange >= 48 && outRange == 0
+                }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JvmStatic
+        @Throws(IOException::class)
+        fun unwrapSaveStageDir(stageDir: File, targetGameId: String?): File {
+            val targetEntry = targetGameId?.takeIf { it.isNotBlank() }?.let { GameCatalog.findById(it) }
+            val targetEngine = targetEntry?.engine
+
             var cur = stageDir
             for (depth in 0 until 4) {
                 val entries = cur.listFiles()?.filterNot { isIgnoredStageEntry(it) } ?: break
@@ -171,14 +234,26 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                 }
             }
             val directSaves = cur.listFiles()?.count { it.isFile && isRecognizedSaveFileName(it.name) } ?: 0
-            if (directSaves > 0) return cur
+            if (directSaves > 0) {
+                val directMatch = matchPathToBuiltInGameId(stageDir, cur, targetEngine)
+                if (targetEntry != null && directMatch != null && directMatch != targetEntry.id) {
+                    val other = GameCatalog.findById(directMatch)?.titleZh ?: directMatch
+                    throw IOException("检测到压缩包为《$other》的存档，与当前游戏《${targetEntry.titleZh}》不匹配")
+                }
+                return cur
+            }
 
-            // PC save archives often place readme.txt / 说明.txt / AI6Win.ini next to save/FLAG000.
-            // Scan child directories up to depth 4 and select the directory containing the save files.
-            var bestDir: File? = null
-            var bestScore = 0
-            var bestNamedSave = false
-            var bestDepth = Int.MAX_VALUE
+            // PC save archives often place readme.txt / 说明.txt / AI6Win.ini next to save/FLAG000,
+            // or bundle multiple games' save folders. Scan child directories up to depth 4 and prefer
+            // any directory whose path matches targetGameId, never silently importing another game's saves.
+            data class Cand(
+                val dir: File,
+                val saveCount: Int,
+                val namedSave: Boolean,
+                val depth: Int,
+                val matchedGameId: String?
+            )
+            val cands = ArrayList<Cand>()
             fun scan(dir: File, depth: Int) {
                 if (depth > 4) return
                 val children = dir.listFiles()?.filterNot { isIgnoredStageEntry(it) } ?: return
@@ -187,15 +262,8 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                     if (saveCount > 0) {
                         val namedSave = dir.name.equals("save", ignoreCase = true) ||
                             dir.name.equals("saves", ignoreCase = true)
-                        val better = (saveCount > bestScore) ||
-                            (saveCount == bestScore && namedSave && !bestNamedSave) ||
-                            (saveCount == bestScore && namedSave == bestNamedSave && depth < bestDepth)
-                        if (better) {
-                            bestDir = dir
-                            bestScore = saveCount
-                            bestNamedSave = namedSave
-                            bestDepth = depth
-                        }
+                        val mId = matchPathToBuiltInGameId(stageDir, dir, targetEngine)
+                        cands.add(Cand(dir, saveCount, namedSave, depth, mId))
                     }
                 }
                 for (child in children) {
@@ -203,7 +271,31 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                 }
             }
             scan(cur, 0)
-            return bestDir ?: cur
+            if (cands.isEmpty()) return cur
+
+            val pool = if (targetEntry != null) {
+                val exact = cands.filter { it.matchedGameId == targetEntry.id }
+                if (exact.isNotEmpty()) {
+                    exact
+                } else {
+                    val neutral = cands.filter { it.matchedGameId == null }
+                    if (neutral.isNotEmpty()) {
+                        neutral
+                    } else {
+                        val otherId = cands.first().matchedGameId!!
+                        val otherTitle = GameCatalog.findById(otherId)?.titleZh ?: otherId
+                        throw IOException("检测到压缩包为《$otherTitle》的存档，与当前游戏《${targetEntry.titleZh}》不匹配")
+                    }
+                }
+            } else {
+                cands
+            }
+
+            return pool.minWith(
+                compareByDescending<Cand> { it.saveCount }
+                    .thenByDescending { it.namedSave }
+                    .thenBy { it.depth }
+            ).dir
         }
 
         @JvmStatic
@@ -1073,7 +1165,7 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                     }
                     if (stagedCount <= 0) throw IOException("Archive contains no valid save files")
 
-                    val payloadRoot = unwrapSaveStageDir(stageDir)
+                    val payloadRoot = unwrapSaveStageDir(stageDir, gameId)
                     val canonSave = dir.canonicalFile
                     val canonSavePrefix = canonSave.path + File.separator
                     val liveResolver = ArchiveExtractor.CaseInsensitivePathResolver(canonSave)
@@ -1089,6 +1181,12 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
                         }
                         .toList()
                     val ai6Context = resolveIsAi6Game(appCtx, stagedFiles)
+                    if (ai6Context && gameId != "biniku" && gameId != "biniku_gaiden") {
+                        val flag0 = stagedFiles.firstOrNull { it.name.equals("FLAG000", ignoreCase = true) }
+                        if (flag0 != null && isBinikuFlag000File(flag0)) {
+                            throw IOException("检测到所选文件为《媚肉之香》的存档，与当前游戏《${entry.localizedTitle(appCtx)}》不匹配，已取消导入")
+                        }
+                    }
                     val planned = ArrayList<Triple<File, File, List<File>>>(stagedFiles.size)
                     val plannedTargetsLower = HashSet<String>(stagedFiles.size)
                     for (src in stagedFiles) {

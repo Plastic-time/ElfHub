@@ -5,6 +5,7 @@
 #include "ai6_lzss.h"
 #include "ai6_tables.h"
 #include "ai6_debris_tables.h"
+#include "ai6_gatenkei_tables.h"
 #include <SDL.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -1928,8 +1929,17 @@ static void init_archive_loose_fallback(Ai6Archive *arc, const char *dir, const 
 
 static void otto_sync_prefix(Ai6Runtime *rt);
 
+static int rt_flag000_is_foreign(const Ai6Runtime *rt) {
+    if (!rt || !rt->save_dir[0]) return 0;
+    if (!rt->is_biniku && !rt->is_biniku_gaiden && ai6_save_flag000_is_biniku_signature(rt->save_dir)) {
+        return 1;
+    }
+    return 0;
+}
+
 static void rt_remerge_global(Ai6Runtime *rt) {
     if (!rt || !rt->vm) return;
+    if (rt_flag000_is_foreign(rt)) return;
     if (rt->is_biniku) {
         ai6_save_remerge_global_into_vm_ex(rt->save_dir, rt->vm, 2000, 0, 1);
     } else if (rt->is_biniku_gaiden) {
@@ -1979,6 +1989,8 @@ static void rt_free_gallery_and_dresser_textures(Ai6Runtime *rt) {
     for (int i = 0; i < 13; i++) ai6_image_free(&rt->debris_sc_thumbs[i]);
     ai6_image_free(&rt->debris_music_parts);
     ai6_image_free(&rt->debris_mov_parts);
+    for (int i = 0; i < 20; i++) ai6_image_free(&rt->gen_cg_thumbs[i]);
+    rt->gen_cg_thumb_page = -1;
     rt->cg_thumbs_page = -1;
     rt->sc_thumbs_page = -1;
     rt->dr_loaded_char = -1;
@@ -1996,6 +2008,141 @@ static void rt_free_gallery_and_dresser_textures(Ai6Runtime *rt) {
     rt->debris_mov_hover = -1;
     rt->debris_mov_preview_idx = -1;
     rt->gen_cg_view_idx = -1;
+}
+
+/* ---- Cross-game save compatibility validation (prevents importing/loading another title's PC saves) ---- */
+
+static int rt_has_ext_ci(const char *s, const char *ext) {
+    if (!s || !ext) return 0;
+    size_t sl = strlen(s), el = strlen(ext);
+    return (sl > el && strcasecmp(s + sl - el, ext) == 0);
+}
+
+static int rt_file_in_arc_or_dir(const Ai6Runtime *rt, const Ai6Archive *primary, const char *name) {
+    if (!rt || !name || !name[0]) return 0;
+    for (int k = 0; k < rt->patch_arc_count; k++) {
+        if (ai6_arc_find(&rt->patch_arcs[k], name) >= 0) return 1;
+    }
+    if (primary && primary->fp && ai6_arc_find(primary, name) >= 0) return 1;
+    for (int k = 0; k < rt->extra_arc_count; k++) {
+        if (ai6_arc_find(&rt->extra_arcs[k], name) >= 0) return 1;
+    }
+    char p[768];
+    struct stat st;
+    if ((size_t)snprintf(p, sizeof(p), "%s/%s", rt->game_dir, name) < sizeof(p) &&
+        stat(p, &st) == 0 && S_ISREG(st.st_mode)) return 1;
+    return 0;
+}
+
+static int rt_script_exists_in_game(const Ai6Runtime *rt, const char *sname) {
+    if (!rt || !sname || !sname[0]) return 0;
+    if (rt_file_in_arc_or_dir(rt, &rt->mes_arc, sname)) return 1;
+    if (rt->profile == AI6_PROFILE_OTTO) {
+        char prefixed[300];
+        snprintf(prefixed, sizeof(prefixed), "waka/%s", sname);
+        if (rt_file_in_arc_or_dir(rt, &rt->mes_arc, prefixed)) return 1;
+        snprintf(prefixed, sizeof(prefixed), "otto/%s", sname);
+        if (rt_file_in_arc_or_dir(rt, &rt->mes_arc, prefixed)) return 1;
+    }
+    char p[768];
+    struct stat st;
+    if ((size_t)snprintf(p, sizeof(p), "%s/mes/%s", rt->game_dir, sname) < sizeof(p) &&
+        stat(p, &st) == 0 && S_ISREG(st.st_mode)) return 1;
+    return 0;
+}
+
+static int rt_game_image_format(const Ai6Runtime *rt) {
+    /* 1 = AKB-only late AI6WIN, -1 = RMT-only classic AI6WIN, 0 = mixed/unknown */
+    if (!rt) return 0;
+    if (rt->profile == AI6_PROFILE_GATENKEI || rt->profile == AI6_PROFILE_DEBRIS ||
+        rt->profile == AI6_PROFILE_MARO1 || rt->profile == AI6_PROFILE_MARO2 ||
+        rt->profile == AI6_PROFILE_MARO3) {
+        return 1;
+    }
+    if (rt->is_biniku || rt->is_biniku_gaiden || rt->profile == AI6_PROFILE_KAWA2) {
+        return -1;
+    }
+    return 0;
+}
+
+static int rt_savedata_compatible(const Ai6Runtime *rt, const Ai6SaveData *sd) {
+    if (!rt || !sd || sd->count == 0) return 1;
+    int img_fmt = rt_game_image_format(rt);
+    int found = 0, missing = 0;
+    for (uint32_t i = 0; i < sd->count; i++) {
+        const Ai6SaveDataEntry *e = &sd->entries[i];
+        for (uint32_t j = 0; j < e->val_count; j++) {
+            const char *s = e->vals[j].str;
+            if (!s || strlen(s) < 5 || strlen(s) > 120) continue;
+            if (rt_has_ext_ci(s, ".rmt")) {
+                if (img_fmt == 1) return 0; /* RMT asset in AKB-only game (e.g. biniku save in gatenkei) */
+                if (rt_file_in_arc_or_dir(rt, &rt->layer_arc, s)) found++; else missing++;
+            } else if (rt_has_ext_ci(s, ".akb")) {
+                if (img_fmt == -1) return 0; /* AKB asset in RMT-only game */
+                if (rt_file_in_arc_or_dir(rt, &rt->layer_arc, s)) found++; else missing++;
+            } else if (rt_has_ext_ci(s, ".mes")) {
+                if (rt_script_exists_in_game(rt, s)) found++; else missing++;
+            } else if (rt_has_ext_ci(s, ".area") || rt_has_ext_ci(s, ".ax")) {
+                if (rt_file_in_arc_or_dir(rt, &rt->data_arc, s)) found++; else missing++;
+            } else if (rt_has_ext_ci(s, ".ogg") || rt_has_ext_ci(s, ".wav")) {
+                if (rt_file_in_arc_or_dir(rt, &rt->music_arc, s) ||
+                    rt_file_in_arc_or_dir(rt, &rt->effect_arc, s) ||
+                    rt_file_in_arc_or_dir(rt, &rt->voice_arc, s)) found++; else missing++;
+            }
+        }
+    }
+    if (missing >= 2 && missing > found) return 0;
+    return 1;
+}
+
+static int rt_pc_save_dir_compatible(const char *pc_dir, void *ctx) {
+    const Ai6Runtime *rt = (const Ai6Runtime *)ctx;
+    if (!rt || !pc_dir || !pc_dir[0]) return 1;
+
+    /* 1. Reject Biniku no Kaori FLAG000 dresser signature in non-Biniku games */
+    if (!rt->is_biniku && !rt->is_biniku_gaiden && ai6_save_flag000_is_biniku_signature(pc_dir)) {
+        log_msg("[ai6] Rejected PC save auto-import from %s: FLAG000 matches Biniku signature", pc_dir);
+        return 0;
+    }
+
+    /* 2. Reject wildly mismatched onemes.dat size (e.g. biniku 50600B in gatenkei 5100B) */
+    if (rt->profile == AI6_PROFILE_GATENKEI) {
+        char om_p[768];
+        struct stat st;
+        if ((size_t)snprintf(om_p, sizeof(om_p), "%s/onemes.dat", pc_dir) < sizeof(om_p) &&
+            stat(om_p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 20000) {
+            log_msg("[ai6] Rejected PC save auto-import from %s: onemes.dat size %ld incompatible with gatenkei",
+                    pc_dir, (long)st.st_size);
+            return 0;
+        }
+    }
+
+    /* 3. Verify saved scenario scripts & SaveData assets actually belong to this game */
+    int checked_slots = 0;
+    int slots_to_check[102];
+    slots_to_check[0] = AI6_SAVE_QUICKSAVE_SLOT;
+    for (int s = 1; s <= 101; s++) slots_to_check[s] = s;
+    for (int i = 0; i < 102 && checked_slots < 20; i++) {
+        int slot = slots_to_check[i];
+        char sname[260] = "";
+        if (!ai6_save_peek_slot(pc_dir, slot, sname, sizeof(sname), NULL)) continue;
+        checked_slots++;
+        if (!rt_script_exists_in_game(rt, sname)) {
+            log_msg("[ai6] Rejected PC save auto-import from %s: script '%s' not found in this game", pc_dir, sname);
+            return 0;
+        }
+        Ai6SaveData sd;
+        ai6_savedata_init(&sd);
+        if (ai6_savedata_read(pc_dir, slot, &sd) == 0) {
+            int ok = rt_savedata_compatible(rt, &sd);
+            ai6_savedata_free(&sd);
+            if (!ok) {
+                log_msg("[ai6] Rejected PC save auto-import from %s: SaveData assets belong to another game", pc_dir);
+                return 0;
+            }
+        }
+    }
+    return 1;
 }
 
 static int is_patch_arc_name(const char *name) {
@@ -2067,6 +2214,7 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
     rt->debris_mov_preview_idx = -1;
     rt->gen_cg_cache_otto_sub = -1;
     rt->gen_cg_view_idx = -1;
+    rt->gen_cg_thumb_page = -1;
     rt->dr_loaded_char = -1;
     rt->dr_char_hover = -1;
     rt->dr_reset_hover = -1;
@@ -2376,16 +2524,24 @@ Ai6Runtime *ai6_runtime_create_ex(const char *game_dir, const char *save_dir,
         ai6_runtime_load_image(rt, "title_p2.rmt", &rt->title_btn2);
     }
 
-    /* One-time import of non-empty PC saves from <game_dir>/save/ if save_dir has no saves yet */
-    int pc_imported = ai6_save_import_pc_dir_if_empty(rt->game_dir, rt->save_dir);
+    /* One-time import of non-empty PC saves from <game_dir>/save/ if save_dir has no saves yet
+     * AND the saves pass strict cross-game compatibility validation. */
+    int pc_imported = ai6_save_import_pc_dir_if_empty_ex(rt->game_dir, rt->save_dir,
+                                                         rt_pc_save_dir_compatible, rt);
     if (pc_imported > 0) {
         log_msg("[ai6] Imported %d PC save file(s) from %s/save into %s", pc_imported, rt->game_dir, rt->save_dir);
     }
 
     /* Load existing global flags, read bitset, persistent SC 26 INI store & user config */
-    ai6_save_load_global(rt->save_dir, rt->vm);
-    rt_remerge_global(rt);
-    ai6_onemes_load(rt->save_dir, rt->onemes, sizeof(rt->onemes));
+    if (rt_flag000_is_foreign(rt)) {
+        log_msg("[ai6] WARNING: %s/FLAG000 matches another game (Biniku); skipping global flag load", rt->save_dir);
+        snprintf(rt->status_msg, sizeof(rt->status_msg), "检测到其它游戏的存档，请在存档管理中清理");
+        rt->status_timer = 5.0f;
+    } else {
+        ai6_save_load_global(rt->save_dir, rt->vm);
+        rt_remerge_global(rt);
+        ai6_onemes_load(rt->save_dir, rt->onemes, sizeof(rt->onemes));
+    }
     ini_store_load(rt);
     ai6_runtime_load_config(rt);
 
@@ -2856,6 +3012,24 @@ int ai6_runtime_load_slot(Ai6Runtime *rt, int slot) {
         ai6_vm_destroy(tmp);
         ai6_save_ext_free(&ext);
         return -1;
+    }
+
+    /* Reject cross-game SaveData before mutating live VM state (e.g. biniku save accidentally placed in gatenkei) */
+    {
+        Ai6SaveData probe_sd;
+        ai6_savedata_init(&probe_sd);
+        if (ai6_savedata_read(rt->save_dir, slot, &probe_sd) == 0) {
+            int compat = rt_savedata_compatible(rt, &probe_sd);
+            ai6_savedata_free(&probe_sd);
+            if (!compat) {
+                snprintf(rt->status_msg, sizeof(rt->status_msg), "该存档不属于当前游戏，请在存档管理中清理");
+                rt->status_timer = 3.2f;
+                rt->frame_dirty = 1;
+                ai6_vm_destroy(tmp);
+                ai6_save_ext_free(&ext);
+                return -1;
+            }
+        }
     }
 
     /* Validate target script availability BEFORE committing tmp into live rt->vm.
@@ -4606,6 +4780,15 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
                 v->bytes[3100] = 1;
                 if (v->byte_count <= 3100u) v->byte_count = 3101u;
             }
+        } else if (rt->profile == AI6_PROFILE_GATENKEI) {
+            char s[128];
+            pop_s(v, s, sizeof(s));
+            int fl = ai6_gatenkei_lookup_cg_flag(s);
+            if (fl >= 0 && fl < AI6_VM_BYTES_CAP) {
+                v->bytes[fl] = 1;
+                if ((unsigned)fl >= v->byte_count) v->byte_count = (unsigned)fl + 1u;
+            }
+            v->bytes[3002] = 1;
         } else {
             pop_discard(v, 1);
             v->bytes[3002] = 1;
@@ -4730,6 +4913,32 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
             rt->extra_ret_val = 0;
             rt->mode = AI6_MODE_BGM_MODE;
             rt->frame_dirty = 1;
+        } else if (rt->profile == AI6_PROFILE_GATENKEI) {
+            int init_page = pop_i(v);
+            rt_remerge_global(rt);
+            if (rt->debris_sc_area.count == 0) {
+                load_area_file(rt, &rt->debris_sc_area, "scmode.area");
+            }
+            ai6_image_free(&rt->debris_sc_parts);
+            ai6_runtime_load_image(rt, "scenemode_p.akb", &rt->debris_sc_parts);
+            if (!rt->layer_loaded[0] || !rt->layers[0].bgra) {
+                ai6_runtime_load_rmt_to_layer(rt, 0, "scmodebg.akb");
+            }
+            ai6_image_free(&rt->debris_cg_page_sheet);
+            for (int i = 0; i < 13; i++) ai6_image_free(&rt->debris_sc_thumbs[i]);
+            rt->debris_sc_thumb_page = -1;
+            rt->debris_sc_anim_idx = -1;
+            rt->debris_sc_anim_frame = 0;
+            rt->debris_sc_anim_timer = 0.0f;
+            rt->gallery_page = (init_page >= 0 && init_page < 5) ? init_page : 0;
+            rt->sc_hover = -1;
+            rt->msg_visible = 0;
+            rt->fade_visible = 0;
+            rt->fade_alpha = 0.0f;
+            rt->extra_ret_mode = 1;
+            rt->extra_ret_val = -1;
+            rt->mode = AI6_MODE_SCENE_MODE;
+            rt->frame_dirty = 1;
         } else {
             int init_page = pop_i(v);
             rt_remerge_global(rt);
@@ -4748,6 +4957,33 @@ static void handle_exec_syscall_late(Ai6Runtime *rt, int sub) {
     case 34: {
         if (rt->profile == AI6_PROFILE_DEBRIS) {
             ai6_audio_bgm_play(rt->audio, "be_a_happy.wav", 0);
+        } else if (rt->profile == AI6_PROFILE_GATENKEI) {
+            rt_remerge_global(rt);
+            if (rt->debris_cg_area[0].count == 0) {
+                load_area_file(rt, &rt->debris_cg_area[0], "cgmode00.area");
+            }
+            ai6_image_free(&rt->debris_cg_parts);
+            ai6_runtime_load_image(rt, "cgmode_p.akb", &rt->debris_cg_parts);
+            if (!rt->layer_loaded[0] || !rt->layers[0].bgra) {
+                ai6_runtime_load_rmt_to_layer(rt, 0, "cgmode_bg.akb");
+            }
+            ai6_image_free(&rt->debris_cg_page_sheet);
+            ai6_image_free(&rt->debris_cg_var_sheet);
+            ai6_image_free(&rt->gallery_img);
+            rt->debris_cg_loaded_page = -1;
+            rt->debris_cg_loaded_group = -1;
+            rt->debris_cg_view_stage = 0;
+            rt->gallery_view_group = -1;
+            rt->gallery_view_var = 0;
+            rt->gallery_scroll_y = 0.0f;
+            rt->gallery_page = 0;
+            rt->msg_visible = 0;
+            rt->fade_visible = 0;
+            rt->fade_alpha = 0.0f;
+            rt->extra_ret_mode = 0;
+            rt->extra_ret_val = 0;
+            rt->mode = AI6_MODE_CG_GALLERY;
+            rt->frame_dirty = 1;
         } else {
             rt_remerge_global(rt);
             rt->gallery_page = 0;
@@ -5343,7 +5579,9 @@ static void dispatch_syscall(Ai6Runtime *rt) {
         case 5: /* restore gbytes[start..start+cnt] from FLAG%03d (AI6WIN.exe 0x448fe0) */
         case 6: { /* restore globals[1][start..start+cnt] from FLAG%03d */
             int slot = pop_i(v), start = pop_i(v), cnt = pop_i(v);
-            ai6_save_read_range(rt->save_dir, slot, v, sub, start, cnt);
+            if (!(slot == 0 && rt_flag000_is_foreign(rt))) {
+                ai6_save_read_range(rt->save_dir, slot, v, sub, start, cnt);
+            }
             break;
         }
         case 7: /* save bytes[start..start+cnt] into FLAG%03d */
@@ -5362,8 +5600,10 @@ static void dispatch_syscall(Ai6Runtime *rt) {
              * FLAG000, so flags an ending sets just before SC 22 "main.mes" survive.
              * Only merge into an existing FLAG000: creating one here would make the later
              * SC 14 sub 4 read zeros over the fresh-start Dresser defaults. */
-            if (slot == 0) ai6_save_merge_existing_global(rt->save_dir, v);
-            ai6_save_read_flag(rt->save_dir, slot, v, NULL, 0, 1);
+            if (!(slot == 0 && rt_flag000_is_foreign(rt))) {
+                if (slot == 0) ai6_save_merge_existing_global(rt->save_dir, v);
+                ai6_save_read_flag(rt->save_dir, slot, v, NULL, 0, 1);
+            }
             break;
         }
         case 12: { (void)pop_i(v); ai6_save_merge_global(rt->save_dir, v); break; }

@@ -906,13 +906,16 @@ void ai6_ui_update_draw_save_load_native(Ai6Runtime *rt) {
                 }
                 return;
             } else if (exists) {
+                rt->status_msg[0] = 0;
                 if (ai6_runtime_load_slot(rt, slot) == 0) {
                     snprintf(rt->status_msg, sizeof(rt->status_msg), "已读取 No.%03d", slot);
                     rt->status_timer = 2.4f;
                     return;
                 } else {
-                    snprintf(rt->status_msg, sizeof(rt->status_msg), "读取 No.%03d 失败", slot);
-                    rt->status_timer = 2.6f;
+                    if (!rt->status_msg[0]) {
+                        snprintf(rt->status_msg, sizeof(rt->status_msg), "读取 No.%03d 失败", slot);
+                        rt->status_timer = 2.6f;
+                    }
                 }
             }
         }
@@ -964,13 +967,16 @@ void ai6_ui_update_draw_save_load_native(Ai6Runtime *rt) {
         nui_draw_utf8(rt, qx + 14, qy + 4, qw - 20, 14, "▶ 快速读档 (Q)", 255, 252, 248);
         if (rt->mouse_clicked && qhov) {
             rt->mouse_clicked = 0;
+            rt->status_msg[0] = 0;
             if (ai6_runtime_load_slot(rt, AI6_SAVE_QUICKSAVE_SLOT) == 0) {
                 snprintf(rt->status_msg, sizeof(rt->status_msg), "已读取快速存档");
                 rt->status_timer = 2.4f;
                 return;
             }
-            snprintf(rt->status_msg, sizeof(rt->status_msg), "读取快速存档失败");
-            rt->status_timer = 2.6f;
+            if (!rt->status_msg[0]) {
+                snprintf(rt->status_msg, sizeof(rt->status_msg), "读取快速存档失败");
+                rt->status_timer = 2.6f;
+            }
         }
     }
 

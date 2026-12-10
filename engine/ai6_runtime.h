@@ -395,12 +395,14 @@ typedef struct {
     Ai6Image debris_mov_parts;        /* moviemode_p.akb (609x1392) */
     int      debris_mov_hover;        /* -1 or 0..41 */
     int      debris_mov_preview_idx;  /* -1 or 0..41 currently previewing */
-    /* Dynamic generic CG gallery cache (gatenkei / maro1..3 / otto) */
+    /* Dynamic generic CG gallery cache (maro1..3 / otto / fallback) */
     int      gen_cg_count;
     int      gen_cg_arc_indices[1024];
     int      gen_cg_cache_valid;
     int      gen_cg_cache_otto_sub;
     int      gen_cg_view_idx;         /* -1 = grid, >=0 = fullscreen index */
+    Ai6Image gen_cg_thumbs[20];       /* cached 140x105 page thumbnails */
+    int      gen_cg_thumb_page;       /* -1 if none */
     int bgm_playing_idx;
     int dresser_char;
     int dresser_outfit;
